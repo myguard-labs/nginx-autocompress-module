@@ -17,7 +17,7 @@ SIZES = (0, 1, 8191, 8192, 8193, MIB, 50 * MIB)
 # Hex digits shrink to about half, so every buffer on the way gets filled.
 DATA = random.Random(1).randbytes(25 * MIB).hex().encode()
 NOISE = random.Random(2).randbytes(20 * MIB)
-FLUSHES = [NOISE[:size] for size in (1, 5000, 8192, 1, 20000, 100)]
+FLUSHES = [NOISE[:size] for size in (1, 5000, 8192, 1, 60000, 100)]
 # Byte values that cost 9 bits each at level 1, so the body grows.
 GROWING = bytes(random.Random(3).choices(range(144, 256), k=1000))
 BODIES = {"data": DATA, "noise": NOISE, "growing": GROWING}
@@ -87,7 +87,7 @@ def broken(request):
 
 
 def setUpModule():
-    global nginx
+    global nginx, upstream
     root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
     unittest.addModuleCleanup(harness.shutil.rmtree, root)
     for size in SIZES:
@@ -202,11 +202,28 @@ class Flush(unittest.TestCase):
     def test_flushed_data_arrives_before_the_response_ends(self):
         for name in ("up", "smallest"):
             with self.subTest(name):
-                self.check_flushes(f"/{name}/flushed/flushes")
+                self.check_flushes(nginx.port, f"/{name}/flushed/flushes")
 
-    def check_flushes(self, path):
+    def test_flushed_data_that_the_socket_cannot_take_at_once(self):
+        """What is left goes out when nginx calls the filters again, without data."""
+        small_socket = Nginx(
+            f"""
+            zlibng on;
+            gzip_http_version 1.0;
+            proxy_buffering off;
+            proxy_buffer_size 64k;  # a whole piece, so that no other data follows
+            proxy_buffers 4 64k;
+            location / {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
+            """,
+            "/",
+            listen="sndbuf=4k",
+        )
+        self.addCleanup(small_socket.stop)
+        self.check_flushes(small_socket.port, "/flushes", receive_buffer=4096)
+
+    def check_flushes(self, port, path, **options):
         # HTTP/1.0: the body is the bare gzip stream.
-        with connect(nginx.port, path, GZIP, version="1.0") as sock:
+        with connect(port, path, GZIP, version="1.0", **options) as sock:
             head = b""
             while b"\r\n\r\n" not in head:
                 head += sock.recv(1)
