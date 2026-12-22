@@ -6,6 +6,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 cd "$ROOT"
 
 ./ci/build-nginx.sh
+./ci/build-zstd.sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo deny check
@@ -18,3 +19,4 @@ export NGINX_BIN MODULE_SO
 python3 ci/test_header.py
 python3 ci/test_body.py
 python3 ci/test_cache.py
+python3 ci/test_coexist.py
