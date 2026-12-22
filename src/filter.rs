@@ -583,9 +583,10 @@ impl Ctx {
             );
             let size = room.len();
 
-            // Not taken before there is work: an upstream can send its header long
-            // before the body. Out of the context during the call, so that a panic
-            // drops it.
+            // Not taken in the header filter: an upstream can send its header long
+            // before the body. (Without proxy_buffering nginx flushes the header, and
+            // that flush needs one.) Out of the context during the call, so that a
+            // panic drops it.
             let mut compressor = match self.compressor.take() {
                 Some(compressor) => compressor,
                 None => self.acquire((*loc_conf(r)).level as u32),
