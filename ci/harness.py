@@ -27,6 +27,9 @@ MAX_RESPONSE = 64 << 20
 MAX_MEMORY = 2 << 30
 resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY, MAX_MEMORY))
 
+# How long nginx may take to get a worker and answer; Valgrind runs use the same code.
+START_SECONDS = 60
+
 # A finally or atexit handler only runs if SIGTERM ends Python the normal way.
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
@@ -98,7 +101,13 @@ http {{
             [NGINX_BIN, "-p", self.work, "-c", config, "-e", self.log],
             stderr=subprocess.DEVNULL,
         )
+        deadline = time.monotonic() + START_SECONDS
         while self.process.poll() is None:
+            if time.monotonic() > deadline:
+                # A live master that never gets a worker: stop it, try another port.
+                self.process.kill()
+                self.process.wait()
+                return False
             try:
                 socket.create_connection(("127.0.0.1", self.port), 1).close()
                 # The port answers before the worker exists.
@@ -202,6 +211,8 @@ class Response:
         while True:
             line_end = self.wire.index(b"\r\n", position)
             size = int(self.wire[position:line_end], 16)
+            if size < 0:
+                raise AssertionError(f"negative chunk size: {self.wire[position:line_end]!r}")
             position = line_end + 2
             if size == 0:
                 if self.wire[position:] != b"\r\n":

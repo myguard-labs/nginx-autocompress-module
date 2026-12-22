@@ -11,6 +11,7 @@ DENY_SHA256=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
 
 packages=()
 command -v cc >/dev/null || packages+=(build-essential)
+command -v make >/dev/null || packages+=(make)
 command -v cmake >/dev/null || packages+=(cmake)
 command -v curl >/dev/null || packages+=(curl)
 command -v git >/dev/null || packages+=(git)
@@ -34,7 +35,7 @@ cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
 export PATH="$cargo_bin:$PATH"
 
 if ! command -v rustup >/dev/null; then
-    curl -sSfL --retry 3 -o "$tmp/rustup-init" \
+    curl -sSfL --retry 3 --max-time 300 -o "$tmp/rustup-init" \
         "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init"
     echo "$RUSTUP_SHA256  $tmp/rustup-init" | sha256sum --check
     chmod +x "$tmp/rustup-init"
@@ -43,7 +44,7 @@ fi
 rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
 
 deny="cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl"
-curl -sSfL --retry 3 -o "$tmp/deny.tar.gz" \
+curl -sSfL --retry 3 --max-time 300 -o "$tmp/deny.tar.gz" \
     "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/$deny.tar.gz"
 echo "$DENY_SHA256  $tmp/deny.tar.gz" | sha256sum --check
 tar -xzf "$tmp/deny.tar.gz" -C "$tmp"

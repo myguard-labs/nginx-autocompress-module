@@ -47,6 +47,8 @@ class Cache(unittest.TestCase):
     """Every test has its own nginx, so its worker starts without compressors."""
 
     def setUp(self):
+        # A test that timed out breaks the shared barrier; the next test starts whole.
+        step.reset()
         root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
         self.addCleanup(harness.shutil.rmtree, root)
         (root / "page.html").write_bytes(PAGE)

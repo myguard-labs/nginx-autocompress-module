@@ -180,10 +180,9 @@ class TextFilters(Case):
             location = /sub.html { sub_filter NEEDLE thread; sub_filter_once off; }
             location = /koi8.html { source_charset koi8-r; charset utf-8; }
         """
-        # charset_map belongs in the http block, where the harness only puts the
-        # root. The last directive is there to take the semicolon that follows.
+        # charset_map belongs in the http block, outside the server block.
         table = "charset_map koi8-r utf-8 { C1 D0B0; C2 D0B1; }"
-        cls.module = start(cls, http, f"{root};\n{table}\ntcp_nodelay on")
+        cls.module = start(cls, http, root, outer=table)
 
     def check(self, path, expected):
         response = fetch(self.module.port, path, GZIP)

@@ -14,7 +14,7 @@ export CARGO_TARGET_DIR="$ROOT/target/flags"
 unpack() {
     local tarball="$ROOT/.build/nginx-$1.tar.gz"
     if [ ! -f "$tarball" ]; then
-        curl -sSfL --retry 3 -o "$tarball.part" "https://nginx.org/download/nginx-$1.tar.gz"
+        curl -sSfL --retry 3 --max-time 300 -o "$tarball.part" "https://nginx.org/download/nginx-$1.tar.gz"
         mv "$tarball.part" "$tarball"
     fi
     echo "$2  $tarball" | sha256sum --check --status || {

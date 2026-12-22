@@ -32,9 +32,7 @@ class Config(unittest.TestCase):
         )
         self.nginx = Nginx(refs + server, self.root, outer=f"output_buffers 1 1m; {outer}")
         self.addCleanup(self.nginx.stop)
-        self.refs = {
-            n: self.packed(f"/ref{n}/page.html") for n in (1, 2, 3, 5, 9)
-        }
+        self.refs = {n: self.packed(f"/ref{n}/page.html") for n in (1, 2, 3, 5, 9)}
         # The levels must be tellable apart, or the tests below prove nothing.
         self.assertEqual(len(set(self.refs.values())), len(self.refs))
 
@@ -66,7 +64,9 @@ class Config(unittest.TestCase):
 
     def test_defaults(self):
         root = self.root
-        self.start(f"location /d/ {{ alias {root}/; }} location /on/ {{ alias {root}/; zlibng on; }}")
+        self.start(
+            f"location /d/ {{ alias {root}/; }} location /on/ {{ alias {root}/; zlibng on; }}"
+        )
         self.check("/d", None, 0, ())
         self.check("/on", 2, 20, (), (4, 32768))
 

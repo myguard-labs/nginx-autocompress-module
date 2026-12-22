@@ -7,7 +7,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 tarball="$ROOT/.build/nginx-$NGINX_VERSION.tar.gz"
 mkdir -p "$ROOT/.build"
 if [ ! -f "$tarball" ]; then
-    curl -sSfL --retry 3 -o "$tarball.part" "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
+    curl -sSfL --retry 3 --max-time 300 -o "$tarball.part" "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
     mv "$tarball.part" "$tarball"
 fi
 # Checked on every run: a cached tarball is no more trusted than a new one.

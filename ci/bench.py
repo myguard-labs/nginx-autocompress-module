@@ -94,6 +94,8 @@ class Client:
             raise AssertionError(f"not a compressed response: {head!r}")
         body = b""
         while length := int(self.stream.readline(KIB), 16):
+            if length < 0:
+                raise AssertionError(f"negative chunk size, {length}")
             if len(body) + length > 2 * size + KIB:
                 raise AssertionError("the response is too large")
             body += self.stream.read(length + 2)[:-2]
