@@ -8,9 +8,8 @@ from pathlib import Path
 import harness
 from harness import Nginx, fetch, gunzip
 
-PAGE = " ".join(
-    random.Random(0).choices("alpha beta gamma delta <div> </div> = item".split(), k=8000)
-).encode()
+WORDS = ["alpha", "beta", "gamma", "delta", "<div>", "</div>", "=", "item"]
+PAGE = " ".join(random.Random(0).choices(WORDS, k=8000)).encode()
 NOISE = random.Random(1).randbytes(300_000)
 SIZES = (6, 7, 19, 20, 1023, 1024)
 

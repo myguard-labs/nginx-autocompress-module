@@ -187,15 +187,18 @@ def print_conditions(nginx, cpus):
     root = Path(__file__).parent.parent
     crate = re.search(r'name = "libz-ng-sys"\nversion = "(.*)"', (root / "Cargo.lock").read_text())
     model = re.search(r"model name\s*: (.*)", Path("/proc/cpuinfo").read_text())
-    governor = Path(f"/sys/devices/system/cpu/cpu{cpus[0]}/cpufreq/scaling_governor")
+    pinned = "not pinned, no CPU times"
+    if cpus:
+        governor = Path(f"/sys/devices/system/cpu/cpu{cpus[0]}/cpufreq/scaling_governor")
+        name = governor.read_text().strip() if governor.exists() else "unknown"
+        pinned = f"worker {cpus[0]}, client {cpus[1]}, governor {name}"
     print(f"""\
 source:   {output("git", "-C", root, "describe", "--always", "--dirty")}
 module:   {MODULE_SO}, libz-ng-sys {crate[1] if crate else "unknown"}
 nginx:    {output(NGINX_BIN, "-v")}
 zlib:     {zlib}
 system:   Linux {platform.release()}, {model[1] if model else platform.machine()}
-cpus:     worker {cpus[0]}, client {cpus[1]}, governor \
-{governor.read_text().strip() if governor.exists() else "unknown"}
+cpus:     {pinned}
 load:     {load()}""")
 
 
@@ -272,7 +275,10 @@ def main():
     if len(page) < max(SIZES):
         parser.error(f"--html needs a file of at least {max(SIZES)} bytes")
     pages = {size: page[:size] for size in SIZES}
-    cpus = tuple(map(int, options.cpus.split(","))) if options.cpus else pick_cpus()
+    # Sizes do not depend on the processor, so checking them needs no particular cores.
+    cpus = None
+    if options.rounds or options.profile:
+        cpus = tuple(map(int, options.cpus.split(","))) if options.cpus else pick_cpus()
 
     with tempfile.TemporaryDirectory(prefix="zlibng-bench-") as root:
         for size, body in pages.items():
@@ -280,8 +286,9 @@ def main():
         nginx = start_nginx(root, f"zlibng_comp_level {options.level};" if options.level else "")
         try:
             worker = nginx.worker()
-            os.sched_setaffinity(worker, {cpus[0]})
-            os.sched_setaffinity(0, {cpus[1]})
+            if cpus:
+                os.sched_setaffinity(worker, {cpus[0]})
+                os.sched_setaffinity(0, {cpus[1]})
             print_conditions(nginx, cpus)
             client = Client(nginx.port, pages)
             log_size = nginx.log.stat().st_size

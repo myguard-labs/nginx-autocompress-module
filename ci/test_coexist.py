@@ -2,6 +2,7 @@
 
 import gzip
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -27,6 +28,10 @@ def encoded(request):
     headers = {"Content-Encoding": "gzip", "Content-Length": str(len(body))}
     request.start(headers=headers)
     request.wfile.write(body)
+
+
+def accel(request):
+    request.start(headers={"X-Accel-Redirect": "/page.html", "Content-Length": "0"})
 
 
 def unzstd(data):
@@ -59,9 +64,9 @@ def make_root(test, files):
 
 
 class Case(unittest.TestCase):
-    def once(self, response, encoding):
+    def once(self, response, encoding, status=200):
         """Exactly one Content-Encoding header, with this value."""
-        self.assertEqual(response.status, 200)
+        self.assertEqual(response.status, status)
         head = response.raw.partition(b"\r\n\r\n")[0].lower()
         self.assertEqual(head.count(b"\r\ncontent-encoding:"), 1, head)
         self.assertEqual(response.headers["content-encoding"], encoding)
@@ -92,6 +97,66 @@ class StockGzip(Case):
         self.once(response, "gzip")
         self.assertEqual(response.body, fetch(self.plain.port, "/off/page.html", GZIP).body)
         self.assertEqual(gunzip(response.body), LINES)
+
+
+class GzipStatic(Case):
+    @classmethod
+    def setUpClass(cls):
+        packed = gzip.compress(PART)
+        root = make_root(cls, {"page.html": LINES, "packed.html": LINES, "packed.html.gz": packed})
+        cls.packed = packed
+        http = f"""
+            zlibng on;
+            location / {{ gzip_static on; }}
+            location = /proxied.html {{ gzip_static on; gzip_proxied no_etag; alias {root}/page.html; }}
+        """
+        cls.module = start(cls, http, root)
+
+    def test_packed_file_is_served_as_it_is(self):
+        response = fetch(self.module.port, "/packed.html", GZIP)
+        self.once(response, "gzip")
+        self.assertEqual(response.body, self.packed)
+
+    def test_without_packed_file_compressed_once(self):
+        response = fetch(self.module.port, "/page.html", GZIP)
+        self.once(response, "gzip")
+        self.assertEqual(gunzip(response.body), LINES)
+
+    def test_keeps_the_decision_gzip_static_made(self):
+        """gzip_static decides before there is an ETag; like stock gzip, do not ask again."""
+        response = fetch(self.module.port, "/proxied.html", {**GZIP, "Via": "1.1 proxy"})
+        self.once(response, "gzip")
+        self.assertEqual(gunzip(response.body), LINES)
+
+
+class Redirects(Case):
+    """The request starts over in another location, and is compressed there."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = make_root(cls, {"page.html": LINES})
+        upstream = Upstream({"accel": accel})
+        cls.addClassCleanup(upstream.stop)
+        http = f"""
+            zlibng on;
+            error_page 404 /page.html;
+            location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
+        """
+        cls.module = start(cls, http, root)
+
+    def compressed_once(self, path, status):
+        start = len(self.module.module_log())
+        response = fetch(self.module.port, path, GZIP)
+        self.once(response, "gzip", status)
+        self.assertEqual(gunzip(response.body), LINES)
+        log = "\n".join(self.module.module_log(start))
+        self.assertEqual(len(re.findall("compressor (?:created|reused)", log)), 1, log)
+
+    def test_error_page(self):
+        self.compressed_once("/missing", 404)
+
+    def test_accel_redirect(self):
+        self.compressed_once("/up/accel", 200)
 
 
 class TextFilters(Case):

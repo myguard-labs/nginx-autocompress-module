@@ -112,8 +112,10 @@ class Accepted(unittest.TestCase):
 
     def test_head_has_the_headers_of_get(self):
         get = self.accepted("/page.html")
+        start = len(module.module_log())
         head = fetch(module.port, "/page.html", GZIP, method="HEAD")
         self.assertEqual(head.wire, b"")
+        self.assertNotIn("compressor", "\n".join(module.module_log(start)))
         # nginx sends no Transfer-Encoding with HEAD.
         for headers in (get.headers, head.headers):
             headers.pop("transfer-encoding", None)

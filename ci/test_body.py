@@ -22,6 +22,8 @@ FLUSHES = [NOISE[:size] for size in (1, 5000, 8192, 1, 20000, 100)]
 GROWING = bytes(random.Random(3).choices(range(144, 256), k=1000))
 BODIES = {"data": DATA, "noise": NOISE, "growing": GROWING}
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
+# Each ends inside NEEDLE, so sub_filter holds it back and passes on only a flush.
+PARTIAL = [b"<p>N", b"E", b"E", b"D", b"LE</p>"]
 
 # zlibng_buffers by location: the default, the smallest, and two others.
 BUFFERS = {"up": (4, 32768), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
@@ -59,6 +61,14 @@ def pieces(request):
     request.chunk(b"")
 
 
+def partial(request):
+    request.start_chunked()
+    for piece in PARTIAL:
+        request.chunk(piece)
+        time.sleep(0.1)  # so that nginx reads the pieces one by one
+    request.chunk(b"")
+
+
 def known(request):
     name, size = request.argument.split("/")
     request.start(headers={"Content-Length": size})
@@ -91,6 +101,7 @@ def setUpModule():
             "flushes": flushes,
             "pieces": pieces,
             "broken": broken,
+            "partial": partial,
         }
     )
     unittest.addModuleCleanup(upstream.stop)
@@ -116,6 +127,7 @@ def setUpModule():
         gzip_http_version 1.0;
         location /sendfile/ {{ alias {root}/; sendfile on; }}
         location /large/ {{ alias {root}/; output_buffers 2 1m; }}
+        location /sub/ {{ {proxy} proxy_buffering off; sub_filter NEEDLE thread; }}
         """,
         root,
     )
@@ -211,11 +223,20 @@ class Flush(unittest.TestCase):
             self.assertEqual(decoder.decompress(read_all(sock)), b"")
             self.assertTrue(decoder.eof)
 
+    def test_flushes_without_data(self):
+        start = len(nginx.log_text())
+        response = fetch(nginx.port, "/sub/partial", GZIP)
+        self.assertNotIn("[alert]", nginx.log_text()[start:])
+        self.assertEqual(gunzip(response.body), b"<p>thread</p>")
+
     def test_broken_upstream_does_not_end_the_body(self):
         for path in ("/up/broken", "/up/flushed/broken"):
             with self.subTest(path):
-                raw = read_all(connect(nginx.port, path, GZIP))
-                self.assertNotIn(b"\r\n0\r\n\r\n", raw)
+                response = fetch(nginx.port, path, GZIP)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertTrue(response.wire)
+                self.assertNotIn(b"\r\n0\r\n\r\n", response.raw)
                 raw = read_all(connect(nginx.port, path, GZIP, version="1.0"))
                 decoder = zlib.decompressobj(31)
                 decoder.decompress(raw.partition(b"\r\n\r\n")[2])

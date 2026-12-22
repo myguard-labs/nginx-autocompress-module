@@ -22,6 +22,7 @@ fi
 # the test nginx's tree would change it.
 mkdir -p "$work"
 build="$(mktemp -d "$work/build.XXXXXX")"
+trap 'rm -rf "$build"' EXIT
 git init -q "$build/src"
 git -C "$build/src" fetch -q --depth 1 "$ZSTD_REPO" "$ZSTD_COMMIT"
 git -C "$build/src" checkout -q --detach FETCH_HEAD

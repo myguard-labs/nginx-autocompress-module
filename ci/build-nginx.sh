@@ -17,7 +17,8 @@ if ! echo "$NGINX_SHA256  $tarball" | sha256sum --check --status; then
     exit 1
 fi
 
-args=(--with-compat --with-http_sub_module --with-http_gunzip_module)
+args=(--with-compat --with-http_sub_module --with-http_gunzip_module
+    --with-http_gzip_static_module)
 stamp="$NGINX_SHA256 ${args[*]}"
 if [ -x "$NGINX_BIN" ] && [ "$(cat "$NGINX_DIR/.stamp" 2>/dev/null)" = "$stamp" ]; then
     exit 0
