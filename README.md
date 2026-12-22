@@ -134,29 +134,30 @@ which nginx then replaces.
 ## Performance
 
 The target was at most 0.75 times stock gzip's CPU time from 16 KiB up. It is
-not met reliably: the run below meets it, but the five runs before it each
-missed it at one size or more, by up to 0.02.
+not met reliably: the run below, of the current code, misses it at 64 and
+256 KiB by about 0.01, and only one of the seven runs before it met it at every
+size.
 
 nginx worker CPU time per response and compressed size, `zlibng` at its default
 level 2 against stock `gzip` at level 1, on the same nginx:
 
 | Body | Size: stock | Size: zlibng | CPU: stock | CPU: zlibng | CPU ratio |
 | --- | --- | --- | --- | --- | --- |
-| 1 KiB | 556 B | 550 B | 17.1 us | 16.6 us | 0.98 |
-| 4 KiB | 1,805 B | 1,751 B | 28.9 us | 25.4 us | 0.88 |
-| 16 KiB | 6,405 B | 6,072 B | 123.4 us | 83.3 us | 0.68 |
-| 64 KiB | 24,041 B | 22,559 B | 526.6 us | 393.2 us | 0.75 |
-| 256 KiB | 93,655 B | 87,365 B | 2,158.2 us | 1,614.8 us | 0.75 |
+| 1 KiB | 556 B | 550 B | 17.1 us | 17.0 us | 0.99 |
+| 4 KiB | 1,805 B | 1,751 B | 29.3 us | 26.1 us | 0.89 |
+| 16 KiB | 6,405 B | 6,072 B | 125.5 us | 87.0 us | 0.69 |
+| 64 KiB | 24,041 B | 22,559 B | 532.5 us | 402.7 us | 0.76 |
+| 256 KiB | 93,655 B | 87,365 B | 2,153.1 us | 1,645.4 us | 0.76 |
 
 Conditions: `ci/bench.py --rounds 600`, generated HTML, one keep-alive
 connection, one worker pinned to a core of an Intel i9-14900HX, nginx 1.31.11,
 zlib 1.3.2, zlib-ng 2.3.3. The ratio is the median of paired samples, so it can
 differ from the quotient of the two times.
 
-Other work kept this host busy. The six runs, some with earlier output buffer
-sizes, gave ratios of 0.94 to 0.99 at 1 KiB, 0.76 to 0.89 at 4 KiB, 0.68 to 0.77
-at 16 KiB, 0.75 to 0.76 at 64 KiB and 0.73 to 0.75 at 256 KiB. The sizes were
-the same in every run.
+Other work kept this host busy. The eight runs, some of earlier versions, gave
+ratios of 0.94 to 0.99 at 1 KiB, 0.76 to 0.89 at 4 KiB, 0.68 to 0.77 at 16 KiB,
+0.75 to 0.76 at 64 KiB and 0.73 to 0.76 at 256 KiB. The sizes were the same in
+every run.
 
 ## License
 
