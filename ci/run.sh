@@ -20,3 +20,4 @@ python3 ci/test_header.py
 python3 ci/test_body.py
 python3 ci/test_cache.py
 python3 ci/test_coexist.py
+python3 ci/bench.py --rounds 0
