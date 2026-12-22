@@ -84,8 +84,8 @@ http {
 }
 ```
 
-`ci/test-readme.sh` runs `nginx -t` on the first `nginx` block of this file,
-so it must stay valid.
+`ci/test-readme.sh` runs `nginx -t` on the configuration above, so it must stay
+valid.
 
 ### Directives
 

@@ -7,3 +7,14 @@
    fun:ngx_alloc
    fun:ngx_event_process_init
 }
+# The environment nginx builds for a worker, also kept until the process ends.
+# Valgrind 3.26 reports it, for nginx without this module too; 3.27 does not.
+{
+   nginx-worker-environment
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:malloc
+   fun:ngx_alloc
+   fun:ngx_set_environment
+   fun:ngx_worker_process_init
+}
