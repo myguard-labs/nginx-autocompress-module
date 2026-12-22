@@ -12,6 +12,7 @@ cargo deny check
 cargo build --locked --release
 ./ci/check-symbols.sh
 ./ci/test-config.sh
+./ci/test-readme.sh
 ./ci/test-no-gzip.sh
 export NGINX_BIN MODULE_SO
 python3 ci/test_header.py

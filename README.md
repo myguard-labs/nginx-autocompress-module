@@ -61,7 +61,7 @@ http {
         zlibng on;
         zlibng_comp_level 5;
         zlibng_min_length 1k;
-        zlibng_types text/html text/plain;
+        zlibng_types text/plain;
 
         location / {
             root html;
@@ -83,7 +83,7 @@ its parent's values unless it sets its own.
 | `zlibng` | `on` or `off` | `off` | Compress eligible responses. |
 | `zlibng_comp_level` | `1` to `9` | `2` | zlib-ng compression level. |
 | `zlibng_min_length` | size, e.g. `1k` | `20` | Skip smaller known sizes. |
-| `zlibng_types` | MIME types or `*` | `text/html` | Types to compress. |
+| `zlibng_types` | MIME types or `*` | `text/html` | Added to `text/html`. |
 
 ## Behaviour next to stock gzip
 
@@ -91,17 +91,18 @@ A response is compressed by this module only if all of these hold, which
 follow stock gzip's rules:
 
 - `zlibng` is on for the location.
-- The status is 200, 403 or 404, and the request is not `HEAD`.
+- The status is 200, 403 or 404.
 - The response has no `Content-Encoding` yet.
 - Its length is unknown or at least `zlibng_min_length`.
 - Its type is in `zlibng_types`.
 - The client accepts gzip, as stock gzip checks it.
 
-Any other response is left to the rest of nginx, including stock gzip. Keeping
-`gzip on;` can stay on: stock gzip still handles responses this module skips,
-and the two sets of directives parse side by side (checked by
-`ci/test-config.sh`). The `zstd` and `brotli` filter modules, when loaded,
-take precedence over this module.
+A `HEAD` request gets the same headers as `GET`, without a body.
+
+Any other response is left to the rest of nginx. `gzip on;` can stay on: stock
+gzip still handles responses this module skips, and never compresses one twice.
+The `zstd` and `brotli` filter modules, when loaded, take precedence over this
+module.
 
 When the main `error_log` is at `debug` level, the merged values of each
 location are logged at startup.
