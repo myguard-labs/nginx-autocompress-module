@@ -10,7 +10,7 @@
 use core::cell::RefCell;
 use core::mem::ManuallyDrop;
 
-use flate2::{Compress, Compression};
+use flate2::{Compress, Compression, FlushCompress, Status};
 
 const MAX_IDLE: usize = 8;
 
@@ -37,7 +37,15 @@ pub fn take(level: u32) -> (Compressor, bool) {
     });
     match idle {
         Some(mut compressor) => {
-            // The last response may have been cut off anywhere.
+            // The last response may have been cut off anywhere, and zlib-ng's
+            // reset keeps level 1's open block: only finishing closes it.
+            let mut rest = [0; 4096];
+            while matches!(
+                compressor
+                    .stream
+                    .compress(&[], &mut rest, FlushCompress::Finish),
+                Ok(Status::Ok)
+            ) {}
             compressor.stream.reset();
             (compressor, true)
         }
