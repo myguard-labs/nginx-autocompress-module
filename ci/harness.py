@@ -3,6 +3,7 @@
 import atexit
 import os
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -17,6 +18,14 @@ from pathlib import Path
 
 NGINX_BIN = os.environ["NGINX_BIN"]
 MODULE_SO = os.environ["MODULE_SO"]
+
+# A broken filter can send without end. The tests must fail then, not use up the
+# machine's memory: no response, packed or unpacked, may be larger than this.
+MAX_RESPONSE = 64 << 20
+
+# The backstop for everything else, per process; nginx inherits it.
+MAX_MEMORY = 2 << 30
+resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY, MAX_MEMORY))
 
 # A finally or atexit handler only runs if SIGTERM ends Python the normal way.
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -196,7 +205,7 @@ class Response:
 def gunzip(data):
     """Decompresses exactly one complete gzip member."""
     decoder = zlib.decompressobj(31)
-    plain = decoder.decompress(data)
+    plain = decoder.decompress(data, MAX_RESPONSE)
     if not decoder.eof or decoder.unused_data:
         raise AssertionError("not exactly one complete gzip member")
     return plain
@@ -216,10 +225,13 @@ def connect(port, path, headers=(), method="GET", version="1.1", receive_buffer=
 
 
 def read_all(sock):
-    parts = []
+    parts, size = [], 0
     with sock:
         while part := sock.recv(1 << 18):
             parts.append(part)
+            size += len(part)
+            if size > MAX_RESPONSE:
+                raise AssertionError(f"response is larger than {MAX_RESPONSE} bytes")
     return b"".join(parts)
 
 
