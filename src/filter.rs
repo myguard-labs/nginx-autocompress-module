@@ -59,10 +59,10 @@ static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
 /// `_bitfield_1`.
 ///
 /// The generated accessors are wrong for `ngx_http_request_t`: bindgen 0.72
-/// assumes that a group of bit-fields starts on a 32-bit boundary, but this one
-/// shares its first word with `port`. The compiler therefore moves
-/// `uri_changes` to the next word and every later flag along with it. In the
-/// same way the bindings can move a wide field that the compiler does not.
+/// assumes that a group of bit-fields starts on a 32-bit boundary, but in newer
+/// versions this one shares its first word with `port`. The compiler therefore
+/// moves `uri_changes` to the next word and every later flag along with it. In
+/// the same way the bindings can move a wide field that the compiler does not.
 #[derive(Clone, Copy)]
 struct Flags {
     gzip_tested: usize,
@@ -96,17 +96,22 @@ impl Flags {
         let actual = bits(&|r| _ = unsafe { ngx_http_gzip_ok(r) })?.start;
         let shift = actual - bits(&|r| r.set_gzip_tested(1))?.start;
 
-        // Only a field wider than one bit can change the shift. The bindings
-        // move it to their next word if it would cross into that; the gap this
-        // leaves is not in nginx. A field that nginx moves is not supported.
+        // Only a field wider than one bit can change the shift: one that would
+        // cross a 32-bit boundary starts there instead. The bindings count from
+        // the first flag, the compiler from the start of the structure.
+        let place = |bit: isize, width| {
+            if bit % 32 + width > 32 {
+                (bit | 31) + 1
+            } else {
+                bit
+            }
+        };
         let start = 8 * offset_of!(Request, _bitfield_1) as isize;
         let pass = |shift: isize, previous: &Range<isize>, field: &Range<isize>| {
             let width = field.end - field.start;
-            let gap = field.start - previous.end;
-            let known = gap == 0 || (0 < gap && gap < width && field.start % 32 == 0);
-            let shift = shift - gap;
-            let crosses = (start + shift + field.start) % 32 + width > 32;
-            (known && !crosses).then_some(shift)
+            let adjacent = place(previous.end, width) == field.start;
+            let actual = place(start + shift + previous.end, width) - start;
+            adjacent.then_some(actual - field.start)
         };
         let limit_conn = bits(&|r| r.set_limit_conn_status(3))?;
         let limit_req = bits(&|r| r.set_limit_req_status(7))?;

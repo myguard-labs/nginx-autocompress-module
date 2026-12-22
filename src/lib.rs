@@ -40,6 +40,13 @@ const _: () = {
     );
 };
 
+// filter::Flags cannot always tell a flag that a new nginx adds from padding.
+// To raise the upper bound, raise the version in ci/env.sh too and run ci/run.sh.
+const _: () = assert!(
+    1_026_003 <= nginx_sys::nginx_version && nginx_sys::nginx_version <= 1_031_011,
+    "this module is checked with nginx 1.26.3 to 1.31.11 only: see src/lib.rs"
+);
+
 const UNSET: isize = -1;
 const DEFAULT_LEVEL: ngx_int_t = 2;
 const DEFAULT_MIN_LENGTH: isize = 20;

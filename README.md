@@ -20,6 +20,15 @@ nginx's own code.
 
 ## Build
 
+Install Rust 1.85 or later, a C compiler, `make`, `cmake`, `curl`, `clang` with
+libclang, and the PCRE2 and zlib headers. On Debian or Ubuntu, all but Rust:
+
+```sh
+apt-get install build-essential cmake curl clang libclang-dev libpcre2-dev zlib1g-dev
+```
+
+`ci/install-tools.sh` installs these, a pinned Rust and what the tests need.
+
 The module needs an nginx built with `http_gzip` (the default). It reads
 nginx's own headers, so build nginx first and point `NGINX_BUILD_DIR` at its
 `objs` directory.
@@ -40,8 +49,13 @@ with `load_module` in the main context of `nginx.conf`:
 load_module /path/to/libngx_http_zlibng_filter_module.so;
 ```
 
-`ci/env.sh` sets these paths for the CI scripts. Rust edition 2024 needs
-Rust 1.85 or later (`rust-version` in `Cargo.toml`).
+The module loads only into the nginx version it was built for. Both must be
+configured with `--with-compat`, as the pinned test nginx is, or with the same
+arguments. nginx refuses a module that does not fit. Versions 1.26.3 to 1.31.11
+are supported; the build stops for any other. CI runs all tests on 1.31.11, and
+on 1.26.3 only those that depend on the layout of nginx's request structure.
+
+`ci/env.sh` sets the paths for the CI scripts.
 
 ## Configuration
 
@@ -113,7 +127,14 @@ module.
 
 `gzip_disable degradation` has no effect on this module.
 
+Under a hard address-space limit (`ulimit -v`, `vm.overcommit_memory=2`), running
+out of memory normally ends only the request, but in rare cases the whole worker,
+which nginx then replaces.
+
 ## Performance
+
+The target was at most 0.75 times stock gzip's CPU time from 16 KiB up. It was
+not met reliably.
 
 nginx worker CPU time per response and compressed size, `zlibng` at its default
 level 2 against stock `gzip` at level 1, on the same nginx:
