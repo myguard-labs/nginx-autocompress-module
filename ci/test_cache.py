@@ -127,7 +127,15 @@ class Cache(unittest.TestCase):
         )
 
     def test_no_compressor_before_the_body(self):
-        sock = connect(self.nginx.port, "/buffered/header_first", GZIP)
+        self.header_before_body("/buffered/header_first")
+
+    def test_no_compressor_for_a_flushed_header(self):
+        """Without proxy_buffering, nginx flushes the header and then waits."""
+        self.header_before_body("/up/header_first")
+
+    def header_before_body(self, path):
+        body_wanted.clear()
+        sock = connect(self.nginx.port, path, GZIP)
         head = sock.recv(1)
         self.assertTrue(head)
         self.assertEqual(self.events(), [])

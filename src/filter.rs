@@ -319,6 +319,20 @@ unsafe fn free_chain(pool: *mut ngx_pool_t, link: *mut ngx_chain_t) {
     }
 }
 
+/// An empty buffer that only passes on a flush. The filters after this one can hold
+/// on to it, so it is never one of the output buffers, which are used again.
+unsafe fn flush_buf(r: *mut ngx_http_request_t) -> Result<*mut ngx_buf_t, Failed> {
+    // SAFETY: r is live, and zeroed memory is a valid buffer without data.
+    unsafe {
+        let b: *mut ngx_buf_t = ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()).cast();
+        if b.is_null() {
+            return Err(Failed);
+        }
+        (*b).set_flush(1);
+        Ok(b)
+    }
+}
+
 impl Ctx {
     /// Gives the request a context. The length of the response must still be there.
     unsafe fn attach(r: *mut ngx_http_request_t) -> Result<(), Failed> {
@@ -410,7 +424,7 @@ impl Ctx {
             }
 
             loop {
-                while self.load(r) && self.make_room(r)? && !self.compress(r)? {}
+                while self.load(r)? && self.make_room(r)? && !self.compress(r)? {}
 
                 if self.out.is_null() && !push {
                     return Ok(if self.busy.is_null() { OK } else { AGAIN });
@@ -443,13 +457,13 @@ impl Ctx {
 
     /// Takes the next input buffer if the compressor is done with the last one.
     /// False if there is nothing to do.
-    unsafe fn load(&mut self, r: *mut ngx_http_request_t) -> bool {
+    unsafe fn load(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
         while self.in_buf.is_null() && self.flush == FlushCompress::None && !self.redo {
             let link = self.input;
             if link.is_null() {
-                return false;
+                return Ok(false);
             }
-            // SAFETY: the link was made by ngx_chain_add_copy() for this
+            // SAFETY: r is live. The link was made by ngx_chain_add_copy() for this
             // context; its buffer is valid until it is consumed.
             unsafe {
                 let b = (*link).buf;
@@ -459,6 +473,11 @@ impl Ctx {
                 if (*b).last_buf() != 0 {
                     self.flush = FlushCompress::Finish;
                 } else if (*b).flush() != 0 {
+                    if self.compressor.is_none() && (*b).pos == (*b).last {
+                        // Nothing is compressed yet: only the header must go out.
+                        self.queue(r, flush_buf(r)?)?;
+                        continue;
+                    }
                     self.flush = FlushCompress::Sync;
                 }
                 if (*b).pos != (*b).last {
@@ -466,7 +485,7 @@ impl Ctx {
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     /// Makes sure there is an output buffer with room. False if all are busy.
@@ -534,9 +553,8 @@ impl Ctx {
             let size = room.len();
 
             // Not taken in the header filter: an upstream can send its header long
-            // before the body. (Without proxy_buffering nginx flushes the header, and
-            // that flush needs one.) Out of the context during the call, so that a
-            // panic drops it.
+            // before the body. Out of the context during the call, so that a panic
+            // drops it.
             let mut compressor = match self.compressor.take() {
                 Some(compressor) => compressor,
                 None => self.acquire((*loc_conf(r)).level as u32),
@@ -585,17 +603,12 @@ impl Ctx {
                 self.queue(r, b)?;
             } else if !more && flush == FlushCompress::Sync {
                 self.flush = FlushCompress::None;
-                let mut b = b;
                 if (*b).pos == (*b).last {
-                    // An empty buffer of ours would be reused before the
-                    // filters after this one let go of it.
-                    b = ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()).cast();
-                    if b.is_null() {
-                        return Err(Failed);
-                    }
+                    self.queue(r, flush_buf(r)?)?;
+                } else {
+                    (*b).set_flush(1);
+                    self.queue(r, b)?;
                 }
-                (*b).set_flush(1);
-                self.queue(r, b)?;
                 return Ok(true);
             }
             Ok(false)
