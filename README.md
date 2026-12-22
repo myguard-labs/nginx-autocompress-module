@@ -59,8 +59,9 @@ or later; the build stops for an older one. CI runs all tests on 1.31.11, and on
 
 ## Configuration
 
-The module has no directives of its own. It compresses what nginx's `gzip`
-directives ask for, in place of nginx's own gzip code:
+The module has no directives of its own. Wherever nginx's `gzip` is on, the
+module compresses instead of nginx's own gzip code, with the settings of nginx's
+`gzip_*` directives. Remove the `load_module` line and nginx compresses again.
 
 ```nginx
 load_module /path/to/libngx_http_zlibng_filter_module.so;
@@ -69,13 +70,17 @@ pid logs/nginx.pid;
 events {}
 
 http {
+    gzip on;
+    gzip_comp_level 2;
+    gzip_min_length 256;
+    gzip_proxied any;
+    gzip_types text/plain text/css text/xml text/javascript
+               application/javascript application/json application/xml
+               application/rss+xml application/atom+xml application/wasm
+               image/svg+xml;
+
     server {
         listen 127.0.0.1:8080;
-
-        gzip on;
-        gzip_comp_level 5;
-        gzip_min_length 1k;
-        gzip_types text/plain;
 
         location / {
             root html;
@@ -84,24 +89,66 @@ http {
 }
 ```
 
-`ci/test-config.sh` runs `nginx -t` on the configuration above, so it must stay
-valid.
+`ci/test-config.sh` runs `nginx -t` on this configuration, so it must stay valid.
 
-### Directives
+### Directives that apply
 
-`gzip`, `gzip_comp_level`, `gzip_min_length`, `gzip_buffers` and `gzip_types` apply,
-with these differences: level 1 runs as zlib-ng's level 2, and a buffer is never
-smaller than 1k. `Vary: Accept-Encoding` is sent wherever the client decides about
-the compression, even with `gzip_vary off`. `gzip_window`, `gzip_hash`, `postpone_gzipping` and `gzip_no_buffer`
-have no effect.
+The [nginx documentation][gzip] describes them all. What to know here:
+
+- `gzip`: `off` unless you set it.
+- `gzip_types`: only `text/html` unless you name more types. CSS, JavaScript and
+  JSON are not compressed by default. `text/html` is always included.
+- `gzip_comp_level`: 1 to 9. Level 1, nginx's default, runs as zlib-ng's level 2:
+  level 1 of zlib-ng gives 21 to 28% more bytes than level 1 of nginx, and the
+  module cannot tell a default from a 1 in the configuration.
+- `gzip_min_length`: 20 bytes by default. Gzip makes responses under about 200
+  bytes larger, so 256 is a better value. It only works for responses whose
+  length is known.
+- `gzip_buffers`: number and size of the output buffers, `32 4k` by default. Their
+  product limits the compressed data that nginx holds for one response while the
+  client is slow. A size below 1k counts as 1k. The first buffer is smaller when
+  the response is known to be short, and at most 8k when its length is unknown and
+  more buffers are allowed.
+- `gzip_proxied`: `off` by default. nginx then compresses nothing for requests with
+  a `Via` header, which many proxies and content delivery networks add. Behind one
+  of those, use `any` or one of the finer choices.
+- `gzip_http_version`: 1.1 by default, so HTTP/1.0 clients get plain responses.
+- `gzip_disable`: works, except for its value `degradation`.
+
+[gzip]: https://nginx.org/en/docs/http/ngx_http_gzip_module.html
+
+### Directives without effect
+
+nginx accepts them, but the module ignores them: `gzip_window`, `gzip_hash`,
+`postpone_gzipping` and `gzip_no_buffer`. `gzip_vary` makes no difference where
+`gzip` is on, not even `gzip_vary off`: see below.
+
+### Vary and `$gzip_ratio`
+
+Where the client decides whether a response is compressed, nginx sends
+`Vary: Accept-Encoding`, also with a response that this client gets uncompressed.
+A cache needs that to give each client a body it can read.
+
+The variable `$gzip_ratio` has the ratio that this module reached, for the access
+log. It is `-` if the response was not compressed.
 
 ## Behaviour
 
-A response is compressed under the same rules as without the module, and never
-twice. A `HEAD` request gets the same headers as `GET`, without a body. The `zstd`
-and `brotli` filter modules, when loaded, take precedence over this module.
+A response is compressed only if all of these hold, as without the module:
 
-`gzip_disable degradation` has no effect on this module.
+- `gzip` is on for the location.
+- The status is 200, 403 or 404.
+- The response has no `Content-Encoding` yet.
+- Its length is unknown or at least `gzip_min_length`.
+- Its type is in `gzip_types`.
+- The client accepts gzip, and `gzip_proxied`, `gzip_http_version` and
+  `gzip_disable` allow it.
+
+A `HEAD` request gets the same headers as `GET`, without a body. The `zstd` and
+`brotli` filter modules, when loaded, take precedence over this module.
+
+nginx refuses to start, and names the directive, if its gzip module has changed
+in a way that this module does not understand.
 
 Under a hard address-space limit (`ulimit -v`, `vm.overcommit_memory=2`), running
 out of memory normally ends only the request, but in rare cases the whole worker,
@@ -111,27 +158,27 @@ which nginx then replaces.
 
 The target was at most 0.75 times stock gzip's CPU time from 16 KiB up. It is
 not met reliably: the run below, of the current code, misses it at 64 and
-256 KiB by about 0.01, and only one of the seven runs before it met it at every
+256 KiB by up to 0.01, and only one of the eight runs before it met it at every
 size.
 
-nginx worker CPU time per response and compressed size, `zlibng` at its default
-level 2 against stock `gzip` at level 1, on the same nginx:
+nginx worker CPU time per response and compressed size, without and with the
+module, both with `gzip on` and nginx's default settings:
 
-| Body | Size: stock | Size: zlibng | CPU: stock | CPU: zlibng | CPU ratio |
+| Body | Size: stock | Size: module | CPU: stock | CPU: module | CPU ratio |
 | --- | --- | --- | --- | --- | --- |
-| 1 KiB | 556 B | 550 B | 17.1 us | 17.0 us | 0.99 |
-| 4 KiB | 1,805 B | 1,751 B | 29.3 us | 26.1 us | 0.89 |
-| 16 KiB | 6,405 B | 6,072 B | 125.5 us | 87.0 us | 0.69 |
-| 64 KiB | 24,041 B | 22,559 B | 532.5 us | 402.7 us | 0.76 |
-| 256 KiB | 93,655 B | 87,365 B | 2,153.1 us | 1,645.4 us | 0.76 |
+| 1 KiB | 556 B | 550 B | 16.5 us | 16.5 us | 1.00 |
+| 4 KiB | 1,805 B | 1,751 B | 28.0 us | 25.5 us | 0.91 |
+| 16 KiB | 6,405 B | 6,072 B | 118.9 us | 82.2 us | 0.69 |
+| 64 KiB | 24,041 B | 22,559 B | 511.5 us | 386.5 us | 0.75 |
+| 256 KiB | 93,655 B | 87,365 B | 2,100.2 us | 1,593.6 us | 0.76 |
 
-Conditions: `ci/bench.py --rounds 600`, generated HTML, one keep-alive
+Conditions: `ci/bench.py --rounds 200`, generated HTML, one keep-alive
 connection, one worker pinned to a core of an Intel i9-14900HX, nginx 1.31.11,
 zlib 1.3.2, zlib-ng 2.3.3. The ratio is the median of paired samples, so it can
 differ from the quotient of the two times.
 
-Other work kept this host busy. The eight runs, some of earlier versions, gave
-ratios of 0.94 to 0.99 at 1 KiB, 0.76 to 0.89 at 4 KiB, 0.68 to 0.77 at 16 KiB,
+Other work kept this host busy. The nine runs, most of earlier versions, gave
+ratios of 0.94 to 1.00 at 1 KiB, 0.76 to 0.91 at 4 KiB, 0.68 to 0.77 at 16 KiB,
 0.75 to 0.76 at 64 KiB and 0.73 to 0.76 at 256 KiB. The sizes were the same in
 every run.
 
