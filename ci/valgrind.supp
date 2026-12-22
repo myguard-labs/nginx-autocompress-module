@@ -1,0 +1,9 @@
+# nginx's own connection and event arrays, which it never frees: the process ends.
+{
+   nginx-event-arrays
+   Memcheck:Leak
+   match-leak-kinds: definite,possible
+   fun:malloc
+   fun:ngx_alloc
+   fun:ngx_event_process_init
+}

@@ -20,7 +20,7 @@ use nginx_sys::{
     NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MODULE, NGX_HTTP_SRV_CONF,
     NGX_LOG_DEBUG, NGX_LOG_EMERG, NGX_LOG_NOTICE, NGX_OK, ngx_array_t, ngx_command_t,
     ngx_conf_check_num_bounds, ngx_conf_num_bounds_t, ngx_conf_set_flag_slot,
-    ngx_conf_set_num_slot, ngx_conf_set_size_slot, ngx_conf_t, ngx_flag_t, ngx_hash_t,
+    ngx_conf_set_num_slot, ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_t,
     ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot,
     ngx_int_t, ngx_module_t, ngx_pcalloc, ngx_str_t, ngx_uint_t,
 };
@@ -253,11 +253,17 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
     NGX_OK as ngx_int_t
 }
 
+/// Without this, a worker that exits still holds its idle compressors.
+unsafe extern "C" fn exit_process(_cycle: *mut ngx_cycle_t) {
+    cache::clear();
+}
+
 #[unsafe(no_mangle)]
 pub static mut ngx_http_zlibng_filter_module: ngx_module_t = ngx_module_t {
     ctx: ptr::addr_of!(CTX).cast_mut().cast(),
     commands: (&raw mut COMMANDS).cast(),
     type_: NGX_HTTP_MODULE as _,
+    exit_process: Some(exit_process),
     ..ngx_module_t::default()
 };
 

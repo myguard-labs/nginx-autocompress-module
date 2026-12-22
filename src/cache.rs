@@ -58,3 +58,8 @@ pub fn put(compressor: Compressor) -> usize {
         idle.iter().flatten().count()
     })
 }
+
+/// Frees the idle compressors, when the worker ends.
+pub fn clear() {
+    IDLE.with(|idle| idle.borrow_mut().fill_with(|| None));
+}
