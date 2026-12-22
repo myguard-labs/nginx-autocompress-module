@@ -46,7 +46,7 @@ PROFILE_SECONDS = 20
 
 
 def html_page(size):
-    """A page of cards; compresses about as well as the HTML in history.md."""
+    """A page of cards in made-up words; gzip leaves a bit over a third of a large one."""
     rng = random.Random(0)
     syllables = [a + b for a in "bcdfghklmnprstvw" for b in ("a", "e", "i", "o", "u", "en", "or")]
     words = ["".join(rng.choices(syllables, k=rng.randint(1, 4))) for _ in range(3000)]
