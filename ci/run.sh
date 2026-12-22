@@ -15,3 +15,4 @@ cargo build --locked --release
 ./ci/test-no-gzip.sh
 export NGINX_BIN MODULE_SO
 python3 ci/test_header.py
+python3 ci/test_body.py

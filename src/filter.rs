@@ -3,35 +3,52 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// The header filter is ported from ngx_http_gzip_filter_module.c.
+// The header and body filters are ported from ngx_http_gzip_filter_module.c.
 
-//! The header filter.
+//! The header and body filters.
 //!
 //! Safety, for every function here that takes a request: nginx calls the
 //! filters on the worker's only thread with a live request, so the request and
 //! everything nginx hangs off it (connection, pool, configuration) is valid for
-//! the whole call.
+//! the whole call. Chain links and buffers live in the request pool, so they
+//! are valid as long as the request.
 
-use core::mem::{offset_of, size_of_val};
+use core::ffi::c_void;
+use core::mem::{MaybeUninit, offset_of, replace, size_of, size_of_val};
+use core::{ptr, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use flate2::{Compress, Compression, FlushCompress, Status};
 use nginx_sys::{
-    NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_OK,
-    ngx_http_gzip_ok, ngx_http_output_header_filter_pt, ngx_http_request_t,
-    ngx_http_test_content_type, ngx_http_top_header_filter, ngx_http_weak_etag, ngx_int_t,
-    ngx_list_push, ngx_table_elt_t,
+    NGX_AGAIN, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
+    NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_OK, ngx_alloc_chain_link,
+    ngx_buf_t, ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_create_temp_buf,
+    ngx_http_gzip_ok, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
+    ngx_http_request_t, ngx_http_test_content_type, ngx_http_top_body_filter,
+    ngx_http_top_header_filter, ngx_http_weak_etag, ngx_int_t, ngx_list_push, ngx_pcalloc,
+    ngx_pool_cleanup_add, ngx_pool_t, ngx_table_elt_t,
 };
 use ngx::{ngx_log_error, ngx_string};
 
 use crate::{LocConf, ngx_http_zlibng_filter_module};
 
+const OK: ngx_int_t = NGX_OK as ngx_int_t;
 const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
+const AGAIN: ngx_int_t = NGX_AGAIN as ngx_int_t;
+
+/// Output buffers: at most this many per response, of this many bytes.
+const OUT_BUFS: usize = 16;
+const OUT_SIZE: usize = 8192;
+
+/// The most input for one compressor call; zlib counts in 32 bits.
+const MAX_INPUT: usize = 1 << 30;
 
 /// The request cannot go on; nginx gets `NGX_ERROR`.
 struct Failed;
 
-/// The next filter in nginx's chain, written only while nginx configures itself.
+/// The next filters in nginx's chains, written only while nginx configures itself.
 static mut NEXT_HEADER: ngx_http_output_header_filter_pt = None;
+static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
 
 /// Where nginx keeps the request flags this module uses, as bit numbers in
 /// `_bitfield_1`.
@@ -102,6 +119,8 @@ pub unsafe fn install() -> bool {
         FLAGS = flags;
         NEXT_HEADER = ngx_http_top_header_filter;
         ngx_http_top_header_filter = Some(header_filter);
+        NEXT_BODY = ngx_http_top_body_filter;
+        ngx_http_top_body_filter = Some(body_filter);
     }
     flags.is_some()
 }
@@ -178,15 +197,20 @@ unsafe fn eligible(r: *mut ngx_http_request_t, flags: &Flags) -> bool {
         if (*r)._bitfield_1.get_bit(flags.gzip_tested) {
             (*r)._bitfield_1.get_bit(flags.gzip_ok)
         } else {
-            ngx_http_gzip_ok(r) == NGX_OK as ngx_int_t
+            ngx_http_gzip_ok(r) == OK
         }
     }
 }
 
-/// Marks the response as gzip.
+/// Sets up the compression and marks the response as gzip.
 unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed> {
     // SAFETY: r is live; ngx_list_push returns room for one header or null.
     unsafe {
+        // The answer to HEAD has the headers of GET, but no body to compress.
+        if (*r).method != NGX_HTTP_HEAD as usize {
+            Ctx::attach(r)?;
+        }
+
         let out = &raw mut (*r).headers_out;
         let header: *mut ngx_table_elt_t = ngx_list_push(&raw mut (*out).headers).cast();
         if header.is_null() {
@@ -196,8 +220,8 @@ unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed>
             hash: 1,
             key: ngx_string!("Content-Encoding"),
             value: ngx_string!("gzip"),
-            lowcase_key: core::ptr::null_mut(),
-            next: core::ptr::null_mut(),
+            lowcase_key: ptr::null_mut(),
+            next: ptr::null_mut(),
         });
         (*out).content_encoding = header;
 
@@ -214,10 +238,359 @@ unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed>
         ] {
             if !(*field).is_null() {
                 (**field).hash = 0;
-                *field = core::ptr::null_mut();
+                *field = ptr::null_mut();
             }
         }
         ngx_http_weak_etag(r);
     }
     Ok(())
+}
+
+/// Where the response is in the compressor. Lives in the request pool.
+struct Ctx {
+    /// Present until the last byte is compressed.
+    compressor: Option<Compress>,
+    /// Buffers from nginx that the compressor has not seen yet.
+    input: *mut ngx_chain_t,
+    /// The buffer being compressed. Null as soon as all of it is consumed,
+    /// because its owner may then reuse it.
+    in_buf: *mut ngx_buf_t,
+    /// What `in_buf` asked for, until the compressor has done it.
+    flush: FlushCompress,
+    /// The compressor filled the last output buffer and may have more.
+    redo: bool,
+    /// The output buffer being filled, or null.
+    out_buf: *mut ngx_buf_t,
+    /// Output buffers to send, being sent, and ready for reuse.
+    out: *mut ngx_chain_t,
+    out_last: *mut ngx_chain_t,
+    busy: *mut ngx_chain_t,
+    free: *mut ngx_chain_t,
+    /// Output buffers allocated so far.
+    bufs: usize,
+    /// All output buffers are busy.
+    nomem: bool,
+    /// The last buffer is on its way.
+    done: bool,
+    /// The response was cut off; nothing may follow, or it could look complete.
+    failed: bool,
+}
+
+/// Runs when nginx destroys the request pool.
+unsafe extern "C" fn cleanup(data: *mut c_void) {
+    // SAFETY: data is the Ctx written by attach(), and the pool still exists.
+    let ctx = unsafe { &mut *data.cast::<Ctx>() };
+    _ = catch_unwind(AssertUnwindSafe(|| drop(ctx.compressor.take())));
+}
+
+unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_chain_t) -> ngx_int_t {
+    // SAFETY: r is live. The context is null or set by attach(), and only this
+    // call uses it: nginx does not enter a request's filters twice.
+    unsafe {
+        contained(r, "body filter", || {
+            let ctx: *mut Ctx = (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
+            match ctx.as_mut() {
+                Some(ctx) if ctx.failed || !ctx.done => {
+                    // Stays set after an error or a panic.
+                    if replace(&mut ctx.failed, true) {
+                        return Err(Failed);
+                    }
+                    let rc = ctx.filter(r, input)?;
+                    ctx.failed = false;
+                    Ok(rc)
+                }
+                _ => next_body(r, input),
+            }
+        })
+    }
+}
+
+unsafe fn next_body(
+    r: *mut ngx_http_request_t,
+    chain: *mut ngx_chain_t,
+) -> Result<ngx_int_t, Failed> {
+    // SAFETY: r is live, and NEXT_BODY was set by install() before any request.
+    match unsafe { NEXT_BODY.map(|next| next(r, chain)) } {
+        None | Some(ERROR) => Err(Failed),
+        Some(rc) => Ok(rc),
+    }
+}
+
+/// `ngx_free_chain()`, which is a macro: the link goes back to the pool.
+unsafe fn free_chain(pool: *mut ngx_pool_t, link: *mut ngx_chain_t) {
+    // SAFETY: the caller owns the link, which came from this pool.
+    unsafe {
+        (*link).next = (*pool).chain;
+        (*pool).chain = link;
+    }
+}
+
+impl Ctx {
+    /// Gives the request a context and a compressor.
+    unsafe fn attach(r: *mut ngx_http_request_t) -> Result<(), Failed> {
+        // SAFETY: r is live. The cleanup data has room for a Ctx, at nginx's
+        // word alignment, which is enough for pointers and integers.
+        unsafe {
+            let entry = ngx_pool_cleanup_add((*r).pool, size_of::<Self>());
+            if entry.is_null() {
+                return Err(Failed);
+            }
+            let conf: *mut LocConf =
+                (*(*r).loc_conf.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
+            let level = Compression::new((*conf).level as u32);
+            (*entry).data.cast::<Self>().write(Self {
+                compressor: Some(Compress::new_gzip(level, 15)),
+                input: ptr::null_mut(),
+                in_buf: ptr::null_mut(),
+                flush: FlushCompress::None,
+                redo: false,
+                out_buf: ptr::null_mut(),
+                out: ptr::null_mut(),
+                out_last: ptr::null_mut(),
+                busy: ptr::null_mut(),
+                free: ptr::null_mut(),
+                bufs: 0,
+                nomem: false,
+                done: false,
+                failed: false,
+            });
+            (*entry).handler = Some(cleanup);
+            *(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index) = (*entry).data;
+        }
+        Ok(())
+    }
+
+    unsafe fn filter(
+        &mut self,
+        r: *mut ngx_http_request_t,
+        input: *mut ngx_chain_t,
+    ) -> Result<ngx_int_t, Failed> {
+        // SAFETY: r is live, and input is null or a chain from nginx.
+        unsafe {
+            if !input.is_null() {
+                if ngx_chain_add_copy((*r).pool, &mut self.input, input) != OK {
+                    return Err(Failed);
+                }
+                let c = (*r).connection;
+                (*c).set_buffered((*c).buffered() | NGX_HTTP_GZIP_BUFFERED);
+            }
+
+            // Buffers still being sent get a push, once.
+            let mut push = !self.busy.is_null();
+            if self.nomem {
+                self.send(r)?;
+                push = false;
+            }
+
+            loop {
+                while self.load(r) && self.make_room(r)? && !self.compress(r)? {}
+
+                if self.out.is_null() && !push {
+                    return Ok(if self.busy.is_null() { OK } else { AGAIN });
+                }
+                let rc = self.send(r)?;
+                push = false;
+                if self.done {
+                    return Ok(rc);
+                }
+            }
+        }
+    }
+
+    /// Passes the output on, then collects the buffers that have been sent.
+    unsafe fn send(&mut self, r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed> {
+        // SAFETY: r is live, and the chains hold links from its pool.
+        unsafe {
+            let rc = next_body(r, self.out)?;
+            ngx_chain_update_chains(
+                (*r).pool,
+                &mut self.free,
+                &mut self.busy,
+                &mut self.out,
+                (&raw mut ngx_http_zlibng_filter_module).cast(),
+            );
+            self.nomem = false;
+            Ok(rc)
+        }
+    }
+
+    /// Takes the next input buffer if the compressor is done with the last one.
+    /// False if there is nothing to do.
+    unsafe fn load(&mut self, r: *mut ngx_http_request_t) -> bool {
+        while self.in_buf.is_null() && self.flush == FlushCompress::None && !self.redo {
+            let link = self.input;
+            if link.is_null() {
+                return false;
+            }
+            // SAFETY: the link was made by ngx_chain_add_copy() for this
+            // context; its buffer is valid until it is consumed.
+            unsafe {
+                let b = (*link).buf;
+                self.input = (*link).next;
+                free_chain((*r).pool, link);
+
+                if (*b).last_buf() != 0 {
+                    self.flush = FlushCompress::Finish;
+                } else if (*b).flush() != 0 {
+                    self.flush = FlushCompress::Sync;
+                }
+                if (*b).pos != (*b).last {
+                    self.in_buf = b;
+                }
+            }
+        }
+        true
+    }
+
+    /// Makes sure there is an output buffer with room. False if all are busy.
+    unsafe fn make_room(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
+        // SAFETY: r is live. Buffers in the free list are ours and fully sent;
+        // ngx_chain_update_chains() has emptied them.
+        unsafe {
+            if !self.out_buf.is_null() {
+                return Ok(true);
+            }
+            if !self.free.is_null() {
+                let link = self.free;
+                self.free = (*link).next;
+                self.out_buf = (*link).buf;
+                free_chain((*r).pool, link);
+                (*self.out_buf).set_flush(0);
+                return Ok(true);
+            }
+            if self.bufs == OUT_BUFS {
+                self.nomem = true;
+                return Ok(false);
+            }
+            let b = ngx_create_temp_buf((*r).pool, OUT_SIZE);
+            if b.is_null() {
+                return Err(Failed);
+            }
+            (*b).tag = (&raw mut ngx_http_zlibng_filter_module).cast();
+            (*b).set_recycled(1);
+            self.out_buf = b;
+            self.bufs += 1;
+            ngx_log_error!(
+                NGX_LOG_DEBUG,
+                (*(*r).connection).log,
+                "zlibng: output buffer {}",
+                self.bufs
+            );
+        }
+        Ok(true)
+    }
+
+    /// Runs the compressor once. True if the output should be sent now.
+    unsafe fn compress(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
+        // SAFETY: in_buf is null or has unread bytes from pos to last, which
+        // nobody changes before they are consumed. out_buf is ours alone, with
+        // room from last to end; the compressor reports how much it wrote.
+        unsafe {
+            let left = if self.in_buf.is_null() {
+                &[][..]
+            } else {
+                let b = self.in_buf;
+                slice::from_raw_parts((*b).pos, (*b).last.offset_from((*b).pos) as usize)
+            };
+            let (input, flush) = match left.get(..MAX_INPUT) {
+                Some(first) => (first, FlushCompress::None),
+                None => (left, self.flush),
+            };
+            let b = self.out_buf;
+            let room = slice::from_raw_parts_mut(
+                (*b).last.cast::<MaybeUninit<u8>>(),
+                (*b).end.offset_from((*b).last) as usize,
+            );
+            let size = room.len();
+
+            // Out of the context during the call, so that a panic drops it.
+            let mut compressor = self.compressor.take().ok_or(Failed)?;
+            let (total_in, total_out) = (compressor.total_in(), compressor.total_out());
+            let status = compressor.compress_uninit(input, room, flush);
+            let consumed = (compressor.total_in() - total_in) as usize;
+            let produced = (compressor.total_out() - total_out) as usize;
+            self.compressor = Some(compressor);
+
+            (*b).last = (*b).last.add(produced);
+            if consumed != 0 {
+                (*self.in_buf).pos = (*self.in_buf).pos.add(consumed);
+                if consumed == left.len() {
+                    self.in_buf = ptr::null_mut();
+                }
+            }
+
+            if matches!(status, Ok(Status::StreamEnd)) {
+                self.compressor = None;
+                self.done = true;
+                if (*b).pos == (*b).last {
+                    (*b).set_temporary(0);
+                }
+                (*b).set_last_buf(1);
+                self.queue(r, b)?;
+                return Ok(true);
+            }
+
+            // More calls are needed, but not if they change nothing.
+            let more = !self.in_buf.is_null() || flush == FlushCompress::Finish;
+            if status.is_err() || (more && consumed + produced == 0) {
+                ngx_log_error!(
+                    NGX_LOG_ALERT,
+                    (*(*r).connection).log,
+                    "zlibng: compression failed: {status:?}"
+                );
+                return Err(Failed);
+            }
+
+            self.redo = produced == size;
+            if self.redo {
+                self.queue(r, b)?;
+            } else if !more && flush == FlushCompress::Sync {
+                self.flush = FlushCompress::None;
+                let mut b = b;
+                if (*b).pos == (*b).last {
+                    // An empty buffer of ours would be reused before the
+                    // filters after this one let go of it.
+                    b = ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()).cast();
+                    if b.is_null() {
+                        return Err(Failed);
+                    }
+                }
+                (*b).set_flush(1);
+                self.queue(r, b)?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    }
+
+    /// Adds a buffer to the output.
+    unsafe fn queue(
+        &mut self,
+        r: *mut ngx_http_request_t,
+        b: *mut ngx_buf_t,
+    ) -> Result<(), Failed> {
+        // SAFETY: r is live; out_last is the last link of out if that has any.
+        unsafe {
+            let link = ngx_alloc_chain_link((*r).pool);
+            if link.is_null() {
+                return Err(Failed);
+            }
+            (*link).buf = b;
+            (*link).next = ptr::null_mut();
+            if self.out.is_null() {
+                self.out = link;
+            } else {
+                (*self.out_last).next = link;
+            }
+            self.out_last = link;
+            if b == self.out_buf {
+                self.out_buf = ptr::null_mut();
+            }
+            if (*b).flush() != 0 || (*b).last_buf() != 0 {
+                let c = (*r).connection;
+                (*c).set_buffered((*c).buffered() & !NGX_HTTP_GZIP_BUFFERED);
+            }
+        }
+        Ok(())
+    }
 }

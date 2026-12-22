@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 import harness
-from harness import Nginx, Upstream, fetch
+from harness import Nginx, Upstream, fetch, gunzip
 
 GZIP = {"Accept-Encoding": "gzip"}
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
@@ -77,7 +77,7 @@ class Accepted(unittest.TestCase):
         self.assertEqual(response.headers.get("content-encoding"), "gzip")
         self.assertNotIn("content-length", response.headers)
         self.assertNotIn("accept-ranges", response.headers)
-        self.assertEqual(response.body, reference.body)
+        self.assertEqual(gunzip(response.body), reference.body)
         return response
 
     def test_statuses(self):

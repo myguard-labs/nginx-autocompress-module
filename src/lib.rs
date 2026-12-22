@@ -13,9 +13,7 @@ mod filter;
 use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
 use core::ptr;
-use std::panic;
 
-use flate2::{Compress, Compression};
 use nginx_sys::{
     NGX_CONF_1MORE, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_ERROR, NGX_HTTP_LOC_CONF,
     NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MODULE, NGX_HTTP_SRV_CONF,
@@ -241,14 +239,7 @@ unsafe fn type_names(types: &ngx_hash_t) -> String {
     names.join(",")
 }
 
-/// Fails the configuration test if zlib-ng cannot set up a compressor.
-/// flate2 panics on that failure, so the panic is caught here.
 unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
-    let probe = panic::catch_unwind(|| drop(Compress::new_gzip(Compression::new(2), 15)));
-    if probe.is_err() {
-        ngx_conf_log_error!(NGX_LOG_EMERG, cf, "zlibng: cannot initialize zlib-ng");
-        return NGX_ERROR as ngx_int_t;
-    }
     // SAFETY: this is the postconfiguration callback.
     if !unsafe { filter::install() } {
         ngx_conf_log_error!(
