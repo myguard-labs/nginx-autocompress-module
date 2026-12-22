@@ -15,10 +15,10 @@ use core::ptr;
 use nginx_sys::{
     NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MODULE, NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_bufs_t,
     ngx_command_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot,
-    ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_t, ngx_http_conf_ctx_t,
-    ngx_http_core_loc_conf_t, ngx_http_core_module, ngx_http_html_default_types,
-    ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot, ngx_int_t, ngx_module_t,
-    ngx_pcalloc,
+    ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_key_t, ngx_hash_t,
+    ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
+    ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot,
+    ngx_http_variable_t, ngx_int_t, ngx_module_t, ngx_pcalloc,
 };
 use ngx::core::NGX_CONF_ERROR;
 use ngx::ngx_conf_log_error;
@@ -179,9 +179,22 @@ unsafe extern "C" fn merge_loc_conf(
     }
 }
 
-unsafe extern "C" fn postconfiguration(_cf: *mut ngx_conf_t) -> ngx_int_t {
-    // SAFETY: this is the postconfiguration callback.
-    unsafe { filter::install() };
+unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
+    // SAFETY: this is the postconfiguration callback. The list of variables lives
+    // until nginx looks up their handlers after it, and holds variables only.
+    unsafe {
+        filter::install();
+
+        // The gzip module has defined $gzip_ratio, but knows nothing of this one.
+        let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
+        let core = *(*ctx).main_conf.add(ngx_http_core_module.ctx_index);
+        let variables = &(*(*core.cast::<ngx_http_core_main_conf_t>()).variables_keys).keys;
+        for key in variables.as_slice::<ngx_hash_key_t>() {
+            if key.key.as_bytes() == b"gzip_ratio" {
+                (*key.value.cast::<ngx_http_variable_t>()).get_handler = Some(filter::gzip_ratio);
+            }
+        }
+    }
     NGX_OK as ngx_int_t
 }
 

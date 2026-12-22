@@ -21,6 +21,7 @@ ZSTD_SO = os.environ.get("ZSTD_SO") or str(
 LINES = b"".join(b"<p>line %d</p>\n" % n for n in range(4000))
 SSI = b'<!--# echo var="arg_word" -->\n<!--# include virtual="/part.html" -->\n' + LINES
 PART = b"<b>included</b>\n"
+MANY = 1 << 20
 
 
 def encoded(request):
@@ -231,6 +232,44 @@ class Zstd(Case):
                 alone = fetch(server.port, "/alone/page.html", GZIP)
                 self.assertEqual(response.body, alone.body)
                 self.assertIn("compressor created, level 3", server.module_log())
+
+
+class Ratio(Case):
+    """$gzip_ratio in the access log: plain size by compressed size, or "-"."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = make_root(cls, {"page.html": LINES, "zero.html": bytes(MANY), "short.html": PART})
+        cls.log = root / "ratio.log"
+        http = f"gzip on; gzip_min_length 0; access_log {cls.log} ratio;"
+        table = "log_format ratio '$args $gzip_ratio';"
+        cls.servers = {
+            "module": start(cls, http, root, outer=table),
+            # Shows that the test expects what nginx itself writes.
+            "nginx": start(cls, http, root, outer=table, module=False),
+        }
+
+    def test_ratio(self):
+        for name, server in self.servers.items():
+            for number, (path, headers, method) in enumerate(
+                (
+                    ("page.html", GZIP, "GET"),
+                    ("zero.html", GZIP, "GET"),
+                    ("short.html", GZIP, "GET"),
+                    ("page.html", {}, "GET"),
+                    ("page.html", GZIP, "HEAD"),
+                )
+            ):
+                with self.subTest(server=name, path=path, headers=headers, method=method):
+                    mark = f"{name}{number}"
+                    response = fetch(server.port, f"/{path}?{mark}", headers, method=method)
+                    expected = "-"
+                    if headers and method == "GET":
+                        plain, packed = len(gunzip(response.body)), len(response.body)
+                        hundredths = (1000 * plain // packed + 5) // 10
+                        expected = f"{hundredths // 100}.{hundredths % 100:02}"
+                    wait_for(lambda m=mark: f"{m} " in self.log.read_text(), "the log line")
+                    self.assertIn(f"{mark} {expected}\n", self.log.read_text())
 
 
 class GunzipAndLog(Case):

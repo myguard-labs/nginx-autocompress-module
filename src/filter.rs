@@ -25,8 +25,9 @@ use nginx_sys::{
     ngx_buf_t, ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_create_temp_buf,
     ngx_http_gzip_ok, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
     ngx_http_request_t, ngx_http_test_content_type, ngx_http_top_body_filter,
-    ngx_http_top_header_filter, ngx_http_weak_etag, ngx_int_t, ngx_list_push, ngx_log_t,
-    ngx_pcalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_table_elt_t, ngx_uint_t,
+    ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_http_weak_etag, ngx_int_t,
+    ngx_list_push, ngx_log_t, ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t,
+    ngx_sprintf, ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::{ngx_log_error, ngx_string};
 
@@ -191,6 +192,38 @@ unsafe fn start(r: *mut ngx_http_request_t) -> Result<(), Failed> {
     Ok(())
 }
 
+/// `$gzip_ratio`, with the same rounding and format as nginx's own handler.
+pub unsafe extern "C" fn gzip_ratio(
+    r: *mut ngx_http_request_t,
+    v: *mut ngx_http_variable_value_t,
+    _data: usize,
+) -> ngx_int_t {
+    // SAFETY: r is live and v is the variable to fill in. The context is null or
+    // was set by attach(), and no filter is running. Two u64 and a dot fit in data.
+    unsafe {
+        let ctx: *const Ctx = (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
+        let Some(&Ctx {
+            sizes: (plain, packed @ 1..),
+            ..
+        }) = ctx.as_ref()
+        else {
+            (*v).set_not_found(1);
+            return OK;
+        };
+        let data: *mut u8 = ngx_pnalloc((*r).pool, 2 * 20 + 1).cast();
+        if data.is_null() {
+            return ERROR;
+        }
+        let ratio = (plain * 1000 / packed + 5) / 10;
+        let end = ngx_sprintf(data, c"%uL.%02uL".as_ptr(), ratio / 100, ratio % 100);
+        // Length, valid, not cacheable, not found, escape.
+        let len = end.offset_from(data) as u32;
+        (*v)._bitfield_1 = ngx_http_variable_value_t::new_bitfield_1(len, 1, 0, 0, 0);
+        (*v).data = data;
+    }
+    OK
+}
+
 /// Where the response is in the compressor. Lives in the request pool.
 struct Ctx {
     /// Present from the first compressor call to the last.
@@ -223,6 +256,8 @@ struct Ctx {
     nomem: bool,
     /// The response was cut off; nothing may follow, or it could look complete.
     failed: bool,
+    /// The size of the whole body before and after compression, once it is done.
+    sizes: (u64, u64),
 }
 
 const _: () = assert!(
@@ -320,6 +355,7 @@ impl Ctx {
                 buf_size: first.min(buffers.size as i64) as usize,
                 nomem: false,
                 failed: false,
+                sizes: (0, 0),
             });
             (*entry).handler = Some(cleanup);
             *(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index) = (*entry).data;
@@ -508,8 +544,9 @@ impl Ctx {
             let stream = &mut compressor.stream;
             let (total_in, total_out) = (stream.total_in(), stream.total_out());
             let status = stream.compress_uninit(input, room, flush);
-            let consumed = (stream.total_in() - total_in) as usize;
-            let produced = (stream.total_out() - total_out) as usize;
+            let sizes = (stream.total_in(), stream.total_out());
+            let consumed = (sizes.0 - total_in) as usize;
+            let produced = (sizes.1 - total_out) as usize;
             self.compressor = Some(compressor);
 
             (*b).last = (*b).last.add(produced);
@@ -522,6 +559,7 @@ impl Ctx {
 
             if matches!(status, Ok(Status::StreamEnd)) {
                 self.done = true;
+                self.sizes = sizes;
                 self.release();
                 if (*b).pos == (*b).last {
                     (*b).set_temporary(0);
