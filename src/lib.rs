@@ -16,13 +16,13 @@ use core::mem::{offset_of, size_of};
 use core::ptr;
 
 use nginx_sys::{
-    NGX_CONF_1MORE, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_ERROR, NGX_HTTP_LOC_CONF,
+    NGX_CONF_1MORE, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_TAKE2, NGX_ERROR, NGX_HTTP_LOC_CONF,
     NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MODULE, NGX_HTTP_SRV_CONF,
-    NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_command_t, ngx_conf_check_num_bounds,
-    ngx_conf_num_bounds_t, ngx_conf_set_flag_slot, ngx_conf_set_num_slot, ngx_conf_set_size_slot,
-    ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_t, ngx_http_html_default_types,
-    ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot, ngx_int_t, ngx_module_t,
-    ngx_pcalloc, ngx_str_t, ngx_uint_t,
+    NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_check_num_bounds,
+    ngx_conf_num_bounds_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot,
+    ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_t,
+    ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot,
+    ngx_int_t, ngx_module_t, ngx_pcalloc, ngx_str_t, ngx_uint_t,
 };
 use ngx::core::NGX_CONF_ERROR;
 use ngx::{ngx_conf_log_error, ngx_string};
@@ -43,6 +43,12 @@ const _: () = {
 const UNSET: isize = -1;
 const DEFAULT_LEVEL: ngx_int_t = 2;
 const DEFAULT_MIN_LENGTH: isize = 20;
+/// One buffer is filled while the other is being sent.
+const DEFAULT_BUFFERS: ngx_bufs_t = ngx_bufs_t {
+    num: 2,
+    size: 64 * 1024,
+};
+const MIN_BUFFER_SIZE: usize = 1024;
 
 /// Location configuration. nginx's slot handlers write these fields by offset.
 #[repr(C)]
@@ -50,6 +56,8 @@ struct LocConf {
     enable: ngx_flag_t,
     level: ngx_int_t,
     min_length: isize,
+    /// Not set while the number is 0.
+    buffers: ngx_bufs_t,
     types: ngx_hash_t,
     types_keys: *mut ngx_array_t,
 }
@@ -78,7 +86,7 @@ const fn directive(
     }
 }
 
-static mut COMMANDS: [ngx_command_t; 5] = [
+static mut COMMANDS: [ngx_command_t; 6] = [
     directive(
         ngx_string!("zlibng"),
         NGX_CONF_FLAG,
@@ -101,6 +109,13 @@ static mut COMMANDS: [ngx_command_t; 5] = [
         ptr::null_mut(),
     ),
     directive(
+        ngx_string!("zlibng_buffers"),
+        NGX_CONF_TAKE2,
+        set_buffers,
+        offset_of!(LocConf, buffers),
+        ptr::null_mut(),
+    ),
+    directive(
         ngx_string!("zlibng_types"),
         NGX_CONF_1MORE,
         ngx_http_types_slot,
@@ -120,6 +135,32 @@ static CTX: ngx_http_module_t = ngx_http_module_t {
     create_loc_conf: Some(create_loc_conf),
     merge_loc_conf: Some(merge_loc_conf),
 };
+
+/// `ngx_conf_set_bufs_slot()` with limits. nginx puts the directive's name before
+/// the message.
+unsafe extern "C" fn set_buffers(
+    cf: *mut ngx_conf_t,
+    cmd: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: nginx passes its own arguments for this directive, and conf comes
+    // from create_loc_conf.
+    let buffers = unsafe {
+        let error = ngx_conf_set_bufs_slot(cf, cmd, conf);
+        if !error.is_null() {
+            return error;
+        }
+        (*conf.cast::<LocConf>()).buffers
+    };
+    let error = if buffers.size < MIN_BUFFER_SIZE {
+        c"needs a buffer size of at least 1k"
+    } else if (buffers.num as usize).checked_mul(buffers.size).is_none() {
+        c"asks for too much memory"
+    } else {
+        return ptr::null_mut();
+    };
+    error.as_ptr().cast_mut()
+}
 
 unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
     // SAFETY: nginx passes a live configuration with a valid pool. Zeroed memory
@@ -158,6 +199,12 @@ unsafe extern "C" fn merge_loc_conf(
     merge_value(&mut conf.enable, prev.enable, 0);
     merge_value(&mut conf.level, prev.level, DEFAULT_LEVEL);
     merge_value(&mut conf.min_length, prev.min_length, DEFAULT_MIN_LENGTH);
+    if conf.buffers.num == 0 {
+        conf.buffers = match prev.buffers.num {
+            0 => DEFAULT_BUFFERS,
+            _ => prev.buffers,
+        };
+    }
 
     // SAFETY: the pointers are the fields nginx expects, and the default type
     // list is a null-terminated array owned by nginx.

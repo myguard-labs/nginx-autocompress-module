@@ -75,7 +75,7 @@ so it must stay valid.
 
 ### Directives
 
-All four are valid in `http`, `server` and `location`. A `location` inherits
+All are valid in `http`, `server` and `location`. A `location` inherits
 its parent's values unless it sets its own.
 
 | Directive | Arguments | Default | Meaning |
@@ -83,7 +83,14 @@ its parent's values unless it sets its own.
 | `zlibng` | `on` or `off` | `off` | Compress eligible responses. |
 | `zlibng_comp_level` | `1` to `9` | `2` | zlib-ng compression level. |
 | `zlibng_min_length` | size, e.g. `1k` | `20` | Skip smaller known sizes. |
+| `zlibng_buffers` | number and size | `2 64k` | Output buffers per response. |
 | `zlibng_types` | MIME types or `*` | `text/html` | Added to `text/html`. |
+
+`zlibng_buffers` is an expert setting. Number times size limits the compressed
+data that nginx holds for one response while the client is slow; one buffer is
+filled while others are being sent. The first buffer is smaller when the response
+is known to be short, and 8k when its length is unknown and more buffers are
+allowed. The size must be at least `1k`.
 
 ## Behaviour next to stock gzip
 

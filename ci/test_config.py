@@ -11,6 +11,7 @@ from harness import Nginx, fetch, gunzip
 PAGE = " ".join(
     random.Random(0).choices("alpha beta gamma delta <div> </div> = item".split(), k=8000)
 ).encode()
+NOISE = random.Random(1).randbytes(300_000)
 SIZES = (6, 7, 19, 20, 1023, 1024)
 
 
@@ -20,6 +21,7 @@ class Config(unittest.TestCase):
         self.addCleanup(harness.shutil.rmtree, self.root)
         for suffix in ("html", "txt", "bin"):
             (self.root / f"page.{suffix}").write_bytes(PAGE)
+        (self.root / "noise.html").write_bytes(NOISE)
         for size in SIZES:
             (self.root / f"{size}.html").write_bytes(PAGE[:size])
             (self.root / f"{size}.txt").write_bytes(PAGE[:size])
@@ -29,7 +31,7 @@ class Config(unittest.TestCase):
             f"location /ref{n}/ {{ alias {self.root}/; zlibng on; zlibng_comp_level {n}; }}\n"
             for n in (1, 2, 3, 5, 9)
         )
-        self.nginx = Nginx(refs + server, self.root, outer=outer)
+        self.nginx = Nginx(refs + server, self.root, outer=f"output_buffers 1 1m; {outer}")
         self.addCleanup(self.nginx.stop)
         self.refs = {
             n: self.packed(f"/ref{n}/page.html") for n in (1, 2, 3, 5, 9)
@@ -47,7 +49,7 @@ class Config(unittest.TestCase):
         self.assertTrue(gunzip(response.body) == (self.root / name).read_bytes())
         return response.body
 
-    def check(self, location, level, shortest, types):
+    def check(self, location, level, shortest, types, buffers=()):
         if level is None:
             self.assertIsNone(self.packed(f"{location}/page.html"))
             return
@@ -57,12 +59,17 @@ class Config(unittest.TestCase):
         for suffix in ("txt", "bin"):
             packed = self.packed(f"{location}/page.{suffix}")
             self.assertEqual(packed is not None, suffix in types, suffix)
+        # The whole file is in memory, so every buffer is filled before one is sent.
+        start = len(self.nginx.module_log())
+        self.packed(f"{location}/noise.html")
+        number, size = buffers
+        self.assertEqual(self.nginx.output_buffers(start), [size] * number)
 
     def test_defaults(self):
         root = self.root
         self.start(f"location /d/ {{ alias {root}/; }} location /on/ {{ alias {root}/; zlibng on; }}")
         self.check("/d", None, 0, ())
-        self.check("/on", 2, 20, ())
+        self.check("/on", 2, 20, (), (2, 65536))
 
     def test_inheritance_and_override(self):
         root = self.root
@@ -79,27 +86,34 @@ class Config(unittest.TestCase):
                 alias {root}/;
                 zlibng_comp_level 9;
                 zlibng_min_length 7;
+                zlibng_buffers 5 4k;
                 zlibng_types application/octet-stream;
                 location /own/nested/ {{ alias {root}/; }}
             }}
             location /any/ {{ alias {root}/; zlibng_types *; }}
             """,
-            outer="zlibng on; zlibng_comp_level 5; zlibng_min_length 1k; zlibng_types text/plain;",
+            outer="""
+            zlibng on;
+            zlibng_comp_level 5;
+            zlibng_min_length 1k;
+            zlibng_buffers 3 2k;
+            zlibng_types text/plain;
+            """,
         )
-        self.check("/inherit", 5, 1024, ("txt",))
+        self.check("/inherit", 5, 1024, ("txt",), (3, 2048))
         self.check("/override", None, 0, ())
         self.check("/override/nested", None, 0, ())
-        self.check("/override/on", 5, 1024, ("txt",))
-        self.check("/own", 9, 7, ("bin",))
-        self.check("/own/nested", 9, 7, ("bin",))
-        self.check("/any", 5, 1024, ("txt", "bin"))
+        self.check("/override/on", 5, 1024, ("txt",), (3, 2048))
+        self.check("/own", 9, 7, ("bin",), (5, 4096))
+        self.check("/own/nested", 9, 7, ("bin",), (5, 4096))
+        self.check("/any", 5, 1024, ("txt", "bin"), (3, 2048))
 
     def test_server_overrides_http(self):
         self.start(
-            f"zlibng_comp_level 3; location /s/ {{ alias {self.root}/; }}",
-            outer="zlibng on; zlibng_comp_level 5;",
+            f"zlibng_comp_level 3; zlibng_buffers 4 8k; location /s/ {{ alias {self.root}/; }}",
+            outer="zlibng on; zlibng_comp_level 5; zlibng_buffers 3 2k;",
         )
-        self.check("/s", 3, 20, ())
+        self.check("/s", 3, 20, (), (4, 8192))
 
 
 if __name__ == "__main__":

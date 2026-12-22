@@ -9,12 +9,11 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/logs"
 failures=0
 
-# nginx_t <main-context lines> <http block body>: log in $work/out, nginx's status.
+# nginx_t <http block body>: log in $work/out, nginx's status.
 nginx_t() {
     cat >"$work/nginx.conf" <<CONF
 load_module $MODULE_SO;
 pid nginx.pid;
-$1
 events {}
 http {
     access_log off;
@@ -23,7 +22,7 @@ http {
     fastcgi_temp_path tmp_fastcgi;
     uwsgi_temp_path tmp_uwsgi;
     scgi_temp_path tmp_scgi;
-$2
+$1
 }
 CONF
     "$NGINX_BIN" -t -p "$work" -c "$work/nginx.conf" -e stderr >"$work/out" 2>&1
@@ -36,7 +35,7 @@ fail() {
     failures=$((failures + 1))
 }
 
-if nginx_t "" "server { listen 127.0.0.1:8080; }"; then
+if nginx_t "server { listen 127.0.0.1:8080; }"; then
     pass "nginx accepts the module"
 else
     fail "nginx accepts the module"
@@ -46,7 +45,7 @@ server='server { listen 127.0.0.1:8080; }'
 
 # rejected <name> <expected message> <http block body>
 rejected() {
-    if ! nginx_t "" "$3
+    if ! nginx_t "$3
 $server" && grep -q "$2" "$work/out"; then
         pass "$1"
     else
@@ -63,17 +62,26 @@ rejected "a duplicate level is rejected" '"zlibng_comp_level" directive is dupli
     "zlibng_comp_level 1; zlibng_comp_level 2;"
 rejected "a duplicate min_length is rejected" '"zlibng_min_length" directive is duplicate' \
     "zlibng_min_length 1; zlibng_min_length 2;"
+rejected "no buffers are rejected" '"zlibng_buffers" directive invalid value' "zlibng_buffers 0 4k;"
+rejected "buffers without a size are rejected" "invalid number of arguments" "zlibng_buffers 2;"
+rejected "a bad buffer size is rejected" '"zlibng_buffers" directive invalid value' \
+    "zlibng_buffers 2 4q;"
+rejected "a buffer below 1k is rejected" "needs a buffer size of at least 1k" "zlibng_buffers 2 1023;"
+rejected "buffers beyond the address space are rejected" "asks for too much memory" \
+    "zlibng_buffers 9223372036854775807 1k;"
+rejected "duplicate buffers are rejected" '"zlibng_buffers" directive is duplicate' \
+    "zlibng_buffers 2 4k; zlibng_buffers 2 4k;"
 
-if nginx_t "" "server { listen 127.0.0.1:8080;
-    location /low { zlibng_comp_level 1; }
-    location /high { zlibng_comp_level 9; } }"; then
-    pass "levels 1 and 9 are accepted"
+if nginx_t "server { listen 127.0.0.1:8080;
+    location /low { zlibng_comp_level 1; zlibng_buffers 1 1024; }
+    location /high { zlibng_comp_level 9; zlibng_buffers 1024 1m; } }"; then
+    pass "values at the limits are accepted"
 else
-    fail "levels 1 and 9 are accepted"
+    fail "values at the limits are accepted"
 fi
 
 # Every stock gzip directive still parses next to the module's own.
-if nginx_t "" 'gzip on;
+if nginx_t 'gzip on;
 gzip_buffers 32 4k;
 gzip_comp_level 1;
 gzip_disable "msie6";

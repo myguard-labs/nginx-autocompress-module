@@ -38,9 +38,12 @@ const OK: ngx_int_t = NGX_OK as ngx_int_t;
 const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
 const AGAIN: ngx_int_t = NGX_AGAIN as ngx_int_t;
 
-/// Output buffers: at most this many per response, of this many bytes.
-const OUT_BUFS: usize = 16;
-const OUT_SIZE: usize = 8192;
+/// The size of the first output buffer if the length of the response is unknown.
+const FIRST_SIZE: i64 = 8192;
+
+/// What gzip can add to a body that it cannot shrink: 18 bytes of header and
+/// trailer, and 5 for every 16 KB.
+const MARGIN: i64 = 64;
 
 /// The most input for one compressor call; zlib counts in 32 bits.
 const MAX_INPUT: usize = 1 << 30;
@@ -184,14 +187,18 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     }
 }
 
+/// The module's configuration for the location of the request.
+unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
+    // SAFETY: r is live, and create_loc_conf made this module's entry.
+    unsafe { (*(*r).loc_conf.add(ngx_http_zlibng_filter_module.ctx_index)).cast() }
+}
+
 /// Stock gzip's rules, in stock gzip's order, but for `gzip_disable degradation`:
 /// only an nginx built with the degradation module has the function behind it.
 unsafe fn eligible(r: *mut ngx_http_request_t, flags: &Flags) -> bool {
-    // SAFETY: r is live; its location configuration for this module was made by
-    // create_loc_conf.
+    // SAFETY: r is live, see the module comment.
     unsafe {
-        let conf: *mut LocConf =
-            (*(*r).loc_conf.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
+        let conf = loc_conf(r);
         let out = &raw mut (*r).headers_out;
         let encoding = (*out).content_encoding;
 
@@ -289,6 +296,8 @@ struct Ctx {
     free: *mut ngx_chain_t,
     /// Output buffers allocated so far.
     bufs: usize,
+    /// The size of the next one.
+    buf_size: usize,
     /// All output buffers are busy.
     nomem: bool,
     /// The response was cut off; nothing may follow, or it could look complete.
@@ -350,7 +359,8 @@ unsafe fn free_chain(pool: *mut ngx_pool_t, link: *mut ngx_chain_t) {
 }
 
 impl Ctx {
-    /// Gives the request a context and a compressor.
+    /// Gives the request a context and a compressor. The length of the response
+    /// must still be there.
     unsafe fn attach(r: *mut ngx_http_request_t) -> Result<(), Failed> {
         // SAFETY: r is live. The cleanup data has room for a Ctx, at nginx's
         // word alignment, which is enough: see the assertion above.
@@ -359,9 +369,15 @@ impl Ctx {
             if entry.is_null() {
                 return Err(Failed);
             }
-            let conf: *mut LocConf =
-                (*(*r).loc_conf.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
-            let level = (*conf).level;
+            let LocConf { level, buffers, .. } = *loc_conf(r);
+            // Most responses are small, so the first buffer is no larger than this
+            // one should need. If it is too small, the rest takes another buffer
+            // or, if there is only one, another round.
+            let first = match (*r).headers_out.content_length_n {
+                length @ 0.. => length.saturating_add(MARGIN),
+                _ if buffers.num > 1 => FIRST_SIZE,
+                _ => i64::MAX,
+            };
             let log = (*(*r).pool).log;
             let (compressor, used) = cache::take(level as u32);
             ngx_log_error!(
@@ -383,6 +399,7 @@ impl Ctx {
                 busy: ptr::null_mut(),
                 free: ptr::null_mut(),
                 bufs: 0,
+                buf_size: first.min(buffers.size as i64) as usize,
                 nomem: false,
                 failed: false,
             });
@@ -503,11 +520,12 @@ impl Ctx {
                 (*self.out_buf).set_flush(0);
                 return Ok(true);
             }
-            if self.bufs == OUT_BUFS {
+            let buffers = (*loc_conf(r)).buffers;
+            if self.bufs >= buffers.num as usize {
                 self.nomem = true;
                 return Ok(false);
             }
-            let b = ngx_create_temp_buf((*r).pool, OUT_SIZE);
+            let b = ngx_create_temp_buf((*r).pool, self.buf_size);
             if b.is_null() {
                 return Err(Failed);
             }
@@ -518,9 +536,11 @@ impl Ctx {
             ngx_log_error!(
                 NGX_LOG_DEBUG,
                 (*(*r).connection).log,
-                "zlibng: output buffer {}",
-                self.bufs
+                "zlibng: output buffer {}, {} bytes",
+                self.bufs,
+                self.buf_size
             );
+            self.buf_size = buffers.size;
         }
         Ok(true)
     }

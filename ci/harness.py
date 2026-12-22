@@ -124,6 +124,11 @@ http {{
             start:
         ]
 
+    def output_buffers(self, start=0):
+        """The sizes of the output buffers allocated since then, in order."""
+        log = "\n".join(self.module_log(start))
+        return [int(size) for size in re.findall(r"output buffer \d+, (\d+) bytes", log)]
+
     def stop(self):
         if self.process and self.process.poll() is None:
             self.process.terminate()
