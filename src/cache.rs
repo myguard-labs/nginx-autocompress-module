@@ -20,8 +20,8 @@ pub struct Compressor {
 }
 
 thread_local! {
-    // ManuallyDrop, because nginx may unload the module before the thread ends;
-    // a destructor would then run code that is gone.
+    // ManuallyDrop, because a thread-local destructor would keep the module
+    // loaded after nginx unloads it. exit_process frees the compressors.
     static IDLE: ManuallyDrop<RefCell<[Option<Compressor>; MAX_IDLE]>> =
         const { ManuallyDrop::new(RefCell::new([const { None }; MAX_IDLE])) };
 }
@@ -56,13 +56,15 @@ pub fn take(level: u32) -> (Compressor, bool) {
     }
 }
 
-/// Keeps a compressor unless there are enough. Returns how many are idle now.
+/// Keeps a compressor. If there are enough, it replaces the one idle longest.
+/// Returns how many are idle now.
 pub fn put(compressor: Compressor) -> usize {
     IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
-        if let Some(slot) = idle.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(compressor);
-        }
+        // The most recent one comes first.
+        let free = idle.iter().position(Option::is_none);
+        idle[..=free.unwrap_or(MAX_IDLE - 1)].rotate_right(1);
+        idle[0] = Some(compressor);
         idle.iter().flatten().count()
     })
 }

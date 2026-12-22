@@ -101,6 +101,16 @@ class Cache(unittest.TestCase):
             {"reused, level 2": MAX_IDLE, "created, level 2": CLIENTS - MAX_IDLE},
         )
 
+    def test_a_full_cache_makes_room_for_other_levels(self):
+        self.interleave()
+        for _ in range(2):
+            for level in (1, 9):
+                self.page(f"/level{level}/page.html")
+        events = [m for m in self.events() if not m.startswith("returned")]
+        self.assertEqual(
+            events, [f"{how}, level {n}" for how in ("created", "reused") for n in (1, 9)]
+        )
+
     def test_client_abort_returns_the_compressor(self):
         sock = connect(self.nginx.port, "/noise.html", GZIP, receive_buffer=4096)
         self.assertTrue(sock.recv(1000))
