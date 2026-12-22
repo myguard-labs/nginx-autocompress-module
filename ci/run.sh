@@ -16,3 +16,4 @@ cargo build --locked --release
 export NGINX_BIN MODULE_SO
 python3 ci/test_header.py
 python3 ci/test_body.py
+python3 ci/test_cache.py

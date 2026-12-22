@@ -8,6 +8,7 @@
 
 //! nginx dynamic module: gzip responses with zlib-ng.
 
+mod cache;
 mod filter;
 
 use core::ffi::{c_char, c_void};

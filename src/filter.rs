@@ -18,18 +18,19 @@ use core::mem::{MaybeUninit, offset_of, replace, size_of, size_of_val};
 use core::{ptr, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use flate2::{Compress, Compression, FlushCompress, Status};
+use flate2::{FlushCompress, Status};
 use nginx_sys::{
     NGX_AGAIN, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
     NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_OK, ngx_alloc_chain_link,
     ngx_buf_t, ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_create_temp_buf,
     ngx_http_gzip_ok, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
     ngx_http_request_t, ngx_http_test_content_type, ngx_http_top_body_filter,
-    ngx_http_top_header_filter, ngx_http_weak_etag, ngx_int_t, ngx_list_push, ngx_pcalloc,
-    ngx_pool_cleanup_add, ngx_pool_t, ngx_table_elt_t,
+    ngx_http_top_header_filter, ngx_http_weak_etag, ngx_int_t, ngx_list_push, ngx_log_t,
+    ngx_pcalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_table_elt_t,
 };
 use ngx::{ngx_log_error, ngx_string};
 
+use crate::cache::{self, Compressor};
 use crate::{LocConf, ngx_http_zlibng_filter_module};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
@@ -249,7 +250,9 @@ unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed>
 /// Where the response is in the compressor. Lives in the request pool.
 struct Ctx {
     /// Present until the last byte is compressed.
-    compressor: Option<Compress>,
+    compressor: Option<Compressor>,
+    /// The request pool's log.
+    log: *mut ngx_log_t,
     /// Buffers from nginx that the compressor has not seen yet.
     input: *mut ngx_chain_t,
     /// The buffer being compressed. Null as soon as all of it is consumed,
@@ -280,7 +283,7 @@ struct Ctx {
 unsafe extern "C" fn cleanup(data: *mut c_void) {
     // SAFETY: data is the Ctx written by attach(), and the pool still exists.
     let ctx = unsafe { &mut *data.cast::<Ctx>() };
-    _ = catch_unwind(AssertUnwindSafe(|| drop(ctx.compressor.take())));
+    _ = catch_unwind(AssertUnwindSafe(|| ctx.release()));
 }
 
 unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_chain_t) -> ngx_int_t {
@@ -337,9 +340,18 @@ impl Ctx {
             }
             let conf: *mut LocConf =
                 (*(*r).loc_conf.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
-            let level = Compression::new((*conf).level as u32);
+            let level = (*conf).level;
+            let log = (*(*r).pool).log;
+            let (compressor, used) = cache::take(level as u32);
+            ngx_log_error!(
+                NGX_LOG_DEBUG,
+                log,
+                "zlibng: compressor {}, level {level}",
+                if used { "reused" } else { "created" }
+            );
             (*entry).data.cast::<Self>().write(Self {
-                compressor: Some(Compress::new_gzip(level, 15)),
+                compressor: Some(compressor),
+                log,
                 input: ptr::null_mut(),
                 in_buf: ptr::null_mut(),
                 flush: FlushCompress::None,
@@ -358,6 +370,18 @@ impl Ctx {
             *(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index) = (*entry).data;
         }
         Ok(())
+    }
+
+    /// Gives the compressor back, if the context still has it.
+    fn release(&mut self) {
+        if let Some(compressor) = self.compressor.take() {
+            let idle = cache::put(compressor);
+            ngx_log_error!(
+                NGX_LOG_DEBUG,
+                self.log,
+                "zlibng: compressor returned, {idle} idle"
+            );
+        }
     }
 
     unsafe fn filter(
@@ -505,10 +529,11 @@ impl Ctx {
 
             // Out of the context during the call, so that a panic drops it.
             let mut compressor = self.compressor.take().ok_or(Failed)?;
-            let (total_in, total_out) = (compressor.total_in(), compressor.total_out());
-            let status = compressor.compress_uninit(input, room, flush);
-            let consumed = (compressor.total_in() - total_in) as usize;
-            let produced = (compressor.total_out() - total_out) as usize;
+            let stream = &mut compressor.stream;
+            let (total_in, total_out) = (stream.total_in(), stream.total_out());
+            let status = stream.compress_uninit(input, room, flush);
+            let consumed = (stream.total_in() - total_in) as usize;
+            let produced = (stream.total_out() - total_out) as usize;
             self.compressor = Some(compressor);
 
             (*b).last = (*b).last.add(produced);
@@ -520,7 +545,7 @@ impl Ctx {
             }
 
             if matches!(status, Ok(Status::StreamEnd)) {
-                self.compressor = None;
+                self.release();
                 self.done = true;
                 if (*b).pos == (*b).last {
                     (*b).set_temporary(0);
