@@ -279,8 +279,10 @@ unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed>
 
 /// Where the response is in the compressor. Lives in the request pool.
 struct Ctx {
-    /// Present until the last byte is compressed.
+    /// Present from the first compressor call to the last.
     compressor: Option<Compressor>,
+    /// The last byte is compressed; whatever follows passes through.
+    done: bool,
     /// The request pool's log.
     log: *mut ngx_log_t,
     /// Buffers from nginx that the compressor has not seen yet.
@@ -316,19 +318,24 @@ const _: () = assert!(
 
 /// Runs when nginx destroys the request pool.
 unsafe extern "C" fn cleanup(data: *mut c_void) {
-    // SAFETY: data is the Ctx written by attach(), and the pool still exists.
+    // SAFETY: data is the Ctx written by attach(), and its memory is still there.
+    // The reference is exclusive: nginx runs a cleanup once, and destroys the pool
+    // only when it is done with the request, so never from inside a filter.
     let ctx = unsafe { &mut *data.cast::<Ctx>() };
     _ = catch_unwind(AssertUnwindSafe(|| ctx.release()));
 }
 
 unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_chain_t) -> ngx_int_t {
     // SAFETY: r is live. The context is null or set by attach(), and only this
-    // call uses it: nginx does not enter a request's filters twice.
+    // call uses it. A filter that runs before this one can start a second header
+    // pass for the same request (ngx_http_filter_finalize_request), but then this
+    // function is not on the stack and nginx has cleared the context. The filters
+    // after this one never re-enter it.
     unsafe {
         contained(r, "body filter", || {
             let ctx: *mut Ctx = (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
             match ctx.as_mut() {
-                Some(ctx) if ctx.failed || ctx.compressor.is_some() => {
+                Some(ctx) if ctx.failed || !ctx.done => {
                     // Stays set after an error or a panic.
                     if replace(&mut ctx.failed, true) {
                         return Err(Failed);
@@ -364,8 +371,7 @@ unsafe fn free_chain(pool: *mut ngx_pool_t, link: *mut ngx_chain_t) {
 }
 
 impl Ctx {
-    /// Gives the request a context and a compressor. The length of the response
-    /// must still be there.
+    /// Gives the request a context. The length of the response must still be there.
     unsafe fn attach(r: *mut ngx_http_request_t) -> Result<(), Failed> {
         // SAFETY: r is live. The cleanup data has room for a Ctx, at nginx's
         // word alignment, which is enough: see the assertion above.
@@ -374,7 +380,7 @@ impl Ctx {
             if entry.is_null() {
                 return Err(Failed);
             }
-            let LocConf { level, buffers, .. } = *loc_conf(r);
+            let buffers = (*loc_conf(r)).buffers;
             // Most responses are small, so the first buffer is no larger than this
             // one should need. If it is too small, the rest takes another buffer
             // or, if there is only one, another round.
@@ -383,17 +389,10 @@ impl Ctx {
                 _ if buffers.num > 1 => FIRST_SIZE,
                 _ => i64::MAX,
             };
-            let log = (*(*r).pool).log;
-            let (compressor, used) = cache::take(level as u32);
-            ngx_log_error!(
-                NGX_LOG_DEBUG,
-                log,
-                "zlibng: compressor {}, level {level}",
-                if used { "reused" } else { "created" }
-            );
             (*entry).data.cast::<Self>().write(Self {
-                compressor: Some(compressor),
-                log,
+                compressor: None,
+                done: false,
+                log: (*(*r).pool).log,
                 input: ptr::null_mut(),
                 in_buf: ptr::null_mut(),
                 flush: FlushCompress::None,
@@ -414,7 +413,19 @@ impl Ctx {
         Ok(())
     }
 
-    /// Gives the compressor back, if the context still has it.
+    /// Takes a compressor for this response.
+    fn acquire(&self, level: u32) -> Compressor {
+        let (compressor, used) = cache::take(level);
+        ngx_log_error!(
+            NGX_LOG_DEBUG,
+            self.log,
+            "zlibng: compressor {}, level {level}",
+            if used { "reused" } else { "created" }
+        );
+        compressor
+    }
+
+    /// Gives the compressor back, if the context has one.
     fn release(&mut self) {
         if let Some(compressor) = self.compressor.take() {
             let idle = cache::put(compressor);
@@ -456,8 +467,7 @@ impl Ctx {
                 }
                 let rc = self.send(r)?;
                 push = false;
-                // The last byte is compressed once the compressor is gone.
-                if self.compressor.is_none() {
+                if self.done {
                     return Ok(rc);
                 }
             }
@@ -573,8 +583,13 @@ impl Ctx {
             );
             let size = room.len();
 
-            // Out of the context during the call, so that a panic drops it.
-            let mut compressor = self.compressor.take().ok_or(Failed)?;
+            // Not taken before there is work: an upstream can send its header long
+            // before the body. Out of the context during the call, so that a panic
+            // drops it.
+            let mut compressor = match self.compressor.take() {
+                Some(compressor) => compressor,
+                None => self.acquire((*loc_conf(r)).level as u32),
+            };
             let stream = &mut compressor.stream;
             let (total_in, total_out) = (stream.total_in(), stream.total_out());
             let status = stream.compress_uninit(input, room, flush);
@@ -591,6 +606,7 @@ impl Ctx {
             }
 
             if matches!(status, Ok(Status::StreamEnd)) {
+                self.done = true;
                 self.release();
                 if (*b).pos == (*b).last {
                     (*b).set_temporary(0);

@@ -23,6 +23,8 @@ BODIES = [random.Random(n).randbytes(PIECES * PIECE // 2).hex().encode() for n i
 
 # All responses, and the test itself, move from piece to piece together.
 step = threading.Barrier(CLIENTS + 1, timeout=10)
+# The upstream has sent its header; the test lets it go on.
+body_wanted = threading.Event()
 
 
 def interleaved(request):
@@ -34,6 +36,13 @@ def interleaved(request):
     request.chunk(b"")
 
 
+def header_first(request):
+    request.start_chunked()
+    if body_wanted.wait(10):
+        request.chunk(PAGE)
+        request.chunk(b"")
+
+
 class Cache(unittest.TestCase):
     """Every test has its own nginx, so its worker starts without compressors."""
 
@@ -42,7 +51,7 @@ class Cache(unittest.TestCase):
         self.addCleanup(harness.shutil.rmtree, root)
         (root / "page.html").write_bytes(PAGE)
         (root / "noise.html").write_bytes(NOISE)
-        upstream = Upstream({"interleaved": interleaved})
+        upstream = Upstream({"interleaved": interleaved, "header_first": header_first})
         self.addCleanup(upstream.stop)
         self.nginx = Nginx(
             f"""
@@ -52,6 +61,10 @@ class Cache(unittest.TestCase):
             location /up/ {{
                 proxy_pass http://127.0.0.1:{upstream.port}/;
                 proxy_buffering off;
+            }}
+            location /buffered/ {{
+                proxy_pass http://127.0.0.1:{upstream.port}/;
+                postpone_output 0;  # so that the client gets the header at once
             }}
             """,
             root,
@@ -111,6 +124,17 @@ class Cache(unittest.TestCase):
             events, [f"{how}, level {n}" for how in ("created", "reused") for n in (1, 9)]
         )
 
+    def test_no_compressor_before_the_body(self):
+        sock = connect(self.nginx.port, "/buffered/header_first", GZIP)
+        head = sock.recv(1)
+        self.assertTrue(head)
+        self.assertEqual(self.events(), [])
+        body_wanted.set()
+        response = harness.Response(head + read_all(sock))
+        self.assertEqual(response.headers["content-encoding"], "gzip")
+        self.assertTrue(gunzip(response.body) == PAGE)
+        self.assertEqual(self.events(), ["created, level 2", "returned, 1 idle"])
+
     def test_client_abort_returns_the_compressor(self):
         sock = connect(self.nginx.port, "/noise.html", GZIP, receive_buffer=4096)
         self.assertTrue(sock.recv(1000))
@@ -135,7 +159,7 @@ class Cache(unittest.TestCase):
         self.assertEqual(read_all(connect(self.nginx.port, "/page.html", GZIP)), b"")
         log = self.nginx.log_text()
         self.assertIn("panicked at", log)
-        self.assertIn("zlibng: panic in the header filter, request ended", log)
+        self.assertIn("zlibng: panic in the body filter, request ended", log)
         # Requests that need no compressor go on; then so do the others.
         self.assertTrue(fetch(self.nginx.port, "/page.html").body == PAGE)
         resource.prlimit(worker, resource.RLIMIT_AS, before)
