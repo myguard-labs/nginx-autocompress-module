@@ -12,10 +12,6 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
-#if !(NGX_HTTP_GZIP)
-#error this module needs nginx with http_gzip: configure nginx without --without-http_gzip_module
-#endif
-
 ngx_uint_t zlibng_header_only(ngx_http_request_t *r) { return r->header_only; }
 ngx_uint_t zlibng_gzip_tested(ngx_http_request_t *r) { return r->gzip_tested; }
 ngx_uint_t zlibng_gzip_ok(ngx_http_request_t *r) { return r->gzip_ok; }

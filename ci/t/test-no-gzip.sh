@@ -6,8 +6,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/../tools/env.sh"
 
 work="$ROOT/.build/no-gzip"
 unpack_nginx "$NGINX_VERSION" "$NGINX_SHA256" "$work"
-# Not --with-compat: that defines NGX_HTTP_GZIP whatever modules are built.
-(cd "$work" && ./configure --without-http_gzip_module >configure.log)
+# With --with-compat, as the README recommends: nginx's headers then look the same as
+# with http_gzip.
+(cd "$work" && ./configure --with-compat --without-http_gzip_module >configure.log)
 
 if NGINX_BUILD_DIR="$work/objs" \
     CARGO_TARGET_DIR="$ROOT/target/no-gzip" \
