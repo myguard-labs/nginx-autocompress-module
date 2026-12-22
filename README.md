@@ -83,7 +83,7 @@ its parent's values unless it sets its own.
 | `zlibng` | `on` or `off` | `off` | Compress eligible responses. |
 | `zlibng_comp_level` | `1` to `9` | `2` | zlib-ng compression level. |
 | `zlibng_min_length` | size, e.g. `1k` | `20` | Skip smaller known sizes. |
-| `zlibng_buffers` | number and size | `2 64k` | Output buffers per response. |
+| `zlibng_buffers` | number and size | `4 32k` | Output buffers per response. |
 | `zlibng_types` | MIME types or `*` | `text/html` | Added to `text/html`. |
 
 `zlibng_buffers` is an expert setting. Number times size limits the compressed

@@ -69,7 +69,7 @@ class Config(unittest.TestCase):
         root = self.root
         self.start(f"location /d/ {{ alias {root}/; }} location /on/ {{ alias {root}/; zlibng on; }}")
         self.check("/d", None, 0, ())
-        self.check("/on", 2, 20, (), (2, 65536))
+        self.check("/on", 2, 20, (), (4, 32768))
 
     def test_inheritance_and_override(self):
         root = self.root

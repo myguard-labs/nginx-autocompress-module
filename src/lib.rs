@@ -43,10 +43,10 @@ const _: () = {
 const UNSET: isize = -1;
 const DEFAULT_LEVEL: ngx_int_t = 2;
 const DEFAULT_MIN_LENGTH: isize = 20;
-/// One buffer is filled while the other is being sent.
+/// One buffer is filled while others are being sent.
 const DEFAULT_BUFFERS: ngx_bufs_t = ngx_bufs_t {
-    num: 2,
-    size: 64 * 1024,
+    num: 4,
+    size: 32 * 1024,
 };
 const MIN_BUFFER_SIZE: usize = 1024;
 

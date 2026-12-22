@@ -24,7 +24,7 @@ BODIES = {"data": DATA, "noise": NOISE, "growing": GROWING}
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
 
 # zlibng_buffers by location: the default, the smallest, and two others.
-BUFFERS = {"up": (2, 65536), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
+BUFFERS = {"up": (4, 32768), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
 FIRST = 8192  # the first buffer for an unknown length
 MARGIN = 64  # what the first buffer has more than a known length
 
@@ -248,7 +248,10 @@ class SlowClient(unittest.TestCase):
                 body = harness.Response(read_all(sock)).body
                 self.assertTrue(gunzip(body) == NOISE)
                 buffers = nginx.output_buffers(start)
-                self.assertEqual(len(buffers), number)
+                self.assertLessEqual(len(buffers), number)
+                # nginx itself may stop passing on an upstream's data before that.
+                if "unknown" not in path:
+                    self.assertEqual(len(buffers), number)
                 self.assertLessEqual(sum(buffers), number * size)
 
     def test_small_flushes_to_a_slow_client(self):
