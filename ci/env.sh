@@ -8,7 +8,7 @@ NGINX_VERSION=1.31.11
 # 4338 7825 DDB1 BB97 EC36 BA5D 007C 8D7C 15D8 7369) on 2026-12-22.
 NGINX_SHA256=70a9423c0adb82c6092ce2aed7b724c0fb5a50ca15749b1be36f5d76eb19915e
 # The oldest nginx the module accepts, checked the same way (key D678 6CE3 03D9
-# A902 2998 DC6C C846 4D54 9AF7 5C0A) on the same day. src/lib.rs has both limits.
+# A902 2998 DC6C C846 4D54 9AF7 5C0A) on the same day. src/lib.rs has the limit too.
 OLDEST_NGINX_VERSION=1.26.3
 OLDEST_NGINX_SHA256=69ee2b237744036e61d24b836668aad3040dda461fe6f570f1787eab570c75aa
 NGINX_DIR="$ROOT/.build/nginx-$NGINX_VERSION"

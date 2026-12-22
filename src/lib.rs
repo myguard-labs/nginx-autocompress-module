@@ -16,35 +16,20 @@ use core::mem::{offset_of, size_of};
 use core::ptr;
 
 use nginx_sys::{
-    NGX_CONF_1MORE, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_TAKE2, NGX_ERROR, NGX_HTTP_LOC_CONF,
-    NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MODULE, NGX_HTTP_SRV_CONF,
-    NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_check_num_bounds,
-    ngx_conf_num_bounds_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot,
-    ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_t,
-    ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot,
-    ngx_int_t, ngx_module_t, ngx_pcalloc, ngx_str_t, ngx_uint_t,
+    NGX_CONF_1MORE, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_TAKE2, NGX_HTTP_LOC_CONF,
+    NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MODULE, NGX_HTTP_SRV_CONF, NGX_OK,
+    ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_check_num_bounds, ngx_conf_num_bounds_t,
+    ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot, ngx_conf_set_size_slot,
+    ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_t, ngx_http_html_default_types,
+    ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot, ngx_int_t, ngx_module_t,
+    ngx_pcalloc, ngx_str_t, ngx_uint_t,
 };
 use ngx::core::NGX_CONF_ERROR;
-use ngx::{ngx_conf_log_error, ngx_string};
+use ngx::ngx_string;
 
-// nginx defines NGX_HTTP_GZIP only with its gzip code; without it there is no
-// ngx_http_gzip_ok() and no gzip_vary. The glob import below shadows this
-// fallback whenever the generated bindings have the macro.
-#[allow(dead_code)]
-const NGX_HTTP_GZIP: u32 = 0;
-const _: () = {
-    use nginx_sys::*;
-    assert!(
-        NGX_HTTP_GZIP != 0,
-        "this module needs nginx with http_gzip: reconfigure nginx without --without-http_gzip_module"
-    );
-};
-
-// filter::Flags cannot always tell a flag that a new nginx adds from padding.
-// To raise the upper bound, raise the version in ci/env.sh too and run ci/run.sh.
 const _: () = assert!(
-    1_026_003 <= nginx_sys::nginx_version && nginx_sys::nginx_version <= 1_031_011,
-    "this module is checked with nginx 1.26.3 to 1.31.11 only: see src/lib.rs"
+    nginx_sys::nginx_version >= 1_026_003,
+    "this module needs nginx 1.26.3 or later"
 );
 
 const UNSET: isize = -1;
@@ -232,16 +217,9 @@ unsafe extern "C" fn merge_loc_conf(
     ptr::null_mut()
 }
 
-unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
+unsafe extern "C" fn postconfiguration(_cf: *mut ngx_conf_t) -> ngx_int_t {
     // SAFETY: this is the postconfiguration callback.
-    if !unsafe { filter::install() } {
-        ngx_conf_log_error!(
-            NGX_LOG_EMERG,
-            cf,
-            "zlibng: this nginx has an unsupported request layout"
-        );
-        return NGX_ERROR as ngx_int_t;
-    }
+    unsafe { filter::install() };
     NGX_OK as ngx_int_t
 }
 

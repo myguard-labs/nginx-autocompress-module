@@ -51,9 +51,9 @@ load_module /path/to/libngx_http_zlibng_filter_module.so;
 
 The module loads only into the nginx version it was built for. Both must be
 configured with `--with-compat`, as the pinned test nginx is, or with the same
-arguments. nginx refuses a module that does not fit. Versions 1.26.3 to 1.31.11
-are supported; the build stops for any other. CI runs all tests on 1.31.11, and
-on 1.26.3 only those that depend on the layout of nginx's request structure.
+arguments. nginx refuses a module that does not fit. The module needs nginx 1.26.3
+or later; the build stops for an older one. CI runs all tests on 1.31.11, and on
+1.26.3 only those that depend on the layout of nginx's request structure.
 
 `ci/env.sh` sets the paths for the CI scripts.
 

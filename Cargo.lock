@@ -232,6 +232,7 @@ dependencies = [
 name = "ngx-http-zlibng-filter-module"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "flate2",
  "nginx-sys",
  "ngx",

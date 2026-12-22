@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The request flags must be found in the newest and the oldest supported nginx,
-# without cache and PCRE: then the bindings, and in the oldest one the compiler
-# too, leave a gap between them. A newer nginx must be refused.
+# The module must use the right request flags in an nginx without cache and PCRE,
+# which moves them: the newest, the oldest supported one, and one with a flag that
+# no nginx has yet. An older nginx must be refused.
 set -euo pipefail
 # shellcheck source=ci/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
@@ -27,15 +27,16 @@ unpack() {
     (cd "$3" && ./configure "${args[@]}" >configure.log)
 }
 
-# test_flags <version> <sha256>
+# test_flags <version> <sha256> [<perl expression for ngx_http_request.h>]
 test_flags() {
-    local nginx="$work/$1" stamp="$2 ${args[*]}"
+    local nginx="$work/$1${3:+-changed}" stamp="$2 ${args[*]} ${3:-}"
     if [ "$(cat "$nginx/.stamp" 2>/dev/null)" != "$stamp" ]; then
         unpack "$1" "$2" "$nginx"
+        [ -z "${3:-}" ] || perl -pi -e "$3" "$nginx/src/http/ngx_http_request.h"
         make -C "$nginx" -j"$CARGO_BUILD_JOBS" >"$nginx/make.log"
         echo "$stamp" >"$nginx/.stamp"
     fi
-    echo "== nginx $1"
+    echo "== nginx $1 ${3:-}"
     NGINX_BUILD_DIR="$nginx/objs" cargo build --locked --release --manifest-path "$ROOT/Cargo.toml"
     NGINX_BIN="$nginx/objs/nginx" \
         MODULE_SO="$CARGO_TARGET_DIR/release/libngx_http_zlibng_filter_module.so" \
@@ -44,20 +45,23 @@ test_flags() {
 
 test_flags "$NGINX_VERSION" "$NGINX_SHA256"
 test_flags "$OLDEST_NGINX_VERSION" "$OLDEST_NGINX_SHA256"
+# shellcheck disable=SC2016  # perl's variables
+test_flags "$NGINX_VERSION" "$NGINX_SHA256" \
+    's/^(\s+unsigned\s+)gzip_tested:1;/$1new_flag:1;\n$&/ and $n++; END { $n == 1 or die "no flag added" }'
 
-# The next version number, in a new directory: cargo would reuse the bindings.
-newer="$(mktemp -d)"
-trap 'rm -rf "$newer"' EXIT
-unpack "$NGINX_VERSION" "$NGINX_SHA256" "$newer/nginx"
-perl -pi -e 's/^(#define nginx_version\s+)(\d+)/$1 . ($2 + 1)/e' "$newer/nginx/src/core/nginx.h"
-if NGINX_BUILD_DIR="$newer/nginx/objs" \
-    cargo check --locked --manifest-path "$ROOT/Cargo.toml" >"$newer/check.log" 2>&1; then
-    echo "error: the module builds for an nginx newer than $NGINX_VERSION" >&2
+# An older version number, in a new directory: cargo would reuse the bindings.
+older="$(mktemp -d)"
+trap 'rm -rf "$older"' EXIT
+unpack "$OLDEST_NGINX_VERSION" "$OLDEST_NGINX_SHA256" "$older/nginx"
+perl -pi -e 's/^(#define nginx_version\s+)(\d+)/$1 . ($2 - 1)/e' "$older/nginx/src/core/nginx.h"
+if NGINX_BUILD_DIR="$older/nginx/objs" \
+    cargo check --locked --manifest-path "$ROOT/Cargo.toml" >"$older/check.log" 2>&1; then
+    echo "error: the module builds for an nginx older than $OLDEST_NGINX_VERSION" >&2
     exit 1
 fi
-if ! grep -q 'this module is checked with nginx .* only' "$newer/check.log"; then
+if ! grep -q "this module needs nginx $OLDEST_NGINX_VERSION or later" "$older/check.log"; then
     echo "error: build failed without the expected message:" >&2
-    tail -30 "$newer/check.log" >&2
+    tail -30 "$older/check.log" >&2
     exit 1
 fi
-echo "newer nginx refused: ok"
+echo "older nginx refused: ok"

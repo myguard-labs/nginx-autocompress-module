@@ -14,8 +14,7 @@
 //! are valid as long as the request.
 
 use core::ffi::c_void;
-use core::mem::{MaybeUninit, offset_of, replace, size_of, size_of_val};
-use core::ops::Range;
+use core::mem::{MaybeUninit, replace, size_of};
 use core::{ptr, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -27,7 +26,7 @@ use nginx_sys::{
     ngx_http_gzip_ok, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
     ngx_http_request_t, ngx_http_test_content_type, ngx_http_top_body_filter,
     ngx_http_top_header_filter, ngx_http_weak_etag, ngx_int_t, ngx_list_push, ngx_log_t,
-    ngx_pcalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_table_elt_t,
+    ngx_pcalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::{ngx_log_error, ngx_string};
 
@@ -55,100 +54,29 @@ struct Failed;
 static mut NEXT_HEADER: ngx_http_output_header_filter_pt = None;
 static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
 
-/// Where nginx keeps the request flags this module uses, as bit numbers in
-/// `_bitfield_1`.
-///
-/// The generated accessors are wrong for `ngx_http_request_t`: bindgen 0.72
-/// assumes that a group of bit-fields starts on a 32-bit boundary, but in newer
-/// versions this one shares its first word with `port`. The compiler therefore
-/// moves `uri_changes` to the next word and every later flag along with it. In
-/// the same way the bindings can move a wide field that the compiler does not.
-#[derive(Clone, Copy)]
-struct Flags {
-    gzip_tested: usize,
-    gzip_ok: usize,
-    gzip_vary: usize,
-    header_only: usize,
-    need_in_memory: usize,
-    allow_ranges: usize,
+// src/request.c
+unsafe extern "C" {
+    fn zlibng_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn zlibng_gzip_tested(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn zlibng_gzip_ok(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn zlibng_set_gzip_vary(r: *mut ngx_http_request_t);
+    fn zlibng_set_need_in_memory(r: *mut ngx_http_request_t);
+    fn zlibng_clear_content_length(r: *mut ngx_http_request_t);
+    fn zlibng_clear_accept_ranges(r: *mut ngx_http_request_t);
 }
 
-static mut FLAGS: Option<Flags> = None;
-
-impl Flags {
-    /// Lets nginx show where it keeps `gzip_tested`; the others follow it.
-    /// `None` if they do so in a way that is not understood here.
-    fn locate() -> Option<Self> {
-        type Request = ngx_http_request_t;
-        // The bits that a setter sets.
-        let bits = |set: &dyn Fn(&mut Request)| {
-            // SAFETY: all zeroes is a valid request structure: integers, null
-            // pointers and absent callbacks.
-            let mut r: Request = unsafe { core::mem::zeroed() };
-            set(&mut r);
-            let mut all = 0..8 * size_of_val(&r._bitfield_1) as isize;
-            let is_set = |&bit: &isize| r._bitfield_1.get_bit(bit as usize);
-            Some(all.clone().find(is_set)?..all.rfind(is_set)? + 1)
-        };
-
-        // SAFETY: for a request that is not its own main request,
-        // ngx_http_gzip_ok only sets gzip_tested and returns.
-        let actual = bits(&|r| _ = unsafe { ngx_http_gzip_ok(r) })?.start;
-        let shift = actual - bits(&|r| r.set_gzip_tested(1))?.start;
-
-        // Only a field wider than one bit can change the shift: one that would
-        // cross a 32-bit boundary starts there instead. The bindings count from
-        // the first flag, the compiler from the start of the structure.
-        let place = |bit: isize, width| {
-            if bit % 32 + width > 32 {
-                (bit | 31) + 1
-            } else {
-                bit
-            }
-        };
-        let start = 8 * offset_of!(Request, _bitfield_1) as isize;
-        let pass = |shift: isize, previous: &Range<isize>, field: &Range<isize>| {
-            let width = field.end - field.start;
-            let adjacent = place(previous.end, width) == field.start;
-            let actual = place(start + shift + previous.end, width) - start;
-            adjacent.then_some(actual - field.start)
-        };
-        let limit_conn = bits(&|r| r.set_limit_conn_status(3))?;
-        let limit_req = bits(&|r| r.set_limit_req_status(7))?;
-        let buffered = bits(&|r| r.set_buffered(15))?;
-        let middle = pass(shift, &bits(&|r| r.set_no_cache(1))?, &limit_conn)?;
-        let middle = pass(middle, &limit_conn, &limit_req)?;
-        let late = pass(middle, &bits(&|r| r.set_terminated(1))?, &buffered)?;
-
-        let flag =
-            |shift, set: &dyn Fn(&mut Request)| usize::try_from(shift + bits(set)?.start).ok();
-        Some(Self {
-            gzip_tested: flag(shift, &|r| r.set_gzip_tested(1))?,
-            gzip_ok: flag(shift, &|r| r.set_gzip_ok(1))?,
-            gzip_vary: flag(shift, &|r| r.set_gzip_vary(1))?,
-            header_only: flag(middle, &|r| r.set_header_only(1))?,
-            need_in_memory: flag(late, &|r| r.set_main_filter_need_in_memory(1))?,
-            allow_ranges: flag(late, &|r| r.set_allow_ranges(1))?,
-        })
-    }
-}
-
-/// Puts the filters at the head of nginx's chain. False if this nginx keeps its
-/// request flags in a way the module does not understand.
+/// Puts the filters at the head of nginx's chain.
 ///
 /// # Safety
 /// Only for the module's postconfiguration callback: nothing else runs then.
-pub unsafe fn install() -> bool {
-    let flags = Flags::locate();
+pub unsafe fn install() {
     // SAFETY: see above; no request is served while these are changed.
     unsafe {
-        FLAGS = flags;
         NEXT_HEADER = ngx_http_top_header_filter;
         ngx_http_top_header_filter = Some(header_filter);
         NEXT_BODY = ngx_http_top_body_filter;
         ngx_http_top_body_filter = Some(body_filter);
     }
-    flags.is_some()
 }
 
 /// Runs a filter so that a panic ends this request, not the worker. The panic
@@ -183,9 +111,8 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment.
     unsafe {
         contained(r, "header filter", || {
-            let flags = FLAGS.ok_or(Failed)?;
-            if eligible(r, &flags) {
-                start(r, &flags)?;
+            if eligible(r) {
+                start(r)?;
             }
             next_header(r)
         })
@@ -200,7 +127,7 @@ unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
 
 /// Stock gzip's rules, in stock gzip's order, but for `gzip_disable degradation`:
 /// only an nginx built with the degradation module has the function behind it.
-unsafe fn eligible(r: *mut ngx_http_request_t, flags: &Flags) -> bool {
+unsafe fn eligible(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: r is live, see the module comment.
     unsafe {
         let conf = loc_conf(r);
@@ -216,25 +143,24 @@ unsafe fn eligible(r: *mut ngx_http_request_t, flags: &Flags) -> bool {
             || ((*out).content_length_n != -1
                 && (*out).content_length_n < (*conf).min_length as i64)
             || ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()
-            || (*r)._bitfield_1.get_bit(flags.header_only)
+            || zlibng_header_only(r) != 0
         {
             return false;
         }
 
         // From here on the answer depends on the client, so nginx sends Vary
         // when gzip_vary is on, even if this client gets the plain body.
-        (*r)._bitfield_1.set_bit(flags.gzip_vary, true);
+        zlibng_set_gzip_vary(r);
 
-        if (*r)._bitfield_1.get_bit(flags.gzip_tested) {
-            (*r)._bitfield_1.get_bit(flags.gzip_ok)
-        } else {
-            ngx_http_gzip_ok(r) == OK
+        if zlibng_gzip_tested(r) == 0 {
+            ngx_http_gzip_ok(r);
         }
+        zlibng_gzip_ok(r) != 0
     }
 }
 
 /// Sets up the compression and marks the response as gzip.
-unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed> {
+unsafe fn start(r: *mut ngx_http_request_t) -> Result<(), Failed> {
     // SAFETY: r is live; ngx_list_push returns room for one header or null.
     unsafe {
         // The answer to HEAD has the headers of GET, but no body to compress.
@@ -257,21 +183,9 @@ unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed>
         (*out).content_encoding = header;
 
         // zlib-ng reads the body from memory, so files must be read, not sent.
-        (*r)._bitfield_1.set_bit(flags.need_in_memory, true);
-
-        // ngx_http_clear_content_length() and ngx_http_clear_accept_ranges()
-        // are macros without a binding.
-        (*out).content_length_n = -1;
-        (*r)._bitfield_1.set_bit(flags.allow_ranges, false);
-        for field in [
-            &raw mut (*out).content_length,
-            &raw mut (*out).accept_ranges,
-        ] {
-            if !(*field).is_null() {
-                (**field).hash = 0;
-                *field = ptr::null_mut();
-            }
-        }
+        zlibng_set_need_in_memory(r);
+        zlibng_clear_content_length(r);
+        zlibng_clear_accept_ranges(r);
         ngx_http_weak_etag(r);
     }
     Ok(())
