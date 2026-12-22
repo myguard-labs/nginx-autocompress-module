@@ -148,8 +148,8 @@ unsafe fn eligible(r: *mut ngx_http_request_t) -> bool {
             return false;
         }
 
-        // From here on the answer depends on the client, so nginx sends Vary
-        // when gzip_vary is on, even if this client gets the plain body.
+        // From here on the answer depends on the client, so nginx sends Vary,
+        // even if this client gets the plain body.
         zlibng_set_gzip_vary(r);
 
         if zlibng_gzip_tested(r) == 0 {

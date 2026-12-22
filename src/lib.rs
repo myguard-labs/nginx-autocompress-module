@@ -16,8 +16,9 @@ use nginx_sys::{
     NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MODULE, NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_bufs_t,
     ngx_command_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot,
     ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_t, ngx_http_conf_ctx_t,
-    ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot,
-    ngx_int_t, ngx_module_t, ngx_pcalloc,
+    ngx_http_core_loc_conf_t, ngx_http_core_module, ngx_http_html_default_types,
+    ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot, ngx_int_t, ngx_module_t,
+    ngx_pcalloc,
 };
 use ngx::core::NGX_CONF_ERROR;
 use ngx::ngx_conf_log_error;
@@ -130,9 +131,10 @@ unsafe fn setting<T>(
 /// nginx merges module by module, and the gzip module comes before this one, so
 /// its values are final here.
 unsafe fn merge(cf: *mut ngx_conf_t, prev: &mut LocConf, conf: &mut LocConf) -> Option<()> {
-    // SAFETY: cf is live and in the child's block. Both gzip configurations come
-    // from nginx, and the types are those of the handlers. ngx_http_merge_types()
-    // gets the key lists as the gzip module left them, and the matching hashes.
+    // SAFETY: cf is live and in the child's block. All configurations come from
+    // nginx, which uses none of them now, and the types are those of the handlers.
+    // ngx_http_merge_types() gets the key lists as the gzip module left them, and
+    // the matching hashes.
     unsafe {
         let gzip = current_conf(cf, &raw const ngx_http_gzip_filter_module);
         conf.gzip = gzip;
@@ -142,6 +144,13 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: &mut LocConf, conf: &mut LocConf) -> 
         conf.min_length = setting(cf, gzip, "gzip_min_length", ngx_conf_set_size_slot)?;
         conf.buffers = setting(cf, gzip, "gzip_buffers", ngx_conf_set_bufs_slot)?;
         conf.buffers.size = conf.buffers.size.max(MIN_BUFFER_SIZE);
+
+        // nginx sends Vary only if gzip_vary is on. A cache needs it wherever the
+        // client decides, and the core module's own merge is done.
+        if conf.enable != 0 {
+            let core = current_conf(cf, &raw const ngx_http_core_module);
+            (*core.cast::<ngx_http_core_loc_conf_t>()).gzip_vary = 1;
+        }
 
         let types = |gzip| setting::<*mut ngx_array_t>(cf, gzip, "gzip_types", ngx_http_types_slot);
         let rc = ngx_http_merge_types(

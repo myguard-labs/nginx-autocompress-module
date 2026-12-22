@@ -49,7 +49,8 @@ def setUpModule():
         location /off/ {{ {alias} gzip off; }}
         location /text/ {{ {alias} gzip_types text/plain; }}
         location /any/ {{ {alias} gzip_types *; }}
-        location /vary/ {{ {alias} gzip_vary on; }}
+        location /vary_on/ {{ {alias} gzip_vary on; }}
+        location /vary_off/ {{ {alias} gzip_vary off; }}
         location /proxied/ {{ {alias} gzip_proxied any; }}
         location /http10/ {{ {alias} gzip_http_version 1.0; }}
         location /msie6/ {{ {alias} gzip_disable msie6; }}
@@ -62,7 +63,8 @@ def setUpModule():
     """
     module = Nginx(http, root)
     unittest.addModuleCleanup(module.stop)
-    plain = Nginx(http, root, module=False)
+    # The module sends Vary by itself.
+    plain = Nginx(http, root, module=False, outer="gzip_vary on;")
     unittest.addModuleCleanup(plain.stop)
 
 
@@ -178,15 +180,22 @@ class Declined(unittest.TestCase):
 
 class Vary(unittest.TestCase):
     def test_vary(self):
+        """Caches must know that a response depends on the client, gzip_vary or not."""
         for path, headers, expected in (
-            ("/vary/page.html", GZIP, "Accept-Encoding"),
-            # Compressible, so caches must know, even though this one is not.
-            ("/vary/page.html", {}, "Accept-Encoding"),
-            ("/vary/page.txt", GZIP, None),
-            ("/page.html", GZIP, None),
+            ("/page.html", GZIP, 1),
+            # Compressible, even though this client gets it plain.
+            ("/page.html", {}, 1),
+            ("/vary_on/page.html", GZIP, 1),
+            ("/vary_on/page.html", {}, 1),
+            ("/vary_off/page.html", GZIP, 1),
+            ("/page.txt", GZIP, 0),
+            ("/19.html", GZIP, 0),
+            ("/off/page.html", GZIP, 0),
         ):
             with self.subTest(path=path, headers=headers):
-                self.assertEqual(fetch(module.port, path, headers).headers.get("vary"), expected)
+                head = fetch(module.port, path, headers).raw.partition(b"\r\n\r\n")[0].lower()
+                self.assertEqual(head.count(b"\r\nvary: accept-encoding"), expected)
+                self.assertEqual(head.count(b"\r\nvary:"), expected)
 
 
 if __name__ == "__main__":

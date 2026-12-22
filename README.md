@@ -91,7 +91,8 @@ valid.
 
 `gzip`, `gzip_comp_level`, `gzip_min_length`, `gzip_buffers` and `gzip_types` apply,
 with these differences: level 1 runs as zlib-ng's level 2, and a buffer is never
-smaller than 1k. `gzip_window`, `gzip_hash`, `postpone_gzipping` and `gzip_no_buffer`
+smaller than 1k. `Vary: Accept-Encoding` is sent wherever the client decides about
+the compression, even with `gzip_vary off`. `gzip_window`, `gzip_hash`, `postpone_gzipping` and `gzip_no_buffer`
 have no effect.
 
 ## Behaviour
