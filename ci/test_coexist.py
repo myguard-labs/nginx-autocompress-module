@@ -1,0 +1,210 @@
+"""Next to stock gzip, the text filters, the zstd module, gunzip and the log."""
+
+import gzip
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+
+import harness
+from harness import Nginx, Upstream, fetch, gunzip, wait_for
+
+GZIP = {"Accept-Encoding": "gzip"}
+BOTH = {"Accept-Encoding": "gzip, zstd"}
+# Built by ci/build-zstd.sh.
+ZSTD_SO = os.environ.get("ZSTD_SO") or str(
+    Path(__file__).resolve().parents[1] / ".build/zstd/ngx_http_zstd_filter_module.so"
+)
+LINES = b"".join(b"<p>line %d</p>\n" % n for n in range(4000))
+SSI = b'<!--# echo var="arg_word" -->\n<!--# include virtual="/part.html" -->\n' + LINES
+PART = b"<b>included</b>\n"
+
+
+def encoded(request):
+    body = gzip.compress(LINES)
+    headers = {"Content-Encoding": "gzip", "Content-Length": str(len(body))}
+    request.start(headers=headers)
+    request.wfile.write(body)
+
+
+def unzstd(data):
+    return subprocess.run(["zstd", "-dcq"], input=data, capture_output=True, check=True).stdout
+
+
+@contextmanager
+def load_order(*modules):
+    """The harness writes one load_module line; this makes it write several."""
+    previous = harness.MODULE_SO
+    harness.MODULE_SO = "; load_module ".join(modules)
+    try:
+        yield
+    finally:
+        harness.MODULE_SO = previous
+
+
+def start(test, http, root, **options):
+    server = Nginx(http, root, **options)
+    test.addClassCleanup(server.stop)
+    return server
+
+
+def make_root(test, files):
+    root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
+    test.addClassCleanup(harness.shutil.rmtree, root)
+    for name, body in files.items():
+        (root / name).write_bytes(body)
+    return root
+
+
+class Case(unittest.TestCase):
+    def once(self, response, encoding):
+        """Exactly one Content-Encoding header, with this value."""
+        self.assertEqual(response.status, 200)
+        head = response.raw.partition(b"\r\n\r\n")[0].lower()
+        self.assertEqual(head.count(b"\r\ncontent-encoding:"), 1, head)
+        self.assertEqual(response.headers["content-encoding"], encoding)
+
+
+class StockGzip(Case):
+    @classmethod
+    def setUpClass(cls):
+        root = make_root(cls, {"page.html": LINES})
+        http = f"""
+            gzip on;
+            zlibng on;
+            location /off/ {{ alias {root}/; zlibng off; }}
+            location /alone/ {{ alias {root}/; gzip off; }}
+        """
+        cls.module = start(cls, http, root)
+        cls.plain = start(cls, http, root, module=False)
+
+    def test_compressed_exactly_once_by_this_module(self):
+        response = fetch(self.module.port, "/page.html", GZIP)
+        self.once(response, "gzip")
+        self.assertEqual(gunzip(response.body), LINES)
+        self.assertEqual(response.body, fetch(self.module.port, "/alone/page.html", GZIP).body)
+        self.assertNotEqual(response.body, fetch(self.plain.port, "/page.html", GZIP).body)
+
+    def test_off_leaves_stock_gzip(self):
+        response = fetch(self.module.port, "/off/page.html", GZIP)
+        self.once(response, "gzip")
+        self.assertEqual(response.body, fetch(self.plain.port, "/off/page.html", GZIP).body)
+        self.assertEqual(gunzip(response.body), LINES)
+
+
+class TextFilters(Case):
+    """These rewrite the body, so they must get it before it is compressed."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = make_root(
+            cls,
+            {
+                "ssi.html": SSI,
+                "part.html": PART,
+                "sub.html": b"<i>NEEDLE</i>\n" + LINES + b"<i>NEEDLE</i>\n",
+                "koi8.html": b"\xc1\xc2\n" * 4000,
+            },
+        )
+        http = """
+            zlibng on;
+            gzip on;
+            location = /ssi.html { ssi on; }
+            location = /sub.html { sub_filter NEEDLE thread; sub_filter_once off; }
+            location = /koi8.html { source_charset koi8-r; charset utf-8; }
+        """
+        # charset_map belongs in the http block, where the harness only puts the
+        # root. The last directive is there to take the semicolon that follows.
+        table = "charset_map koi8-r utf-8 { C1 D0B0; C2 D0B1; }"
+        cls.module = start(cls, http, f"{root};\n{table}\ntcp_nodelay on")
+
+    def check(self, path, expected):
+        response = fetch(self.module.port, path, GZIP)
+        self.once(response, "gzip")
+        self.assertEqual(gunzip(response.body), expected)
+
+    def test_ssi(self):
+        self.check("/ssi.html?word=hello", b"hello\n" + PART + b"\n" + LINES)
+
+    def test_sub_filter(self):
+        self.check("/sub.html", b"<i>thread</i>\n" + LINES + b"<i>thread</i>\n")
+
+    def test_charset(self):
+        self.check("/koi8.html", "\u0430\u0431\n".encode() * 4000)
+
+
+class Zstd(Case):
+    """zstd wins for a client that takes both, whichever module loads first."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = make_root(cls, {"page.html": LINES})
+        http = f"""
+            zstd on;
+            zlibng on;
+            gzip on;
+            location /alone/ {{ alias {root}/; zstd off; gzip off; }}
+        """
+        ours = harness.MODULE_SO
+        cls.servers = {}
+        for name, modules in (("zstd first", (ZSTD_SO, ours)), ("zstd last", (ours, ZSTD_SO))):
+            with load_order(*modules):
+                cls.servers[name] = start(cls, http, root)
+
+    def test_order_both_accepted(self):
+        for name, server in self.servers.items():
+            with self.subTest(name):
+                response = fetch(server.port, "/page.html", BOTH)
+                self.once(response, "zstd")
+                self.assertEqual(unzstd(response.body), LINES)
+
+    def test_order_gzip_only(self):
+        for name, server in self.servers.items():
+            with self.subTest(name):
+                response = fetch(server.port, "/page.html", GZIP)
+                self.once(response, "gzip")
+                self.assertEqual(gunzip(response.body), LINES)
+                alone = fetch(server.port, "/alone/page.html", GZIP)
+                self.assertEqual(response.body, alone.body)
+
+
+class GunzipAndLog(Case):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = make_root(cls, {"page.html": LINES})
+        upstream = Upstream({"encoded": encoded})
+        cls.addClassCleanup(upstream.stop)
+        http = f"""
+            zlibng on;
+            gzip on;
+            access_log {cls.root}/access.gz combined gzip flush=50ms;
+            location /up/ {{ gunzip on; proxy_pass http://127.0.0.1:{upstream.port}/; }}
+        """
+        cls.module = start(cls, http, cls.root)
+
+    def test_gunzip_for_a_client_without_gzip(self):
+        response = fetch(self.module.port, "/up/encoded")
+        self.assertEqual(response.status, 200)
+        self.assertNotIn("content-encoding", response.headers)
+        self.assertEqual(response.body, LINES)
+
+    def test_gzipped_access_log(self):
+        response = fetch(self.module.port, "/page.html?logged", GZIP)
+        self.assertEqual(gunzip(response.body), LINES)
+        log = self.root / "access.gz"
+        line = b'"GET /page.html?logged HTTP/1.1" 200 '
+
+        def logged():
+            try:
+                with gzip.open(log) as members:
+                    return line in members.read(harness.MAX_RESPONSE)
+            except (OSError, EOFError):
+                return False
+
+        wait_for(logged, "the request in the gzipped access log")
+
+
+if __name__ == "__main__":
+    unittest.main()
