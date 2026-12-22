@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Every check CI runs; developers run the same script.
+set -euo pipefail
+# shellcheck source=ci/env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
+cd "$ROOT"
+
+./ci/build-nginx.sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo deny check
+cargo build --locked --release
+./ci/check-symbols.sh
+./ci/test-config.sh
+./ci/test-no-gzip.sh
