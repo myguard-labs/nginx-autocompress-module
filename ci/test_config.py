@@ -1,6 +1,7 @@
-"""Directive defaults, inheritance and override, seen in the responses."""
+"""How nginx's gzip directives reach this module: defaults, inheritance, override."""
 
 import random
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,18 +28,18 @@ class Config(unittest.TestCase):
 
     def start(self, server, outer=""):
         refs = "".join(
-            f"location /ref{n}/ {{ alias {self.root}/; zlibng on; zlibng_comp_level {n}; }}\n"
-            for n in (1, 2, 3, 5, 9)
+            f"location /ref{n}/ {{ alias {self.root}/; gzip on; gzip_comp_level {n}; }}\n"
+            for n in range(1, 10)
         )
         self.nginx = Nginx(refs + server, self.root, outer=f"output_buffers 1 1m; {outer}")
         self.addCleanup(self.nginx.stop)
-        self.refs = {n: self.packed(f"/ref{n}/page.html") for n in (1, 2, 3, 5, 9)}
+        self.refs = {n: self.packed(f"/ref{n}/page.html") for n in (2, 3, 5, 9)}
         # The levels must be tellable apart, or the tests below prove nothing.
         self.assertEqual(len(set(self.refs.values())), len(self.refs))
 
-    def packed(self, path):
+    def packed(self, path, arguments=""):
         """The compressed body, or None if the response is plain."""
-        response = fetch(self.nginx.port, path, {"Accept-Encoding": "gzip"})
+        response = fetch(self.nginx.port, path + arguments, {"Accept-Encoding": "gzip"})
         self.assertEqual(response.status, 200)
         if "content-encoding" not in response.headers:
             return None
@@ -64,11 +65,25 @@ class Config(unittest.TestCase):
 
     def test_defaults(self):
         root = self.root
-        self.start(
-            f"location /d/ {{ alias {root}/; }} location /on/ {{ alias {root}/; zlibng on; }}"
-        )
+        self.start(f"location /d/ {{ alias {root}/; }} location /on/ {{ alias {root}/; gzip on; }}")
         self.check("/d", None, 0, ())
-        self.check("/on", 2, 20, (), (4, 32768))
+        self.check("/on", 2, 20, (), (32, 4096))
+
+    def test_levels(self):
+        """Level 1, nginx's default, runs as level 2; the others as they are."""
+        self.start("")
+        start = len(self.nginx.module_log())
+        for level in range(1, 10):
+            self.packed(f"/ref{level}/page.html")
+        log = "\n".join(self.nginx.module_log(start))
+        self.assertEqual(
+            [int(level) for level in re.findall(r"compressor \w+, level (\d)", log)],
+            [2, 2, 3, 4, 5, 6, 7, 8, 9],
+        )
+
+    def test_small_buffers_are_1k(self):
+        self.start(f"gzip on; gzip_buffers 3 512; location /s/ {{ alias {self.root}/; }}")
+        self.check("/s", 2, 20, (), (3, 1024))
 
     def test_inheritance_and_override(self):
         root = self.root
@@ -77,40 +92,52 @@ class Config(unittest.TestCase):
             location /inherit/ {{ alias {root}/; }}
             location /override/ {{
                 alias {root}/;
-                zlibng off;
+                gzip off;
                 location /override/nested/ {{ alias {root}/; }}
-                location /override/on/ {{ alias {root}/; zlibng on; }}
+                location /override/on/ {{ alias {root}/; gzip on; }}
+                location /override/if/ {{ alias {root}/; if ($arg_gzip) {{ gzip on; }} }}
             }}
             location /own/ {{
                 alias {root}/;
-                zlibng_comp_level 9;
-                zlibng_min_length 7;
-                zlibng_buffers 5 4k;
-                zlibng_types application/octet-stream;
+                gzip_comp_level 9;
+                gzip_min_length 7;
+                gzip_buffers 5 4k;
+                gzip_types application/octet-stream;
                 location /own/nested/ {{ alias {root}/; }}
             }}
-            location /any/ {{ alias {root}/; zlibng_types *; }}
+            location /any/ {{
+                alias {root}/;
+                gzip_types *;
+                location /any/nested/ {{ alias {root}/; }}
+            }}
             """,
             outer="""
-            zlibng on;
-            zlibng_comp_level 5;
-            zlibng_min_length 1k;
-            zlibng_buffers 3 2k;
-            zlibng_types text/plain;
+            gzip on;
+            gzip_comp_level 5;
+            gzip_min_length 1k;
+            gzip_buffers 3 2k;
+            gzip_types text/plain;
             """,
         )
         self.check("/inherit", 5, 1024, ("txt",), (3, 2048))
         self.check("/override", None, 0, ())
         self.check("/override/nested", None, 0, ())
         self.check("/override/on", 5, 1024, ("txt",), (3, 2048))
+        self.check("/override/if", None, 0, ())
+        self.assertTrue(self.packed("/override/if/page.html", "?gzip=1") == self.refs[5])
         self.check("/own", 9, 7, ("bin",), (5, 4096))
         self.check("/own/nested", 9, 7, ("bin",), (5, 4096))
         self.check("/any", 5, 1024, ("txt", "bin"), (3, 2048))
+        self.check("/any/nested", 5, 1024, ("txt", "bin"), (3, 2048))
+
+    def test_every_type_from_the_http_block(self):
+        self.start(f"location /s/ {{ alias {self.root}/; }}", outer="gzip on; gzip_types *;")
+        self.check("/s", 2, 20, ("txt", "bin"), (32, 4096))
 
     def test_server_overrides_http(self):
         self.start(
-            f"zlibng_comp_level 3; zlibng_buffers 4 8k; location /s/ {{ alias {self.root}/; }}",
-            outer="zlibng on; zlibng_comp_level 5; zlibng_buffers 3 2k;",
+            f"gzip_comp_level 3; gzip_buffers 4 8k; location /s/ {{ alias {self.root}/; }}",
+            outer="gzip on; gzip_comp_level 5; gzip_buffers 3 2k;",
         )
         self.check("/s", 3, 20, (), (4, 8192))
 

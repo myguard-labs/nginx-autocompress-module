@@ -52,8 +52,8 @@ def wait_for(condition, what, seconds=10):
 class Nginx:
     """One nginx with a single worker on a free loopback port.
 
-    Without the module, the lines that need it are left out of the
-    configuration, so the rest is the same.
+    The module has no directives, so the same configuration works without it;
+    nginx's own gzip then does the work.
     """
 
     def __init__(self, http, root, module=True, listen="", outer=""):
@@ -68,8 +68,6 @@ class Nginx:
         raise RuntimeError(f"nginx did not start:\n{self.log_text()}")
 
     def _start(self, http, root, module, listen, outer):
-        if not module:
-            http = re.sub(r"zlibng\w* [^;]*;", "", http)
         temp = "".join(
             f"{name}_temp_path {self.work}/{name};\n"
             for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi")

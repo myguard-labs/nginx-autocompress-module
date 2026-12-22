@@ -73,15 +73,12 @@ class Case(unittest.TestCase):
 
 
 class StockGzip(Case):
+    """The same configuration with and without the module."""
+
     @classmethod
     def setUpClass(cls):
         root = make_root(cls, {"page.html": LINES})
-        http = f"""
-            gzip on;
-            zlibng on;
-            location /off/ {{ alias {root}/; zlibng off; }}
-            location /alone/ {{ alias {root}/; gzip off; }}
-        """
+        http = f"gzip on; location /off/ {{ alias {root}/; gzip off; }}"
         cls.module = start(cls, http, root)
         cls.plain = start(cls, http, root, module=False)
 
@@ -89,14 +86,18 @@ class StockGzip(Case):
         response = fetch(self.module.port, "/page.html", GZIP)
         self.once(response, "gzip")
         self.assertEqual(gunzip(response.body), LINES)
-        self.assertEqual(response.body, fetch(self.module.port, "/alone/page.html", GZIP).body)
-        self.assertNotEqual(response.body, fetch(self.plain.port, "/page.html", GZIP).body)
+        self.assertIn("compressor created, level 2", self.module.module_log())
 
-    def test_off_leaves_stock_gzip(self):
-        response = fetch(self.module.port, "/off/page.html", GZIP)
+    def test_without_the_module_nginx_compresses(self):
+        response = fetch(self.plain.port, "/page.html", GZIP)
         self.once(response, "gzip")
-        self.assertEqual(response.body, fetch(self.plain.port, "/off/page.html", GZIP).body)
         self.assertEqual(gunzip(response.body), LINES)
+        self.assertNotEqual(response.body, fetch(self.module.port, "/page.html", GZIP).body)
+
+    def test_off(self):
+        response = fetch(self.module.port, "/off/page.html", GZIP)
+        self.assertNotIn("content-encoding", response.headers)
+        self.assertEqual(response.body, LINES)
 
 
 class GzipStatic(Case):
@@ -106,7 +107,7 @@ class GzipStatic(Case):
         root = make_root(cls, {"page.html": LINES, "packed.html": LINES, "packed.html.gz": packed})
         cls.packed = packed
         http = f"""
-            zlibng on;
+            gzip on;
             location / {{ gzip_static on; }}
             location = /proxied.html {{ gzip_static on; gzip_proxied no_etag; alias {root}/page.html; }}
         """
@@ -138,7 +139,7 @@ class Redirects(Case):
         upstream = Upstream({"accel": accel})
         cls.addClassCleanup(upstream.stop)
         http = f"""
-            zlibng on;
+            gzip on;
             error_page 404 /page.html;
             location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
         """
@@ -174,7 +175,6 @@ class TextFilters(Case):
             },
         )
         http = """
-            zlibng on;
             gzip on;
             location = /ssi.html { ssi on; }
             location = /sub.html { sub_filter NEEDLE thread; sub_filter_once off; }
@@ -207,15 +207,13 @@ class Zstd(Case):
         root = make_root(cls, {"page.html": LINES})
         http = f"""
             zstd on;
-            zlibng on;
-            gzip on;
-            location /alone/ {{ alias {root}/; zstd off; gzip off; }}
+            location /alone/ {{ alias {root}/; zstd off; }}
         """
         ours = harness.MODULE_SO
         cls.servers = {}
         for name, modules in (("zstd first", (ZSTD_SO, ours)), ("zstd last", (ours, ZSTD_SO))):
             with load_order(*modules):
-                cls.servers[name] = start(cls, http, root)
+                cls.servers[name] = start(cls, http, root, outer="gzip on; gzip_comp_level 3;")
 
     def test_order_both_accepted(self):
         for name, server in self.servers.items():
@@ -232,6 +230,7 @@ class Zstd(Case):
                 self.assertEqual(gunzip(response.body), LINES)
                 alone = fetch(server.port, "/alone/page.html", GZIP)
                 self.assertEqual(response.body, alone.body)
+                self.assertIn("compressor created, level 3", server.module_log())
 
 
 class GunzipAndLog(Case):
@@ -241,7 +240,6 @@ class GunzipAndLog(Case):
         upstream = Upstream({"encoded": encoded})
         cls.addClassCleanup(upstream.stop)
         http = f"""
-            zlibng on;
             gzip on;
             access_log {cls.root}/access.gz combined gzip flush=50ms;
             location /up/ {{ gunzip on; proxy_pass http://127.0.0.1:{upstream.port}/; }}

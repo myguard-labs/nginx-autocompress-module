@@ -33,10 +33,10 @@ class Server(unittest.TestCase):
             (root / f"{size}.html").write_bytes(DATA[:size])
         (root / "noise.html").write_bytes(NOISE)
         levels = "".join(
-            f"location /level{level}/ {{ alias {root}/; zlibng_comp_level {level}; }}\n"
+            f"location /level{level}/ {{ alias {root}/; gzip_comp_level {level}; }}\n"
             for level in LEVELS
         )
-        self.nginx = Nginx(f"zlibng on;\n{levels}", root)
+        self.nginx = Nginx(f"gzip on;\n{levels}", root)
         self.addCleanup(self.nginx.stop)
 
     def get(self, level, size):

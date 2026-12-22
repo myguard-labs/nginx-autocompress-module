@@ -45,15 +45,14 @@ def setUpModule():
 
     alias = f"alias {root}/;"
     http = f"""
-        zlibng on;
-        location /off/ {{ {alias} zlibng off; }}
-        location /text/ {{ {alias} zlibng_types text/plain; }}
-        location /any/ {{ {alias} zlibng_types *; }}
+        gzip on;
+        location /off/ {{ {alias} gzip off; }}
+        location /text/ {{ {alias} gzip_types text/plain; }}
+        location /any/ {{ {alias} gzip_types *; }}
         location /vary/ {{ {alias} gzip_vary on; }}
         location /proxied/ {{ {alias} gzip_proxied any; }}
         location /http10/ {{ {alias} gzip_http_version 1.0; }}
         location /msie6/ {{ {alias} gzip_disable msie6; }}
-        location /stock/ {{ {alias} gzip on; zlibng_min_length 1m; }}
         location = /200 {{ return 200 "{"x" * 50}"; }}
         location = /201 {{ return 201 "{"x" * 50}"; }}
         location = /204 {{ return 204; }}
@@ -69,15 +68,17 @@ def setUpModule():
 
 class Accepted(unittest.TestCase):
     def accepted(self, path, headers=(), status=200, **options):
+        """The headers and the unpacked body are those of nginx's own gzip."""
         headers = {**GZIP, **dict(headers)}
         response = fetch(module.port, path, headers, **options)
-        headers.pop("Range", None)
         reference = fetch(plain.port, path, headers, **options)
         self.assertEqual(response.status, status)
         self.assertEqual(response.headers.get("content-encoding"), "gzip")
         self.assertNotIn("content-length", response.headers)
         self.assertNotIn("accept-ranges", response.headers)
-        self.assertEqual(gunzip(response.body), reference.body)
+        without_date = [{**r.headers, "date": ""} for r in (response, reference)]
+        self.assertEqual(*without_date)
+        self.assertEqual(gunzip(response.body), gunzip(reference.body))
         return response
 
     def test_statuses(self):
@@ -186,14 +187,6 @@ class Vary(unittest.TestCase):
         ):
             with self.subTest(path=path, headers=headers):
                 self.assertEqual(fetch(module.port, path, headers).headers.get("vary"), expected)
-
-
-class StockGzip(unittest.TestCase):
-    def test_takes_what_this_module_declines(self):
-        response = fetch(module.port, "/stock/page.html", GZIP)
-        reference = fetch(plain.port, "/stock/page.html", GZIP)
-        self.assertEqual(response.headers["content-encoding"], "gzip")
-        self.assertEqual(response.body, reference.body)
 
 
 if __name__ == "__main__":

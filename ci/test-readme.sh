@@ -51,8 +51,8 @@ else
     fi
 
     # Control: a misspelled directive must turn the check red.
-    sed 's/zlibng_comp_level/zlibng_comp_levl/' "$work/block.conf" >"$work/bad.conf"
-    if ! check "control" "$work/bad.conf" && grep -q 'unknown directive "zlibng_comp_levl"' "$work/out"; then
+    sed 's/gzip_comp_level/gzip_comp_levl/' "$work/block.conf" >"$work/bad.conf"
+    if ! check "control" "$work/bad.conf" && grep -q 'unknown directive "gzip_comp_levl"' "$work/out"; then
         pass "control: a misspelled directive fails nginx -t"
     else
         fail "control: a misspelled directive fails nginx -t"

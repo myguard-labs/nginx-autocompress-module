@@ -57,9 +57,9 @@ class Cache(unittest.TestCase):
         self.addCleanup(upstream.stop)
         self.nginx = Nginx(
             f"""
-            zlibng on;
-            location /level1/ {{ alias {root}/; zlibng_comp_level 1; }}
-            location /level9/ {{ alias {root}/; zlibng_comp_level 9; }}
+            gzip on;
+            location /level3/ {{ alias {root}/; gzip_comp_level 3; }}
+            location /level9/ {{ alias {root}/; gzip_comp_level 9; }}
             location /up/ {{
                 proxy_pass http://127.0.0.1:{upstream.port}/;
                 proxy_buffering off;
@@ -87,13 +87,13 @@ class Cache(unittest.TestCase):
         return response.body
 
     def test_reuse_only_at_the_same_level(self):
-        first = {level: self.page(f"/level{level}/page.html") for level in (1, 9)}
-        self.assertTrue(first[1] != first[9])
+        first = {level: self.page(f"/level{level}/page.html") for level in (3, 9)}
+        self.assertTrue(first[3] != first[9])
         self.assertEqual(
             self.events(),
-            ["created, level 1", "returned, 1 idle", "created, level 9", "returned, 2 idle"],
+            ["created, level 3", "returned, 1 idle", "created, level 9", "returned, 2 idle"],
         )
-        for level in (9, 1, 1, 9):
+        for level in (9, 3, 3, 9):
             # Byte for byte what a new compressor makes.
             self.assertTrue(self.page(f"/level{level}/page.html") == first[level])
             self.assertEqual(self.events(), [f"reused, level {level}", "returned, 2 idle"])
@@ -119,11 +119,11 @@ class Cache(unittest.TestCase):
     def test_a_full_cache_makes_room_for_other_levels(self):
         self.interleave()
         for _ in range(2):
-            for level in (1, 9):
+            for level in (3, 9):
                 self.page(f"/level{level}/page.html")
         events = [m for m in self.events() if not m.startswith("returned")]
         self.assertEqual(
-            events, [f"{how}, level {n}" for how in ("created", "reused") for n in (1, 9)]
+            events, [f"{how}, level {n}" for how in ("created", "reused") for n in (3, 9)]
         )
 
     def test_no_compressor_before_the_body(self):

@@ -18,15 +18,16 @@ SIZES = (0, 1, 8191, 8192, 8193, MIB, 50 * MIB)
 DATA = random.Random(1).randbytes(25 * MIB).hex().encode()
 NOISE = random.Random(2).randbytes(20 * MIB)
 FLUSHES = [NOISE[:size] for size in (1, 5000, 8192, 1, 60000, 100)]
-# Byte values that cost 9 bits each at level 1, so the body grows.
-GROWING = bytes(random.Random(3).choices(range(144, 256), k=1000))
+# Noise grows by 5 bytes per block of the compressor; the end shrinks a little.
+BLOCKS = 11 * 16383
+GROWING = NOISE[:BLOCKS] + b"a" * 20
 BODIES = {"data": DATA, "noise": NOISE, "growing": GROWING}
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
 # Each ends inside NEEDLE, so sub_filter holds it back and passes on only a flush.
 PARTIAL = [b"<p>N", b"E", b"E", b"D", b"LE</p>"]
 
-# zlibng_buffers by location: the default, the smallest, and two others.
-BUFFERS = {"up": (4, 32768), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
+# gzip_buffers by location: the default, the smallest, and two others.
+BUFFERS = {"up": (32, 4096), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
 FIRST = 8192  # the first buffer for an unknown length
 MARGIN = 64  # what the first buffer has more than a known length
 
@@ -109,10 +110,10 @@ def setUpModule():
     buffers = "".join(
         f"""
         location /{name}/ {{
-            {f"zlibng_buffers {number} {size};" if name != "up" else ""}
+            {f"gzip_buffers {number} {size};" if name != "up" else ""}
             {proxy}
             proxy_max_temp_file_size 0;
-            location /{name}/level1/ {{ {proxy} zlibng_comp_level 1; }}
+            location /{name}/wide/ {{ {proxy} gzip_buffers {number} 256k; }}
             location /{name}/flushed/ {{ {proxy} proxy_buffering off; }}
             location /{name}/file/ {{ alias {root}/; }}
         }}
@@ -122,8 +123,8 @@ def setUpModule():
     nginx = Nginx(
         f"""
         {buffers}
-        zlibng on;
-        zlibng_min_length 0;
+        gzip on;
+        gzip_min_length 0;
         gzip_http_version 1.0;
         location /sendfile/ {{ alias {root}/; sendfile on; }}
         location /large/ {{ alias {root}/; output_buffers 2 1m; }}
@@ -189,9 +190,9 @@ class Buffers(unittest.TestCase):
                         self.assertEqual(len(buffers) > 1, total > first and number > 1)
 
     def test_known_body_that_outgrows_its_first_buffer(self):
-        for name in ("up/level1", "one/level1"):
+        for name in ("up/wide", "one/wide"):
             over = set()
-            for size in range(330, 400):
+            for size in range(BLOCKS, len(GROWING) + 1):
                 packed, buffers = self.exchange(name, "known", "growing", size)
                 self.assertEqual(buffers[0], size + MARGIN)
                 over.add(packed - buffers[0])
@@ -208,7 +209,7 @@ class Flush(unittest.TestCase):
         """What is left goes out when nginx calls the filters again, without data."""
         small_socket = Nginx(
             f"""
-            zlibng on;
+            gzip on;
             gzip_http_version 1.0;
             proxy_buffering off;
             proxy_buffer_size 64k;  # a whole piece, so that no other data follows

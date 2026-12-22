@@ -1,17 +1,17 @@
-"""Performance gate: this module at its default level against stock gzip level 1.
+"""Performance gate: this module against stock gzip, both at the default level.
 
 Prints a table; exits with status 1 when a target is missed. Compressed sizes do
 not depend on the machine's load: "--rounds 0" checks only those.
 
-One worker is pinned to one core, the client to another. What is measured is the
+Three nginx with the same configuration run: two without the module and one with
+it. Their workers share one core, the client has another. What is measured is a
 worker's CPU time from the scheduler, so waiting and the client do not count.
 Each round takes three short samples per body size: stock, zlibng, stock, with
-the two stock locations swapped every round. The module's sample is divided by
+the two stock ones swapped every round. The module's sample is divided by
 the mean of its two neighbours, which cancels drift in clock speed and
 load. The verdict is the median of those ratios: other work on the machine
-only disturbs some rounds, and a median ignores those. The two stock locations
-have the same configuration, so the same median over their ratio shows the
-error that is left.
+only disturbs some rounds, and a median ignores those. The two stock ones do the
+same work, so the same median over their ratio shows the error that is left.
 """
 
 import argparse
@@ -68,17 +68,17 @@ def html_page(size):
 class Client:
     """A keep-alive connection that checks every response."""
 
-    def __init__(self, port, pages):
-        self.sock = socket.create_connection(("127.0.0.1", port), 30)
+    def __init__(self, nginx, pages):
+        self.worker = nginx.worker()
+        self.sock = socket.create_connection(("127.0.0.1", nginx.port), 30)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.stream = self.sock.makefile("rb", 1 << 18)
         self.pages = pages
-        self.bodies = {}  # (location, size): the different compressed bodies seen
+        self.bodies = {}  # size: the different compressed bodies seen
 
-    def get(self, location, size):
+    def get(self, size):
         self.sock.sendall(
-            f"GET /{location}/{size}.html HTTP/1.1\r\nHost: test\r\n"
-            "Accept-Encoding: gzip\r\n\r\n".encode()
+            f"GET /{size}.html HTTP/1.1\r\nHost: test\r\nAccept-Encoding: gzip\r\n\r\n".encode()
         )
         head = b""
         while not head.endswith(b"\r\n\r\n"):
@@ -101,23 +101,18 @@ class Client:
             body += self.stream.read(length + 2)[:-2]
         self.stream.readline(KIB)
         # Decompressing each different body once checks them all.
-        seen = self.bodies.setdefault((location, size), set())
+        seen = self.bodies.setdefault(size, set())
         if body not in seen:
             if gunzip(body) != self.pages[size]:
-                raise AssertionError(f"wrong body from /{location}/{size}.html")
+                raise AssertionError(f"wrong body from /{size}.html")
             seen.add(body)
 
 
-def start_nginx(root, level):
+def start_nginx(root, module, settings=""):
     nginx = Nginx(
-        f"""
-        keepalive_requests 1000000000;
-        keepalive_timeout 1h;
-        location /stock1/ {{ alias {root}/; gzip on; gzip_comp_level 1; }}
-        location /stock2/ {{ alias {root}/; gzip on; gzip_comp_level 1; }}
-        location /zlibng/ {{ alias {root}/; zlibng on; {level} }}
-        """,
+        f"gzip on; {settings} keepalive_requests 1000000000; keepalive_timeout 1h;",
         root,
+        module=module,
     )
     # The harness logs at debug level, which would be measured too.
     config = nginx.work / "nginx.conf"
@@ -135,16 +130,16 @@ def cpu_time(pid):
     return int(Path(f"/proc/{pid}/schedstat").read_text().split()[0])
 
 
-def sample(client, worker, location, size):
+def sample(client, size):
     """CPU time per response in microseconds."""
     count = SIZES[size][0]
     # The first requests pay for the caches the previous sample left behind.
     for _ in range(2):
-        client.get(location, size)
-    start = cpu_time(worker)
+        client.get(size)
+    start = cpu_time(client.worker)
     for _ in range(count):
-        client.get(location, size)
-    return (cpu_time(worker) - start) / count / 1000
+        client.get(size)
+    return (cpu_time(client.worker) - start) / count / 1000
 
 
 def pick_cpus():
@@ -225,24 +220,24 @@ def spread(values):
     return middle, f"{middle:.3f} ({low:.3f}-{high:.3f})"
 
 
-def measure(client, worker, rounds):
+def measure(clients, rounds):
     """Prints the table and returns the missed targets."""
     samples = {size: [] for size in SIZES}
     for size in SIZES:
-        for location in ("stock1", "stock2", "zlibng"):
-            client.get(location, size)
+        for client in clients.values():
+            client.get(size)
     for number in range(rounds):
         first, last = ("stock1", "stock2") if number % 2 else ("stock2", "stock1")
         for size in SIZES:
-            times = {at: sample(client, worker, at, size) for at in (first, "zlibng", last)}
+            times = {at: sample(clients[at], size) for at in (first, "zlibng", last)}
             samples[size].append((times["stock1"], times["zlibng"], times["stock2"]))
 
     print("\n              bytes            CPU us/response   zlibng/stock          stock/stock")
     print("   body   stock  zlibng      stock   zlibng   median (quartiles)    median (quartiles)")
     missed = []
     for size, rows in samples.items():
-        stock = min(map(len, client.bodies["stock1", size] | client.bodies["stock2", size]))
-        zlibng = max(map(len, client.bodies["zlibng", size]))
+        stock = min(map(len, clients["stock1"].bodies[size] | clients["stock2"].bodies[size]))
+        zlibng = max(map(len, clients["zlibng"].bodies[size]))
         line = f"{size // KIB:3} KiB {stock:7} {zlibng:7}"
         ratio = noise = None
         if rows:
@@ -261,7 +256,9 @@ def main():
     parser.add_argument("--rounds", type=int, default=200, help="0 checks only the sizes")
     parser.add_argument("--cpus", help="WORKER,CLIENT; default: the two most idle cores")
     parser.add_argument("--html", type=Path, help="cut the bodies from this file")
-    parser.add_argument("--level", type=int, help="zlibng_comp_level, to see a target missed")
+    parser.add_argument(
+        "--level", type=int, help="the module's gzip_comp_level, to see a target missed"
+    )
     parser.add_argument(
         "--profile",
         type=int,
@@ -285,27 +282,30 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zlibng-bench-") as root:
         for size, body in pages.items():
             Path(root, f"{size}.html").write_bytes(body)
-        nginx = start_nginx(
-            root, f"zlibng_comp_level {options.level};" if options.level is not None else ""
-        )
+        level = f"gzip_comp_level {options.level};" if options.level is not None else ""
+        servers = {}
         try:
-            worker = nginx.worker()
+            servers["stock1"] = start_nginx(root, module=False)
+            servers["stock2"] = start_nginx(root, module=False)
+            servers["zlibng"] = start_nginx(root, module=True, settings=level)
             if cpus:
-                os.sched_setaffinity(worker, {cpus[0]})
+                for nginx in servers.values():
+                    os.sched_setaffinity(nginx.worker(), {cpus[0]})
                 os.sched_setaffinity(0, {cpus[1]})
-            print_conditions(nginx, cpus)
-            client = Client(nginx.port, pages)
-            log_size = nginx.log.stat().st_size
+            print_conditions(servers["zlibng"], cpus)
+            clients = {name: Client(nginx, pages) for name, nginx in servers.items()}
+            log_sizes = [nginx.log.stat().st_size for nginx in servers.values()]
             if options.profile:
                 end = time.monotonic() + PROFILE_SECONDS
                 while time.monotonic() < end:
-                    sample(client, worker, "zlibng", options.profile * KIB)
+                    sample(clients["zlibng"], options.profile * KIB)
                 return 0
-            missed = measure(client, worker, options.rounds)
-            if nginx.log.stat().st_size != log_size:
+            missed = measure(clients, options.rounds)
+            if [nginx.log.stat().st_size for nginx in servers.values()] != log_sizes:
                 raise AssertionError("nginx wrote to its error log during the measurement")
         finally:
-            nginx.stop()
+            for nginx in servers.values():
+                nginx.stop()
     print(f"\nload at the end: {load()}")
     for target in missed:
         print(f"MISSED: {target}")

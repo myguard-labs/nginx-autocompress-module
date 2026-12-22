@@ -20,7 +20,7 @@ class Flags(unittest.TestCase):
         (root / "page.html").write_bytes(PAGE)
         (root / "part.txt").write_bytes(LINES)
         (root / "plain.html").write_bytes(LINES)
-        cls.server = Nginx("zlibng on; zlibng_min_length 0; ssi on; sendfile on;", root)
+        cls.server = Nginx("gzip on; gzip_min_length 0; ssi on; sendfile on;", root)
         cls.addClassCleanup(cls.server.stop)
 
     def check(self, path, expected):

@@ -41,46 +41,7 @@ else
     fail "nginx accepts the module"
 fi
 
-server='server { listen 127.0.0.1:8080; }'
-
-# rejected <name> <expected message> <http block body>
-rejected() {
-    if ! nginx_t "$3
-$server" && grep -q "$2" "$work/out"; then
-        pass "$1"
-    else
-        fail "$1"
-    fi
-}
-rejected "level 0 is rejected" "value must be between 1 and 9" "zlibng_comp_level 0;"
-rejected "level 10 is rejected" "value must be between 1 and 9" "zlibng_comp_level 10;"
-rejected "a level that is not a number is rejected" "invalid number" "zlibng_comp_level fast;"
-rejected "a bad size is rejected" "invalid value" "zlibng_min_length 1q;"
-rejected "a flag other than on or off is rejected" 'it must be "on" or "off"' "zlibng yes;"
-rejected "a duplicate zlibng is rejected" '"zlibng" directive is duplicate' "zlibng on; zlibng off;"
-rejected "a duplicate level is rejected" '"zlibng_comp_level" directive is duplicate' \
-    "zlibng_comp_level 1; zlibng_comp_level 2;"
-rejected "a duplicate min_length is rejected" '"zlibng_min_length" directive is duplicate' \
-    "zlibng_min_length 1; zlibng_min_length 2;"
-rejected "no buffers are rejected" '"zlibng_buffers" directive invalid value' "zlibng_buffers 0 4k;"
-rejected "buffers without a size are rejected" "invalid number of arguments" "zlibng_buffers 2;"
-rejected "a bad buffer size is rejected" '"zlibng_buffers" directive invalid value' \
-    "zlibng_buffers 2 4q;"
-rejected "a buffer below 1k is rejected" "needs a buffer size of at least 1k" "zlibng_buffers 2 1023;"
-rejected "buffers beyond the address space are rejected" "asks for too much memory" \
-    "zlibng_buffers 9223372036854775807 1k;"
-rejected "duplicate buffers are rejected" '"zlibng_buffers" directive is duplicate' \
-    "zlibng_buffers 2 4k; zlibng_buffers 2 4k;"
-
-if nginx_t "server { listen 127.0.0.1:8080;
-    location /low { zlibng_comp_level 1; zlibng_buffers 1 1024; }
-    location /high { zlibng_comp_level 9; zlibng_buffers 1024 1m; } }"; then
-    pass "values at the limits are accepted"
-else
-    fail "values at the limits are accepted"
-fi
-
-# Every stock gzip directive still parses next to the module's own.
+# Every gzip directive of nginx, in and beside a location, at its limits.
 if nginx_t 'gzip on;
 gzip_buffers 32 4k;
 gzip_comp_level 1;
@@ -96,11 +57,31 @@ gzip_window 32k;
 postpone_gzipping 0;
 gunzip on;
 gunzip_buffers 32 4k;
-zlibng on;
-server { listen 127.0.0.1:8080; }'; then
-    pass "stock gzip directives still parse"
+server { listen 127.0.0.1:8080;
+    location /low { gzip_comp_level 1; gzip_buffers 1 1; gzip_min_length 0; }
+    location /high { gzip_comp_level 9; gzip_buffers 1024 1m; gzip_types *; } }'; then
+    pass "the gzip directives of nginx are accepted"
 else
-    fail "stock gzip directives still parse"
+    fail "the gzip directives of nginx are accepted"
 fi
+
+# refused <name> <directive in the message> <perl expression for the nginx binary>
+refused() {
+    perl -pe "$3" "$NGINX_BIN" >"$work/nginx"
+    chmod +x "$work/nginx"
+    if ! NGINX_BIN="$work/nginx" nginx_t "server { listen 127.0.0.1:8080; }" &&
+        grep -q "zlibng: directive \"$2\" is missing in this nginx or works differently" "$work/out"; then
+        pass "$1"
+    else
+        fail "$1"
+    fi
+}
+for name in gzip_comp_level gzip_min_length gzip_buffers gzip_types; do
+    refused "an nginx without $name is refused" "$name" "s/\\b$name\\b/\U$name/g"
+done
+# Both names stay, but each has the other's handler.
+# shellcheck disable=SC2016  # perl's variables
+refused "a directive with another handler is refused" gzip_comp_level \
+    's/\b(?:(gzip_comp_level)|gzip_min_length)\b/$1 ? "gzip_min_length" : "gzip_comp_level"/ge'
 
 [ "$failures" -eq 0 ]

@@ -7,11 +7,11 @@ to gzip with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x.
 
 ## Goals
 
-- Works with an unpatched nginx. The stock gzip module stays compiled in and
-  can stay enabled; it still handles whatever this module does not.
+- Works with an unpatched nginx and its `gzip` directives. Loading the module is
+  all it takes; without it nginx's own gzip code does the work again.
 - Faster than stock gzip for typical web responses, without larger output at
   the default level. See [Performance](#performance).
-- Small: a handful of directives and as little custom code as possible.
+- Small: no directives of its own and as little custom code as possible.
 
 ## Out of scope
 
@@ -59,8 +59,8 @@ or later; the build stops for an older one. CI runs all tests on 1.31.11, and on
 
 ## Configuration
 
-A working configuration that compresses `text/html` and `text/plain` from
-one location, with a level and minimum size set:
+The module has no directives of its own. It compresses what nginx's `gzip`
+directives ask for, in place of nginx's own gzip code:
 
 ```nginx
 load_module /path/to/libngx_http_zlibng_filter_module.so;
@@ -72,10 +72,10 @@ http {
     server {
         listen 127.0.0.1:8080;
 
-        zlibng on;
-        zlibng_comp_level 5;
-        zlibng_min_length 1k;
-        zlibng_types text/plain;
+        gzip on;
+        gzip_comp_level 5;
+        gzip_min_length 1k;
+        gzip_types text/plain;
 
         location / {
             root html;
@@ -89,41 +89,16 @@ valid.
 
 ### Directives
 
-All are valid in `http`, `server` and `location`. A `location` inherits
-its parent's values unless it sets its own.
+`gzip`, `gzip_comp_level`, `gzip_min_length`, `gzip_buffers` and `gzip_types` apply,
+with these differences: level 1 runs as zlib-ng's level 2, and a buffer is never
+smaller than 1k. `gzip_window`, `gzip_hash`, `postpone_gzipping` and `gzip_no_buffer`
+have no effect.
 
-| Directive | Arguments | Default | Meaning |
-| --- | --- | --- | --- |
-| `zlibng` | `on` or `off` | `off` | Compress eligible responses. |
-| `zlibng_comp_level` | `1` to `9` | `2` | zlib-ng compression level. |
-| `zlibng_min_length` | size, e.g. `1k` | `20` | Skip smaller known sizes. |
-| `zlibng_buffers` | number and size | `4 32k` | Output buffers per response. |
-| `zlibng_types` | MIME types or `*` | `text/html` | Added to `text/html`. |
+## Behaviour
 
-`zlibng_buffers` is an expert setting. Number times size limits the compressed
-data that nginx holds for one response while the client is slow; one buffer is
-filled while others are being sent. The first buffer is smaller when the response
-is known to be short, and 8k when its length is unknown and more buffers are
-allowed. The size must be at least `1k`.
-
-## Behaviour next to stock gzip
-
-A response is compressed by this module only if all of these hold, which
-follow stock gzip's rules:
-
-- `zlibng` is on for the location.
-- The status is 200, 403 or 404.
-- The response has no `Content-Encoding` yet.
-- Its length is unknown or at least `zlibng_min_length`.
-- Its type is in `zlibng_types`.
-- The client accepts gzip, as stock gzip checks it.
-
-A `HEAD` request gets the same headers as `GET`, without a body.
-
-Any other response is left to the rest of nginx. `gzip on;` can stay on: stock
-gzip still handles responses this module skips, and never compresses one twice.
-The `zstd` and `brotli` filter modules, when loaded, take precedence over this
-module.
+A response is compressed under the same rules as without the module, and never
+twice. A `HEAD` request gets the same headers as `GET`, without a body. The `zstd`
+and `brotli` filter modules, when loaded, take precedence over this module.
 
 `gzip_disable degradation` has no effect on this module.
 
