@@ -27,6 +27,8 @@ MAX_RESPONSE = 64 << 20
 MAX_MEMORY = 2 << 30
 resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY, MAX_MEMORY))
 
+GZIP = {"Accept-Encoding": "gzip"}
+
 # How long nginx may take to get a worker and answer; Valgrind runs use the same code.
 START_SECONDS = 60
 
@@ -38,6 +40,15 @@ def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def web_root(files, add_cleanup):
+    """A temporary directory with these files, for as long as the test needs it."""
+    root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
+    add_cleanup(shutil.rmtree, root)
+    for name, body in files.items():
+        (root / name).write_bytes(body)
+    return root
 
 
 def wait_for(condition, what, seconds=10):
@@ -116,11 +127,14 @@ http {{
             time.sleep(0.02)
         return False
 
-    def worker(self):
-        """The worker's process ID."""
+    def workers(self):
+        """The process IDs of the workers, more than one during a reload."""
         children = Path(f"/proc/{self.process.pid}/task/{self.process.pid}/children")
-        pids = children.read_text().split()
-        return int(pids[0]) if pids else None
+        return [int(pid) for pid in children.read_text().split()]
+
+    def worker(self):
+        """The process ID of the first worker, or None."""
+        return next(iter(self.workers()), None)
 
     def log_text(self):
         return self.log.read_text(errors="replace") if self.log.exists() else ""

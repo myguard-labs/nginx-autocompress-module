@@ -3,16 +3,14 @@
 import os
 import random
 import resource
-import tempfile
 import threading
 import unittest
 from collections import Counter
 from pathlib import Path
 
 import harness
-from harness import Nginx, Upstream, connect, fetch, gunzip, read_all, wait_for
+from harness import GZIP, Nginx, Upstream, connect, fetch, gunzip, read_all, wait_for, web_root
 
-GZIP = {"Accept-Encoding": "gzip"}
 MAX_IDLE = 8
 CLIENTS = MAX_IDLE + 2
 PIECES = 4
@@ -49,10 +47,7 @@ class Cache(unittest.TestCase):
     def setUp(self):
         # A test that timed out breaks the shared barrier; the next test starts whole.
         step.reset()
-        root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
-        self.addCleanup(harness.shutil.rmtree, root)
-        (root / "page.html").write_bytes(PAGE)
-        (root / "noise.html").write_bytes(NOISE)
+        root = web_root({"page.html": PAGE, "noise.html": NOISE}, self.addCleanup)
         upstream = Upstream({"interleaved": interleaved, "header_first": header_first})
         self.addCleanup(upstream.stop)
         self.nginx = Nginx(

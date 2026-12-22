@@ -4,15 +4,13 @@ import gzip
 import os
 import re
 import subprocess
-import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 
 import harness
-from harness import Nginx, Upstream, fetch, gunzip, wait_for
+from harness import GZIP, Nginx, Upstream, fetch, gunzip, wait_for, web_root
 
-GZIP = {"Accept-Encoding": "gzip"}
 BOTH = {"Accept-Encoding": "gzip, zstd"}
 # Built by ci/build-zstd.sh.
 ZSTD_SO = os.environ.get("ZSTD_SO") or str(
@@ -56,14 +54,6 @@ def start(test, http, root, **options):
     return server
 
 
-def make_root(test, files):
-    root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
-    test.addClassCleanup(harness.shutil.rmtree, root)
-    for name, body in files.items():
-        (root / name).write_bytes(body)
-    return root
-
-
 class Case(unittest.TestCase):
     def once(self, response, encoding, status=200):
         """Exactly one Content-Encoding header, with this value."""
@@ -78,7 +68,7 @@ class StockGzip(Case):
 
     @classmethod
     def setUpClass(cls):
-        root = make_root(cls, {"page.html": LINES})
+        root = web_root({"page.html": LINES}, cls.addClassCleanup)
         http = f"gzip on; location /off/ {{ alias {root}/; gzip off; }}"
         cls.module = start(cls, http, root)
         cls.plain = start(cls, http, root, module=False)
@@ -105,7 +95,10 @@ class GzipStatic(Case):
     @classmethod
     def setUpClass(cls):
         packed = gzip.compress(PART)
-        root = make_root(cls, {"page.html": LINES, "packed.html": LINES, "packed.html.gz": packed})
+        root = web_root(
+            {"page.html": LINES, "packed.html": LINES, "packed.html.gz": packed},
+            cls.addClassCleanup,
+        )
         cls.packed = packed
         http = f"""
             gzip on;
@@ -136,7 +129,7 @@ class Redirects(Case):
 
     @classmethod
     def setUpClass(cls):
-        root = make_root(cls, {"page.html": LINES})
+        root = web_root({"page.html": LINES}, cls.addClassCleanup)
         upstream = Upstream({"accel": accel})
         cls.addClassCleanup(upstream.stop)
         http = f"""
@@ -166,14 +159,14 @@ class TextFilters(Case):
 
     @classmethod
     def setUpClass(cls):
-        root = make_root(
-            cls,
+        root = web_root(
             {
                 "ssi.html": SSI,
                 "part.html": PART,
                 "sub.html": b"<i>NEEDLE</i>\n" + LINES + b"<i>NEEDLE</i>\n",
                 "koi8.html": b"\xc1\xc2\n" * 4000,
             },
+            cls.addClassCleanup,
         )
         http = """
             gzip on;
@@ -205,7 +198,7 @@ class Zstd(Case):
 
     @classmethod
     def setUpClass(cls):
-        root = make_root(cls, {"page.html": LINES})
+        root = web_root({"page.html": LINES}, cls.addClassCleanup)
         http = f"""
             zstd on;
             location /alone/ {{ alias {root}/; zstd off; }}
@@ -239,7 +232,9 @@ class Ratio(Case):
 
     @classmethod
     def setUpClass(cls):
-        root = make_root(cls, {"page.html": LINES, "zero.html": bytes(MANY), "short.html": PART})
+        root = web_root(
+            {"page.html": LINES, "zero.html": bytes(MANY), "short.html": PART}, cls.addClassCleanup
+        )
         cls.log = root / "ratio.log"
         http = f"gzip on; gzip_min_length 0; access_log {cls.log} ratio;"
         table = "log_format ratio '$args $gzip_ratio';"
@@ -275,7 +270,7 @@ class Ratio(Case):
 class GunzipAndLog(Case):
     @classmethod
     def setUpClass(cls):
-        cls.root = make_root(cls, {"page.html": LINES})
+        cls.root = web_root({"page.html": LINES}, cls.addClassCleanup)
         upstream = Upstream({"encoded": encoded})
         cls.addClassCleanup(upstream.stop)
         http = f"""

@@ -6,15 +6,13 @@ ci/valgrind.py runs the lifecycle part again under Valgrind.
 import random
 import re
 import signal
-import tempfile
 import threading
 import unittest
 from pathlib import Path
 
 import harness
-from harness import Nginx, connect, fetch, gunzip, wait_for
+from harness import GZIP, Nginx, connect, fetch, gunzip, wait_for, web_root
 
-GZIP = {"Accept-Encoding": "gzip"}
 LEVELS = range(1, 10)
 SIZES = (100, 8192, 100_000, 1 << 20)
 # Hex digits shrink to about half, so large bodies need several buffers.
@@ -27,11 +25,8 @@ MAX_GROWTH = 2048  # KiB
 
 class Server(unittest.TestCase):
     def setUp(self):
-        root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
-        self.addCleanup(harness.shutil.rmtree, root)
-        for size in SIZES:
-            (root / f"{size}.html").write_bytes(DATA[:size])
-        (root / "noise.html").write_bytes(NOISE)
+        pages = {f"{size}.html": DATA[:size] for size in SIZES} | {"noise.html": NOISE}
+        root = web_root(pages, self.addCleanup)
         levels = "".join(
             f"location /level{level}/ {{ alias {root}/; gzip_comp_level {level}; }}\n"
             for level in LEVELS
@@ -59,8 +54,7 @@ class Server(unittest.TestCase):
 
 class Lifecycle(Server):
     def workers(self):
-        pid = self.nginx.process.pid
-        return set(Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="ascii").split())
+        return set(self.nginx.workers())
 
     def test_client_aborts(self):
         for level in LEVELS:

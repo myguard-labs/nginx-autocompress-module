@@ -1,7 +1,6 @@
 """The compressed body: round trips, flushes, slow clients, broken upstreams."""
 
 import random
-import tempfile
 import threading
 import time
 import unittest
@@ -9,9 +8,8 @@ import zlib
 from pathlib import Path
 
 import harness
-from harness import Nginx, Upstream, connect, fetch, gunzip, read_all, wait_for
+from harness import GZIP, Nginx, Upstream, connect, fetch, gunzip, read_all, wait_for, web_root
 
-GZIP = {"Accept-Encoding": "gzip"}
 MIB = 1 << 20
 SIZES = (0, 1, 8191, 8192, 8193, MIB, 50 * MIB)
 # Hex digits shrink to about half, so every buffer on the way gets filled.
@@ -89,11 +87,8 @@ def broken(request):
 
 def setUpModule():
     global nginx, upstream
-    root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
-    unittest.addModuleCleanup(harness.shutil.rmtree, root)
-    for size in SIZES:
-        (root / f"{size}.html").write_bytes(DATA[:size])
-    (root / "noise.html").write_bytes(NOISE)
+    pages = {f"{size}.html": DATA[:size] for size in SIZES} | {"noise.html": NOISE}
+    root = web_root(pages, unittest.addModuleCleanup)
 
     upstream = Upstream(
         {

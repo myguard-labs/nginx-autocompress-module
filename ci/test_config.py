@@ -2,12 +2,9 @@
 
 import random
 import re
-import tempfile
 import unittest
-from pathlib import Path
 
-import harness
-from harness import Nginx, fetch, gunzip
+from harness import GZIP, Nginx, fetch, gunzip, web_root
 
 WORDS = ["alpha", "beta", "gamma", "delta", "<div>", "</div>", "=", "item"]
 PAGE = " ".join(random.Random(0).choices(WORDS, k=8000)).encode()
@@ -17,14 +14,9 @@ SIZES = (6, 7, 19, 20, 1023, 1024)
 
 class Config(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
-        self.addCleanup(harness.shutil.rmtree, self.root)
-        for suffix in ("html", "txt", "bin"):
-            (self.root / f"page.{suffix}").write_bytes(PAGE)
-        (self.root / "noise.html").write_bytes(NOISE)
-        for size in SIZES:
-            (self.root / f"{size}.html").write_bytes(PAGE[:size])
-            (self.root / f"{size}.txt").write_bytes(PAGE[:size])
+        pages = {f"page.{suffix}": PAGE for suffix in ("html", "txt", "bin")}
+        pages |= {f"{size}.html": PAGE[:size] for size in SIZES}
+        self.root = web_root(pages | {"noise.html": NOISE}, self.addCleanup)
 
     def start(self, server, outer=""):
         refs = "".join(
@@ -39,7 +31,7 @@ class Config(unittest.TestCase):
 
     def packed(self, path, arguments=""):
         """The compressed body, or None if the response is plain."""
-        response = fetch(self.nginx.port, path + arguments, {"Accept-Encoding": "gzip"})
+        response = fetch(self.nginx.port, path + arguments, GZIP)
         self.assertEqual(response.status, 200)
         if "content-encoding" not in response.headers:
             return None

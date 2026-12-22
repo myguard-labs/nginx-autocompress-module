@@ -1,14 +1,10 @@
 """Which responses are compressed, and what their headers say."""
 
 import re
-import tempfile
 import unittest
-from pathlib import Path
 
-import harness
-from harness import Nginx, Upstream, fetch, gunzip
+from harness import GZIP, Nginx, Upstream, fetch, gunzip, web_root
 
-GZIP = {"Accept-Encoding": "gzip"}
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
 
 
@@ -30,16 +26,9 @@ def chunked(request):
 
 def setUpModule():
     global module, plain
-    root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
-    unittest.addModuleCleanup(harness.shutil.rmtree, root)
-    for name, body in {
-        "page.html": PAGE,
-        "page.txt": PAGE,
-        "page.bin": PAGE,
-        "19.html": PAGE[:19],
-        "20.html": PAGE[:20],
-    }.items():
-        (root / name).write_bytes(body)
+    pages = {f"page.{suffix}": PAGE for suffix in ("html", "txt", "bin")}
+    pages |= {f"{size}.html": PAGE[:size] for size in (19, 20)}
+    root = web_root(pages, unittest.addModuleCleanup)
     upstream = Upstream({"encoded": encoded, "partial": partial, "chunked": chunked})
     unittest.addModuleCleanup(upstream.stop)
 
