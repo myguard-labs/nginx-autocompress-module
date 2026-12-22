@@ -15,6 +15,7 @@
 
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of, replace, size_of, size_of_val};
+use core::ops::Range;
 use core::{ptr, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -57,7 +58,8 @@ static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
 /// The generated accessors are wrong for `ngx_http_request_t`: bindgen 0.72
 /// assumes that a group of bit-fields starts on a 32-bit boundary, but this one
 /// shares its first word with `port`. The compiler therefore moves
-/// `uri_changes` to the next word and every later flag along with it.
+/// `uri_changes` to the next word and every later flag along with it. In the
+/// same way the bindings can move a wide field that the compiler does not.
 #[derive(Clone, Copy)]
 struct Flags {
     gzip_tested: usize,
@@ -72,38 +74,53 @@ static mut FLAGS: Option<Flags> = None;
 
 impl Flags {
     /// Lets nginx show where it keeps `gzip_tested`; the others follow it.
+    /// `None` if they do so in a way that is not understood here.
     fn locate() -> Option<Self> {
         type Request = ngx_http_request_t;
-        let position = |set: &dyn Fn(&mut Request)| {
+        // The bits that a setter sets.
+        let bits = |set: &dyn Fn(&mut Request)| {
             // SAFETY: all zeroes is a valid request structure: integers, null
             // pointers and absent callbacks.
             let mut r: Request = unsafe { core::mem::zeroed() };
             set(&mut r);
-            (0..8 * size_of_val(&r._bitfield_1)).find(|&bit| r._bitfield_1.get_bit(bit))
+            let mut all = 0..8 * size_of_val(&r._bitfield_1) as isize;
+            let is_set = |&bit: &isize| r._bitfield_1.get_bit(bit as usize);
+            Some(all.clone().find(is_set)?..all.rfind(is_set)? + 1)
         };
 
         // SAFETY: for a request that is not its own main request,
         // ngx_http_gzip_ok only sets gzip_tested and returns.
-        let actual = position(&|r| _ = unsafe { ngx_http_gzip_ok(r) })?;
-        let shift = actual.checked_sub(position(&|r| r.set_gzip_tested(1))?)?;
+        let actual = bits(&|r| _ = unsafe { ngx_http_gzip_ok(r) })?.start;
+        let shift = actual - bits(&|r| r.set_gzip_tested(1))?.start;
 
-        // Only a field wider than one bit can cause another move.
-        let start = 8 * offset_of!(Request, _bitfield_1) + shift;
-        let crosses = |set, width| Some((start + position(set)?) % 32 + width > 32);
-        if crosses(&|r| r.set_limit_conn_status(3), 2)?
-            || crosses(&|r| r.set_limit_req_status(7), 3)?
-            || crosses(&|r| r.set_buffered(15), 4)?
-        {
-            return None;
-        }
+        // Only a field wider than one bit can change the shift. The bindings
+        // move it to their next word if it would cross into that; the gap this
+        // leaves is not in nginx. A field that nginx moves is not supported.
+        let start = 8 * offset_of!(Request, _bitfield_1) as isize;
+        let pass = |shift: isize, previous: &Range<isize>, field: &Range<isize>| {
+            let width = field.end - field.start;
+            let gap = field.start - previous.end;
+            let known = gap == 0 || (0 < gap && gap < width && field.start % 32 == 0);
+            let shift = shift - gap;
+            let crosses = (start + shift + field.start) % 32 + width > 32;
+            (known && !crosses).then_some(shift)
+        };
+        let limit_conn = bits(&|r| r.set_limit_conn_status(3))?;
+        let limit_req = bits(&|r| r.set_limit_req_status(7))?;
+        let buffered = bits(&|r| r.set_buffered(15))?;
+        let middle = pass(shift, &bits(&|r| r.set_no_cache(1))?, &limit_conn)?;
+        let middle = pass(middle, &limit_conn, &limit_req)?;
+        let late = pass(middle, &bits(&|r| r.set_terminated(1))?, &buffered)?;
 
+        let flag =
+            |shift, set: &dyn Fn(&mut Request)| usize::try_from(shift + bits(set)?.start).ok();
         Some(Self {
-            gzip_tested: actual,
-            gzip_ok: shift + position(&|r| r.set_gzip_ok(1))?,
-            gzip_vary: shift + position(&|r| r.set_gzip_vary(1))?,
-            header_only: shift + position(&|r| r.set_header_only(1))?,
-            need_in_memory: shift + position(&|r| r.set_main_filter_need_in_memory(1))?,
-            allow_ranges: shift + position(&|r| r.set_allow_ranges(1))?,
+            gzip_tested: flag(shift, &|r| r.set_gzip_tested(1))?,
+            gzip_ok: flag(shift, &|r| r.set_gzip_ok(1))?,
+            gzip_vary: flag(shift, &|r| r.set_gzip_vary(1))?,
+            header_only: flag(middle, &|r| r.set_header_only(1))?,
+            need_in_memory: flag(late, &|r| r.set_main_filter_need_in_memory(1))?,
+            allow_ranges: flag(late, &|r| r.set_allow_ranges(1))?,
         })
     }
 }
@@ -279,6 +296,11 @@ struct Ctx {
     failed: bool,
 }
 
+const _: () = assert!(
+    align_of::<Ctx>() <= align_of::<usize>(),
+    "nginx's pools align to a word only, this module needs more"
+);
+
 /// Runs when nginx destroys the request pool.
 unsafe extern "C" fn cleanup(data: *mut c_void) {
     // SAFETY: data is the Ctx written by attach(), and the pool still exists.
@@ -332,7 +354,7 @@ impl Ctx {
     /// Gives the request a context and a compressor.
     unsafe fn attach(r: *mut ngx_http_request_t) -> Result<(), Failed> {
         // SAFETY: r is live. The cleanup data has room for a Ctx, at nginx's
-        // word alignment, which is enough for pointers and integers.
+        // word alignment, which is enough: see the assertion above.
         unsafe {
             let entry = ngx_pool_cleanup_add((*r).pool, size_of::<Self>());
             if entry.is_null() {
