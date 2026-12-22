@@ -1,0 +1,18 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# libz-sys would mean zlib or zlib-ng-compat, whose names collide with nginx's zlib.
+deny = [{ crate = "libz-sys" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
