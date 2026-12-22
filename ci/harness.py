@@ -53,18 +53,18 @@ class Nginx:
     configuration, so the rest is the same.
     """
 
-    def __init__(self, http, root, module=True, listen="", env=None):
+    def __init__(self, http, root, module=True, listen="", env=None, outer=""):
         self.work = Path(tempfile.mkdtemp(prefix="zlibng-test-"))
         self.log = self.work / "error.log"
         self.process = None
         atexit.register(self.stop)
         for _ in range(5):
             self.port = free_port()
-            if self._start(http, root, module, listen, env or {}):
+            if self._start(http, root, module, listen, env or {}, outer):
                 return
         raise RuntimeError(f"nginx did not start:\n{self.log_text()}")
 
-    def _start(self, http, root, module, listen, env):
+    def _start(self, http, root, module, listen, env, outer):
         if not module:
             http = re.sub(r"zlibng\w* [^;]*;", "", http)
         temp = "".join(
@@ -85,6 +85,7 @@ http {{
     types {{ text/html html; text/plain txt; application/octet-stream bin; }}
     default_type text/html;
     root {root};
+    {outer}
     server {{
         listen 127.0.0.1:{self.port} {listen};
         {http}

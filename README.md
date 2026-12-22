@@ -104,8 +104,7 @@ gzip still handles responses this module skips, and never compresses one twice.
 The `zstd` and `brotli` filter modules, when loaded, take precedence over this
 module.
 
-When the main `error_log` is at `debug` level, the merged values of each
-location are logged at startup.
+`gzip_disable degradation` has no effect on this module.
 
 ## Performance
 

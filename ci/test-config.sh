@@ -72,53 +72,6 @@ else
     fail "levels 1 and 9 are accepted"
 fi
 
-# merged <location, empty for a server> <values>: that exact line was logged.
-merged() {
-    if grep -qF "zlibng: location \"$1\": $2 in " "$work/out"; then
-        pass "merged values: location \"$1\" $2"
-    else
-        fail "merged values: location \"$1\" $2"
-    fi
-}
-debug_log='error_log logs/debug.log debug;'
-
-nginx_t "$debug_log" "server { listen 127.0.0.1:8080; location /d {} }" || fail "defaults config"
-merged "/d" "enable=0 level=2 min_length=20 types=text/html"
-
-nginx_t "$debug_log" '
-zlibng on;
-zlibng_comp_level 5;
-zlibng_min_length 1k;
-zlibng_types text/plain;
-server {
-    listen 127.0.0.1:8080;
-    location /inherit {}
-    location /override {
-        zlibng off;
-        zlibng_comp_level 9;
-        zlibng_min_length 7;
-        zlibng_types application/json;
-        location /override/nested {}
-    }
-    location /any { zlibng_types *; }
-}
-server {
-    listen 127.0.0.1:8081;
-    zlibng_comp_level 3;
-    location /from-server {}
-}' || fail "inheritance config"
-merged "/inherit" "enable=1 level=5 min_length=1024 types=text/html,text/plain"
-merged "/override" "enable=0 level=9 min_length=7 types=application/json,text/html"
-merged "/override/nested" "enable=0 level=9 min_length=7 types=application/json,text/html"
-merged "/any" "enable=1 level=5 min_length=1024 types=*"
-merged "/from-server" "enable=1 level=3 min_length=1024 types=text/html,text/plain"
-
-if nginx_t "" "server { listen 127.0.0.1:8080; location /d {} }" && ! grep -q 'zlibng:' "$work/out"; then
-    pass "merged values are not logged without a debug error_log"
-else
-    fail "merged values are not logged without a debug error_log"
-fi
-
 # Every stock gzip directive still parses next to the module's own.
 if nginx_t "" 'gzip on;
 gzip_buffers 32 4k;

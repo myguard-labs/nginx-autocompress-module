@@ -184,7 +184,8 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     }
 }
 
-/// Stock gzip's rules, in stock gzip's order.
+/// Stock gzip's rules, in stock gzip's order, but for `gzip_disable degradation`:
+/// only an nginx built with the degradation module has the function behind it.
 unsafe fn eligible(r: *mut ngx_http_request_t, flags: &Flags) -> bool {
     // SAFETY: r is live; its location configuration for this module was made by
     // create_loc_conf.
@@ -290,8 +291,6 @@ struct Ctx {
     bufs: usize,
     /// All output buffers are busy.
     nomem: bool,
-    /// The last buffer is on its way.
-    done: bool,
     /// The response was cut off; nothing may follow, or it could look complete.
     failed: bool,
 }
@@ -315,7 +314,7 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
         contained(r, "body filter", || {
             let ctx: *mut Ctx = (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
             match ctx.as_mut() {
-                Some(ctx) if ctx.failed || !ctx.done => {
+                Some(ctx) if ctx.failed || ctx.compressor.is_some() => {
                     // Stays set after an error or a panic.
                     if replace(&mut ctx.failed, true) {
                         return Err(Failed);
@@ -385,7 +384,6 @@ impl Ctx {
                 free: ptr::null_mut(),
                 bufs: 0,
                 nomem: false,
-                done: false,
                 failed: false,
             });
             (*entry).handler = Some(cleanup);
@@ -436,7 +434,8 @@ impl Ctx {
                 }
                 let rc = self.send(r)?;
                 push = false;
-                if self.done {
+                // The last byte is compressed once the compressor is gone.
+                if self.compressor.is_none() {
                     return Ok(rc);
                 }
             }
@@ -568,7 +567,6 @@ impl Ctx {
 
             if matches!(status, Ok(Status::StreamEnd)) {
                 self.release();
-                self.done = true;
                 if (*b).pos == (*b).last {
                     (*b).set_temporary(0);
                 }

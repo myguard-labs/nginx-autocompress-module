@@ -8,7 +8,7 @@
 //! per worker without a lock.
 
 use core::cell::RefCell;
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, MaybeUninit};
 
 use flate2::{Compress, Compression, FlushCompress, Status};
 
@@ -39,11 +39,11 @@ pub fn take(level: u32) -> (Compressor, bool) {
         Some(mut compressor) => {
             // The last response may have been cut off anywhere, and zlib-ng's
             // reset keeps level 1's open block: only finishing closes it.
-            let mut rest = [0; 4096];
+            let mut rest = [const { MaybeUninit::uninit() }; 4096];
             while matches!(
                 compressor
                     .stream
-                    .compress(&[], &mut rest, FlushCompress::Finish),
+                    .compress_uninit(&[], &mut rest, FlushCompress::Finish),
                 Ok(Status::Ok)
             ) {}
             compressor.stream.reset();
