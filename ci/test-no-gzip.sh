@@ -5,13 +5,11 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
 work="$ROOT/.build/no-gzip"
-rm -rf "$work"
-mkdir -p "$work"
-tar -xzf "$ROOT/.build/nginx-$NGINX_VERSION.tar.gz" -C "$work"
+unpack_nginx "$NGINX_VERSION" "$NGINX_SHA256" "$work"
 # Not --with-compat: that defines NGX_HTTP_GZIP whatever modules are built.
-(cd "$work/nginx-$NGINX_VERSION" && ./configure --without-http_gzip_module >configure.log)
+(cd "$work" && ./configure --without-http_gzip_module >configure.log)
 
-if NGINX_BUILD_DIR="$work/nginx-$NGINX_VERSION/objs" \
+if NGINX_BUILD_DIR="$work/objs" \
     CARGO_TARGET_DIR="$ROOT/target/no-gzip" \
     cargo check --locked --manifest-path "$ROOT/Cargo.toml" >"$work/check.log" 2>&1; then
     echo "error: build without http_gzip succeeded" >&2

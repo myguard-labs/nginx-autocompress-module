@@ -10,20 +10,9 @@ work="$ROOT/.build/flags"
 args=(--without-http-cache --without-pcre --without-http_rewrite_module)
 export CARGO_TARGET_DIR="$ROOT/target/flags"
 
-# unpack <version> <sha256> <directory>: a checked, configured nginx source.
-unpack() {
-    local tarball="$ROOT/.build/nginx-$1.tar.gz"
-    if [ ! -f "$tarball" ]; then
-        curl -sSfL --retry 3 --max-time 300 -o "$tarball.part" "https://nginx.org/download/nginx-$1.tar.gz"
-        mv "$tarball.part" "$tarball"
-    fi
-    echo "$2  $tarball" | sha256sum --check --status || {
-        echo "error: sha256 mismatch for $tarball" >&2
-        exit 1
-    }
-    rm -rf "$3"
-    mkdir -p "$3"
-    tar -xzf "$tarball" -C "$3" --strip-components=1
+# configure <version> <sha256> <directory>
+configure() {
+    unpack_nginx "$@"
     (cd "$3" && ./configure "${args[@]}" >configure.log)
 }
 
@@ -31,7 +20,7 @@ unpack() {
 test_flags() {
     local nginx="$work/$1${3:+-changed}" stamp="$2 ${args[*]} ${3:-}"
     if [ "$(cat "$nginx/.stamp" 2>/dev/null)" != "$stamp" ]; then
-        unpack "$1" "$2" "$nginx"
+        configure "$1" "$2" "$nginx"
         [ -z "${3:-}" ] || perl -pi -e "$3" "$nginx/src/http/ngx_http_request.h"
         make -C "$nginx" -j"$CARGO_BUILD_JOBS" >"$nginx/make.log"
         echo "$stamp" >"$nginx/.stamp"
@@ -52,7 +41,7 @@ test_flags "$NGINX_VERSION" "$NGINX_SHA256" \
 # An older version number, in a new directory: cargo would reuse the bindings.
 older="$(mktemp -d)"
 trap 'rm -rf "$older"' EXIT
-unpack "$OLDEST_NGINX_VERSION" "$OLDEST_NGINX_SHA256" "$older/nginx"
+configure "$OLDEST_NGINX_VERSION" "$OLDEST_NGINX_SHA256" "$older/nginx"
 perl -pi -e 's/^(#define nginx_version\s+)(\d+)/$1 . ($2 - 1)/e' "$older/nginx/src/core/nginx.h"
 if NGINX_BUILD_DIR="$older/nginx/objs" \
     cargo check --locked --manifest-path "$ROOT/Cargo.toml" >"$older/check.log" 2>&1; then

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034  # used by the scripts that source this file
-# Shared settings, sourced by the ci/ scripts.
+# Settings and a function that the ci/ scripts share.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NGINX_VERSION=1.31.11
@@ -17,3 +17,22 @@ VALGRIND_NGINX_DIR="$NGINX_DIR-valgrind"
 MODULE_SO="$ROOT/target/release/libngx_http_zlibng_filter_module.so"
 export NGINX_BUILD_DIR="$NGINX_DIR/objs"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+
+# unpack_nginx <version> <sha256> <directory>: the nginx source, in a new directory.
+# A cached tarball is checked like a new one, and removed if it is wrong.
+unpack_nginx() {
+    local tarball="$ROOT/.build/nginx-$1.tar.gz"
+    mkdir -p "$ROOT/.build"
+    if [ ! -f "$tarball" ]; then
+        curl -sSfL --retry 3 --max-time 300 -o "$tarball.part" "https://nginx.org/download/nginx-$1.tar.gz" || return
+        mv "$tarball.part" "$tarball"
+    fi
+    if ! echo "$2  $tarball" | sha256sum --check --status; then
+        echo "error: sha256 mismatch for $tarball" >&2
+        rm -f "$tarball"
+        return 1
+    fi
+    rm -rf "${3:?}"
+    mkdir -p "$3"
+    tar -xzf "$tarball" -C "$3" --strip-components=1
+}

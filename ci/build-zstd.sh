@@ -27,10 +27,8 @@ git init -q "$build/src"
 git -C "$build/src" fetch -q --depth 1 "$ZSTD_REPO" "$ZSTD_COMMIT"
 git -C "$build/src" checkout -q --detach FETCH_HEAD
 
-tarball="$ROOT/.build/nginx-$NGINX_VERSION.tar.gz"
-echo "$sha  $tarball" | sha256sum --check --status
-tar -xzf "$tarball" -C "$build"
-cd "$build/nginx-$NGINX_VERSION"
+unpack_nginx "$NGINX_VERSION" "$sha" "$build/nginx"
+cd "$build/nginx"
 ./configure "${args[@]}" --add-dynamic-module="$build/src" >configure.log
 make -j"$CARGO_BUILD_JOBS" modules >make.log
 rm -f "$work/.stamp"

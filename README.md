@@ -84,7 +84,7 @@ http {
 }
 ```
 
-`ci/test-readme.sh` runs `nginx -t` on the configuration above, so it must stay
+`ci/test-config.sh` runs `nginx -t` on the configuration above, so it must stay
 valid.
 
 ### Directives

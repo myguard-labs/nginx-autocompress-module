@@ -30,7 +30,6 @@ report() {
 trap report EXIT
 
 ./ci/test-config.sh
-./ci/test-readme.sh
 ./ci/test-no-gzip.sh
 ./ci/test-flags.sh
 python3 ci/test_config.py
