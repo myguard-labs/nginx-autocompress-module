@@ -1,25 +1,46 @@
 name: CI
 
+# The only workflow that a pull request starts; it calls all others. There is no
+# push trigger: the merge commit has the same tree as the tested pull request.
+#
+# Jobs run side by side. Five of them take a self-hosted runner, of which there are
+# six; Lint and CodeQL use GitHub's.
+
 on:
   pull_request:
-  push:
-    branches: [master]
+  workflow_dispatch: {}
+
+concurrency:
+  # A called workflow has the same github.workflow, so its group needs another
+  # prefix, or it would cancel this run.
+  group: orchestrator-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  test:
-    name: Build and test
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
-      - run: ./ci/install-tools.sh
-      - run: ./ci/run.sh
+  build-test:
+    name: Build&Test
+    uses: $/.github/workflows/build-test.yml
+  security-scanners:
+    name: Security Scanners
+    uses: $/.github/workflows/security-scanners.yml
+  fuzzing:
+    name: Fuzzing
+    uses: $/.github/workflows/fuzzing.yml
+  valgrind:
+    name: Valgrind
+    uses: $/.github/workflows/valgrind.yml
+  codeql:
+    name: CodeQL
+    permissions:
+      contents: read
+      security-events: write # to upload the results
+    uses: $/.github/workflows/codeql.yml
+  asan:
+    name: ASan
+    uses: $/.github/workflows/asan.yml
+  lint:
+    name: Lint
+    uses: $/.github/workflows/lint.yml

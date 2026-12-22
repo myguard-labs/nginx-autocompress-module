@@ -1,5 +1,15 @@
 # nginx-filter-zlibng2-module
 
+[![Lint](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/lint.yml)
+[![Build&Test](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/build-test.yml)
+[![Security Scanners](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/security-scanners.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/security-scanners.yml)
+[![Fuzzing](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/fuzzing.yml)
+[![Valgrind](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/valgrind.yml)
+[![CodeQL](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/codeql.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/codeql.yml)
+[![ASan](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/asan.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/asan.yml)
+[![CI Deep](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/ci-deep.yml)
+[![Bump versions](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/bump.yml)
+
 A small nginx dynamic module, written in Rust, that compresses HTTP responses
 to gzip with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x.
 
@@ -27,18 +37,18 @@ libclang, and the PCRE2 and zlib headers. On Debian or Ubuntu, all but Rust:
 apt-get install build-essential cmake curl clang libclang-dev libpcre2-dev zlib1g-dev
 ```
 
-`ci/install-tools.sh` installs these, a pinned Rust and what the tests need.
+`ci/tools/install-tools.sh` installs these, a pinned Rust and what the tests need.
 
 The module needs an nginx built with `http_gzip` (the default). It reads
 nginx's own headers, so build nginx first and point `NGINX_BUILD_DIR` at its
 `objs` directory.
 
 ```sh
-# Download, check and build the pinned test nginx (1.31.11) in .build/.
-./ci/build-nginx.sh
+# Download, check and build the pinned test nginx in .build/.
+./ci/tools/build-nginx.sh
 
-# Build the module against that nginx.
-export NGINX_BUILD_DIR="$PWD/.build/nginx-1.31.11/objs"
+# Build the module against that nginx. In bash; this sets NGINX_BUILD_DIR.
+source ci/tools/env.sh
 cargo build --locked --release
 ```
 
@@ -52,10 +62,7 @@ load_module /path/to/libngx_http_zlibng_filter_module.so;
 The module loads only into the nginx version it was built for. Both must be
 configured with `--with-compat`, as the pinned test nginx is, or with the same
 arguments. nginx refuses a module that does not fit. The module needs nginx 1.26.3
-or later; the build stops for an older one. CI runs all tests on 1.31.11, and on
-1.26.3 only those that depend on the layout of nginx's request structure.
-
-`ci/env.sh` sets the paths for the CI scripts.
+or later; the build stops for an older one.
 
 ## Configuration
 
@@ -89,7 +96,7 @@ http {
 }
 ```
 
-`ci/test-config.sh` runs `nginx -t` on this configuration, so it must stay valid.
+`ci/t/test-config.sh` runs `nginx -t` on this configuration, so it must stay valid.
 
 ### Directives that apply
 
@@ -172,7 +179,7 @@ module, both with `gzip on` and nginx's default settings:
 | 64 KiB | 24,041 B | 22,559 B | 511.5 us | 386.5 us | 0.75 |
 | 256 KiB | 93,655 B | 87,365 B | 2,100.2 us | 1,593.6 us | 0.76 |
 
-Conditions: `ci/bench.py --rounds 200`, generated HTML, one keep-alive
+Conditions: `ci/t/bench.py --rounds 200`, generated HTML, one keep-alive
 connection, one worker pinned to a core of an Intel i9-14900HX, nginx 1.31.11,
 zlib 1.3.2, zlib-ng 2.3.3. The ratio is the median of paired samples, so it can
 differ from the quotient of the two times.
@@ -181,6 +188,28 @@ Other work kept this host busy. The nine runs, most of earlier versions, gave
 ratios of 0.94 to 1.00 at 1 KiB, 0.76 to 0.91 at 4 KiB, 0.68 to 0.77 at 16 KiB,
 0.75 to 0.76 at 64 KiB and 0.73 to 0.76 at 256 KiB. The sizes were the same in
 every run.
+
+## CI
+
+A pull request starts [`ci.yml`](.github/workflows/ci.yml), which calls the others.
+The tests are stages of `ci/run.sh`, so you can repeat a failed one with the command
+that the job shows.
+
+| Check | Workflow | When | What |
+| --- | --- | --- | --- |
+| Lint | [`lint.yml`](.github/workflows/lint.yml) | pull request | the other checkers of [ci/linter](ci/linter/README.md) |
+| Build&Test | [`build-test.yml`](.github/workflows/build-test.yml) | pull request | Clippy, the oldest and the newest supported Rust, unit tests, and all request tests on nginx mainline |
+| Security Scanners | [`security-scanners.yml`](.github/workflows/security-scanners.yml) | pull request | Semgrep, flawfinder and cppcheck over the source; cargo-deny over the dependencies |
+| Fuzzing | [`fuzzing.yml`](.github/workflows/fuzzing.yml) | pull request | inputs that failed before, then a minute of new ones: many responses through the same compressors, some cut off |
+| Valgrind | [`valgrind.yml`](.github/workflows/valgrind.yml) | pull request | the request tests with nginx under Valgrind |
+| CodeQL | [`codeql.yml`](.github/workflows/codeql.yml) | pull request, monthly | CodeQL over the Rust code |
+| ASan | [`asan.yml`](.github/workflows/asan.yml) | pull request | the request tests with AddressSanitizer in nginx, the module and zlib-ng |
+| CI Deep | [`ci-deep.yml`](.github/workflows/ci-deep.yml) | monthly | all tests on nginx stable and on the oldest supported version, an hour of fuzzing, coverage report |
+| Bump versions | [`bump.yml`](.github/workflows/bump.yml) | weekly | pull request with newer versions of nginx, actions and linters; new security advisories |
+
+[`.github/versions.env`](.github/versions.env) has the version and checksum of all
+that CI downloads. See [CONTRIBUTING.md](CONTRIBUTING.md) for running the checks
+yourself.
 
 ## License
 

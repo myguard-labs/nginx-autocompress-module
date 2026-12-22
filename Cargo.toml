@@ -6,6 +6,11 @@ rust-version = "1.85"
 license = "BSD-2-Clause"
 publish = false
 
+# The tests of src/cache.rs that need no nginx. They share Cargo.lock, so they use
+# the zlib-ng that ships. A plain cargo build leaves them out.
+[workspace]
+members = ["ci/fuzz", "ci/unit"]
+
 [lib]
 name = "ngx_http_zlibng_filter_module"
 crate-type = ["cdylib"]

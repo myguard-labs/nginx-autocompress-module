@@ -1,0 +1,2 @@
+# nginx's own connection and event arrays, as in valgrind.supp.
+leak:ngx_event_process_init
