@@ -33,5 +33,6 @@ tar -xzf "$tarball" -C "$build"
 cd "$build/nginx-$NGINX_VERSION"
 ./configure "${args[@]}" --add-dynamic-module="$build/src" >configure.log
 make -j"$CARGO_BUILD_JOBS" modules >make.log
+rm -f "$work/.stamp"
 cp objs/ngx_http_zstd_filter_module.so "$module"
 echo "$stamp" >"$work/.stamp"

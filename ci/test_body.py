@@ -226,7 +226,9 @@ class Flush(unittest.TestCase):
         with connect(port, path, GZIP, version="1.0", **options) as sock:
             head = b""
             while b"\r\n\r\n" not in head:
-                head += sock.recv(1)
+                part = sock.recv(1)
+                self.assertTrue(part, "the header ended before its blank line")
+                head += part
             decoder = zlib.decompressobj(31)
             for number, piece in enumerate(FLUSHES):
                 plain = b""

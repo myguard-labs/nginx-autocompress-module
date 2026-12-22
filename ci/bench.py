@@ -283,7 +283,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zlibng-bench-") as root:
         for size, body in pages.items():
             Path(root, f"{size}.html").write_bytes(body)
-        nginx = start_nginx(root, f"zlibng_comp_level {options.level};" if options.level else "")
+        nginx = start_nginx(
+            root, f"zlibng_comp_level {options.level};" if options.level is not None else ""
+        )
         try:
             worker = nginx.worker()
             if cpus:

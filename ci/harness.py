@@ -75,6 +75,7 @@ class Nginx:
         config.write_text(
             f"""{f"load_module {MODULE_SO};" if module else ""}
 daemon off;
+{"user root;" if os.geteuid() == 0 else ""}
 worker_processes 1;
 pid {self.work}/nginx.pid;
 error_log {self.log} debug;
@@ -207,6 +208,8 @@ class Response:
                     raise AssertionError("data after the last chunk")
                 return b"".join(parts)
             parts.append(self.wire[position : position + size])
+            if self.wire[position + size : position + size + 2] != b"\r\n":
+                raise AssertionError("a chunk is not followed by CRLF")
             position += size + 2
 
 
