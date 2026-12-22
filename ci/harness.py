@@ -100,9 +100,12 @@ http {{
         while self.process.poll() is None:
             try:
                 socket.create_connection(("127.0.0.1", self.port), 1).close()
-                return self.worker() is not None
+                # The port answers before the worker exists.
+                if self.worker():
+                    return True
             except OSError:
-                time.sleep(0.02)
+                pass
+            time.sleep(0.02)
         return False
 
     def worker(self):

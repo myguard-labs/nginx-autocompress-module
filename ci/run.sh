@@ -15,9 +15,12 @@ cargo build --locked --release
 ./ci/test-config.sh
 ./ci/test-readme.sh
 ./ci/test-no-gzip.sh
+./ci/test-flags.sh
 export NGINX_BIN MODULE_SO
 python3 ci/test_header.py
 python3 ci/test_body.py
 python3 ci/test_cache.py
 python3 ci/test_coexist.py
+python3 ci/test_memory.py
+python3 ci/valgrind.py
 python3 ci/bench.py --rounds 0

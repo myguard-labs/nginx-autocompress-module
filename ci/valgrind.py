@@ -21,6 +21,7 @@ CHECKED = [
     ["test_header.py"],
     ["test_body.py"],
     ["test_cache.py"],
+    ["test_coexist.py"],
     ["test_memory.py", "Lifecycle"],
 ]
 # Valgrind manages the address space itself, so the limit that makes the
@@ -29,21 +30,7 @@ NATIVE_ONLY = {"test_failed_creation_ends_only_that_request"}
 
 
 def run_test(path, *args):
-    """One test file, in a harness that allows for Valgrind's slow start."""
-    import harness
-
-    worker = harness.Nginx.worker
-
-    def patient(nginx):
-        # The port answers before the worker is forked, which only shows here.
-        harness.wait_for(
-            lambda: worker(nginx) or nginx.process.poll() is not None, "the worker", 60
-        )
-        return worker(nginx)
-
-    harness.Nginx.worker = patient
-
-    # The tests' pauses are meant for a native nginx.
+    """One test file, with pauses long enough for Valgrind."""
     sleep = time.sleep
 
     def slow_sleep(seconds):

@@ -20,6 +20,7 @@ command -v python3 >/dev/null || packages+=(python3)
 [ -f /usr/include/zlib.h ] || packages+=(zlib1g-dev)
 [ -f /usr/include/zstd.h ] || packages+=(libzstd-dev)
 command -v zstd >/dev/null || packages+=(zstd)
+command -v valgrind >/dev/null || packages+=(valgrind libc6-dbg)
 if [ "${#packages[@]}" -gt 0 ]; then
     sudo=()
     [ "$(id -u)" -eq 0 ] || sudo=(sudo)
