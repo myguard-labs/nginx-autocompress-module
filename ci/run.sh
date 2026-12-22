@@ -18,7 +18,7 @@ cargo build --locked --release
 # also when another check fails first, so that nothing is left running.
 export NGINX_BIN MODULE_SO
 log="$ROOT/.build/valgrind.log"
-python3 ci/valgrind.py >"$log" 2>&1 &
+NGINX_BIN="$VALGRIND_NGINX_DIR/objs/nginx" python3 ci/valgrind.py >"$log" 2>&1 &
 valgrind=$!
 report() {
     local status=0

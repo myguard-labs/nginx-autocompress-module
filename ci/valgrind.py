@@ -1,6 +1,8 @@
 """The request tests again with nginx under Valgrind: no errors, no lost memory.
 
-Needs NGINX_BIN and MODULE_SO, like the tests themselves.
+Needs NGINX_BIN and MODULE_SO, like the tests themselves. NGINX_BIN must be the
+nginx that ci/build-nginx.sh makes for this: in the other one an output buffer
+under about 4 KB is part of a larger block, and Valgrind misses an overflow.
 """
 
 import os
