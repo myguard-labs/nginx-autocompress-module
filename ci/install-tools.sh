@@ -14,6 +14,7 @@ command -v cc >/dev/null || packages+=(build-essential)
 command -v cmake >/dev/null || packages+=(cmake)
 command -v curl >/dev/null || packages+=(curl)
 command -v clang >/dev/null || packages+=(clang libclang-dev)
+command -v python3 >/dev/null || packages+=(python3)
 [ -f /usr/include/pcre2.h ] || packages+=(libpcre2-dev)
 [ -f /usr/include/zlib.h ] || packages+=(zlib1g-dev)
 if [ "${#packages[@]}" -gt 0 ]; then

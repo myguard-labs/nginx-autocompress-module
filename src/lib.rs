@@ -8,6 +8,8 @@
 
 //! nginx dynamic module: gzip responses with zlib-ng.
 
+mod filter;
+
 use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
 use core::ptr;
@@ -245,6 +247,15 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
     let probe = panic::catch_unwind(|| drop(Compress::new_gzip(Compression::new(2), 15)));
     if probe.is_err() {
         ngx_conf_log_error!(NGX_LOG_EMERG, cf, "zlibng: cannot initialize zlib-ng");
+        return NGX_ERROR as ngx_int_t;
+    }
+    // SAFETY: this is the postconfiguration callback.
+    if !unsafe { filter::install() } {
+        ngx_conf_log_error!(
+            NGX_LOG_EMERG,
+            cf,
+            "zlibng: this nginx has an unsupported request layout"
+        );
         return NGX_ERROR as ngx_int_t;
     }
     NGX_OK as ngx_int_t
