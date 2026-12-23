@@ -1,0 +1,16 @@
+name: Build&Test
+on:
+  workflow_call:
+    secrets:
+      API_TOKEN:
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEY: ${{ secrets.api_token }}
+      GH: ${{ secrets.GITHUB_TOKEN }}
+      TEXT: ${{ format('secrets.LITERAL') }}
+    steps:
+      # ${{ secrets.ONLY_IN_A_YAML_COMMENT }}
+      - run: cat secrets.json

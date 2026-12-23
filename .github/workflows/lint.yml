@@ -1,0 +1,34 @@
+name: Lint
+
+# The checkers of ci/linter/, the same as in the commit hook, except those in
+# security-scanners.yml. On GitHub's runners: nothing here needs an nginx.
+# ci.yml calls this. It has no pull_request trigger of its own, or it would run
+# twice for one change.
+
+on:
+  workflow_call: {}
+
+concurrency:
+  group: lint-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Linters
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/linter/install-linters.sh
+      - run: ci/linter/install-linters.sh --check
+      - name: Check that the linters can fail
+        run: ci/linter/selftest.sh
+      - run: ci/linter/run-all.sh
+        env:
+          # One line: selftest.sh reads it.
+          LINT_ONLY: nginx python sh yaml spelling ci-runners ci-cadence ci-secrets docs-drift

@@ -1,0 +1,17 @@
+Changes with nginx-filter-zlibng2-module
+
+    *) Change: the module uses nginx's "gzip" directives; the "zlibng"
+       directives are gone.
+
+    *) Feature: the $gzip_ratio variable covers responses of this module.
+
+    *) Change: "Vary: Accept-Encoding" is sent without "gzip_vary on".
+
+    *) Bugfix: the build now stops for every nginx without http_gzip; with
+       --with-compat it built a module that nginx could not load.
+
+    *) CI follows nginx-skeleton-module: linters, security scanners, fuzzing,
+       AddressSanitizer, CodeQL, monthly tests on more nginx versions, and
+       weekly version updates. Tests moved to ci/t, tools to ci/tools.
+
+    *) First version: gzip with zlib-ng.

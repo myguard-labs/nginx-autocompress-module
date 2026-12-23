@@ -1,0 +1,27 @@
+name: Valgrind
+
+# The request tests with nginx under Valgrind: memory errors and leaks.
+# ci.yml calls this. It has no pull_request trigger of its own, or it would run
+# twice for one change.
+
+on:
+  workflow_call: {}
+
+concurrency:
+  group: valgrind-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  memcheck:
+    name: Memcheck
+    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./ci/tools/install-tools.sh
+      - run: ./ci/run.sh build valgrind

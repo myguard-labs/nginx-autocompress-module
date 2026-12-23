@@ -1,0 +1,12 @@
+name: CI
+on:
+  pull_request:
+jobs:
+  scalar:
+    uses: ./.github/workflows/scalar.yml
+    secrets:
+      API_TOKEN: ${{ secrets.API_TOKEN }}
+  list:
+    uses: ./.github/workflows/list.yml
+    secrets:
+      API_TOKEN: ${{ secrets.API_TOKEN }}

@@ -1,0 +1,3 @@
+# codespell ignore list -- read by ci/linter/lint-spelling.sh when present.
+#
+# One lowercase word per line that is right here, with the reason.

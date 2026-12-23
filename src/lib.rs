@@ -1,192 +1,167 @@
-// Copyright (C) Igor Sysoev
-// Copyright (C) Nginx, Inc.
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
-//
-// The directive table and the configuration merge are ported from
-// ngx_http_gzip_filter_module.c.
 
 //! nginx dynamic module: gzip responses with zlib-ng.
+//!
+//! It has no directives of its own, but does what nginx's gzip directives say.
 
 mod cache;
 mod filter;
 
 use core::ffi::{c_char, c_void};
-use core::mem::{offset_of, size_of};
+use core::mem::size_of;
 use core::ptr;
 
 use nginx_sys::{
-    NGX_CONF_1MORE, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_TAKE2, NGX_ERROR, NGX_HTTP_LOC_CONF,
-    NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MODULE, NGX_HTTP_SRV_CONF,
-    NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_check_num_bounds,
-    ngx_conf_num_bounds_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot,
-    ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_t,
+    NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MODULE, NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_bufs_t,
+    ngx_command_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot,
+    ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_key_t, ngx_hash_t,
+    ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
     ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module_t, ngx_http_types_slot,
-    ngx_int_t, ngx_module_t, ngx_pcalloc, ngx_str_t, ngx_uint_t,
+    ngx_http_variable_t, ngx_int_t, ngx_module_t, ngx_pcalloc,
 };
 use ngx::core::NGX_CONF_ERROR;
-use ngx::{ngx_conf_log_error, ngx_string};
+use ngx::ngx_conf_log_error;
 
-// nginx defines NGX_HTTP_GZIP only with its gzip code; without it there is no
-// ngx_http_gzip_ok() and no gzip_vary. The glob import below shadows this
-// fallback whenever the generated bindings have the macro.
-#[allow(dead_code)]
-const NGX_HTTP_GZIP: u32 = 0;
-const _: () = {
-    use nginx_sys::*;
-    assert!(
-        NGX_HTTP_GZIP != 0,
-        "this module needs nginx with http_gzip: reconfigure nginx without --without-http_gzip_module"
-    );
-};
-
-// filter::Flags cannot always tell a flag that a new nginx adds from padding.
-// To raise the upper bound, raise the version in ci/env.sh too and run ci/run.sh.
 const _: () = assert!(
-    1_026_003 <= nginx_sys::nginx_version && nginx_sys::nginx_version <= 1_031_011,
-    "this module is checked with nginx 1.26.3 to 1.31.11 only: see src/lib.rs"
+    nginx_sys::nginx_version >= 1_026_003,
+    "this module needs nginx 1.26.3 or later"
 );
 
-const UNSET: isize = -1;
-const DEFAULT_LEVEL: ngx_int_t = 2;
-const DEFAULT_MIN_LENGTH: isize = 20;
-/// One buffer is filled while others are being sent.
-const DEFAULT_BUFFERS: ngx_bufs_t = ngx_bufs_t {
-    num: 4,
-    size: 32 * 1024,
-};
+/// nginx's default level is 1, and a default looks the same as a 1 in the
+/// configuration. zlib-ng's level 1 would make the output 21 to 28% larger.
+const MIN_LEVEL: ngx_int_t = 2;
 const MIN_BUFFER_SIZE: usize = 1024;
 
-/// Location configuration. nginx's slot handlers write these fields by offset.
-#[repr(C)]
+unsafe extern "C" {
+    /// nginx's gzip module, whose directives this module uses.
+    static mut ngx_http_gzip_filter_module: ngx_module_t;
+}
+
+/// Location configuration: the gzip module's settings for the same location.
 struct LocConf {
+    /// The gzip module's own configuration, of a type it keeps private.
+    gzip: *mut c_void,
     enable: ngx_flag_t,
     level: ngx_int_t,
     min_length: isize,
-    /// Not set while the number is 0.
     buffers: ngx_bufs_t,
     types: ngx_hash_t,
-    types_keys: *mut ngx_array_t,
 }
-
-static mut LEVEL_BOUNDS: ngx_conf_num_bounds_t = ngx_conf_num_bounds_t {
-    post_handler: Some(ngx_conf_check_num_bounds),
-    low: 1,
-    high: 9,
-};
-
-/// A directive valid in http, server and location that fills one `LocConf` field.
-const fn directive(
-    name: ngx_str_t,
-    args: u32,
-    set: unsafe extern "C" fn(*mut ngx_conf_t, *mut ngx_command_t, *mut c_void) -> *mut c_char,
-    offset: usize,
-    post: *mut c_void,
-) -> ngx_command_t {
-    ngx_command_t {
-        name,
-        type_: (NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF | args) as ngx_uint_t,
-        set: Some(set),
-        conf: NGX_HTTP_LOC_CONF_OFFSET,
-        offset,
-        post,
-    }
-}
-
-static mut COMMANDS: [ngx_command_t; 6] = [
-    directive(
-        ngx_string!("zlibng"),
-        NGX_CONF_FLAG,
-        ngx_conf_set_flag_slot,
-        offset_of!(LocConf, enable),
-        ptr::null_mut(),
-    ),
-    directive(
-        ngx_string!("zlibng_comp_level"),
-        NGX_CONF_TAKE1,
-        ngx_conf_set_num_slot,
-        offset_of!(LocConf, level),
-        (&raw mut LEVEL_BOUNDS).cast(),
-    ),
-    directive(
-        ngx_string!("zlibng_min_length"),
-        NGX_CONF_TAKE1,
-        ngx_conf_set_size_slot,
-        offset_of!(LocConf, min_length),
-        ptr::null_mut(),
-    ),
-    directive(
-        ngx_string!("zlibng_buffers"),
-        NGX_CONF_TAKE2,
-        set_buffers,
-        offset_of!(LocConf, buffers),
-        ptr::null_mut(),
-    ),
-    directive(
-        ngx_string!("zlibng_types"),
-        NGX_CONF_1MORE,
-        ngx_http_types_slot,
-        offset_of!(LocConf, types_keys),
-        (&raw mut ngx_http_html_default_types).cast(),
-    ),
-    ngx_command_t::empty(),
-];
 
 static CTX: ngx_http_module_t = ngx_http_module_t {
     preconfiguration: None,
     postconfiguration: Some(postconfiguration),
     create_main_conf: None,
-    init_main_conf: None,
+    init_main_conf: Some(init_main_conf),
     create_srv_conf: None,
     merge_srv_conf: None,
     create_loc_conf: Some(create_loc_conf),
     merge_loc_conf: Some(merge_loc_conf),
 };
 
-/// `ngx_conf_set_bufs_slot()` with limits. nginx puts the directive's name before
-/// the message.
-unsafe extern "C" fn set_buffers(
-    cf: *mut ngx_conf_t,
-    cmd: *mut ngx_command_t,
-    conf: *mut c_void,
-) -> *mut c_char {
-    // SAFETY: nginx passes its own arguments for this directive, and conf comes
-    // from create_loc_conf.
-    let buffers = unsafe {
-        let error = ngx_conf_set_bufs_slot(cf, cmd, conf);
-        if !error.is_null() {
-            return error;
-        }
-        (*conf.cast::<LocConf>()).buffers
-    };
-    let error = if buffers.size < MIN_BUFFER_SIZE {
-        c"needs a buffer size of at least 1k"
-    } else if (buffers.num as usize).checked_mul(buffers.size).is_none() {
-        c"asks for too much memory"
-    } else {
-        return ptr::null_mut();
-    };
-    error.as_ptr().cast_mut()
-}
-
 unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
     // SAFETY: nginx passes a live configuration with a valid pool. Zeroed memory
     // is a valid LocConf: integers, null pointers and an empty hash.
+    unsafe { ngx_pcalloc((*cf).pool, size_of::<LocConf>()) }
+}
+
+/// A module's location configuration for the block that nginx is working on.
+///
+/// # Safety
+/// `cf` must be live and inside the http block, and `module` an http module.
+unsafe fn current_conf(cf: *mut ngx_conf_t, module: *const ngx_module_t) -> *mut c_void {
+    // SAFETY: see above; the context of a block has an entry for every module.
     unsafe {
-        let conf: *mut LocConf = ngx_pcalloc((*cf).pool, size_of::<LocConf>()).cast();
-        if !conf.is_null() {
-            (*conf).enable = UNSET as ngx_flag_t;
-            (*conf).level = UNSET as ngx_int_t;
-            (*conf).min_length = UNSET;
-        }
-        conf.cast()
+        let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
+        *(*ctx).loc_conf.add((*module).ctx_index)
     }
 }
 
-fn merge_value<T: Copy + PartialEq + From<i8>>(conf: &mut T, prev: T, default: T) {
-    let unset = T::from(-1);
-    if *conf == unset {
-        *conf = if prev == unset { default } else { prev };
+/// Runs just before nginx merges this module's configurations. That never fills
+/// in the one of the http block itself, which is only a parent.
+unsafe extern "C" fn init_main_conf(cf: *mut ngx_conf_t, _: *mut c_void) -> *mut c_char {
+    // SAFETY: nginx passes a live configuration, now in the http block itself,
+    // and this module's entry comes from create_loc_conf.
+    unsafe {
+        let conf: *mut LocConf = current_conf(cf, &raw const ngx_http_zlibng_filter_module).cast();
+        (*conf).gzip = current_conf(cf, &raw const ngx_http_gzip_filter_module);
+    }
+    ptr::null_mut()
+}
+
+type Handler =
+    unsafe extern "C" fn(*mut ngx_conf_t, *mut ngx_command_t, *mut c_void) -> *mut c_char;
+
+/// Reads a setting from a configuration of the gzip module. Its directive table
+/// is public and tells where nginx's handler `set` stores the value. If that has
+/// no such directive, logs an error and returns `None`.
+///
+/// # Safety
+/// `cf` must be live, `gzip` a configuration of the gzip module, and `T` the type
+/// of value that `set` stores.
+unsafe fn setting<T>(
+    cf: *mut ngx_conf_t,
+    gzip: *mut c_void,
+    name: &str,
+    set: Handler,
+) -> Option<T> {
+    // SAFETY: an empty name ends the table. The handler of the directive writes a
+    // T at this offset, so there is one, and it was initialised with the rest.
+    unsafe {
+        let mut command = ngx_http_gzip_filter_module.commands;
+        while (*command).name.len != 0 {
+            if (*command).name.as_bytes() == name.as_bytes()
+                && (*command).conf == NGX_HTTP_LOC_CONF_OFFSET
+                && (*command).set.is_some_and(|f| ptr::fn_addr_eq(f, set))
+            {
+                return Some(gzip.byte_add((*command).offset).cast::<T>().read());
+            }
+            command = command.add(1);
+        }
+    }
+    ngx_conf_log_error!(
+        NGX_LOG_EMERG,
+        cf,
+        "zlibng: directive \"{name}\" is missing in this nginx or works differently"
+    );
+    None
+}
+
+/// nginx merges module by module, and the gzip module comes before this one, so
+/// its values are final here.
+unsafe fn merge(cf: *mut ngx_conf_t, prev: &mut LocConf, conf: &mut LocConf) -> Option<()> {
+    // SAFETY: cf is live and in the child's block. All configurations come from
+    // nginx, which uses none of them now, and the types are those of the handlers.
+    // ngx_http_merge_types() gets the key lists as the gzip module left them, and
+    // the matching hashes.
+    unsafe {
+        let gzip = current_conf(cf, &raw const ngx_http_gzip_filter_module);
+        conf.gzip = gzip;
+        conf.enable = setting(cf, gzip, "gzip", ngx_conf_set_flag_slot)?;
+        conf.level = setting(cf, gzip, "gzip_comp_level", ngx_conf_set_num_slot)?;
+        conf.level = conf.level.max(MIN_LEVEL);
+        conf.min_length = setting(cf, gzip, "gzip_min_length", ngx_conf_set_size_slot)?;
+        conf.buffers = setting(cf, gzip, "gzip_buffers", ngx_conf_set_bufs_slot)?;
+        conf.buffers.size = conf.buffers.size.max(MIN_BUFFER_SIZE);
+
+        // nginx sends Vary only if gzip_vary is on. A cache needs it wherever the
+        // client decides, and the core module's own merge is done.
+        if conf.enable != 0 {
+            let core = current_conf(cf, &raw const ngx_http_core_module);
+            (*core.cast::<ngx_http_core_loc_conf_t>()).gzip_vary = 1;
+        }
+
+        let types = |gzip| setting::<*mut ngx_array_t>(cf, gzip, "gzip_types", ngx_http_types_slot);
+        let rc = ngx_http_merge_types(
+            cf,
+            &mut types(gzip)?,
+            &mut conf.types,
+            &mut types(prev.gzip)?,
+            &mut prev.types,
+            (&raw mut ngx_http_html_default_types).cast(),
+        );
+        rc.is_null().then_some(())
     }
 }
 
@@ -195,52 +170,30 @@ unsafe extern "C" fn merge_loc_conf(
     parent: *mut c_void,
     child: *mut c_void,
 ) -> *mut c_char {
-    // SAFETY: both pointers come from create_loc_conf and are distinct.
-    let (prev, conf) = unsafe {
-        (
-            &mut *parent.cast::<LocConf>(),
-            &mut *child.cast::<LocConf>(),
-        )
-    };
-
-    merge_value(&mut conf.enable, prev.enable, 0);
-    merge_value(&mut conf.level, prev.level, DEFAULT_LEVEL);
-    merge_value(&mut conf.min_length, prev.min_length, DEFAULT_MIN_LENGTH);
-    if conf.buffers.num == 0 {
-        conf.buffers = match prev.buffers.num {
-            0 => DEFAULT_BUFFERS,
-            _ => prev.buffers,
-        };
+    // SAFETY: nginx passes a live configuration and two different ones of this
+    // module, from create_loc_conf. The parent was merged before the child, or
+    // is that of the http block and went through init_main_conf().
+    match unsafe { merge(cf, &mut *parent.cast(), &mut *child.cast()) } {
+        Some(()) => ptr::null_mut(),
+        None => NGX_CONF_ERROR,
     }
-
-    // SAFETY: the pointers are the fields nginx expects, and the default type
-    // list is a null-terminated array owned by nginx.
-    let rc = unsafe {
-        ngx_http_merge_types(
-            cf,
-            &mut conf.types_keys,
-            &mut conf.types,
-            &mut prev.types_keys,
-            &mut prev.types,
-            (&raw mut ngx_http_html_default_types).cast(),
-        )
-    };
-    if !rc.is_null() {
-        return NGX_CONF_ERROR;
-    }
-
-    ptr::null_mut()
 }
 
 unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
-    // SAFETY: this is the postconfiguration callback.
-    if !unsafe { filter::install() } {
-        ngx_conf_log_error!(
-            NGX_LOG_EMERG,
-            cf,
-            "zlibng: this nginx has an unsupported request layout"
-        );
-        return NGX_ERROR as ngx_int_t;
+    // SAFETY: this is the postconfiguration callback. The list of variables lives
+    // until nginx looks up their handlers after it, and holds variables only.
+    unsafe {
+        filter::install();
+
+        // The gzip module has defined $gzip_ratio, but knows nothing of this one.
+        let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
+        let core = *(*ctx).main_conf.add(ngx_http_core_module.ctx_index);
+        let variables = &(*(*core.cast::<ngx_http_core_main_conf_t>()).variables_keys).keys;
+        for key in variables.as_slice::<ngx_hash_key_t>() {
+            if key.key.as_bytes() == b"gzip_ratio" {
+                (*key.value.cast::<ngx_http_variable_t>()).get_handler = Some(filter::gzip_ratio);
+            }
+        }
     }
     NGX_OK as ngx_int_t
 }
@@ -253,7 +206,6 @@ unsafe extern "C" fn exit_process(_cycle: *mut ngx_cycle_t) {
 #[unsafe(no_mangle)]
 pub static mut ngx_http_zlibng_filter_module: ngx_module_t = ngx_module_t {
     ctx: ptr::addr_of!(CTX).cast_mut().cast(),
-    commands: (&raw mut COMMANDS).cast(),
     type_: NGX_HTTP_MODULE as _,
     exit_process: Some(exit_process),
     ..ngx_module_t::default()

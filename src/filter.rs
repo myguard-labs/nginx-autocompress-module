@@ -14,8 +14,7 @@
 //! are valid as long as the request.
 
 use core::ffi::c_void;
-use core::mem::{MaybeUninit, offset_of, replace, size_of, size_of_val};
-use core::ops::Range;
+use core::mem::{MaybeUninit, replace, size_of};
 use core::{ptr, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -26,8 +25,9 @@ use nginx_sys::{
     ngx_buf_t, ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_create_temp_buf,
     ngx_http_gzip_ok, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
     ngx_http_request_t, ngx_http_test_content_type, ngx_http_top_body_filter,
-    ngx_http_top_header_filter, ngx_http_weak_etag, ngx_int_t, ngx_list_push, ngx_log_t,
-    ngx_pcalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_table_elt_t,
+    ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_http_weak_etag, ngx_int_t,
+    ngx_list_push, ngx_log_t, ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t,
+    ngx_sprintf, ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::{ngx_log_error, ngx_string};
 
@@ -55,100 +55,29 @@ struct Failed;
 static mut NEXT_HEADER: ngx_http_output_header_filter_pt = None;
 static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
 
-/// Where nginx keeps the request flags this module uses, as bit numbers in
-/// `_bitfield_1`.
-///
-/// The generated accessors are wrong for `ngx_http_request_t`: bindgen 0.72
-/// assumes that a group of bit-fields starts on a 32-bit boundary, but in newer
-/// versions this one shares its first word with `port`. The compiler therefore
-/// moves `uri_changes` to the next word and every later flag along with it. In
-/// the same way the bindings can move a wide field that the compiler does not.
-#[derive(Clone, Copy)]
-struct Flags {
-    gzip_tested: usize,
-    gzip_ok: usize,
-    gzip_vary: usize,
-    header_only: usize,
-    need_in_memory: usize,
-    allow_ranges: usize,
+// src/request.c
+unsafe extern "C" {
+    fn zlibng_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn zlibng_gzip_tested(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn zlibng_gzip_ok(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn zlibng_set_gzip_vary(r: *mut ngx_http_request_t);
+    fn zlibng_set_need_in_memory(r: *mut ngx_http_request_t);
+    fn zlibng_clear_content_length(r: *mut ngx_http_request_t);
+    fn zlibng_clear_accept_ranges(r: *mut ngx_http_request_t);
 }
 
-static mut FLAGS: Option<Flags> = None;
-
-impl Flags {
-    /// Lets nginx show where it keeps `gzip_tested`; the others follow it.
-    /// `None` if they do so in a way that is not understood here.
-    fn locate() -> Option<Self> {
-        type Request = ngx_http_request_t;
-        // The bits that a setter sets.
-        let bits = |set: &dyn Fn(&mut Request)| {
-            // SAFETY: all zeroes is a valid request structure: integers, null
-            // pointers and absent callbacks.
-            let mut r: Request = unsafe { core::mem::zeroed() };
-            set(&mut r);
-            let mut all = 0..8 * size_of_val(&r._bitfield_1) as isize;
-            let is_set = |&bit: &isize| r._bitfield_1.get_bit(bit as usize);
-            Some(all.clone().find(is_set)?..all.rfind(is_set)? + 1)
-        };
-
-        // SAFETY: for a request that is not its own main request,
-        // ngx_http_gzip_ok only sets gzip_tested and returns.
-        let actual = bits(&|r| _ = unsafe { ngx_http_gzip_ok(r) })?.start;
-        let shift = actual - bits(&|r| r.set_gzip_tested(1))?.start;
-
-        // Only a field wider than one bit can change the shift: one that would
-        // cross a 32-bit boundary starts there instead. The bindings count from
-        // the first flag, the compiler from the start of the structure.
-        let place = |bit: isize, width| {
-            if bit % 32 + width > 32 {
-                (bit | 31) + 1
-            } else {
-                bit
-            }
-        };
-        let start = 8 * offset_of!(Request, _bitfield_1) as isize;
-        let pass = |shift: isize, previous: &Range<isize>, field: &Range<isize>| {
-            let width = field.end - field.start;
-            let adjacent = place(previous.end, width) == field.start;
-            let actual = place(start + shift + previous.end, width) - start;
-            adjacent.then_some(actual - field.start)
-        };
-        let limit_conn = bits(&|r| r.set_limit_conn_status(3))?;
-        let limit_req = bits(&|r| r.set_limit_req_status(7))?;
-        let buffered = bits(&|r| r.set_buffered(15))?;
-        let middle = pass(shift, &bits(&|r| r.set_no_cache(1))?, &limit_conn)?;
-        let middle = pass(middle, &limit_conn, &limit_req)?;
-        let late = pass(middle, &bits(&|r| r.set_terminated(1))?, &buffered)?;
-
-        let flag =
-            |shift, set: &dyn Fn(&mut Request)| usize::try_from(shift + bits(set)?.start).ok();
-        Some(Self {
-            gzip_tested: flag(shift, &|r| r.set_gzip_tested(1))?,
-            gzip_ok: flag(shift, &|r| r.set_gzip_ok(1))?,
-            gzip_vary: flag(shift, &|r| r.set_gzip_vary(1))?,
-            header_only: flag(middle, &|r| r.set_header_only(1))?,
-            need_in_memory: flag(late, &|r| r.set_main_filter_need_in_memory(1))?,
-            allow_ranges: flag(late, &|r| r.set_allow_ranges(1))?,
-        })
-    }
-}
-
-/// Puts the filters at the head of nginx's chain. False if this nginx keeps its
-/// request flags in a way the module does not understand.
+/// Puts the filters at the head of nginx's chain.
 ///
 /// # Safety
 /// Only for the module's postconfiguration callback: nothing else runs then.
-pub unsafe fn install() -> bool {
-    let flags = Flags::locate();
+pub unsafe fn install() {
     // SAFETY: see above; no request is served while these are changed.
     unsafe {
-        FLAGS = flags;
         NEXT_HEADER = ngx_http_top_header_filter;
         ngx_http_top_header_filter = Some(header_filter);
         NEXT_BODY = ngx_http_top_body_filter;
         ngx_http_top_body_filter = Some(body_filter);
     }
-    flags.is_some()
 }
 
 /// Runs a filter so that a panic ends this request, not the worker. The panic
@@ -183,9 +112,8 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment.
     unsafe {
         contained(r, "header filter", || {
-            let flags = FLAGS.ok_or(Failed)?;
-            if eligible(r, &flags) {
-                start(r, &flags)?;
+            if eligible(r) {
+                start(r)?;
             }
             next_header(r)
         })
@@ -200,7 +128,7 @@ unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
 
 /// Stock gzip's rules, in stock gzip's order, but for `gzip_disable degradation`:
 /// only an nginx built with the degradation module has the function behind it.
-unsafe fn eligible(r: *mut ngx_http_request_t, flags: &Flags) -> bool {
+unsafe fn eligible(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: r is live, see the module comment.
     unsafe {
         let conf = loc_conf(r);
@@ -216,25 +144,24 @@ unsafe fn eligible(r: *mut ngx_http_request_t, flags: &Flags) -> bool {
             || ((*out).content_length_n != -1
                 && (*out).content_length_n < (*conf).min_length as i64)
             || ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()
-            || (*r)._bitfield_1.get_bit(flags.header_only)
+            || zlibng_header_only(r) != 0
         {
             return false;
         }
 
-        // From here on the answer depends on the client, so nginx sends Vary
-        // when gzip_vary is on, even if this client gets the plain body.
-        (*r)._bitfield_1.set_bit(flags.gzip_vary, true);
+        // From here on the answer depends on the client, so nginx sends Vary,
+        // even if this client gets the plain body.
+        zlibng_set_gzip_vary(r);
 
-        if (*r)._bitfield_1.get_bit(flags.gzip_tested) {
-            (*r)._bitfield_1.get_bit(flags.gzip_ok)
-        } else {
-            ngx_http_gzip_ok(r) == OK
+        if zlibng_gzip_tested(r) == 0 {
+            ngx_http_gzip_ok(r);
         }
+        zlibng_gzip_ok(r) != 0
     }
 }
 
 /// Sets up the compression and marks the response as gzip.
-unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed> {
+unsafe fn start(r: *mut ngx_http_request_t) -> Result<(), Failed> {
     // SAFETY: r is live; ngx_list_push returns room for one header or null.
     unsafe {
         // The answer to HEAD has the headers of GET, but no body to compress.
@@ -257,24 +184,44 @@ unsafe fn start(r: *mut ngx_http_request_t, flags: &Flags) -> Result<(), Failed>
         (*out).content_encoding = header;
 
         // zlib-ng reads the body from memory, so files must be read, not sent.
-        (*r)._bitfield_1.set_bit(flags.need_in_memory, true);
-
-        // ngx_http_clear_content_length() and ngx_http_clear_accept_ranges()
-        // are macros without a binding.
-        (*out).content_length_n = -1;
-        (*r)._bitfield_1.set_bit(flags.allow_ranges, false);
-        for field in [
-            &raw mut (*out).content_length,
-            &raw mut (*out).accept_ranges,
-        ] {
-            if !(*field).is_null() {
-                (**field).hash = 0;
-                *field = ptr::null_mut();
-            }
-        }
+        zlibng_set_need_in_memory(r);
+        zlibng_clear_content_length(r);
+        zlibng_clear_accept_ranges(r);
         ngx_http_weak_etag(r);
     }
     Ok(())
+}
+
+/// `$gzip_ratio`, with the same rounding and format as nginx's own handler.
+pub unsafe extern "C" fn gzip_ratio(
+    r: *mut ngx_http_request_t,
+    v: *mut ngx_http_variable_value_t,
+    _data: usize,
+) -> ngx_int_t {
+    // SAFETY: r is live and v is the variable to fill in. The context is null or
+    // was set by attach(), and no filter is running. Two u64 and a dot fit in data.
+    unsafe {
+        let ctx: *const Ctx = (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
+        let Some(&Ctx {
+            sizes: (plain, packed @ 1..),
+            ..
+        }) = ctx.as_ref()
+        else {
+            (*v).set_not_found(1);
+            return OK;
+        };
+        let data: *mut u8 = ngx_pnalloc((*r).pool, 2 * 20 + 1).cast();
+        if data.is_null() {
+            return ERROR;
+        }
+        let ratio = (plain * 1000 / packed + 5) / 10;
+        let end = ngx_sprintf(data, c"%uL.%02uL".as_ptr(), ratio / 100, ratio % 100);
+        // Length, valid, not cacheable, not found, escape.
+        let len = end.offset_from(data) as u32;
+        (*v)._bitfield_1 = ngx_http_variable_value_t::new_bitfield_1(len, 1, 0, 0, 0);
+        (*v).data = data;
+    }
+    OK
 }
 
 /// Where the response is in the compressor. Lives in the request pool.
@@ -309,6 +256,8 @@ struct Ctx {
     nomem: bool,
     /// The response was cut off; nothing may follow, or it could look complete.
     failed: bool,
+    /// The size of the whole body before and after compression, once it is done.
+    sizes: (u64, u64),
 }
 
 const _: () = assert!(
@@ -370,6 +319,20 @@ unsafe fn free_chain(pool: *mut ngx_pool_t, link: *mut ngx_chain_t) {
     }
 }
 
+/// An empty buffer that only passes on a flush. The filters after this one can hold
+/// on to it, so it is never one of the output buffers, which are used again.
+unsafe fn flush_buf(r: *mut ngx_http_request_t) -> Result<*mut ngx_buf_t, Failed> {
+    // SAFETY: r is live, and zeroed memory is a valid buffer without data.
+    unsafe {
+        let b: *mut ngx_buf_t = ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()).cast();
+        if b.is_null() {
+            return Err(Failed);
+        }
+        (*b).set_flush(1);
+        Ok(b)
+    }
+}
+
 impl Ctx {
     /// Gives the request a context. The length of the response must still be there.
     unsafe fn attach(r: *mut ngx_http_request_t) -> Result<(), Failed> {
@@ -406,6 +369,7 @@ impl Ctx {
                 buf_size: first.min(buffers.size as i64) as usize,
                 nomem: false,
                 failed: false,
+                sizes: (0, 0),
             });
             (*entry).handler = Some(cleanup);
             *(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index) = (*entry).data;
@@ -460,7 +424,7 @@ impl Ctx {
             }
 
             loop {
-                while self.load(r) && self.make_room(r)? && !self.compress(r)? {}
+                while self.load(r)? && self.make_room(r)? && !self.compress(r)? {}
 
                 if self.out.is_null() && !push {
                     return Ok(if self.busy.is_null() { OK } else { AGAIN });
@@ -493,13 +457,13 @@ impl Ctx {
 
     /// Takes the next input buffer if the compressor is done with the last one.
     /// False if there is nothing to do.
-    unsafe fn load(&mut self, r: *mut ngx_http_request_t) -> bool {
+    unsafe fn load(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
         while self.in_buf.is_null() && self.flush == FlushCompress::None && !self.redo {
             let link = self.input;
             if link.is_null() {
-                return false;
+                return Ok(false);
             }
-            // SAFETY: the link was made by ngx_chain_add_copy() for this
+            // SAFETY: r is live. The link was made by ngx_chain_add_copy() for this
             // context; its buffer is valid until it is consumed.
             unsafe {
                 let b = (*link).buf;
@@ -509,6 +473,11 @@ impl Ctx {
                 if (*b).last_buf() != 0 {
                     self.flush = FlushCompress::Finish;
                 } else if (*b).flush() != 0 {
+                    if self.compressor.is_none() && (*b).pos == (*b).last {
+                        // Nothing is compressed yet: only the header must go out.
+                        self.queue(r, flush_buf(r)?)?;
+                        continue;
+                    }
                     self.flush = FlushCompress::Sync;
                 }
                 if (*b).pos != (*b).last {
@@ -516,7 +485,7 @@ impl Ctx {
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     /// Makes sure there is an output buffer with room. False if all are busy.
@@ -584,9 +553,8 @@ impl Ctx {
             let size = room.len();
 
             // Not taken in the header filter: an upstream can send its header long
-            // before the body. (Without proxy_buffering nginx flushes the header, and
-            // that flush needs one.) Out of the context during the call, so that a
-            // panic drops it.
+            // before the body. Out of the context during the call, so that a panic
+            // drops it.
             let mut compressor = match self.compressor.take() {
                 Some(compressor) => compressor,
                 None => self.acquire((*loc_conf(r)).level as u32),
@@ -594,8 +562,9 @@ impl Ctx {
             let stream = &mut compressor.stream;
             let (total_in, total_out) = (stream.total_in(), stream.total_out());
             let status = stream.compress_uninit(input, room, flush);
-            let consumed = (stream.total_in() - total_in) as usize;
-            let produced = (stream.total_out() - total_out) as usize;
+            let sizes = (stream.total_in(), stream.total_out());
+            let consumed = (sizes.0 - total_in) as usize;
+            let produced = (sizes.1 - total_out) as usize;
             self.compressor = Some(compressor);
 
             (*b).last = (*b).last.add(produced);
@@ -608,6 +577,7 @@ impl Ctx {
 
             if matches!(status, Ok(Status::StreamEnd)) {
                 self.done = true;
+                self.sizes = sizes;
                 self.release();
                 if (*b).pos == (*b).last {
                     (*b).set_temporary(0);
@@ -633,17 +603,12 @@ impl Ctx {
                 self.queue(r, b)?;
             } else if !more && flush == FlushCompress::Sync {
                 self.flush = FlushCompress::None;
-                let mut b = b;
                 if (*b).pos == (*b).last {
-                    // An empty buffer of ours would be reused before the
-                    // filters after this one let go of it.
-                    b = ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()).cast();
-                    if b.is_null() {
-                        return Err(Failed);
-                    }
+                    self.queue(r, flush_buf(r)?)?;
+                } else {
+                    (*b).set_flush(1);
+                    self.queue(r, b)?;
                 }
-                (*b).set_flush(1);
-                self.queue(r, b)?;
                 return Ok(true);
             }
             Ok(false)
