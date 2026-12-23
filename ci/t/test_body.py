@@ -1,5 +1,6 @@
 """The compressed body: round trips, flushes, slow clients, broken upstreams."""
 
+import ctypes
 import random
 import re
 import socket
@@ -373,6 +374,17 @@ class PoolMemory(unittest.TestCase):
     SHORT, LONG = MIB, 48 * MIB
     # Half of what one lost chain link for every read would add.
     MAX_GROWTH = LONG // READ * 16 // 2
+
+    def setUp(self):
+        # No huge pages for nginx, which inherits this: khugepaged or a page fault
+        # can add 2 MiB to the worker at any time, and under Valgrind, with its large
+        # memory areas, that happens between the two readings.
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+        pr_set_thp_disable = 41
+        if prctl(pr_set_thp_disable, 1, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), "PR_SET_THP_DISABLE failed")
+        self.addCleanup(prctl, pr_set_thp_disable, 0, 0, 0, 0)
 
     def peak(self, server):
         status = Path(f"/proc/{server.worker()}/status").read_text(encoding="ascii")
