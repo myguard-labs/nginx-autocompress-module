@@ -5,6 +5,9 @@ Changes with nginx-filter-zlibng2-module
 
     *) Feature: the $gzip_ratio variable covers responses of this module.
 
+    *) Feature: "gzip_disable degradation" works, in an nginx built with the
+       degradation module.
+
     *) Change: a response with "Cache-Control: no-transform", "Content-Digest",
        "Repr-Digest", "Content-MD5" or "Digest" is not compressed; nginx's own
        gzip does compress it.

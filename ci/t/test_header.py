@@ -2,12 +2,20 @@
 
 import base64
 import hashlib
+import os
 import re
+import subprocess
 import unittest
 
-from harness import GZIP, Nginx, Upstream, fetch, gunzip, web_root
+from harness import GZIP, NGINX_BIN, Nginx, Upstream, fetch, gunzip, web_root
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
+
+# Mainline is built with it, see ci/tools/build-nginx.sh.
+DEGRADATION = (
+    b"--with-http_degradation_module"
+    in subprocess.run([NGINX_BIN, "-V"], capture_output=True, check=True).stderr
+)
 
 
 def encoded(request):
@@ -142,10 +150,14 @@ def setUpModule():
             location /{name}/ {{ {alias} {added} }}
             location /{name}_off/ {{ {alias} {added} gzip off; }}
         """
-    module = Nginx(http, root)
+    # Any heap at all counts as degraded. Only /degraded/ looks at it.
+    degradation = "degradation sbrk=1;" if DEGRADATION else ""
+    if DEGRADATION:
+        http += f"location /degraded/ {{ {alias} gzip_disable degradation; }}"
+    module = Nginx(http, root, outer=degradation)
     unittest.addModuleCleanup(module.stop)
     # The module sends Vary by itself.
-    plain = Nginx(http, root, module=False, outer="gzip_vary on;")
+    plain = Nginx(http, root, module=False, outer=f"gzip_vary on; {degradation}")
     unittest.addModuleCleanup(plain.stop)
 
 
@@ -274,6 +286,19 @@ class Declined(unittest.TestCase):
         self.declined("/page.html", version="1.0")
         self.declined("/page.html", {**GZIP, "Via": "1.1 proxy"})
         self.declined("/msie6/page.html", {**GZIP, "User-Agent": "Mozilla/4.0 (MSIE 5.5;)"})
+
+    def test_degradation_is_there_on_mainline(self):
+        """Without this, test_degraded could be skipped everywhere."""
+        if os.environ.get("NGINX", "mainline") == "mainline":
+            self.assertTrue(DEGRADATION)
+
+    @unittest.skipUnless(DEGRADATION, "nginx is built without the degradation module")
+    def test_degraded(self):
+        response = self.declined("/degraded/page.html")
+        self.assertEqual(response.body, PAGE)
+        self.assertEqual(response.headers["vary"], "Accept-Encoding")
+        # The other locations do not look at it.
+        self.assertEqual(fetch(module.port, "/page.html", GZIP).headers["content-encoding"], "gzip")
 
     def test_head_without_gzip(self):
         self.declined("/page.html", {}, method="HEAD")

@@ -177,7 +177,9 @@ The [nginx documentation][gzip] describes them all. What to know here:
   a `Via` header, which many proxies and content delivery networks add. Behind one
   of those, use `any` or one of the finer choices.
 - `gzip_http_version`: 1.1 by default, so HTTP/1.0 clients get plain responses.
-- `gzip_disable`: works, except for its value `degradation`.
+- `gzip_disable`: works. Its value `degradation` exists only in an nginx built with
+  `--with-http_degradation_module`. A module built against such an nginx does not
+  load in one without it, not even with `--with-compat`.
 
 [gzip]: https://nginx.org/en/docs/http/ngx_http_gzip_module.html
 

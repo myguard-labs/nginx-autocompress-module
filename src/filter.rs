@@ -278,9 +278,7 @@ unsafe fn pass_unchanged(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed
     }
 }
 
-/// Whether this client gets gzip: stock gzip's rules again, but for `gzip_disable
-/// degradation`. Only an nginx built with the degradation module has the function
-/// behind that.
+/// Whether this client gets gzip: stock gzip's rules again.
 unsafe fn accepted(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: r is live, see the module comment.
     // From here on the answer depends on the client, so nginx sends Vary,

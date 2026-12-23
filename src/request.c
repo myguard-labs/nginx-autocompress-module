@@ -17,6 +17,12 @@ ngx_uint_t zlibng_header_only(ngx_http_request_t *r) { return r->header_only; }
 /* Whether this client gets gzip. Vary is set first: nginx sends it either way. */
 ngx_uint_t zlibng_accepted(ngx_http_request_t *r) {
     r->gzip_vary = 1;
+#if (NGX_HTTP_DEGRADATION)
+    ngx_http_core_loc_conf_t *clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    if (clcf->gzip_disable_degradation && ngx_http_degraded(r)) {
+        return 0;
+    }
+#endif
     if (!r->gzip_tested) {
         ngx_http_gzip_ok(r);
     }
