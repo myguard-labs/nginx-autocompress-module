@@ -27,7 +27,7 @@ git init -q "$build/src"
 git -C "$build/src" fetch -q --depth 1 "$ZSTD_REPO" "$ZSTD_COMMIT"
 git -C "$build/src" checkout -q --detach FETCH_HEAD
 
-unpack_nginx "$NGINX_VERSION" "$sha" "$build/nginx"
+unpack_nginx "$NGINX_RELEASE" "$sha" "$build/nginx"
 cd "$build/nginx"
 ./configure "${args[@]}" --add-dynamic-module="$build/src" >configure.log
 make -j"$CARGO_BUILD_JOBS" modules >make.log

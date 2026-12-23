@@ -15,13 +15,13 @@ work="$ROOT/.build/flags"
 args=(--without-http-cache --without-pcre --without-http_rewrite_module)
 variants=(current oldest changed older)
 
-# configure <version> <sha256> <directory>
+# configure <release> <sha256> <directory>
 configure() {
     unpack_nginx "$@"
     (cd "$3" && ./configure "${args[@]}" >configure.log)
 }
 
-# test_flags <version> <sha256> [<perl expression for ngx_http_request.h>]
+# test_flags <release> <sha256> [<perl expression for ngx_http_request.h>]
 test_flags() {
     local nginx="$work/$variant-$1" stamp="$2 ${args[*]} ${3:-}"
     if [ "$(cat "$nginx/.stamp" 2>/dev/null)" != "$stamp" ]; then
@@ -30,9 +30,9 @@ test_flags() {
         make -C "$nginx" -j"$CARGO_BUILD_JOBS" >"$nginx/make.log"
         echo "$stamp" >"$nginx/.stamp"
     fi
-    echo "== nginx $1 ${3:-}"
+    echo "== $1 ${3:-}"
     NGINX_BUILD_DIR="$nginx/objs" cargo build --locked --release --manifest-path "$ROOT/Cargo.toml"
-    NGINX_BIN="$nginx/objs/nginx" \
+    NGINX_BIN="$nginx/objs/${1%%-*}" \
         MODULE_SO="$CARGO_TARGET_DIR/release/libngx_http_zlibng_filter_module.so" \
         python3 "$ROOT/ci/t/test_flags.py"
 }
@@ -41,7 +41,7 @@ test_flags() {
 test_older() {
     older="$(mktemp -d)"
     trap 'rm -rf "$older"' EXIT
-    configure "$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" "$older/nginx"
+    configure "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" "$older/nginx"
     perl -pi -e 's/^(#define nginx_version\s+)(\d+)/$1 . ($2 - 1)/e' "$older/nginx/src/core/nginx.h"
     if NGINX_BUILD_DIR="$older/nginx/objs" \
         cargo check --locked --manifest-path "$ROOT/Cargo.toml" >"$older/check.log" 2>&1; then
@@ -64,11 +64,11 @@ fi
 for variant; do
     export CARGO_TARGET_DIR="$ROOT/target/flags/$variant"
     case "$variant" in
-        current) test_flags "$NGINX_VERSION" "$NGINX_SHA256" ;;
-        oldest) test_flags "$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" ;;
+        current) test_flags "$NGINX_RELEASE" "$NGINX_SHA256" ;;
+        oldest) test_flags "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" ;;
         changed)
             # shellcheck disable=SC2016  # perl's variables
-            test_flags "$NGINX_VERSION" "$NGINX_SHA256" \
+            test_flags "$NGINX_RELEASE" "$NGINX_SHA256" \
                 's/^(\s+unsigned\s+)gzip_tested:1;/$1new_flag:1;\n$&/ and $n++; END { $n == 1 or die "no flag added" }'
             ;;
         older) test_older ;;

@@ -7,26 +7,30 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT/ci/tools/versions-env.sh"
 load_versions_env "$ROOT/.github/versions.env"
 
-# The nginx to test with: mainline, stable or oldest.
+# The server to test with: nginx mainline, stable or oldest, or Angie, a fork of nginx.
 case "${NGINX:=mainline}" in
-    mainline) NGINX_VERSION="$NGINX_MAINLINE" NGINX_SHA256="$NGINX_MAINLINE_SHA256" ;;
-    stable) NGINX_VERSION="$NGINX_STABLE" NGINX_SHA256="$NGINX_STABLE_SHA256" ;;
-    oldest) NGINX_VERSION="$NGINX_OLDEST" NGINX_SHA256="$NGINX_OLDEST_SHA256" ;;
-    *) echo "error: NGINX must be mainline, stable or oldest, not $NGINX" >&2; exit 2 ;;
+    mainline) NGINX_RELEASE="nginx-$NGINX_MAINLINE" NGINX_SHA256="$NGINX_MAINLINE_SHA256" ;;
+    stable) NGINX_RELEASE="nginx-$NGINX_STABLE" NGINX_SHA256="$NGINX_STABLE_SHA256" ;;
+    oldest) NGINX_RELEASE="nginx-$NGINX_OLDEST" NGINX_SHA256="$NGINX_OLDEST_SHA256" ;;
+    angie) NGINX_RELEASE="angie-$ANGIE_VERSION" NGINX_SHA256="$ANGIE_SHA256" ;;
+    *) echo "error: NGINX must be mainline, stable, oldest or angie, not $NGINX" >&2; exit 2 ;;
 esac
-NGINX_DIR="$ROOT/.build/nginx-$NGINX_VERSION"
-NGINX_BIN="$NGINX_DIR/objs/nginx"
+NGINX_DIR="$ROOT/.build/$NGINX_RELEASE"
+# The program is called nginx or angie, like the release.
+NGINX_BIN="$NGINX_DIR/objs/${NGINX_RELEASE%%-*}"
 MODULE_SO="$ROOT/target/release/libngx_http_zlibng_filter_module.so"
 export NGINX_BUILD_DIR="$NGINX_DIR/objs"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
-# unpack_nginx <version> <sha256> <directory>: the nginx source, in a new directory.
+# unpack_nginx <release> <sha256> <directory>: the source of nginx-<version> or
+# angie-<version>, in a new directory.
 # A cached tarball is checked like a new one, and removed if it is wrong.
 unpack_nginx() {
-    local tarball="$ROOT/.build/nginx-$1.tar.gz"
+    local tarball="$ROOT/.build/$1.tar.gz" url=https://nginx.org/download
+    [ "${1%%-*}" != angie ] || url=https://download.angie.software/files
     mkdir -p "$ROOT/.build"
     if [ ! -f "$tarball" ]; then
-        curl -sSfL --retry 3 --max-time 300 -o "$tarball.part" "https://nginx.org/download/nginx-$1.tar.gz" || return
+        curl -sSfL --retry 3 --max-time 300 -o "$tarball.part" "$url/$1.tar.gz" || return
         mv "$tarball.part" "$tarball"
     fi
     if ! echo "$2  $tarball" | sha256sum --check --status; then

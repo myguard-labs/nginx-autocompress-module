@@ -17,7 +17,7 @@ The last line lets every commit check the staged files.
 ci/linter/run-all.sh        # all linters
 ci/run.sh                   # build, Clippy, unit tests, request tests, Valgrind
 ci/run.sh asan fuzz         # the stages that need nightly Rust
-NGINX=oldest ci/run.sh build test
+NGINX=oldest ci/run.sh build test   # or stable, or angie
 ```
 
 The CI tests are stages of `ci/run.sh`. To repeat a failed one, run the command that

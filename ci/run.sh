@@ -6,7 +6,7 @@
 #   ci/run.sh <stage>...      only these, in this order; the first is usually build
 #
 # Stages: build, clippy, unit, test, valgrind, asan, fuzz, coverage. NGINX=stable or
-# NGINX=oldest takes another nginx than the mainline one.
+# NGINX=oldest takes another nginx than the mainline one, NGINX=angie takes Angie.
 #
 # The test stage runs its parts side by side; CHECK_JOBS sets how many at once, 1 is
 # one after the other. CARGO_BUILD_JOBS (default 8) bounds the compile jobs.
@@ -115,8 +115,8 @@ stage_test() {
     # The parts share the downloaded tarballs, so these are fetched before them.
     local tmp
     tmp="$(mktemp -d)"
-    unpack_nginx "$NGINX_VERSION" "$NGINX_SHA256" "$tmp/nginx"
-    unpack_nginx "$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" "$tmp/nginx"
+    unpack_nginx "$NGINX_RELEASE" "$NGINX_SHA256" "$tmp/nginx"
+    unpack_nginx "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" "$tmp/nginx"
     rm -rf "${tmp:?}"
 
     # The request tests first: all but one are short, so the builds start soon.
@@ -155,7 +155,7 @@ stage_valgrind() {
     ./ci/tools/build-nginx.sh valgrind
     ./ci/tools/build-zstd.sh
     ./ci/tools/build-brotli.sh
-    NGINX_BIN="$NGINX_DIR-valgrind/objs/nginx" python3 ci/tools/memcheck.py valgrind
+    NGINX_BIN="$NGINX_DIR-valgrind/objs/${NGINX_BIN##*/}" python3 ci/tools/memcheck.py valgrind
 }
 
 stage_asan() {
@@ -166,7 +166,7 @@ stage_asan() {
         CC=clang CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g" \
         RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 \
         cargo "+$RUST_NIGHTLY" build --locked --release --target "$TARGET"
-    NGINX_BIN="$NGINX_DIR-asan/objs/nginx" \
+    NGINX_BIN="$NGINX_DIR-asan/objs/${NGINX_BIN##*/}" \
         MODULE_SO="$ROOT/target/asan/$TARGET/release/${MODULE_SO##*/}" \
         python3 ci/tools/memcheck.py asan
 }

@@ -43,7 +43,7 @@ cmake -S "$lib" -B "$lib/out" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON >"$build/cmake.log"
 cmake --build "$lib/out" --parallel "$CARGO_BUILD_JOBS" --target brotlienc >>"$build/cmake.log"
 
-unpack_nginx "$NGINX_VERSION" "$sha" "$build/nginx"
+unpack_nginx "$NGINX_RELEASE" "$sha" "$build/nginx"
 cd "$build/nginx"
 ./configure "${args[@]}" --add-dynamic-module="$build/src" >configure.log
 make -j"$CARGO_BUILD_JOBS" modules >make.log

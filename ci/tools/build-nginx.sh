@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the unpatched, checksum-pinned test nginx under .build/.
+# Build the unpatched, checksum-pinned test nginx, or Angie with NGINX=angie, under .build/.
 #
 #   ci/tools/build-nginx.sh [plain|valgrind|asan]...    default: plain
 set -euo pipefail
@@ -17,7 +17,7 @@ build() {
     # gcc 15 and newer reject a table in the HTTP/2 code of the oldest nginx, and
     # nginx builds with -Werror. Only that warning, only there, and only for a
     # compiler that knows it.
-    if [ "$NGINX_VERSION" = "$NGINX_OLDEST" ] &&
+    if [ "$NGINX_RELEASE" = "nginx-$NGINX_OLDEST" ] &&
         "$cc" -Werror -Wno-error=unterminated-string-initialization -x c -E /dev/null \
             >/dev/null 2>&1; then
         cc_opt="${cc_opt:+$cc_opt }-Wno-error=unterminated-string-initialization"
@@ -25,10 +25,10 @@ build() {
     # configure takes only the last --with-cc-opt, so there is one.
     [ -z "$cc_opt" ] || args+=("--with-cc-opt=$cc_opt")
     local stamp="$NGINX_SHA256 ${args[*]}"
-    if [ -x "$dir/objs/nginx" ] && [ "$(cat "$dir/.stamp" 2>/dev/null)" = "$stamp" ]; then
+    if [ -x "$dir/objs/${NGINX_BIN##*/}" ] && [ "$(cat "$dir/.stamp" 2>/dev/null)" = "$stamp" ]; then
         return
     fi
-    unpack_nginx "$NGINX_VERSION" "$NGINX_SHA256" "$dir"
+    unpack_nginx "$NGINX_RELEASE" "$NGINX_SHA256" "$dir"
     cd "$dir"
     ./configure "${args[@]}" >configure.log
     make -j"$CARGO_BUILD_JOBS" >make.log
