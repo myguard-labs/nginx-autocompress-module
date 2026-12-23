@@ -25,7 +25,7 @@ LINT_ONLY="sh python" ci/linter/run-all.sh
 | `ci-deep` | workflows, `ci/run.sh`, `ci/tools/env.sh` | CI Deep has every stage, every job of `ci.yml` and every server | Lint |
 | `ci-secrets` | workflows | secrets are passed by name | Lint |
 | `docs-drift` | workflows, README | a badge for every workflow with runs of its own and none for one without, no link to a missing one | Lint |
-| `gitleaks` | the tracked files | gitleaks, pinned in `install-linters.sh` | Lint |
+| `gitleaks` | what is staged | gitleaks, pinned in `install-linters.sh` | Lint |
 
 Clippy needs a built nginx, so it is a stage of `ci/run.sh` instead.
 

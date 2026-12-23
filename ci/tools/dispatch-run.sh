@@ -31,6 +31,11 @@ args=(-f "ref=$GITHUB_REF_NAME" -F return_run_details=true)
 for input; do
     args+=(-f "inputs[${input%%=*}]=${input#*=}")
 done
+# A signal during this call must not end the script: the run may have started, and
+# its ID is not known yet. It is noted, and acted on below.
+stop=
+trap 'stop=130' INT
+trap 'stop=143' TERM
 answer="$(gh api -X POST "$repo/workflows/$workflow/dispatches" "${args[@]}")" ||
     { echo "error: $workflow could not be started" >&2; exit 1; }
 id="$(jq -er '.workflow_run_id | numbers' <<<"$answer")" ||
@@ -41,6 +46,7 @@ cancel() { gh api -X POST "$repo/runs/$id/cancel" >/dev/null 2>&1 || true; }
 # When this job is cancelled, the run that it started stops too.
 trap 'cancel; exit 130' INT
 trap 'cancel; exit 143' TERM
+[ -z "$stop" ] || { cancel; exit "$stop"; }
 
 SECONDS=0
 errors=0

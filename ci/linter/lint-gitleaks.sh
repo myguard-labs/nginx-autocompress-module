@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# ci/linter/lint-gitleaks.sh -- no secrets in the tracked files.
+# ci/linter/lint-gitleaks.sh -- no secrets in what is staged.
 #
-# The files that git tracks are copied aside and scanned there: a scan of the
-# checkout itself would read .build/ and target/ too. The whole tree every time,
+# The staged content (the index) is written aside and scanned there, so that the
+# commit hook sees what will be committed, not what is on disk. A scan of the
+# checkout would read .build/ and target/ too. The whole tree every time,
 # whatever files are given.
 #
 # Usage: ci/linter/lint-gitleaks.sh
@@ -14,10 +15,7 @@ need gitleaks "ci/linter/install-linters.sh"
 cd "$(repo_root)"
 tree="$(mktemp -d)"
 trap 'rm -rf "$tree"' EXIT
-# A tracked file that is removed but not yet staged is not there to scan.
-git ls-files -z | while IFS= read -r -d '' f; do
-    if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi
-done | tar --null --no-recursion -T - -cf - | tar -xf - -C "$tree"
+git checkout-index --all --prefix="$tree/"
 
 echo "lint-gitleaks"
 status=0

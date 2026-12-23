@@ -846,6 +846,9 @@ deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete w
 deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
     "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
 
+deep_ 2 "matrix exclude is not supported" "a server that a matrix excludes" \
+    "sed -i 's/^\( *\)nginx: .*oldest, angie\]/&\n\1exclude:\n\1  - nginx: angie/' .github/workflows/asan.yml"
+
 # dispatch-run.sh with a stub for GitHub. It logs its arguments.
 run="$badroot/run"
 mkdir "$run"
@@ -854,6 +857,7 @@ cat > "$run/gh" <<'STUB'
 printf '%s\n' "$*" >> "$STUB_LOG"
 case "$*" in
     "api -X POST repos/o/r/actions/workflows/x.yml/dispatches "*)
+        [ -z "${STUB_HOLD:-}" ] || sleep "$STUB_HOLD"
         [ -z "${STUB_START_RC:-}" ] || exit "$STUB_START_RC"
         printf '%s' "${STUB_ANSWER-{\"workflow_run_id\": 7\}}" ;;
     "api -X POST repos/o/r/actions/runs/7/cancel") ;;
@@ -889,7 +893,9 @@ run_ 1 "cannot be read" 1 "a run that cannot be read" ""
 
 # A cancel as GitHub sends it: "bash -e <file>" runs the step, and only that process
 # gets INT, later TERM. set -m, or the background job would ignore INT.
-# signal_ <cancels> <exit> <description> <line of the step>
+# signal_ <cancels> <exit> <description> <line of the step> [<logged call> <hold>]
+# The signal comes after that call is logged: by default the first read of the run.
+# With <hold> the stub keeps the dispatch call open for that many seconds.
 signal_() {
     local pid got i
     : > "$run/log"
@@ -897,12 +903,11 @@ signal_() {
     set -m
     env "PATH=$run:$PATH" "STUB_LOG=$run/log" "STUB_RUN=$(state_ queued null)" \
         GITHUB_REPOSITORY=o/r GITHUB_REF_NAME=main GITHUB_SHA=abc \
-        POLL_SECONDS=20 WAIT_SECONDS=60 bash -e "$run/step.sh" >"$run/step.out" 2>&1 &
+        POLL_SECONDS=20 WAIT_SECONDS=60 "STUB_HOLD=${6:-}" bash -e "$run/step.sh" >"$run/step.out" 2>&1 &
     pid=$!
     set +m
-    # The first read of the run comes after the traps are set.
     for ((i = 0; i < 100; i++)); do
-        ! grep -q '^api repos/o/r/actions/runs/7 --jq' "$run/log" || break
+        ! grep -q "${5:-^api repos/o/r/actions/runs/7 --jq}" "$run/log" || break
         sleep 0.1
     done
     kill -INT "$pid"
@@ -924,6 +929,8 @@ signal_() {
 }
 signal_ 1 130 "a cancelled step with exec" "exec ci/tools/dispatch-run.sh x.yml"
 signal_ 0 143 "a cancelled step without exec" "ci/tools/dispatch-run.sh x.yml"
+signal_ 1 130 "a cancel while the run is being started" "exec ci/tools/dispatch-run.sh x.yml" \
+    "/dispatches " 1
 
 # notify-failure.sh: one issue, then comments on it.
 note="$badroot/note"
@@ -947,7 +954,7 @@ note_ 0 "" 0 "issue create" "no open issue, so one is opened"
 note_ 0 12 0 "issue comment 12" "the open issue gets a comment"
 note_ 1 "" 1 "issue list" "a list that cannot be read opens nothing"
 
-# lint-gitleaks.sh hands gitleaks the tracked files only; the stub looks at them.
+# lint-gitleaks.sh hands gitleaks what is staged; the stub looks at it.
 leak="$badroot/leak"
 mkdir -p "$leak/ci/linter" "$leak/bin"
 cp ci/linter/lib.sh ci/linter/lint-gitleaks.sh "$leak/ci/linter/"
@@ -959,14 +966,28 @@ cat > "$leak/bin/gitleaks" <<'STUB'
 #!/bin/sh
 for tree; do :; done
 [ -f "$tree/tracked" ] && [ ! -e "$tree/untracked" ] || exit 3
+[ -z "${TOKEN:-}" ] || ! grep -rqF -- "$TOKEN" "$tree" || exit 1
 exit "$STUB_RC"
 STUB
 chmod +x "$leak/bin/gitleaks"
 for pair in 0:0 1:1 126:2; do
-    case_ "${pair#*:}" "lint-gitleaks: gitleaks exit ${pair%:*}, tracked files only" \
+    case_ "${pair#*:}" "lint-gitleaks: gitleaks exit ${pair%:*}, staged files only" \
         "${clean_env[@]}" "PATH=$leak/bin:$PATH" "STUB_RC=${pair%:*}" \
         bash -c 'cd "$0" && exec ci/linter/lint-gitleaks.sh' "$leak"
 done
+# Built from parts, so that no scanner finds a token in this file.
+token="gh""p_$(printf '%s' 0123456789 abcdefghij KLMNOPQRST uvwxyz)"
+printf '%s\n' "$token" > "$leak/secret"
+"${clean_env[@]}" git -C "$leak" add secret
+rm "$leak/secret"
+case_ 1 "lint-gitleaks: a token that is staged and removed on disk is found" \
+    "${clean_env[@]}" "PATH=$leak/bin:$PATH" STUB_RC=0 "TOKEN=$token" \
+    bash -c 'cd "$0" && exec ci/linter/lint-gitleaks.sh' "$leak"
+"${clean_env[@]}" git -C "$leak" rm -q --cached secret
+rm "$leak/tracked"
+case_ 0 "lint-gitleaks: a tracked file deleted on disk is scanned from the index" \
+    "${clean_env[@]}" "PATH=$leak/bin:$PATH" STUB_RC=0 "TOKEN=$token" \
+    bash -c 'cd "$0" && exec ci/linter/lint-gitleaks.sh' "$leak"
 
 # release-check.sh with a stub for GitHub. STUB_RUNS are the runs and STUB_JOB the
 # conclusion of "Complete run"; the script's own jq filters run.

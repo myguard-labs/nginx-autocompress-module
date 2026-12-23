@@ -10,7 +10,8 @@ on: # zizmor: ignore[dangerous-triggers] runs nothing from the reported run
     types: [completed]
 
 concurrency:
-  group: notify-scheduled-failure
+  # By event: a pull request's or manual run must not replace a waiting scheduled notice.
+  group: notify-scheduled-failure-${{ github.event.workflow_run.event }}
   cancel-in-progress: false
 
 permissions:

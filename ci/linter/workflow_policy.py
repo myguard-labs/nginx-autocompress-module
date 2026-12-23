@@ -685,6 +685,8 @@ def _legs(node: dict) -> list[dict]:
     matrix = (node.get("strategy") or {}).get("matrix")
     if not isinstance(matrix, dict):
         return [{}]
+    if "exclude" in matrix:
+        raise PolicyError("matrix exclude is not supported here: leave the value out")
     legs = matrix.get("include")
     if isinstance(legs, list):
         return [leg for leg in legs if isinstance(leg, dict)]
