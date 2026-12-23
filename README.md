@@ -35,20 +35,28 @@ nginx can also use zlib-ng without this module, with the
 [patch of the zlib-ng project](https://github.com/zlib-ng/patches/tree/master/nginx). It
 links nginx to zlib-ng instead of zlib and leaves the gzip code of nginx as it is.
 
-| | nginx | nginx with the patch | nginx with this module |
-| --- | --- | --- | --- |
-| Library for gzip responses | zlib | zlib-ng | zlib-ng |
-| Installation | none | patch and build nginx | build and load a module |
-| `gunzip` and compressed logs | zlib | zlib-ng | zlib |
-| Default level, 1 | zlib's level 1 | zlib-ng's level 1: larger output | zlib-ng's level 2; level 1 up to 1 KiB |
-| Compressor | new for each response | new for each response | reused; up to 16 idle per worker |
-| Memory per compressor | about 264 KiB, less for a short response of known length | about 422 KiB | about 340 KiB |
-| Memory kept when idle | none | none | up to about 5.4 MiB per worker |
-| Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | has none yet |
-| `Vary: Accept-Encoding` | with `gzip_vary on` | with `gzip_vary on` | always, where `gzip` is on |
-| `Cache-Control: no-transform` | compressed | compressed | left alone |
-| `Content-Digest`, `Repr-Digest`, `Digest` | compressed, checksum wrong | compressed, checksum wrong | left alone |
-| `gzip_window`, `gzip_hash`, `postpone_gzipping`, `gzip_no_buffer`, `gzip_disable degradation` | work | work | no effect |
+| | nginx | nginx with the patch | nginx with this module | This module, planned |
+| --- | --- | --- | --- | --- |
+| Library for gzip responses | zlib | zlib-ng | zlib-ng | same |
+| Installation | none | patch and build nginx | build and load a module | same |
+| `gunzip` and compressed logs | zlib | zlib-ng | zlib | zlib-ng without a patch, by the way nginx is linked (1) |
+| Default level, 1 | zlib's level 1 | zlib-ng's level 1: larger output | zlib-ng's level 2; level 1 up to 1 KiB | same |
+| Compressor | new for each response | new for each response | reused | same |
+| Memory per compressor | about 264 KiB, less for a short response of known length | about 422 KiB | about 340 KiB | less for a short response of known length (1) |
+| Idle compressors per worker | none | none | up to 16, about 5.4 MiB | fewer after a peak (1) |
+| Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | has none yet | same |
+| Out of memory | the request ends | the request ends | the request ends, in rare cases the worker | the worker much less often |
+| `Vary: Accept-Encoding` | with `gzip_vary on` | with `gzip_vary on` | always, where `gzip` is on | same |
+| `Cache-Control: no-transform` | compressed | compressed | left alone | same |
+| `Content-Digest`, `Repr-Digest`, `Digest` | compressed, checksum wrong | compressed, checksum wrong | left alone | same |
+| `Content-MD5` | compressed, checksum wrong | compressed, checksum wrong | compressed, checksum wrong | left alone |
+| `gzip_disable degradation` | works | works | no effect | works |
+| `gzip_no_buffer` | works | works | no effect | works |
+| `gzip_window` | works | works | no effect | works (1) |
+| `gzip_hash`, `postpone_gzipping` | work | work | no effect | no effect |
+
+The last column is planned work: the module does not do it yet. (1) depends on a test or a
+measurement that is still to be done, and is dropped if that fails.
 
 This comes from the source code of nginx 1.31.11 and the patch for nginx 1.30.0. Speed and
 size were measured against nginx without the patch only: see [Performance](#performance).
