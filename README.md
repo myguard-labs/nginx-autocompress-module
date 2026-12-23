@@ -29,6 +29,19 @@ to gzip with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x.
 Decompression (`gunzip`), compressed access logs and `gzip_static` keep using
 nginx's own code.
 
+`gunzip` and compressed logs can use zlib-ng too, without a patch, if nginx itself is
+linked to it. Build zlib-ng as a static library with `-DZLIB_COMPAT=ON` and
+`-DCMAKE_POSITION_INDEPENDENT_CODE=ON`, install it in a directory of its own, and
+configure nginx with:
+
+```sh
+./configure --with-cc-opt=-I/path/to/zlib-ng/include \
+    --with-ld-opt="-L/path/to/zlib-ng/lib -Wl,--exclude-libs,libz.a -lz" ...
+```
+
+Leave out `--exclude-libs`, and OpenSSL and other libraries in the same process use this
+zlib-ng as well. Tested on amd64 with nginx 1.31.11, Angie 1.12.7 and zlib-ng 2.3.3.
+
 ## Comparison
 
 nginx can also use zlib-ng without this module, with the
