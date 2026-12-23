@@ -114,8 +114,8 @@ The [nginx documentation][gzip] describes them all. What to know here:
   configuration. Up to 1024 bytes it runs as zlib-ng's level 1, if the length is known
   or nginx already has the whole body. That takes less time, but makes small pages
   larger; see [Performance](#performance). `gzip_comp_level 2` avoids it: all bodies
-  then run as level 2. Use that for a small proxied page of unknown length to which SSI
-  adds large files, because all of it can run as level 1.
+  then run as level 2. Use that for a small proxied page of unknown length to which
+  `add_after_body` adds a large file, because all of it can run as level 1.
 - `gzip_min_length`: 20 bytes by default. Gzip makes responses under about 200
   bytes larger, so 256 is a better value. It only works for responses whose
   length is known.
