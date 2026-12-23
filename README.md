@@ -33,32 +33,36 @@ nginx's own code.
 
 nginx can also use zlib-ng without this module, with the
 [patch of the zlib-ng project](https://github.com/zlib-ng/patches/tree/master/nginx). It
-links nginx to zlib-ng instead of zlib and leaves the gzip code of nginx as it is.
+links nginx to zlib-ng instead of zlib and sets aside a fixed amount of memory for each
+compressor. The rest of nginx's gzip code stays as it is.
 
 | | nginx | nginx with the patch | nginx with this module |
 | --- | --- | --- | --- |
 | Library for gzip responses | zlib | zlib-ng | zlib-ng |
-| Installation | none | patch and build nginx | build and load a module |
-| `gunzip` and compressed logs | zlib | zlib-ng | zlib-ng, without a patch \* |
-| Default level, 1 | zlib's level 1 | zlib-ng's level 1: larger output | zlib-ng's level 2; level 1 up to 1 KiB |
-| Compressor | new for each response | new for each response | reused |
-| Memory per compressor | about 264 KiB, less for a short response of known length | about 422 KiB | about 340 KiB, less for a short response of known length \* |
-| Idle compressors per worker | none | none | up to 16, about 5.4 MiB; fewer after a peak \* |
-| Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | has none yet |
-| Out of memory | the request ends | the request ends | the request ends, very rarely the worker \* |
-| `Vary: Accept-Encoding` | with `gzip_vary on` | with `gzip_vary on` | always, where `gzip` is on |
+| Installation | none, gzip is built in | build zlib-ng, patch and build nginx | build and load a module |
+| `gunzip` and compressed logs | zlib | zlib-ng | zlib |
+| Default level, 1 | zlib's level 1 | zlib-ng's level 1: 20 to 33% larger output | zlib-ng's level 2; level 1 up to 1 KiB |
+| Compressor | new for each response | new for each response | reused, if one is idle |
+| Memory per compressor | about 264 KiB, less for a short response of known length | about 422 KiB | about 340 KiB |
+| Idle compressors per worker | none | none | up to 16, about 5.4 MiB; planned: fewer after a peak \* |
+| Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | none until data comes |
+| An allocation fails | the request ends | the request ends | the request ends, very rarely the worker |
+| `Vary: Accept-Encoding` on what gzip may compress | with `gzip_vary on` | with `gzip_vary on` | always |
 | `Cache-Control: no-transform` | compressed | compressed | left alone |
 | `Content-Digest`, `Repr-Digest`, `Digest` | compressed, checksum wrong | compressed, checksum wrong | left alone |
-| `Content-MD5` | compressed, checksum wrong | compressed, checksum wrong | left alone \* |
-| `gzip_disable degradation` | works | works | works \* |
-| `gzip_no_buffer` | works | works | works \* |
-| `gzip_window` | works | works | works \* |
-| `gzip_hash`, `postpone_gzipping` | work | work | no effect |
+| `Content-MD5` | compressed, checksum wrong | compressed, checksum wrong | left alone |
+| `gzip_disable degradation`, if nginx is built with it | works | works | no effect yet \* |
+| `gzip_no_buffer` | damages larger responses | damages larger responses | no effect yet \* |
+| `gzip_window` | works | works, saves no memory | no effect yet \* |
+| `gzip_hash` | works | no effect at level 1 | no effect |
+| `postpone_gzipping` | works | works | no effect |
 
-\* Work in progress: not in the module yet.
+\* Planned, not in the module yet.
 
-This comes from the source code of nginx 1.31.11 and the patch for nginx 1.30.0. Speed and
-size were measured against nginx without the patch only: see [Performance](#performance).
+This comes from the source code and from test requests, with nginx 1.31.11 and the patch for
+nginx 1.30.0. Speed and size were measured against nginx without the patch only: see
+[Performance](#performance). The larger output of the patch was measured with zlib and
+zlib-ng alone, on ten text files of 512 bytes to 256 KiB.
 
 ## Build
 
@@ -140,8 +144,8 @@ The [nginx documentation][gzip] describes them all. What to know here:
 - `gzip_types`: only `text/html` unless you name more types. CSS, JavaScript and
   JSON are not compressed by default. `text/html` is always included.
 - `gzip_comp_level`: 1 to 9. Level 1, nginx's default, runs as zlib-ng's level 2 for
-  bodies of more than 1024 bytes: level 1 of zlib-ng gives 21 to 28% more bytes than
-  level 1 of nginx, and the module cannot tell a default from a 1 in the
+  bodies of more than 1024 bytes: level 1 of zlib-ng gives 20 to 33% more bytes than
+  level 1 of nginx on the text files tried, and the module cannot tell a default from a 1 in the
   configuration. Up to 1024 bytes it runs as zlib-ng's level 1, if the length is known
   or nginx passes on the whole body at once. That takes less time, but makes small pages
   larger; see [Performance](#performance). `gzip_comp_level 2` avoids it: all bodies
