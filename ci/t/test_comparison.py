@@ -112,6 +112,10 @@ class Case(unittest.TestCase):
         self.assertTrue(gunzip(response.body) == plain)
         return response.body
 
+    def assert_in_range(self, value, limits):
+        self.assertGreater(value, limits[0])
+        self.assertLess(value, limits[1])
+
     def cost(self, path, plain, http=""):
         """The sizes of the compressed body and of its one compressor, in a new nginx."""
         self.start(http)
@@ -137,7 +141,12 @@ class Case(unittest.TestCase):
 
 
 class Stock(Case):
-    """The column "nginx"."""
+    """The column "nginx"; test_comparison_patch.py runs it on the patched one too."""
+
+    # Size of the output, compared with zlib's level 1.
+    size_range = 0.98, 1.02
+    # KiB for each compressor: about 264, on Angie 280.
+    memory_range = 250, 285
 
     def test_library(self):
         """zlib, also for gunzip and the gzipped log: both directions."""
@@ -146,14 +155,13 @@ class Stock(Case):
 
     def test_default_level(self):
         self.start(f"location /1/ {{ alias {root}/; gzip_comp_level 1; }}")
-        size = len(self.get("/page.html", PAGE))
-        self.assertEqual(size, len(self.get("/1/page.html", PAGE)))
-        self.size_against_zlib(size, 0.98, 1.02)
-
-    def size_against_zlib(self, size, low, high):
-        packer = zlib.compressobj(1, wbits=31)
-        zlibs = len(packer.compress(PAGE) + packer.flush())
-        self.assertTrue(low < size / zlibs < high, (size, zlibs))
+        for name, plain in (("small.html", SMALL), ("page.html", PAGE)):
+            with self.subTest(name):
+                body = self.get(f"/{name}", plain)
+                self.assertEqual(body, self.get(f"/1/{name}", plain))
+                packer = zlib.compressobj(1, wbits=31)
+                zlibs = len(packer.compress(plain) + packer.flush())
+                self.assert_in_range(len(body) / zlibs, self.size_range)
 
     def test_new_compressor_for_each_response_and_none_idle(self):
         self.start()
@@ -164,7 +172,7 @@ class Stock(Case):
 
     def test_memory(self):
         _, memory = self.cost("/page.html", PAGE)
-        self.assertTrue(250 < memory / KIB < 285, memory)
+        self.assert_in_range(memory / KIB, self.memory_range)
 
     def test_less_memory_for_a_short_response(self):
         self.start()
@@ -217,10 +225,7 @@ class Stock(Case):
         size, memory = self.cost("/far.html", FAR)
         small_size, small_memory = self.cost("/far.html", FAR, "gzip_window 4k;")
         self.assertGreater(small_size, 3 * size)
-        self.window_memory(small_memory, memory)
-
-    def window_memory(self, small, default):
-        self.assertLess(small, 0.7 * default)
+        self.assertLess(small_memory, 0.7 * memory)
 
     def test_hash(self):
         size, memory = self.cost("/page.html", PAGE)
@@ -242,7 +247,7 @@ class Module(Case):
     def test_memory(self):
         """With 16 idle ones, which test_cache.py counts, this makes about 5.4 MiB."""
         _, memory = self.cost("/page.html", PAGE)
-        self.assertTrue(330 < memory / KIB < 350, memory)
+        self.assert_in_range(memory / KIB, (330, 350))
 
     def test_hash_has_no_effect(self):
         default = self.cost("/page.html", PAGE)
