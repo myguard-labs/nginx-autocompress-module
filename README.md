@@ -112,7 +112,7 @@ The [nginx documentation][gzip] describes them all. What to know here:
   bodies of more than 1024 bytes: level 1 of zlib-ng gives 21 to 28% more bytes than
   level 1 of nginx, and the module cannot tell a default from a 1 in the
   configuration. Up to 1024 bytes it runs as zlib-ng's level 1, if the length is known
-  or nginx already has the whole body. That takes less time, but makes small pages
+  or nginx passes on the whole body at once. That takes less time, but makes small pages
   larger; see [Performance](#performance). `gzip_comp_level 2` avoids it: all bodies
   then run as level 2. Use that for a small proxied page of unknown length to which
   `add_after_body` adds a large file, because all of it can run as level 1.
@@ -123,7 +123,7 @@ The [nginx documentation][gzip] describes them all. What to know here:
   product limits the compressed data that nginx holds for one response while the
   client is slow. A size below 1k counts as 1k. The first buffer can be smaller: it
   fits a response that is known to be short and, if more than one buffer is allowed,
-  one of unknown length that nginx already has in full. For other responses of
+  one of unknown length that nginx passes on all at once. For other responses of
   unknown length it is then at most 8k.
 - `gzip_proxied`: `off` by default. nginx then compresses nothing for requests with
   a `Via` header, which many proxies and content delivery networks add. Behind one

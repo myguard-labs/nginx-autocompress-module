@@ -399,6 +399,23 @@ class SmallBody(unittest.TestCase):
                 ssi on;
                 gzip_comp_level 2;
             }}
+            # Stored, so all of the body goes through a temporary file.
+            location /stored/ {{
+                proxy_pass {origin}/together/data/;
+                proxy_store {root}$uri;
+                output_buffers 1 1k;
+            }}
+            # nginx may not send right after the header. Its buffers get full, so it puts
+            # the start of the body in a temporary file and keeps the rest in memory.
+            location /spilled/ {{
+                proxy_pass {origin}/together/data/;
+                proxy_buffer_size 1k;
+                proxy_buffers 3 1k;
+                proxy_busy_buffers_size 1k;
+                proxy_temp_file_write_size 1k;
+                postpone_output 0;
+                limit_rate 2000;
+            }}
             """,
             root,
         )
@@ -445,6 +462,22 @@ class SmallBody(unittest.TestCase):
                 # The upstream had ended: the buffer fits what was there.
                 held = len(plain) - len(b"NEED")
                 self.assertEqual(self.nginx.output_buffers(start), [held + MARGIN])
+
+    def test_body_that_nginx_passes_on_in_parts(self):
+        """The upstream has ended, but the first part is not all of the body."""
+        for path, size, level in (
+            ("/stored", SMALL, 1),
+            ("/stored", SMALL + 1, 2),
+            ("/stored", 4 * SMALL, 2),
+            ("/spilled", SMALL, 1),
+            ("/spilled", 4500, 2),
+        ):
+            with self.subTest(path, size=size):
+                start = len(self.nginx.module_log())
+                _, levels = self.fetch(f"{path}/{size}", DATA[:size])
+                self.assertEqual(levels, [level])
+                first = small_first(size) if level == 1 else unknown_first("up")
+                self.assertEqual(self.nginx.output_buffers(start)[0], first)
 
     def test_large_file_in_a_small_page(self):
         """SSI adds it after the end of the upstream, so the page is not small."""
