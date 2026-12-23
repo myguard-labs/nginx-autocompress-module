@@ -23,7 +23,7 @@ LINT_ONLY="sh python" ci/linter/run-all.sh
 | `ci-runners` | workflows | only GitHub's runners or the `POOL` variable, no `pull_request_target` | Lint |
 | `ci-cadence` | workflows | only `ci.yml` starts on a pull request | Lint |
 | `ci-secrets` | workflows | secrets are passed by name | Lint |
-| `docs-drift` | workflows, README | every workflow is in the README, and the other way round | Lint |
+| `docs-drift` | workflows, README | a badge for every workflow with runs of its own, no link to a missing one | Lint |
 
 Clippy needs a built nginx, so it is a stage of `ci/run.sh` instead.
 

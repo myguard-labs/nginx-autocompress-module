@@ -1,0 +1,10 @@
+---
+name: nightly
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build

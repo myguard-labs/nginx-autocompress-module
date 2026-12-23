@@ -8,7 +8,6 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -34,8 +33,12 @@ GZIP = {"Accept-Encoding": "gzip"}
 # How long nginx may take to get a worker and answer; Valgrind runs use the same code.
 START_SECONDS = 60
 
-# A finally or atexit handler only runs if SIGTERM ends Python the normal way.
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+# How long the master may take to stop before its process group is killed.
+STOP_SECONDS = 10
+
+# A finally or atexit handler only runs if SIGTERM ends Python the normal way. As a
+# KeyboardInterrupt, because unittest catches SystemExit in a test and goes on.
+signal.signal(signal.SIGTERM, signal.default_int_handler)
 
 
 def free_port():
@@ -111,14 +114,13 @@ http {{
         self.process = subprocess.Popen(
             [NGINX_BIN, "-p", self.work, "-c", config, "-e", self.log],
             stderr=subprocess.DEVNULL,
+            # A group of its own, so that the workers can be killed with the master.
+            # A Ctrl-C does not reach it then: atexit stops it.
+            start_new_session=True,
         )
         deadline = time.monotonic() + START_SECONDS
-        while self.process.poll() is None:
-            if time.monotonic() > deadline:
-                # A live master that never gets a worker: stop it, try another port.
-                self.process.kill()
-                self.process.wait()
-                return False
+        # A master that ended, or never gets a worker: the caller tries another port.
+        while not self._exited() and time.monotonic() <= deadline:
             try:
                 socket.create_connection(("127.0.0.1", self.port), 1).close()
                 # The port answers before the worker exists.
@@ -127,7 +129,22 @@ http {{
             except OSError:
                 pass
             time.sleep(0.02)
+        self._kill()
         return False
+
+    def _exited(self):
+        """Whether the master has ended. It is not reaped: until then its group ID is ours."""
+        if self.process.returncode is not None:
+            return True
+        options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        return os.waitid(os.P_PID, self.process.pid, options) is not None
+
+    def _kill(self):
+        """Kills what is left of nginx's process group and reaps the master."""
+        # After the reaping, the group ID can belong to someone else.
+        if self.process.returncode is None:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait()
 
     def workers(self):
         """The process IDs of the workers, more than one during a reload."""
@@ -153,13 +170,14 @@ http {{
         return [int(size) for size in re.findall(r"output buffer \d+, (\d+) bytes", log)]
 
     def stop(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+        if self.process and not self._exited():
+            # Not terminate(): that reaps a master which has just ended.
+            os.kill(self.process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + STOP_SECONDS
+            while not self._exited() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        if self.process:
+            self._kill()
         shutil.rmtree(self.work, ignore_errors=True)
 
 

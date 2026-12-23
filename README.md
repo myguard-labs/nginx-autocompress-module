@@ -1,5 +1,6 @@
 # nginx-filter-zlibng2-module
 
+[![CI](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/ci.yml)
 [![Lint](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/lint.yml)
 [![Build&Test](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/build-test.yml)
 [![Security Scanners](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/security-scanners.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/security-scanners.yml)
@@ -62,7 +63,7 @@ load_module /path/to/libngx_http_zlibng_filter_module.so;
 The module loads only into the nginx version it was built for. Both must be
 configured with `--with-compat`, as the pinned test nginx is, or with the same
 arguments. nginx refuses a module that does not fit. The module needs nginx 1.26.3
-or later; the build stops for an older one.
+or later; the build stops for an older one. arm64 is not tested.
 
 ## Configuration
 
@@ -161,6 +162,13 @@ Under a hard address-space limit (`ulimit -v`, `vm.overcommit_memory=2`), runnin
 out of memory normally ends only the request, but in rare cases the whole worker,
 which nginx then replaces.
 
+A slow client costs about 340 KiB for the compressor while the response is being
+compressed, plus up to 128 KiB of output buffers with the default `gzip_buffers`.
+
+Set `gzip off` for responses in which a secret, such as a session or CSRF token,
+stands next to text that a visitor controls: the compressed size can then give the
+secret away (BREACH). This holds for every gzip, also nginx's own.
+
 ## Performance
 
 The target was at most 0.75 times stock gzip's CPU time from 16 KiB up. It is
@@ -188,26 +196,6 @@ Other work kept this host busy. The nine runs, most of earlier versions, gave
 ratios of 0.94 to 1.00 at 1 KiB, 0.76 to 0.91 at 4 KiB, 0.68 to 0.77 at 16 KiB,
 0.75 to 0.76 at 64 KiB and 0.73 to 0.76 at 256 KiB. The sizes were the same in
 every run.
-
-## CI
-
-A pull request starts [`ci.yml`](.github/workflows/ci.yml), which calls the others.
-
-| Check | Workflow | When | What |
-| --- | --- | --- | --- |
-| Lint | [`lint.yml`](.github/workflows/lint.yml) | pull request | the other checkers of [ci/linter](ci/linter/README.md) |
-| Build&Test | [`build-test.yml`](.github/workflows/build-test.yml) | pull request | Clippy, the oldest and the newest supported Rust, unit tests, and all request tests on nginx mainline |
-| Security Scanners | [`security-scanners.yml`](.github/workflows/security-scanners.yml) | pull request | Semgrep, flawfinder and cppcheck over the source; cargo-deny over the dependencies |
-| Fuzzing | [`fuzzing.yml`](.github/workflows/fuzzing.yml) | pull request | inputs that failed before, then a minute of new ones: many responses through the same compressors, some cut off |
-| Valgrind | [`valgrind.yml`](.github/workflows/valgrind.yml) | pull request | the request tests with nginx under Valgrind |
-| CodeQL | [`codeql.yml`](.github/workflows/codeql.yml) | pull request, monthly | CodeQL over the Rust code |
-| ASan | [`asan.yml`](.github/workflows/asan.yml) | pull request | the request tests with AddressSanitizer in nginx, the module and zlib-ng |
-| CI Deep | [`ci-deep.yml`](.github/workflows/ci-deep.yml) | monthly | all tests on nginx stable and on the oldest supported version, an hour of fuzzing, coverage report |
-| Bump versions | [`bump.yml`](.github/workflows/bump.yml) | weekly | pull request with newer versions of nginx, actions and linters; new security advisories |
-
-[`.github/versions.env`](.github/versions.env) has the version and checksum of all
-that CI downloads. See [CONTRIBUTING.md](CONTRIBUTING.md) for running the checks
-yourself.
 
 ## License
 

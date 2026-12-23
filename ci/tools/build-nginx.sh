@@ -10,7 +10,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 build() {
     local dir="$1"
     local args=(--with-compat --with-http_sub_module --with-http_gunzip_module
-        --with-http_gzip_static_module "${@:2}")
+        --with-http_gzip_static_module --with-http_ssl_module --with-http_v2_module "${@:2}")
     local stamp="$NGINX_SHA256 ${args[*]}"
     if [ -x "$dir/objs/nginx" ] && [ "$(cat "$dir/.stamp" 2>/dev/null)" = "$stamp" ]; then
         return

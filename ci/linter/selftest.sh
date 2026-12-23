@@ -126,6 +126,12 @@ policy_ 0 clean docs
 policy_ 1 bypass-yaml-extension runners
 policy_ 1 bypass-yaml-extension docs
 
+# The README badges: one missing, one for a workflow that is gone. The green one
+# has a workflow that only others call, which needs no badge.
+policy_msg_ docs-no-badge docs 'nightly\.yml has runs of its own but no badge'
+policy_msg_ docs-stale-badge docs 'workflow gone\.yml, which does not exist'
+policy_ 0 docs-call-only-ok docs
+
 # `on: [pull_request]` / `on: pull_request` are the same trigger as the mapping
 # form; both used to skip the runner-trust check, as did an inline
 # pull_request_target.
@@ -511,6 +517,156 @@ printf '#!/bin/sh\n[ "$1" != diff ] || exit 1\nexec "%s" "$@"\n' "$(command -v g
 chmod +x "$names/bin/git"
 case_ 2 "a failing git diff --cached is exit 2, not clean" \
     env LINT_MODE=staged "PATH=$names/bin:$PATH" ci/linter/lint-sh.sh
+
+# The checks that bump-pr.sh wants to be required are the jobs that ci.yml runs. A
+# renamed job would leave its old name required, and no pull request could merge.
+# required_ <tree>
+required_() {
+    WORKFLOW_POLICY_ROOT="$1" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import json, sys
+
+sys.path.insert(0, "ci/linter")
+import workflow_policy as policy
+
+ran = set()
+for _, call in policy.jobs(policy.load(policy.WORKFLOWS / "ci.yml")):
+    member = policy.load(policy.WORKFLOWS / call["uses"].rpartition("/")[2])
+    ran |= {f"{call['name']} / {job['name']}" for _, job in policy.jobs(member)}
+with open("ci/tools/required-checks.json") as f:
+    rules = json.load(f)["rules"]
+wanted = {c["context"] for r in rules for c in r["parameters"]["required_status_checks"]}
+for name in sorted(ran ^ wanted):
+    print("only", "in ci.yml:" if name in ran else "in required-checks.json:", name)
+sys.exit(ran != wanted)
+PY
+}
+case_ 0 "required checks: the same as the jobs of ci.yml" required_ .
+renamed="$badroot/renamed"
+mkdir -p "$renamed/.github"
+cp -r .github/workflows "$renamed/.github/"
+sed -i 's/^    name: Memcheck$/    name: Renamed/' "$renamed/.github/workflows/valgrind.yml"
+export -f required_
+case_ 1 "required checks: a renamed job is noticed" \
+    says_ "only in ci.yml: Valgrind / Renamed" bash -c 'required_ "$1"' _ "$renamed"
+
+# bump-pr.sh, in a repository of its own with a stub for GitHub. The stub logs its
+# arguments, makes the commit from what it is sent, and refuses auto-merge as GitHub
+# does. It can not show that GitHub waits for a check that is red, still running or
+# missing: that is GitHub's part. The script's part is to see that the check is
+# required, and never to merge by itself.
+pr="$badroot/pr"
+mkdir -p "$pr/ci/tools" "$pr/bin"
+cp ci/tools/bump-pr.sh ci/tools/required-checks.json "$pr/ci/tools/"
+printf 'old\n' > "$pr/tool.sh"
+chmod +x "$pr/tool.sh"
+printf 'old\n' > "$pr/gone"
+"${clean_env[@]}" git -C "$pr" init -q -b master
+"${clean_env[@]}" git -C "$pr" add ci tool.sh gone
+"${clean_env[@]}" git -C "$pr" -c user.name=t -c user.email=t@example.org \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm base
+cat > "$pr/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+# STUB_FAIL names the call that fails; the other STUB_ variables change an answer.
+set -euo pipefail
+printf '%s\n' "${*//$'\n'/ }" >> "$STUB_LOG"
+filter=.
+for arg; do [ "${last:-}" != --jq ] || filter="$arg"; last="$arg"; done
+answer() { jq -r "$filter"; }
+step() { [ "${STUB_FAIL:-}" != "$1" ] || { echo "stub: $1 failed" >&2; exit 1; }; }
+oid=1111111111111111111111111111111111111111
+case "$*" in
+    "api repos/o/r/git/refs "*) step ref ;;
+    "api graphql --input - "*)
+        step commit
+        sent="$(cat)"
+        GIT_INDEX_FILE="$(mktemp -u)"
+        export GIT_INDEX_FILE
+        trap 'rm -f "$GIT_INDEX_FILE"' EXIT
+        git read-tree HEAD
+        changes='.variables.input.fileChanges'
+        while IFS=$'\t' read -r path data; do
+            mode="$(git ls-files -s -- "$path" | cut -d' ' -f1)"
+            blob="$(base64 -d <<<"$data" | git hash-object -w --stdin)"
+            git update-index --cacheinfo "${STUB_MODE:-$mode},$blob,$path"
+        done < <(jq -r "$changes.additions[] | [.path, .contents] | @tsv" <<<"$sent")
+        jq -r "$changes.deletions[].path" <<<"$sent" | xargs -r git update-index --force-remove
+        jq -n --arg oid "$oid" --arg tree "$(git write-tree)" --argjson signed "${STUB_SIGNED:-true}" \
+            '{data: {createCommitOnBranch: {commit:
+                {oid: $oid, tree: {oid: $tree}, signature: {isValid: $signed}}}}}' | answer ;;
+    "api repos/o/r/pulls "*)
+        step pulls
+        echo "{\"node_id\": \"PR_1\", \"head\": {\"sha\": \"${STUB_PR_HEAD:-$oid}\"},
+            \"html_url\": \"https://example.org/pull/1\"}" | answer ;;
+    "api repos/o/r/rules/branches/master?"*)
+        step rules
+        jq '[{type: "pull_request", ruleset_id: 1}] + [.rules[] + {ruleset_id: 2}]' \
+            ci/tools/required-checks.json | jq "${STUB_RULES:-.}" | answer ;;
+    "api repos/o/r/rulesets/2 "*)
+        step ruleset
+        echo "{\"current_user_can_bypass\": \"${STUB_BYPASS:-never}\"}" | answer ;;
+    "api graphql "*enablePullRequestAutoMerge*)
+        step arm
+        [[ " $* " == *" head=${STUB_HEAD:-$oid} "* ]] || { echo "stub: the head moved" >&2; exit 1; }
+        echo ARMED >> "$STUB_LOG"
+        echo '{"data": {"enablePullRequestAutoMerge": {"pullRequest":
+            {"autoMergeRequest": {"mergeMethod": "MERGE"}}}}}' | answer ;;
+    *) echo "stub: unexpected call" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$pr/bin/gh"
+# pr_ <exit> <output text> <armed: 0 or 1> <last call> <description> [variable]...
+# A merge would be a call after the last one named here, and the stub refuses it.
+pr_() {
+    local want="$1" text="$2" armed="$3" last="$4" desc="$5"; shift 5
+    : > "$pr/log"
+    "${clean_env[@]}" git -C "$pr" reset -q --hard
+    printf 'new\n' > "$pr/tool.sh"
+    rm "$pr/gone"
+    case_ "$want" "bump-pr: $desc" says_ "$text" "${clean_env[@]}" "PATH=$pr/bin:$PATH" \
+        "STUB_LOG=$pr/log" GH_TOKEN=stub-token GITHUB_REPOSITORY=o/r "$@" "$pr/ci/tools/bump-pr.sh"
+    case_ 0 "bump-pr: $desc, auto-merge on: $armed" \
+        test "$(grep -cx ARMED "$pr/log")" -eq "$armed"
+    case_ 0 "bump-pr: $desc, last call" \
+        bash -c 'grep -vx ARMED "$0" | tail -n 1 | grep -qF -- "$1"' "$pr/log" "$last"
+    case_ 1 "bump-pr: $desc, no token in arguments or .git/config" \
+        grep -q stub-token "$pr/log" "$pr/.git/config"
+}
+arm=enablePullRequestAutoMerge
+pr_ 0 "GitHub merges it when the required checks are green" 1 "$arm" \
+    "with every check required, auto-merge is turned on"
+case_ 0 "bump-pr: the branch starts at the checked out commit" \
+    grep -qF "sha=$("${clean_env[@]}" git -C "$pr" rev-parse HEAD)" "$pr/log"
+pr_ 1 "does not require exactly" 0 rules/branches "a repository without the rule" \
+    'STUB_RULES=map(select(.type == "pull_request"))'
+# A red, running or missing check holds the merge only when it is required.
+checks='.[1].parameters.required_status_checks'
+while IFS= read -r name; do
+    pr_ 1 "does not require exactly" 0 rules/branches "$name is not required" \
+        "STUB_RULES=del(${checks}[] | select(.context == \"$name\"))"
+done < <(jq -r '.rules[].parameters.required_status_checks[].context' ci/tools/required-checks.json)
+pr_ 1 "does not require exactly" 0 rules/branches "one check too many is required" \
+    "STUB_RULES=$checks += [{context: \"x\", integration_id: 15368}]"
+pr_ 1 "does not require exactly" 0 rules/branches "a check that any app may report" \
+    "STUB_RULES=del(${checks}[0].integration_id)"
+pr_ 1 "can bypass ruleset 2" 0 rulesets/2 "a token that can bypass the rule" STUB_BYPASS=always
+pr_ 1 "the branch moved" 0 r/pulls "the head moved before the pull request" STUB_PR_HEAD=2222
+pr_ 1 "GitHub refused auto-merge" 0 "$arm" "the head moved after the pull request" STUB_HEAD=2222
+pr_ 1 "files and modes" 0 "graphql --input" "a commit that lost a file mode" STUB_MODE=100644
+pr_ 1 "is not signed" 0 "graphql --input" "a commit without a signature" STUB_SIGNED=false
+# An error at any step ends the run there.
+pr_ 1 "stub: ref failed" 0 git/refs "the branch already exists" STUB_FAIL=ref
+pr_ 1 "stub: commit failed" 0 "graphql --input" "no commit" STUB_FAIL=commit
+pr_ 1 "stub: pulls failed" 0 r/pulls "no pull request" STUB_FAIL=pulls
+pr_ 1 "could not be read" 0 rules/branches "the rules cannot be read" STUB_FAIL=rules
+pr_ 1 "can bypass ruleset 2 (unknown)" 0 rulesets/2 "the ruleset cannot be read" STUB_FAIL=ruleset
+# GitHub's answer when nothing holds the merge: no fall back to a direct one.
+pr_ 1 "GitHub refused auto-merge" 0 "$arm" "auto-merge is refused" STUB_FAIL=arm
+"${clean_env[@]}" git -C "$pr" reset -q --hard
+: > "$pr/log"
+case_ 0 "bump-pr: nothing changed" says_ "nothing changed" "${clean_env[@]}" \
+    "PATH=$pr/bin:$PATH" "STUB_LOG=$pr/log" GH_TOKEN=stub-token GITHUB_REPOSITORY=o/r \
+    "$pr/ci/tools/bump-pr.sh"
+case_ 1 "bump-pr: nothing changed, no call to GitHub" grep -q . "$pr/log"
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

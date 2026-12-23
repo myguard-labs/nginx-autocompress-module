@@ -1,4 +1,4 @@
-"""Next to stock gzip, the text filters, the zstd module, gunzip and the log."""
+"""Next to stock gzip, the text filters, zstd and brotli, gunzip and the log."""
 
 import gzip
 import os
@@ -19,6 +19,10 @@ ZSTD_SO = os.environ.get("ZSTD_SO") or str(
 LINES = b"".join(b"<p>line %d</p>\n" % n for n in range(4000))
 SSI = b'<!--# echo var="arg_word" -->\n<!--# include virtual="/part.html" -->\n' + LINES
 PART = b"<b>included</b>\n"
+# Built by ci/tools/build-brotli.sh.
+BROTLI_SO = os.environ.get("BROTLI_SO") or str(
+    Path(__file__).resolve().parents[2] / ".build/brotli/ngx_http_brotli_filter_module.so"
+)
 MANY = 1 << 20
 
 
@@ -35,6 +39,10 @@ def accel(request):
 
 def unzstd(data):
     return subprocess.run(["zstd", "-dcq"], input=data, capture_output=True, check=True).stdout
+
+
+def unbrotli(data):
+    return subprocess.run(["brotli", "-dc"], input=data, capture_output=True, check=True).stdout
 
 
 @contextmanager
@@ -225,6 +233,33 @@ class Zstd(Case):
                 alone = fetch(server.port, "/alone/page.html", GZIP)
                 self.assertEqual(response.body, alone.body)
                 self.assertIn("compressor created, level 3", server.module_log())
+
+
+class Brotli(Case):
+    """brotli wins for a client that takes both, whichever module loads first."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = web_root({"page.html": LINES}, cls.addClassCleanup)
+        ours = harness.MODULE_SO
+        orders = (("brotli first", (BROTLI_SO, ours)), ("brotli last", (ours, BROTLI_SO)))
+        cls.servers = {}
+        for name, modules in orders:
+            with load_order(*modules):
+                cls.servers[name] = start(cls, "brotli on;", root, outer="gzip on;")
+
+    def test_compressed_once_by_the_client_s_choice(self):
+        for name, server in self.servers.items():
+            for accepted, encoding, unpack in (
+                ("br", "br", unbrotli),
+                ("gzip", "gzip", gunzip),
+                ("br, gzip", "br", unbrotli),
+                ("gzip, br", "br", unbrotli),
+            ):
+                with self.subTest(name, accepted=accepted):
+                    response = fetch(server.port, "/page.html", {"Accept-Encoding": accepted})
+                    self.once(response, encoding)
+                    self.assertTrue(unpack(response.body) == LINES)
 
 
 class Ratio(Case):

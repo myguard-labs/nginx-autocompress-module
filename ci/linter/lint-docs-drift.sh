@@ -2,18 +2,18 @@
 # Copyright (C) 2026 Thijs Eilander
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# ci/linter/lint-docs-drift.sh -- README.md and .github/workflows/ describe the
-# same pipeline.
+# ci/linter/lint-docs-drift.sh -- the README.md badges and .github/workflows/
+# describe the same pipeline.
 #
 # The rule and the reasoning live in ci/linter/workflow_policy.py (subcommand
 # `docs`); this wrapper exists so run-all.sh picks the check up by glob and
 # LINT_ONLY=docs-drift selects it.
 #
 # Both drift directions are silent and neither fails anything else:
-#   * a workflow added with no README row is a gate nobody knows exists, so
-#     nobody notices when a later refactor deletes it;
-#   * a README row for a workflow that no longer exists is a badge that 404s and
+#   * a workflow added with no badge is a gate whose result nobody sees;
+#   * a badge or link for a workflow that no longer exists is a broken image and
 #     a documented guarantee the repo does not actually have.
+# A workflow that only other workflows call needs no badge: it has no runs.
 # This is a TEMPLATE repo: its README is the specification nine sibling modules
 # are rolled out against, so a stale claim there propagates.
 #

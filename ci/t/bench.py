@@ -98,8 +98,14 @@ class Client:
                 raise AssertionError(f"negative chunk size, {length}")
             if len(body) + length > 2 * size + KIB:
                 raise AssertionError("the response is too large")
-            body += self.stream.read(length + 2)[:-2]
-        self.stream.readline(KIB)
+            chunk = self.stream.read(length + 2)
+            if len(chunk) != length + 2:
+                raise AssertionError(f"truncated chunk: {len(chunk)} of {length + 2} bytes")
+            if not chunk.endswith(b"\r\n"):
+                raise AssertionError(f"a chunk is not followed by CRLF: {chunk[-2:]!r}")
+            body += chunk[:-2]
+        if (line := self.stream.readline(KIB)) != b"\r\n":
+            raise AssertionError(f"no empty line after the last chunk: {line!r}")
         # Decompressing each different body once checks them all.
         seen = self.bodies.setdefault(size, set())
         if body not in seen:

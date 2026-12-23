@@ -7,12 +7,22 @@
 #
 # Stages: build, clippy, unit, test, valgrind, asan, fuzz, coverage. NGINX=stable or
 # NGINX=oldest takes another nginx than the mainline one.
+#
+# The test stage runs its parts side by side; CHECK_JOBS sets how many at once, 1 is
+# one after the other. CARGO_BUILD_JOBS (default 8) bounds the compile jobs.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/tools/env.sh"
 cd "$ROOT"
+# What run_parts has running, for stop_parts.
+declare -A running=()
 export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
+# The test files that need a server, each ci/t/test_<name>.py. memory is first: it
+# is long, and the test stage starts its parts in this order.
+REQUEST_TESTS=(memory body cache coexist header config harness http2 proxy_cache)
+# Memory for one part of the test stage, a module build being the largest.
+PART_MIB=768
 
 stage_build() {
     ./ci/tools/build-nginx.sh
@@ -30,18 +40,113 @@ stage_unit() {
     cargo test --locked -p zlibng-unit
 }
 
+# Ends every part that still runs, with all that it started. Each part leads its own
+# process group.
+stop_parts() {
+    local pid
+    for pid in "${!running[@]}"; do
+        kill -TERM -- "-$pid" 2>/dev/null || true
+    done
+    # Time to clean up, then no more waiting.
+    for pid in "${!running[@]}"; do
+        for _ in {1..150}; do
+            kill -0 -- "-$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    done
+    running=()
+    rm -rf "${parts_dir:?}"
+}
+
+# run_parts <at a time> <command>...: the commands side by side. Each one's output is
+# printed whole when it ends, and those that failed are added to FAILED.
+run_parts() {
+    local jobs="$1" next=0 pid i status seconds
+    shift
+    local parts=("$@") command
+    running=() # process ID: index in parts
+    parts_dir="$(mktemp -d)"
+    trap stop_parts EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    while [ "$next" -lt "${#parts[@]}" ] || [ "${#running[@]}" -gt 0 ]; do
+        while [ "$next" -lt "${#parts[@]}" ] && [ "${#running[@]}" -lt "$jobs" ]; do
+            # It is there to print, even if the part is killed before it writes.
+            : >"$parts_dir/$next.out"
+            # Job control for this one: a process group, and SIGINT not ignored.
+            set -m
+            (
+                read -ra command <<<"${parts[next]}"
+                status=0
+                SECONDS=0
+                "${command[@]}" </dev/null >"$parts_dir/$next.out" 2>&1 || status=$?
+                echo "$status $SECONDS" >"$parts_dir/$next.status"
+            ) &
+            running[$!]="$next"
+            set +m
+            next=$((next + 1))
+        done
+        # Only waits; the exit statuses are in the files.
+        wait -n || true
+        for pid in "${!running[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                continue
+            fi
+            i="${running[$pid]}"
+            unset "running[$pid]"
+            # No file: the part was killed before it could write one.
+            status=unknown seconds="?"
+            if [ -f "$parts_dir/$i.status" ]; then
+                read -r status seconds <"$parts_dir/$i.status" || status=unknown
+            fi
+            echo "== ${parts[i]}: $seconds s, exit status $status"
+            cat "$parts_dir/$i.out"
+            [ "$status" = 0 ] || FAILED+=("${parts[i]}")
+        done
+    done
+    rm -rf "${parts_dir:?}"
+    trap - EXIT INT TERM
+}
+
 stage_test() {
     ./ci/tools/build-zstd.sh
-    ./ci/t/test-config.sh
-    ./ci/t/test-no-gzip.sh
-    ./ci/t/test-flags.sh
-    request_tests
-    python3 ci/t/bench.py --rounds 0
+    ./ci/tools/build-brotli.sh
+    # The parts share the downloaded tarballs, so these are fetched before them.
+    local tmp
+    tmp="$(mktemp -d)"
+    unpack_nginx "$NGINX_VERSION" "$NGINX_SHA256" "$tmp/nginx"
+    unpack_nginx "$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" "$tmp/nginx"
+    rm -rf "${tmp:?}"
+
+    # The request tests first: all but one are short, so the builds start soon.
+    local variants variant name jobs compile parts=()
+    for name in "${REQUEST_TESTS[@]}"; do
+        parts+=("python3 ci/t/test_$name.py")
+    done
+    variants="$(./ci/t/test-flags.sh --list)"
+    for variant in $variants; do
+        parts+=("./ci/t/test-flags.sh $variant")
+    done
+    parts+=(./ci/t/test-no-gzip.sh ./ci/t/test-config.sh "python3 ci/t/bench.py --rounds 0")
+
+    FAILED=()
+    jobs="$(python3 ci/tools/memcheck.py --jobs "$PART_MIB")"
+    echo "== ${#parts[@]} parts, $jobs at a time"
+    # At most five parts compile (test-flags.sh and test-no-gzip.sh). Side by side
+    # each gets half the jobs: 2.5 times CARGO_BUILD_JOBS in all.
+    compile="$CARGO_BUILD_JOBS"
+    [ "$jobs" -eq 1 ] || compile=$(((compile + 1) / 2))
+    CARGO_BUILD_JOBS="$compile" run_parts "$jobs" "${parts[@]}"
+    if [ "${#FAILED[@]}" -gt 0 ]; then
+        printf 'failed: %s\n' "${FAILED[@]}" >&2
+        return 1
+    fi
 }
 
 request_tests() {
     local name
-    for name in config header body cache coexist memory; do
+    for name in "${REQUEST_TESTS[@]}"; do
         python3 "ci/t/test_$name.py"
     done
 }
@@ -49,12 +154,14 @@ request_tests() {
 stage_valgrind() {
     ./ci/tools/build-nginx.sh valgrind
     ./ci/tools/build-zstd.sh
+    ./ci/tools/build-brotli.sh
     NGINX_BIN="$NGINX_DIR-valgrind/objs/nginx" python3 ci/tools/memcheck.py valgrind
 }
 
 stage_asan() {
     ./ci/tools/build-nginx.sh plain asan
     ./ci/tools/build-zstd.sh
+    ./ci/tools/build-brotli.sh
     NGINX_BUILD_DIR="$NGINX_DIR-asan/objs" CARGO_TARGET_DIR="$ROOT/target/asan" \
         CC=clang CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g" \
         RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 \
@@ -95,6 +202,7 @@ stage_coverage() {
     rm -rf "$dir/profiles"
     local MODULE_SO="$dir/release/${MODULE_SO##*/}"
     ./ci/tools/build-zstd.sh
+    ./ci/tools/build-brotli.sh
     request_tests
     "$tools/llvm-profdata" merge -sparse "$dir"/profiles/*.profraw -o "$dir/all.profdata"
     "$tools/llvm-cov" report "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT"/src/*.rs |
