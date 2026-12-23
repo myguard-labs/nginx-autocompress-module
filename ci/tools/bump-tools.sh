@@ -53,9 +53,10 @@ newest_on_pypi() {
     body="$(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
               "https://pypi.org/pypi/${pkg}/json")" || return 1
     printf '%s' "$body" | python3 -c '
-import json,sys
+import json,re,sys
 v = json.load(sys.stdin)["info"]["version"]
-if not v:
+# Also keeps anything but a version out of the Perl code below.
+if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", v):
     sys.exit(1)
 print(v)
 '

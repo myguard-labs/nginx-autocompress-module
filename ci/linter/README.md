@@ -1,8 +1,8 @@
 # Linters
 
 `run-all.sh` runs every `lint-*.sh` here, in parallel. The commit hook runs it on the
-staged files, CI on all of them. Exit status: 0 clean, 1 findings, 2 a tool is
-missing or nothing was selected.
+staged files, as they are on disk; CI runs it on the whole commit. Exit status: 0
+clean, 1 findings, 2 a tool is missing or nothing was selected.
 
 ```sh
 ci/linter/install-linters.sh            # --check only reports what is missing

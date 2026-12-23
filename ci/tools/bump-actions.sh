@@ -44,7 +44,7 @@ NOTES=()
 # the job stays green. Any failure to resolve a pin is fatal at the end.
 FAILED=0
 
-# One cache entry per repo: the same action is pinned in several workflows and
+# One cache entry per repo and major: the same action is pinned in several workflows and
 # each lookup is a rate-limited API call.
 declare -A RESOLVED_SHA RESOLVED_TAG
 
@@ -75,7 +75,9 @@ for pin in "${PINS[@]}"; do
         continue
     fi
 
-    if [ -z "${RESOLVED_SHA[$repo]:-}" ]; then
+    line="$repo@$major"
+
+    if [ -z "${RESOLVED_SHA[$line]:-}" ]; then
         # Releases, newest first. --exclude-pre-releases keeps an -rc out of a
         # production pin. A release whose tag is not vN.* is not on this line.
         newest_in_major=""
@@ -93,7 +95,7 @@ for pin in "${PINS[@]}"; do
         if [ -z "$newest_in_major" ]; then
             NOTES+=("FAILED $repo: no release resolved on the v${major} line (auth? rate limit? renamed repo?)")
             FAILED=1
-            RESOLVED_SHA[$repo]="-"; RESOLVED_TAG[$repo]="-"
+            RESOLVED_SHA[$line]="-"; RESOLVED_TAG[$line]="-"
             continue
         fi
 
@@ -110,12 +112,12 @@ for pin in "${PINS[@]}"; do
         if ! printf '%s' "$new_sha" | grep -qE '^[0-9a-f]{40}$'; then
             NOTES+=("FAILED $repo: could not resolve $newest_in_major to a commit sha")
             FAILED=1
-            RESOLVED_SHA[$repo]="-"; RESOLVED_TAG[$repo]="-"
+            RESOLVED_SHA[$line]="-"; RESOLVED_TAG[$line]="-"
             continue
         fi
 
-        RESOLVED_SHA[$repo]="$new_sha"
-        RESOLVED_TAG[$repo]="$newest_in_major"
+        RESOLVED_SHA[$line]="$new_sha"
+        RESOLVED_TAG[$line]="$newest_in_major"
 
         if [ -n "$newest_any" ] \
            && ! printf '%s' "$newest_any" | grep -qE "^v?${major}(\.|$)"; then
@@ -123,8 +125,8 @@ for pin in "${PINS[@]}"; do
         fi
     fi
 
-    new_sha="${RESOLVED_SHA[$repo]}"
-    new_tag="${RESOLVED_TAG[$repo]}"
+    new_sha="${RESOLVED_SHA[$line]}"
+    new_tag="${RESOLVED_TAG[$line]}"
     [ "$new_sha" = "-" ] && continue
     [ "$new_sha" = "$sha" ] && continue
 
@@ -136,33 +138,11 @@ for pin in "${PINS[@]}"; do
     # second action pinned to a different sha in the same file is untouched.
     # `--` before the paths: a filename could otherwise be read as an option.
     while IFS= read -r f; do
-        perl -pi -e "s{\Q$path\E\@\Q$sha\E # \Q$tag\E}{$path\@$new_sha # $new_tag}g" "$f"
+        # From the environment: a tag is upstream's text, not Perl code.
+        old="$path@$sha # $tag" new="$path@$new_sha # $new_tag" \
+            perl -pi -e 's/\Q$ENV{old}\E/$ENV{new}/g' "$f"
     done < <(grep -rlF "$path@$sha" .github/ -- 2>/dev/null || grep -rlF "$path@$sha" .github/)
 done
-
-# The header comments in several workflows repeat the pin as documentation
-# ("actions/checkout@v5 -> <sha>"). Those are the same second-copy hazard as the
-# trailing tag comment, so keep them in step.
-if [ "$DRY_RUN" = 0 ] && [ "$CHANGED" = 1 ]; then
-    for repo in "${!RESOLVED_SHA[@]}"; do
-        s="${RESOLVED_SHA[$repo]}"; t="${RESOLVED_TAG[$repo]}"
-        [ "$s" = "-" ] && continue
-        # The comment spells the action the way `uses:` does -- owner/repo, and
-        # for codeql-action a subpath too ("github/codeql-action/init@v4 -> ...").
-        # Matching on the bare repo name silently updates nothing.
-        #
-        # The tag pattern must accept a FULL tag, not a bare major. The
-        # replacement writes the resolved tag (v4.37.4), so a `@v?[0-9]+`
-        # selector matches the file once and never again: the next bump moves
-        # the `uses:` line (anchored on the sha) while the comment stays frozen
-        # at the previous week's tag and sha. Verified by running two bumps
-        # against a copy -- second pass selected zero files.
-        grep -rlE "# ${repo}(/[A-Za-z0-9._-]+)?@v?[0-9][0-9A-Za-z._-]* +-> +[0-9a-f]{40}" .github/ 2>/dev/null \
-        | while IFS= read -r f; do
-            perl -pi -e "s{(# \Q$repo\E(?:/[A-Za-z0-9._-]+)?\@)v?[0-9][0-9A-Za-z._-]*( +-> +)[0-9a-f]{40}}{\${1}$t\${2}$s}g" "$f"
-        done
-    done
-fi
 
 for n in "${NOTES[@]:-}"; do [ -n "$n" ] && echo "note: $n"; done
 

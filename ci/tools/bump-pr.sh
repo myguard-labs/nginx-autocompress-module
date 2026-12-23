@@ -27,12 +27,8 @@ case "$1" in
 esac
 ASKPASS
 chmod 700 "$askpass"
-# Forced: a second run on the same day replaces the branch of the first.
-GIT_ASKPASS="$askpass" git -c credential.helper= push --force origin "$branch"
-
-if [ -n "$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[].number')" ]; then
-    echo "the open pull request for $branch has the new commit"
-    exit 0
-fi
+# Not forced: somebody may have added to the branch of an earlier run today. Delete
+# that branch to run again.
+GIT_ASKPASS="$askpass" git -c credential.helper= push origin "$branch"
 gh pr create -R "$GITHUB_REPOSITORY" --base "$base" --head "$branch" --title "$title" \
     --body "Weekly update of the pinned nginx, action and linter versions. nginx tarballs are pinned by checksum; their PGP signatures were not checked."

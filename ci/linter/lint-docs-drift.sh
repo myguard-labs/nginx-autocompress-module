@@ -27,10 +27,8 @@
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-select_files '^(\.github/workflows/.*\.ya?ml|README\.md)$' "$@"
-[ "${#FILES[@]}" -gt 0 ] || { echo "lint-docs-drift: no workflow or README changes"; exit 0; }
-
+echo "lint-docs-drift"
 need python3 "apt-get install python3"
 # Whole-tree by nature: the check compares two SETS, so a narrowed file list
-# would let a workflow deletion pass whenever README.md was the only file staged.
+# would let the deletion of a workflow pass.
 exec python3 "$(git rev-parse --show-toplevel)/ci/linter/workflow_policy.py" docs
