@@ -55,6 +55,7 @@ class Cache(unittest.TestCase):
             gzip on;
             location /level3/ {{ alias {root}/; gzip_comp_level 3; }}
             location /level9/ {{ alias {root}/; gzip_comp_level 9; }}
+            location /whole/ {{ alias {root}/; gzip_buffers 40 256k; }}
             location /up/ {{
                 proxy_pass http://127.0.0.1:{upstream.port}/;
                 proxy_buffering off;
@@ -153,6 +154,18 @@ class Cache(unittest.TestCase):
         self.assertEqual(self.events(), ["returned, 1 idle"])
         self.page()
         self.assertEqual(self.events(), ["reused, level 2", "returned, 1 idle"])
+
+    def test_finished_response_passes_through(self):
+        """A client that takes the rest after the end does not start a compressor."""
+        # The buffers hold the whole response, which is more than the socket takes.
+        sock = connect(self.nginx.port, "/whole/noise.html", GZIP, receive_buffer=4096)
+        self.addCleanup(sock.close)
+        wait_for(
+            lambda: any("returned" in m for m in self.nginx.module_log()),
+            "the end of the compression",
+        )
+        self.assertTrue(gunzip(harness.Response(read_all(sock)).body) == NOISE)
+        self.assertEqual(self.events(), ["created, level 2", "returned, 1 idle"])
 
     def test_failed_creation_ends_only_that_request(self):
         # Room for nginx's own small allocations, not for a compressor.

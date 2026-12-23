@@ -15,7 +15,7 @@
 
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, replace, size_of};
-use core::{ptr, slice};
+use core::{fmt, ptr, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use flate2::{CompressError, FlushCompress, Status};
@@ -80,6 +80,25 @@ pub unsafe fn install() {
     }
 }
 
+/// `ngx_log_error!`, but only the test of the level is in the calling function. The
+/// macro has a buffer of 2 KiB, which would be in the stack frame of every filter call.
+macro_rules! log_line {
+    ($level:expr, $log:expr, $($text:tt)+) => {{
+        let log: *mut ngx_log_t = $log;
+        if (*log).log_level >= $level as ngx_uint_t {
+            write_line($level as ngx_uint_t, log, format_args!($($text)+));
+        }
+    }};
+}
+
+/// # Safety
+/// `log` must be live.
+#[cold]
+#[inline(never)]
+unsafe fn write_line(level: ngx_uint_t, log: *mut ngx_log_t, text: fmt::Arguments<'_>) {
+    ngx_log_error!(level, log, "{text}");
+}
+
 /// Runs a filter so that a panic ends this request, not the worker. The panic
 /// message goes to stderr, which nginx points at its error log.
 unsafe fn contained(
@@ -92,12 +111,13 @@ unsafe fn contained(
         Ok(Err(Failed)) => {}
         Err(_) => {
             // SAFETY: r is live, see the module comment.
-            let log = unsafe { (*(*r).connection).log };
-            ngx_log_error!(
-                NGX_LOG_ALERT,
-                log,
-                "zlibng: panic in the {place}, request ended"
-            );
+            unsafe {
+                log_line!(
+                    NGX_LOG_ALERT,
+                    (*(*r).connection).log,
+                    "zlibng: panic in the {place}, request ended"
+                );
+            }
         }
     }
     ERROR
@@ -108,7 +128,22 @@ unsafe fn next_header(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed> {
     unsafe { NEXT_HEADER.map(|next| next(r)).ok_or(Failed) }
 }
 
+/// Every response comes through here, so this is only the test for `gzip off`.
 unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
+    // SAFETY: r is live, see the module comment. Nothing here can panic.
+    unsafe {
+        if (*loc_conf(r)).enable == 0 {
+            return next_header(r).unwrap_or(ERROR);
+        }
+        filter_header(r)
+    }
+}
+
+/// `header_filter()` with `gzip on`. Not inlined, so that only these responses pay for
+/// its stack frame. A panic cannot leave an `extern "C"` function, so the caller needs
+/// no frame to stop one.
+#[inline(never)]
+unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment.
     unsafe {
         contained(r, "header filter", || {
@@ -131,8 +166,8 @@ unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
     unsafe { (*(*r).loc_conf.add(ngx_http_zlibng_filter_module.ctx_index)).cast() }
 }
 
-/// Whether stock gzip would compress the response for a client that takes gzip.
-/// These are its rules, in its order.
+/// Whether stock gzip, which is on, would compress the response for a client that takes
+/// gzip. These are its rules, in its order.
 unsafe fn compressible(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: r is live, see the module comment.
     unsafe {
@@ -140,12 +175,10 @@ unsafe fn compressible(r: *mut ngx_http_request_t) -> bool {
         let out = &raw mut (*r).headers_out;
         let encoding = (*out).content_encoding;
 
-        (*conf).enable != 0
-            && matches!(
-                (*out).status as ngx_int_t,
-                NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
-            )
-            && (encoding.is_null() || (*encoding).value.len == 0)
+        matches!(
+            (*out).status as ngx_int_t,
+            NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
+        ) && (encoding.is_null() || (*encoding).value.len == 0)
             && ((*out).content_length_n == -1
                 || (*out).content_length_n >= (*conf).min_length as i64)
             && !ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()
@@ -381,8 +414,32 @@ unsafe extern "C" fn cleanup(data: *mut c_void) {
     _ = catch_unwind(AssertUnwindSafe(|| ctx.release()));
 }
 
+/// Every body call of every response comes through here, so this is only the test for
+/// one that is not compressed, or no longer.
 unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_chain_t) -> ngx_int_t {
-    // SAFETY: r is live. The context is null or set by attach(), and only this
+    // SAFETY: r is live. The context is null or set by attach(). It is read through the
+    // raw pointer, without a reference. Nothing here can panic.
+    unsafe {
+        let shared = shared(r);
+        if shared.is_null() || ((*shared).ctx.done && !(*shared).ctx.failed) {
+            return next_body(r, input).unwrap_or(ERROR);
+        }
+        filter_body(r, input, shared)
+    }
+}
+
+/// `body_filter()` for a response that is being compressed. Not inlined and
+/// `extern "C"` for the same reasons as `filter_header()`.
+///
+/// # Safety
+/// `shared` is the context of `r`, and there is no reference to its `Ctx`.
+#[inline(never)]
+unsafe extern "C" fn filter_body(
+    r: *mut ngx_http_request_t,
+    input: *mut ngx_chain_t,
+    shared: *mut Shared,
+) -> ngx_int_t {
+    // SAFETY: r is live. The context was set by attach(), and only this
     // call uses the Ctx in it: gzip_ratio(), which the filters after this one can
     // call, reads only the sizes next to it. A filter that runs before this one can
     // start a second header pass for the same request
@@ -390,24 +447,14 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
     // and nginx has cleared the context. The filters after this one never re-enter it.
     unsafe {
         contained(r, "body filter", || {
-            let shared = shared(r);
-            let ctx = if shared.is_null() {
-                None
-            } else {
-                Some(&mut (*shared).ctx)
-            };
-            match ctx {
-                Some(ctx) if ctx.failed || !ctx.done => {
-                    // Stays set after an error or a panic.
-                    if replace(&mut ctx.failed, true) {
-                        return Err(Failed);
-                    }
-                    let rc = ctx.filter(r, input)?;
-                    ctx.failed = false;
-                    Ok(rc)
-                }
-                _ => next_body(r, input),
+            let ctx = &mut (*shared).ctx;
+            // Stays set after an error or a panic.
+            if replace(&mut ctx.failed, true) {
+                return Err(Failed);
             }
+            let rc = ctx.filter(r, input)?;
+            ctx.failed = false;
+            Ok(rc)
         })
     }
 }
@@ -492,27 +539,36 @@ impl Ctx {
         Ok(())
     }
 
-    /// Takes a compressor for this response.
+    /// Takes a compressor for this response. Not inlined: finding the thread-local list
+    /// takes a call, which the compiler would move to where every body call makes it.
+    #[inline(never)]
     fn acquire(&self, level: u32) -> Compressor {
         let (compressor, used) = cache::take(level);
-        ngx_log_error!(
-            NGX_LOG_DEBUG,
-            self.log,
-            "zlibng: compressor {}, level {level}",
-            if used { "reused" } else { "created" }
-        );
+        // SAFETY: the log is that of the request pool, which is live.
+        unsafe {
+            log_line!(
+                NGX_LOG_DEBUG,
+                self.log,
+                "zlibng: compressor {}, level {level}",
+                if used { "reused" } else { "created" }
+            );
+        }
         compressor
     }
 
-    /// Gives the compressor back, if the context has one.
+    /// Gives the compressor back, if the context has one. Not inlined, like `acquire()`.
+    #[inline(never)]
     fn release(&mut self) {
         if let Some(compressor) = self.compressor.take() {
             let idle = cache::put(compressor);
-            ngx_log_error!(
-                NGX_LOG_DEBUG,
-                self.log,
-                "zlibng: compressor returned, {idle} idle"
-            );
+            // SAFETY: the log is that of the request pool, which is live.
+            unsafe {
+                log_line!(
+                    NGX_LOG_DEBUG,
+                    self.log,
+                    "zlibng: compressor returned, {idle} idle"
+                );
+            }
         }
     }
 
@@ -632,7 +688,7 @@ impl Ctx {
             (*b).set_recycled(1);
             self.out_buf = b;
             self.bufs += 1;
-            ngx_log_error!(
+            log_line!(
                 NGX_LOG_DEBUG,
                 (*(*r).connection).log,
                 "zlibng: output buffer {}, {} bytes",
@@ -723,7 +779,7 @@ impl Ctx {
             // More calls are needed, but not if they change nothing.
             let more = !self.in_buf.is_null() || flush == FlushCompress::Finish;
             if status.is_err() || (more && !progress) {
-                ngx_log_error!(
+                log_line!(
                     NGX_LOG_ALERT,
                     (*(*r).connection).log,
                     "zlibng: compression failed: {status:?}"
