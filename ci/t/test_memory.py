@@ -28,10 +28,10 @@ gone = threading.Event()
 
 
 def half(request):
-    """Sends half of a small body of known length, then waits."""
+    """Sends half of a small body of known length, then waits longer than any test does."""
     request.start(headers={"Content-Length": "1000"})
     request.wfile.write(DATA[:500])
-    gone.wait(60)
+    gone.wait(120)
     request.close_connection = True
 
 
