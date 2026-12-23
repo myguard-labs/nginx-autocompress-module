@@ -13,8 +13,8 @@
 # Usage:  ci/linter/selftest.sh
 # Exit:   0 all controls held, 1 one or more did not.
 #
-# Runs in about a second: no case invokes a real checker (LINT_ONLY values are
-# either bogus or rejected before dispatch), so no linter needs to be installed.
+# Runs in about a second: no linter needs to be installed (LINT_ONLY values are
+# either bogus or rejected before dispatch; lint-nginx.sh is plain grep).
 #
 # Extend: add a case() line. Keep each case asserting a specific exit status,
 # and prefer a case where the OLD, broken behaviour would have passed.
@@ -143,8 +143,8 @@ policy_ 0 member-with-push-ok cadence
 # The three ways a secret goes missing between a caller and a member, none of
 # which fails anything at the time it is introduced. `inherit` is green and
 # merely over-broad; an untyped declaration starts the call with an empty
-# string; an undeclared secret is dropped at the boundary while both halves
-# read as correct in isolation. These run as a GROUP with secrets-typed-ok:
+# string; GitHub refuses a call that passes an undeclared secret, though both
+# halves read as correct in isolation. These run as a GROUP with secrets-typed-ok:
 # this repo declares no secrets, so without a green fixture that DOES, the
 # three reds would be equally consistent with "any mention of a secret is
 # flagged" -- and the live check would be asserting green over an empty set.
@@ -208,22 +208,26 @@ policy_ 1 schedule-only-runner-labels runners
 # leaves the tree dirty on every run, and a test which mutates the repo it is
 # testing is a worse problem than the stale fixture it fixes.
 ok_src="ci/linter/fixtures/policy/schedule-only-runner-labels-ok"
-if approved="$(python3 ci/linter/fixture-selector.py 2>/dev/null)" \
-   && [ -n "$approved" ] && [ -d "$ok_src" ]; then
-    ok_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lint-okfix.XXXXXX")"
-    cp -r "$ok_src/." "$ok_tmp/"
-    python3 ci/linter/fixture-selector.py --write \
-        "$ok_tmp/.github/workflows/nightly.yml"
-    case_ 0 "policy runners: schedule-only-runner-labels-ok (selector from workflow_policy)" \
-        env "WORKFLOW_POLICY_ROOT=$ok_tmp" \
-        python3 ci/linter/workflow_policy.py runners
-    rm -rf "$ok_tmp"
-else
+approved="$(python3 ci/linter/fixture-selector.py)"
+sel_rc=$?
+if [ "$sel_rc" -eq 3 ]; then
     # Hosted-only repo: SELF_HOSTED_ALLOWED is off, so there is no approved
     # self-hosted selector for a positive control to assert. Say so rather
     # than silently skipping -- a control that vanishes is the failure mode
     # this whole file exists to catch.
     echo "skip policy runners: schedule-only-runner-labels-ok (SELF_HOSTED_ALLOWED off: hosted-only)"
+elif [ "$sel_rc" -eq 0 ] && [ -n "$approved" ] && [ -d "$ok_src" ] \
+    && ok_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lint-okfix.XXXXXX")" \
+    && cp -r "$ok_src/." "$ok_tmp/" \
+    && python3 ci/linter/fixture-selector.py --write \
+        "$ok_tmp/.github/workflows/nightly.yml"; then
+    case_ 0 "policy runners: schedule-only-runner-labels-ok (selector from workflow_policy)" \
+        env "WORKFLOW_POLICY_ROOT=$ok_tmp" \
+        python3 ci/linter/workflow_policy.py runners
+    rm -rf "$ok_tmp"
+else
+    echo "FAIL policy runners: schedule-only-runner-labels-ok could not be set up" >&2
+    rc=1
 fi
 
 # WIRING CONTROLS. These assert that a checker is reachable at all, which is a
@@ -289,6 +293,63 @@ printf '#!/bin/sh\n[ "$1" != ls-files ] || exit 1\nexec "%s" "$@"\n' "$(command 
 chmod +x "$badroot/bin/git"
 case_ 2 "a failing git ls-files is exit 2, not clean" \
     env -u LINT_MODE "PATH=$badroot/bin:$PATH" ci/linter/lint-sh.sh
+
+# The bump scripts, on a copy of the tree with a stub for the network.
+bump="$badroot/bump"
+mkdir -p "$bump/ci/tools" "$bump/ci/linter" "$bump/.github/workflows" "$bump/bin"
+cp ci/tools/bump-actions.sh ci/tools/bump-tools.sh "$bump/ci/tools/"
+old_sha="$(printf '%040d' 1)" tag_sha="$(printf '%040d' 2)" commit_sha="$(printf '%040d' 3)"
+printf '      - uses: actions/checkout@%s # v5\n' "$old_sha" > "$bump/pin.orig"
+cat > "$bump/bin/gh" <<'STUB'
+#!/bin/sh
+case "$1 $2" in
+    "release list") echo v5.1.0 ;;
+    "api repos/actions/checkout/git/ref/tags/v5.1.0") echo "$STUB_REF"; exit "${STUB_RC:-0}" ;;
+    "api repos/actions/checkout/git/tags/"*) echo "commit $STUB_COMMIT" ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$bump/bin/gh"
+# bump_ <exit> <expected pin> <ref answer> <ref exit> <description>
+bump_() {
+    cp "$bump/pin.orig" "$bump/.github/workflows/x.yml"
+    case_ "$1" "bump-actions: $5" env "PATH=$bump/bin:$PATH" "STUB_REF=$3" "STUB_RC=$4" \
+        "STUB_COMMIT=$commit_sha" "$bump/ci/tools/bump-actions.sh"
+    case_ 0 "bump-actions: $5, pin" grep -q "@$2 " "$bump/.github/workflows/x.yml"
+}
+bump_ 1 "$old_sha" "" 1 "a failing lookup changes nothing"
+bump_ 1 "$old_sha" "tree $tag_sha" 0 "an unexpected type changes nothing"
+bump_ 0 "$commit_sha" "tag $tag_sha" 0 "an annotated tag gives its commit"
+bump_ 0 "$commit_sha" "commit $commit_sha" 0 "a lightweight tag"
+
+printf '#!/bin/sh\necho %s\n' "'{\"info\": {\"version\": \"2.0.0\"}}'" > "$bump/bin/curl"
+chmod +x "$bump/bin/curl"
+# pins_ <exit> <version in the installer> <version in lint-c.sh> <description>
+pins_() {
+    printf 'semgrep==%s\nruff==%s\n' "$2" 2.0.0 > "$bump/ci/linter/install-linters.sh"
+    printf 'semgrep==%s\n' "$3" > "$bump/ci/linter/lint-c.sh"
+    case_ "$1" "bump-tools: $4" env "PATH=$bump/bin:$PATH" "$bump/ci/tools/bump-tools.sh" --dry-run
+}
+pins_ 0 2.0.0 2.0.0 "equal pins, already newest"
+pins_ 1 2.0.0 1.0.0 "one pin behind, the first already newest"
+pins_ 1 1.0.0 0.9.0 "pins that disagree before a bump"
+
+# lint-nginx.sh on one file: the file name is printed, and NOLINT-nginx holds for
+# the include order.
+ngx="$badroot/ngx"
+mkdir -p "$ngx/ci/linter" "$ngx/src"
+git -C "$ngx" init -q
+cp ci/linter/lib.sh ci/linter/lint-nginx.sh "$ngx/ci/linter/"
+# nginx_ <exit> <output regex> <first line of the file> <description>
+nginx_() {
+    printf '%s\n#include <ngx_config.h>\n' "$3" > "$ngx/src/x.c"
+    case_ "$1" "lint-nginx: $4" bash -c 'cd "$0" && out="$(ci/linter/lint-nginx.sh src/x.c)"
+        rc=$?; printf "%s\n" "$out"; printf "%s\n" "$out" | grep -qE "$1" || exit 9
+        exit "$rc"' "$ngx" "$2"
+}
+nginx_ 1 'src/x\.c:1:.*include' '#include <ngx_core.h>' "include order is checked"
+nginx_ 0 'clean' '#include <ngx_core.h> /* NOLINT-nginx */' "include order honours NOLINT-nginx"
+nginx_ 1 'src/x\.c:1:.*trailing' '// x ' "one file still gives file:line"
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

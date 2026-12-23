@@ -158,6 +158,18 @@ for e in "${PIPX_TOOLS[@]}"; do
     if [ "$need" -eq 1 ]; then
         echo "installing: $spec"
         pipx install --force "$spec" || rc=1
+        # pipx installs into its own directory; an older copy earlier on PATH
+        # still wins.
+        if [ -n "$want" ]; then
+            hash -r
+            got="$("$tool" --version 2>/dev/null | head -1)"
+            case " $got " in
+                *" $want "*) ;;
+                *) echo "$tool: want $want, but $(command -v "$tool" || echo "nothing on PATH")" \
+                        "reports '$got'" >&2
+                   rc=1 ;;
+            esac
+        fi
     fi
 done
 

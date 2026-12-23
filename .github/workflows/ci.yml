@@ -1,7 +1,8 @@
 name: CI
 
 # The only workflow that a pull request starts; it calls all others. There is no
-# push trigger: the merge commit has the same tree as the tested pull request.
+# push trigger: the merge commit has the tested tree only if master did not move
+# after the run.
 #
 # Jobs run side by side. Five of them take a self-hosted runner, of which there are
 # six; Lint and CodeQL use GitHub's.

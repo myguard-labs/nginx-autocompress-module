@@ -99,16 +99,19 @@ for pin in "${PINS[@]}"; do
             continue
         fi
 
-        # Resolve the tag to a COMMIT sha. A tag object's own sha is not the
-        # commit; ^{} dereferences an annotated tag, which most actions use.
-        # Getting this wrong pins a sha the runner cannot check out.
-        new_sha="$(gh api "repos/$repo/git/ref/tags/$newest_in_major" \
-                     -q '.object.sha' 2>/dev/null || true)"
-        obj_type="$(gh api "repos/$repo/git/ref/tags/$newest_in_major" \
-                     -q '.object.type' 2>/dev/null || true)"
-        if [ "$obj_type" = "tag" ]; then
-            new_sha="$(gh api "repos/$repo/git/tags/$new_sha" -q '.object.sha' 2>/dev/null || true)"
-        fi
+        # Resolve the tag to a COMMIT sha. An annotated tag points at a tag
+        # object, whose own sha the runner cannot check out, so follow it (a
+        # bounded number of times). Type and sha come from one call: a failed
+        # call leaves nothing, and only a commit is accepted.
+        obj="$(gh api "repos/$repo/git/ref/tags/$newest_in_major" \
+                 -q '.object.type + " " + .object.sha' 2>/dev/null)" || obj=""
+        for _ in 1 2 3 4 5; do
+            [[ $obj == "tag "* ]] || break
+            obj="$(gh api "repos/$repo/git/tags/${obj#tag }" \
+                     -q '.object.type + " " + .object.sha' 2>/dev/null)" || obj=""
+        done
+        new_sha=""
+        [[ $obj == "commit "* ]] && new_sha="${obj#commit }"
         if ! printf '%s' "$new_sha" | grep -qE '^[0-9a-f]{40}$'; then
             NOTES+=("FAILED $repo: could not resolve $newest_in_major to a commit sha")
             FAILED=1

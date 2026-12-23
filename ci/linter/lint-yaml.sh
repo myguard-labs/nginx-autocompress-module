@@ -7,11 +7,6 @@
 # makes the job pass while checking nothing. actionlint is the only checker
 # here that reads them as GitHub Actions rather than as YAML.
 #
-#   -ignore 'label ".+" is unknown'
-#       actionlint carries a FIXED list of runner images and flags newer
-#       ones (ubuntu-26.04, ubuntu-26.04-arm) as unknown. Every such report is
-#       about the linter's age, not the workflow. Drop the ignore once
-#       actionlint is new enough to know the labels this repo targets.
 #   -ignore 'reusable workflow call "\$/...'
 #       GitHub reads `uses: $/...` as this repository since July 2026, and zizmor
 #       wants it instead of `./`. actionlint 1.7.12 does not know it yet.
@@ -60,8 +55,7 @@ if [ "${#WF[@]}" -gt 0 ]; then
     need actionlint "go install github.com/rhysd/actionlint/cmd/actionlint@latest  (see install-linters.sh)"
     say "actionlint (${#WF[@]} workflow(s))"
     SHELLCHECK_OPTS=-Swarning \
-        actionlint -ignore 'label ".+" is unknown' \
-        -ignore 'reusable workflow call "\$/\.github/workflows/[a-z-]+\.yml" at "uses" is not following' \
+        actionlint -ignore 'reusable workflow call "\$/\.github/workflows/[a-z-]+\.yml" at "uses" is not following' \
         "${WF[@]}" || rc=1
 
     need zizmor "pipx install zizmor"

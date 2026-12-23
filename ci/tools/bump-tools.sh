@@ -45,6 +45,19 @@ TOOLS=(
     "ruff:ci/linter/install-linters.sh"
 )
 
+# Every pin of $1 under .github and ci that is not version $2.
+#
+# ci/tools/bump-{tools,actions,versions}.sh are excluded because they are ABOUT
+# pins: any version literal in them is prose in a comment, not a pin to keep in
+# step.
+stray_pins() {
+    grep -rhoE "$1==[0-9]+(\.[0-9]+)*" \
+        --include='*.yml' --include='*.yaml' --include='*.sh' \
+        --exclude='bump-tools.sh' --exclude='bump-actions.sh' \
+        --exclude='bump-versions.sh' \
+        .github ci 2>/dev/null | sort -u | grep -vxF "$1==$2" || true
+}
+
 newest_on_pypi() {
     # /json returns every release; info.version is the newest NON-prerelease,
     # which is what a CI pin wants. Fail loudly rather than emit an empty
@@ -66,8 +79,8 @@ for entry in "${TOOLS[@]}"; do
     pkg="${entry%%:*}"
     files="${entry#*:}"
 
-    # Current pin, read from the first file that has one. All files are asserted
-    # to agree at the end, so any of them is a valid source of truth here.
+    # Current pin, read from the first file that has one. All other pins must
+    # agree with it (checked below), so any of them is a valid source.
     cur=""
     for f in $files; do
         [ -f "$f" ] || continue
@@ -76,6 +89,16 @@ for entry in "${TOOLS[@]}"; do
     done
     if [ -z "$cur" ]; then
         echo "FAILED ${pkg}: no ${pkg}== pin found in any of its listed files" >&2
+        FAILED=1
+        continue
+    fi
+
+    # Before the "already newest" shortcut and before any write, so a copy that
+    # lags is reported on every run, --dry-run included.
+    stray="$(stray_pins "$pkg" "$cur")"
+    if [ -n "$stray" ]; then
+        echo "FAILED ${pkg}: pins disagree with ${cur}:" >&2
+        printf '  %s\n' "$stray" >&2
         FAILED=1
         continue
     fi
@@ -103,17 +126,7 @@ for entry in "${TOOLS[@]}"; do
     # The sync IS the feature -- assert it rather than assume the loop above
     # covered every copy. A pin that reappears somewhere unlisted must fail the
     # bump, not ship a split-brain version.
-    #
-    # ci/tools/bump-{tools,actions,versions}.sh are excluded because they are
-    # ABOUT pins: any version literal in them is prose in a comment, not a pin
-    # to keep in step. Without this the check matched its own documentation and
-    # aborted the first real bump halfway through the rewrite -- and --dry-run
-    # never reproduced it, because the assertion only runs on the write path.
-    stray="$(grep -rhoE "${pkg}==[0-9]+(\.[0-9]+)*" \
-                --include='*.yml' --include='*.yaml' --include='*.sh' \
-                --exclude='bump-tools.sh' --exclude='bump-actions.sh' \
-                --exclude='bump-versions.sh' \
-                .github ci 2>/dev/null | sort -u | grep -v "^${pkg}==${new}$" || true)"
+    stray="$(stray_pins "$pkg" "$new")"
     if [ -n "$stray" ]; then
         echo "FATAL: ${pkg} pins disagree after bump:" >&2
         printf '  %s\n' "$stray" >&2

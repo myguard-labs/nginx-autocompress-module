@@ -606,10 +606,10 @@ def check_secrets() -> int:
     """A member declares the secrets it needs, by name and typed; no `inherit`.
 
     `workflow_call: {}` with no `secrets:` stanza is not "this member needs no
-    secrets" -- it is "this member can never receive one". An undeclared secret
-    is simply not passed, so a member that starts needing a token gets an empty
-    string and fails somewhere downstream of the cause: a checkout that 404s, a
-    curl that 401s. Nothing says the secret was dropped at the call boundary.
+    secrets" -- it is "this member can never receive one". A member that starts
+    using a token it does not declare gets an empty string and fails somewhere
+    downstream of the cause: a checkout that 404s, a curl that 401s. A caller
+    that does pass an undeclared secret is refused by GitHub when the run starts.
 
     The stance this enforces is (a) of the two available: every member names the
     secrets it needs with `required: true`, and callers wire them explicitly.
@@ -737,8 +737,8 @@ def check_secrets() -> int:
             for name in sorted(set(passed) - declared[member]):
                 errors.append(
                     f"{path.name} job `{job}` passes secret `{name}` to "
-                    f"{member}, which does not declare it -- it is silently "
-                    "dropped at the call boundary"
+                    f"{member}, which does not declare it -- GitHub refuses "
+                    "to start the call"
                 )
 
     total = sum(len(v) for v in declared.values())

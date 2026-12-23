@@ -36,7 +36,7 @@ rc=0
 # rule <name> <ere> <message> -- report every matching line not marked NOLINT.
 rule() {
     local name="$1" re="$2" msg="$3" hits
-    hits=$(grep -nE "$re" "${FILES[@]}" 2>/dev/null | grep -v 'NOLINT-nginx' || true)
+    hits=$(grep -nHE "$re" "${FILES[@]}" 2>/dev/null | grep -v 'NOLINT-nginx' || true)
     [ -n "$hits" ] || return 0
     printf '%s\n' "$hits" | sed "s/^/  /; s/$/    [$name: $msg]/"
     rc=1
@@ -83,7 +83,7 @@ for f in "${FILES[@]}"; do
                 first_ngx=""
             fi ;;
         esac
-        if [ -n "$first_ngx" ] && ! printf '%s' "$first_ngx" | grep -q 'ngx_config\.h'; then
+        if [ -n "$first_ngx" ] && ! printf '%s' "$first_ngx" | grep -qE 'ngx_config\.h|NOLINT-nginx'; then
             printf '  %s:    [include: ngx_config.h must be the first ngx_ include]\n' \
                    "$f:${first_ngx%%:*}"
             rc=1
