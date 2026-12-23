@@ -12,11 +12,14 @@
 #   ci/linter/install-linters.sh --check    report only, install nothing
 #   ci/linter/install-linters.sh --force    reinstall even if present
 #
-# Needs sudo for the apt-get step; the pipx step installs into
-# ~/.local/bin (make sure it is on PATH).
+# Needs sudo for the apt-get step. The pipx step installs into pipx's bin
+# directory, usually ~/.local/bin. In a GitHub job (GITHUB_PATH set) the
+# script puts that directory first on PATH, also for the later steps.
+# Elsewhere, put it on PATH yourself.
 #
-# Side effects: apt-get install, pipx install, rustup, and one curl of
-# the actionlint release tarball into /usr/local/bin.
+# Side effects: apt-get install, pipx install, rustup, one curl of the
+# actionlint release tarball into /usr/local/bin, and in a GitHub job one
+# line in $GITHUB_PATH.
 #
 # Extend: add a line to the APT/PIPX lists. Anything needing a bespoke
 # install gets its own function at the bottom, next to install_actionlint.
@@ -27,7 +30,7 @@ CHECK=0 FORCE=0
 case "${1:-}" in
     --check) CHECK=1 ;;
     --force) FORCE=1 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     "") ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
 esac
@@ -129,9 +132,30 @@ if [ "${#NEED[@]}" -gt 0 ]; then
 else
     echo "nothing to do"
 fi
+# apt installs for the system's python3. A virtualenv or another python3 first
+# on PATH does not see those packages.
+for e in "${PY_MODULES[@]}"; do
+    mod="${e%%:*}"
+    if ! have_mod "$mod"; then
+        echo "$(command -v python3 || echo "python3 (not on PATH)") cannot import $mod" >&2
+        rc=1
+    fi
+done
 
 step "pipx"
 have pipx || $SUDO apt-get install -y --no-install-recommends pipx || rc=1
+# A self-hosted runner can have older copies on PATH and lack pipx's bin
+# directory there. This comes before the loop, so the loop tests the PATH that
+# the linters get.
+if [ -n "${GITHUB_PATH:-}" ]; then
+    if bin="$(pipx environment --value PIPX_BIN_DIR)" && [ -n "$bin" ]; then
+        export PATH="$bin:$PATH"
+        printf '%s\n' "$bin" >> "$GITHUB_PATH" || rc=1
+    else
+        echo "pipx gives no bin directory (PIPX_BIN_DIR)" >&2
+        rc=1
+    fi
+fi
 # A pinned spec (tool==version) must end up at THAT version, so presence of the
 # binary is not enough to skip the install: `have semgrep` is true for any
 # version, including the one the pin was just bumped away from. Compare the
@@ -158,8 +182,8 @@ for e in "${PIPX_TOOLS[@]}"; do
     if [ "$need" -eq 1 ]; then
         echo "installing: $spec"
         pipx install --force "$spec" || rc=1
-        # pipx installs into its own directory; an older copy earlier on PATH
-        # still wins.
+        # pipx installs into its own directory. An older copy earlier on PATH
+        # still wins, so check which version runs now.
         if [ -n "$want" ]; then
             hash -r
             got="$("$tool" --version 2>/dev/null | head -1)"

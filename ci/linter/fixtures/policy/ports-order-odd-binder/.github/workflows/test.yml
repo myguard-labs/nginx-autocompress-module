@@ -1,0 +1,87 @@
+name: Test
+on:
+  pull_request:
+jobs:
+  word:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 18880
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          env NOTE=py_compile prove ci/t
+      - run: |
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+  nested:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 18980
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          echo "$(printf "%s # marker" x)"; prove ci/t
+      - run: |
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+  expansion:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 19080
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          echo "${x:-"a # b"}"; prove ci/t
+      - run: |
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+  lines:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 19180
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          echo "$(date)
+          # b"; prove ci/t
+      - run: |
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+  comment:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 19280
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          echo "$(date)" # ci/tools/max-port.sh comes later
+      - run: |
+          prove ci/t
+      - run: |
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+  same:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 19380
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          echo "$(date)" # ci/tools/max-port.sh comes later
+          prove ci/t
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+  hidden:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 19480
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          prove ci/t
+      - run: |
+          echo "port #1"; ci/tools/max-port.sh "$TEST_BASE_PORT"
+  pattern:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 19580
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          [[ a == @(b| # c) ]] || prove ci/t
+      - run: |
+          ci/tools/max-port.sh "$TEST_BASE_PORT"

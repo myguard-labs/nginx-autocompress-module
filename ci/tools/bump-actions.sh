@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # ci/tools/bump-actions.sh -- move every `uses: owner/repo@<sha> # <tag>` pin in
-# .github/ to the newest release of the tag's MAJOR line, rewriting both the sha
-# and the trailing tag comment.
+# .github/ to the highest release of the tag's MAJOR line, rewriting both the sha
+# and the trailing tag comment. A pin never moves to a lower version.
 #
 #   ci/tools/bump-actions.sh [--dry-run]
 #
@@ -22,7 +22,7 @@
 #
 # v5 -> v6 is a breaking change by semver, and an unattended PR that silently
 # crosses it turns a green CI into a debugging session nobody scheduled. This
-# resolves the newest release WITHIN the pinned major (v5 -> newest v5.x) and
+# resolves the highest release WITHIN the pinned major (v5 -> highest v5.x) and
 # reports a waiting major bump as a note for a human to do deliberately.
 #
 # Requires: gh (authenticated), git. Network: api.github.com.
@@ -43,6 +43,12 @@ NOTES=()
 # into a no-op that reports success every week -- the pins rot in place while
 # the job stays green. Any failure to resolve a pin is fatal at the end.
 FAILED=0
+
+# The highest of the version tags on stdin, compared as numbers, with or without v.
+highest() {
+    awk '{ k = $0; sub(/^v/, "", k); print k "\t" $0 }' \
+        | sort -t "$(printf '\t')" -k1,1V | tail -n 1 | cut -f2
+}
 
 # One cache entry per repo and major: the same action is pinned in several workflows and
 # each lookup is a rate-limited API call.
@@ -78,22 +84,23 @@ for pin in "${PINS[@]}"; do
     line="$repo@$major"
 
     if [ -z "${RESOLVED_SHA[$line]:-}" ]; then
-        # Releases, newest first. --exclude-pre-releases keeps an -rc out of a
-        # production pin. A release whose tag is not vN.* is not on this line.
-        newest_in_major=""
-        newest_any=""
-        while read -r t; do
-            [ -n "$t" ] || continue
-            [ -n "$newest_any" ] || newest_any="$t"
-            if printf '%s' "$t" | grep -qE "^v?${major}(\.|$)"; then
-                newest_in_major="$t"
-                break
-            fi
-        done < <(gh release list --repo "$repo" --limit 40 \
-                    --exclude-pre-releases --json tagName -q '.[].tagName' 2>/dev/null || true)
+        # Every release, without drafts and pre-releases. The API lists them by
+        # date, so the highest version can be on any page.
+        if ! releases="$(gh api --paginate "repos/$repo/releases?per_page=100" \
+                -q '.[] | select((.draft or .prerelease) | not) | .tag_name' 2>/dev/null)"; then
+            NOTES+=("FAILED $repo: the release list could not be read (auth? rate limit? renamed repo?)")
+            FAILED=1
+            RESOLVED_SHA[$line]="-"; RESOLVED_TAG[$line]="-"
+            continue
+        fi
+        # Only vN, vN.N and so on name a version.
+        versions="$(printf '%s\n' "$releases" | grep -E '^v?[0-9]+(\.[0-9]+)*$' || true)"
+        newest_in_major="$(printf '%s\n' "$versions" \
+            | { grep -E "^v?${major}(\.|$)" || true; } | highest)"
+        newest_any="$(printf '%s\n' "$versions" | highest)"
 
         if [ -z "$newest_in_major" ]; then
-            NOTES+=("FAILED $repo: no release resolved on the v${major} line (auth? rate limit? renamed repo?)")
+            NOTES+=("FAILED $repo: no release on the v${major} line")
             FAILED=1
             RESOLVED_SHA[$line]="-"; RESOLVED_TAG[$line]="-"
             continue
@@ -122,8 +129,8 @@ for pin in "${PINS[@]}"; do
         RESOLVED_SHA[$line]="$new_sha"
         RESOLVED_TAG[$line]="$newest_in_major"
 
-        if [ -n "$newest_any" ] \
-           && ! printf '%s' "$newest_any" | grep -qE "^v?${major}(\.|$)"; then
+        newest_major="${newest_any#v}"
+        if [ "${newest_major%%.*}" -gt "$major" ]; then
             NOTES+=("$repo: newer MAJOR available ($newest_any) -- bump by hand, it may break")
         fi
     fi
@@ -132,6 +139,11 @@ for pin in "${PINS[@]}"; do
     new_tag="${RESOLVED_TAG[$line]}"
     [ "$new_sha" = "-" ] && continue
     [ "$new_sha" = "$sha" ] && continue
+    if [ "${tag#v}" != "${new_tag#v}" ] \
+       && [ "$(printf '%s\n' "$new_tag" "$tag" | highest)" = "$tag" ]; then
+        NOTES+=("kept $path at $tag: the highest release found is $new_tag")
+        continue
+    fi
 
     echo "bump $path: ${sha:0:12} ($tag) -> ${new_sha:0:12} ($new_tag)"
     CHANGED=1

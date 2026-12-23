@@ -186,6 +186,24 @@ policy_ 1 secrets-required-not-wired secrets
 policy_ 1 secrets-required-not-wired-self secrets
 policy_ 0 secrets-typed-ok secrets
 
+# A member without a secrets: block in the scalar and list spellings of `on:`,
+# and a member that reads a secret it never declares.
+policy_msg_ secrets-undeclared-short-on secrets 'job `scalar` passes secret'
+policy_msg_ secrets-undeclared-short-on secrets 'job `list` passes secret'
+policy_ 0 secrets-short-on-ok secrets
+policy_msg_ secrets-used-undeclared secrets 'reads secret `API_TOKEN` without declaring'
+policy_msg_ secrets-used-undeclared secrets 'reads secret `OTHER_KEY` without declaring'
+policy_ 0 secrets-used-declared-ok secrets
+
+# The order of verifier and binder, next to comments and commands that only name
+# one of them.
+policy_msg_ ports-order-commented-verifier ports 'at step 3, after step 2'
+for job in word nested expansion lines comment hidden pattern; do
+    policy_msg_ ports-order-odd-binder ports "test\.yml:$job runs .*has already bound"
+done
+policy_msg_ ports-order-odd-binder ports 'test\.yml:same binds the band earlier'
+policy_ 0 ports-order-nonbinding-ok ports
+
 # A mistyped pool label in a schedule-only workflow. The trust half of the
 # runners check does not apply to a workflow no fork can reach, and skipping it
 # used to skip the LABEL membership test with it -- while actionlint, the only
@@ -294,17 +312,28 @@ chmod +x "$badroot/bin/git"
 case_ 2 "a failing git ls-files is exit 2, not clean" \
     env -u LINT_MODE "PATH=$badroot/bin:$PATH" ci/linter/lint-sh.sh
 
+# says_ <text> <command>...: the command's exit status, or 9 when the text is
+# not in its output.
+says_() {
+    bash -c 'out="$("$@" 2>&1)"; got=$?; printf "%s\n" "$out"
+        printf "%s\n" "$out" | grep -qF -- "$0" || exit 9; exit "$got"' "$@"
+}
+
 # The bump scripts, on a copy of the tree with a stub for the network.
 bump="$badroot/bump"
 mkdir -p "$bump/ci/tools" "$bump/ci/linter" "$bump/.github/workflows" "$bump/bin"
 cp ci/tools/bump-actions.sh ci/tools/bump-tools.sh "$bump/ci/tools/"
 old_sha="$(printf '%040d' 1)" tag_sha="$(printf '%040d' 2)" commit_sha="$(printf '%040d' 3)"
 printf '      - uses: actions/checkout@%s # v5\n' "$old_sha" > "$bump/pin.orig"
+# The stub lists releases in the order given. One call gives at most one page;
+# only --paginate gives them all.
 cat > "$bump/bin/gh" <<'STUB'
 #!/bin/sh
 case "$1 $2" in
-    "release list") echo v5.1.0 ;;
-    "api repos/actions/checkout/git/ref/tags/v5.1.0") echo "$STUB_REF"; exit "${STUB_RC:-0}" ;;
+    "release list") printf '%s\n' $STUB_RELEASES | head -n 40; exit "${STUB_LIST_RC:-0}" ;;
+    "api --paginate") printf '%s\n' $STUB_RELEASES; exit "${STUB_LIST_RC:-0}" ;;
+    "api repos/actions/checkout/releases"*) printf '%s\n' $STUB_RELEASES | head -n 100 ;;
+    "api repos/actions/checkout/git/ref/tags/v5."*) echo "$STUB_REF"; exit "${STUB_RC:-0}" ;;
     "api repos/actions/checkout/git/tags/"*) echo "commit $STUB_COMMIT" ;;
     *) exit 1 ;;
 esac
@@ -314,13 +343,30 @@ chmod +x "$bump/bin/gh"
 bump_() {
     cp "$bump/pin.orig" "$bump/.github/workflows/x.yml"
     case_ "$1" "bump-actions: $5" env "PATH=$bump/bin:$PATH" "STUB_REF=$3" "STUB_RC=$4" \
-        "STUB_COMMIT=$commit_sha" "$bump/ci/tools/bump-actions.sh"
+        "STUB_COMMIT=$commit_sha" "STUB_RELEASES=v5.1.0" "$bump/ci/tools/bump-actions.sh"
     case_ 0 "bump-actions: $5, pin" grep -q "@$2 " "$bump/.github/workflows/x.yml"
 }
 bump_ 1 "$old_sha" "" 1 "a failing lookup changes nothing"
 bump_ 1 "$old_sha" "tree $tag_sha" 0 "an unexpected type changes nothing"
 bump_ 0 "$commit_sha" "tag $tag_sha" 0 "an annotated tag gives its commit"
 bump_ 0 "$commit_sha" "commit $commit_sha" 0 "a lightweight tag"
+
+# releases_ <exit> <output text> <pinned tag> <releases> <list exit> <expected pin> <description>
+releases_() {
+    printf '      - uses: actions/checkout@%s # %s\n' "$old_sha" "$3" > "$bump/.github/workflows/x.yml"
+    case_ "$1" "bump-actions: $7" says_ "$2" env "PATH=$bump/bin:$PATH" "STUB_RELEASES=$4" \
+        "STUB_LIST_RC=$5" "STUB_REF=commit $commit_sha" "$bump/ci/tools/bump-actions.sh"
+    case_ 0 "bump-actions: $7, pin" grep -q "@$6\$" "$bump/.github/workflows/x.yml"
+}
+releases_ 0 "-> ${commit_sha:0:12} (v5.10.0)" v5 "v5.2.0 v5.10.0 v5.9.9" 0 \
+    "$commit_sha # v5.10.0" "the highest version wins, not the first listed"
+releases_ 0 "kept actions/checkout at v5.3.0" v5.3.0 "v5.2.9" 0 \
+    "$old_sha # v5.3.0" "a pin never goes down"
+many="$(printf 'v6.%s.0 ' $(seq 150))"
+releases_ 0 "newer MAJOR available (v7.0.0)" v5 "v7.0.0 $many v5.1.0" 0 \
+    "$commit_sha # v5.1.0" "the pinned major is found beyond the first pages"
+releases_ 1 "the release list could not be read" v5 "v5.1.0" 1 \
+    "$old_sha # v5" "a failing release list is not an empty one"
 
 printf '#!/bin/sh\necho %s\n' "'{\"info\": {\"version\": \"2.0.0\"}}'" > "$bump/bin/curl"
 chmod +x "$bump/bin/curl"
@@ -350,6 +396,121 @@ nginx_() {
 nginx_ 1 'src/x\.c:1:.*include' '#include <ngx_core.h>' "include order is checked"
 nginx_ 0 'clean' '#include <ngx_core.h> /* NOLINT-nginx */' "include order honours NOLINT-nginx"
 nginx_ 1 'src/x\.c:1:.*trailing' '// x ' "one file still gives file:line"
+
+# install-linters.sh with an older ruff first on PATH and pipx's bin directory
+# not on it. Every tool is a stub; sudo and apt-get only fail.
+inst="$badroot/inst"
+# pin_ <tool>: the version install-linters.sh wants, so a bump needs no edit here.
+pin_() { sed -n "s/.*\"$1:$1==\([0-9.]*\)\".*/\1/p" ci/linter/install-linters.sh; }
+mkdir -p "$inst/path" "$inst/pipx-bin"
+for t in shellcheck cppcheck flawfinder yamllint python3 zizmor codespell \
+    pre-commit actionlint rustfmt cargo-deny; do
+    printf '#!/bin/sh\nexit 0\n' > "$inst/path/$t"
+done
+printf '#!/bin/sh\nexit 1\n' > "$inst/path/sudo"
+cp "$inst/path/sudo" "$inst/path/apt-get"
+printf '#!/bin/sh\necho ruff 0.16.1\n' > "$inst/path/ruff"
+printf '#!/bin/sh\necho %s\n' "$(pin_ semgrep)" > "$inst/path/semgrep"
+cat > "$inst/path/pipx" <<'STUB'
+#!/bin/sh
+case "$1" in
+    environment) echo "$STUB_BIN" ;;
+    install) printf '#!/bin/sh\necho ruff %s\n' "$STUB_PIN" > "$STUB_DEST/ruff"
+             chmod +x "$STUB_DEST/ruff" ;;
+esac
+STUB
+chmod +x "$inst/path/"*
+# inst_ <exit> <description> <env arguments>...
+inst_() {
+    local want="$1" desc="$2"; shift 2
+    rm -f "$inst/pipx-bin/ruff" "$inst/github_path"
+    case_ "$want" "install-linters: $desc" env -u GITHUB_PATH \
+        "PATH=$inst/path:/usr/bin:/bin" "STUB_BIN=$inst/pipx-bin" \
+        "STUB_DEST=$inst/pipx-bin" "STUB_PIN=$(pin_ ruff)" "$@" ci/linter/install-linters.sh
+}
+inst_ 0 "in a GitHub job the pinned ruff wins" "GITHUB_PATH=$inst/github_path"
+case_ 0 "install-linters: the job's later steps get pipx's directory" \
+    grep -qxF "$inst/pipx-bin" "$inst/github_path"
+inst_ 1 "outside a job an older ruff is reported"
+inst_ 1 "no bin directory from pipx is a failure" \
+    "GITHUB_PATH=$inst/github_path" STUB_BIN=
+# apt succeeds here, and the python3 on PATH still has no yaml.
+mkdir "$inst/noyaml"
+printf '#!/bin/sh\nexit 0\n' > "$inst/noyaml/sudo"
+cp "$inst/noyaml/sudo" "$inst/noyaml/apt-get"
+printf '#!/bin/sh\nexit 1\n' > "$inst/noyaml/python3"
+chmod +x "$inst/noyaml/"*
+case_ 1 "install-linters: a python3 that cannot import yaml is a failure" \
+    says_ "$inst/noyaml/python3 cannot import yaml" env \
+    "PATH=$inst/noyaml:$inst/path:/usr/bin:/bin" "GITHUB_PATH=$inst/github_path" \
+    "STUB_BIN=$inst/pipx-bin" "STUB_DEST=$inst/pipx-bin" "STUB_PIN=$(pin_ ruff)" \
+    ci/linter/install-linters.sh
+
+# A path given as ./x selects the same checks as x. Each stub marks, by its exit
+# status, that the checker got as far as the tool.
+dot="$badroot/dot"
+mkdir "$dot"
+for t in yamllint zizmor; do printf '#!/bin/sh\nexit 0\n' > "$dot/$t"; done
+printf '#!/bin/sh\nexit 1\n' > "$dot/actionlint"
+printf '#!/bin/sh\nexit 7\n' > "$dot/python3"
+chmod +x "$dot/"*
+case_ 1 "lint-yaml: ./ on a workflow still runs actionlint" \
+    env "PATH=$dot:$PATH" ci/linter/lint-yaml.sh ./.github/workflows/ci.yml
+for n in ci-cadence ci-runners ci-secrets; do
+    case_ 7 "lint-$n: ./ on a workflow still runs the check" \
+        env "PATH=$dot:$PATH" "ci/linter/lint-$n.sh" ./.github/workflows/ci.yml
+done
+
+# A name with a space, a non-ASCII letter or a newline is one file in every mode.
+# Each file has trailing whitespace, so lint-nginx.sh must report exactly it.
+names="$badroot/names"
+mkdir -p "$names/ci/linter" "$names/src" "$names/.github/workflows" "$names/bin"
+# The repository variables of a git hook would point git at the real checkout.
+clean_env=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u LINT_MODE)
+"${clean_env[@]}" git -C "$names" init -q
+cp ci/linter/lib.sh ci/linter/lint-nginx.sh ci/linter/lint-yaml.sh "$names/ci/linter/"
+# name_ <description> <file name>
+name_() {
+    local mode
+    printf '// x \n' > "$names/src/$2"
+    "${clean_env[@]}" git -C "$names" add -- "src/$2"
+    for mode in all staged explicit; do
+        local args=() lint_mode="$mode"
+        [ "$mode" != explicit ] || { args=("./src/$2"); lint_mode=all; }
+        case_ 1 "lint_files: a name with $1, $mode" \
+            says_ "lint-nginx: 1 file(s)" "${clean_env[@]}" "LINT_MODE=$lint_mode" \
+            bash -c 'cd "$0" && exec ci/linter/lint-nginx.sh "$@"' "$names" "${args[@]}"
+    done
+    "${clean_env[@]}" git -C "$names" rm -qf -- "src/$2"
+    mkdir -p "$names/src"
+}
+name_ "a space" 'a b.c'
+name_ "a non-ASCII letter" $'caf\303\251.c'
+name_ "a newline" $'n\nl.c'
+
+# lint-yaml.sh gives actionlint such a workflow as one argument.
+printf 'on: push\n' > "$names/.github/workflows/"$'n\nl.yml'
+for t in yamllint zizmor; do printf '#!/bin/sh\nexit 0\n' > "$names/bin/$t"; done
+printf '#!/bin/sh\nfor last; do :; done\n[ ! -f "$last" ] || exit 7\n' > "$names/bin/actionlint"
+chmod +x "$names/bin/"*
+"${clean_env[@]}" git -C "$names" add -- .github
+case_ 1 "lint-yaml: a workflow name with a newline reaches actionlint" \
+    says_ "actionlint (1 workflow(s))" "${clean_env[@]}" "PATH=$names/bin:$PATH" \
+    bash -c 'cd "$0" && exec ci/linter/lint-yaml.sh' "$names"
+
+# A name in the root with a leading dash is a file for yamllint, not an option.
+printf 'a: 1\n' > "$names/-x.yml"
+printf '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = ./-x.yml ]\n' > "$names/bin/yamllint"
+case_ 0 "lint_files: a name with a leading dash is not an option" \
+    "${clean_env[@]}" "PATH=$names/bin:$PATH" \
+    bash -c 'cd "$0" && exec ci/linter/lint-yaml.sh ./-x.yml' "$names"
+
+# A failing git diff is exit 2 in staged mode too.
+printf '#!/bin/sh\n[ "$1" != diff ] || exit 1\nexec "%s" "$@"\n' "$(command -v git)" \
+    > "$names/bin/git"
+chmod +x "$names/bin/git"
+case_ 2 "a failing git diff --cached is exit 2, not clean" \
+    env LINT_MODE=staged "PATH=$names/bin:$PATH" ci/linter/lint-sh.sh
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

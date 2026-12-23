@@ -117,9 +117,7 @@ RUNTIME_DRIVER = "ci/tools/test_runtime.py"
 BAND_VERIFIER = "ci/tools/max-port.sh"
 # Word-bounded on purpose: a bare "prove" substring also matches `approve`,
 # `improve` and `prover`, and a run block that merely says "improve the fixture"
-# is not a binder. A shell comment inside a run block still counts -- treating a
-# commented-out binder as absent is the safe direction here, since the finding is
-# about the step that DOES bind.
+# is not a binder.
 BINDERS = (
     re.escape(RUNTIME_DRIVER),
     r"(?<![\w./-])prove(?![\w./-])",
@@ -355,6 +353,38 @@ def _steps(node: dict) -> list[str]:
     return out
 
 
+COMPILE_LINE_RE = re.compile(r"\s*python[\d.]*\s+-m\s+py_compile(?:\s+[\w./-]+)+\s*")
+
+
+def _blank(match: re.Match[str]) -> str:
+    return " " * len(match.group())
+
+
+def _binding_text(run: str) -> str:
+    """A step's text with the parts that surely bind nothing made blank.
+
+    Those are a plain py_compile command on a line of its own, and a comment on
+    a line without quotes, brackets, `$`, backticks or backslashes. Anything less
+    certain stays, so it can give a false finding but never hide a binder.
+    """
+    kept: list[str] = []
+    continued = False
+    for line in run.split("\n"):
+        code = line
+        if not continued and not re.search(r"[\"'`$\\()\[\]]", line):
+            code = re.sub(r"(?:^|(?<=[ \t]))#.*", _blank, line)
+            if COMPILE_LINE_RE.fullmatch(code):
+                code = " " * len(line)
+        kept.append(code)
+        continued = line.endswith("\\")
+    return "\n".join(kept)
+
+
+def _verifying_text(run: str) -> str:
+    """A step's text with all after a `#` blank, so no comment passes for the verifier."""
+    return re.sub(r"#.*", _blank, run)
+
+
 def _order_finding(where: str, node: dict) -> str | None:
     """A band verifier that runs after something has already bound the band.
 
@@ -366,8 +396,13 @@ def _order_finding(where: str, node: dict) -> str | None:
     Only jobs that already carry the verifier are checked here; whether a
     binding job must carry one at all is the declaration check above.
     """
-    runs = _steps(node)
-    verify = next((i for i, r in enumerate(runs) if BAND_VERIFIER in r), None)
+    # Both keep the length of the text, so positions in them can be compared.
+    runs = [_binding_text(r) for r in _steps(node)]
+    guards = [_verifying_text(r) for r in _steps(node)]
+    if not any(BAND_VERIFIER in r for r in guards):
+        # A `#` in quotes can hide it: `echo "#1"; max-port.sh`.
+        guards = _steps(node)
+    verify = next((i for i, r in enumerate(guards) if BAND_VERIFIER in r), None)
     if verify is None:
         return None
     first_bind = next((i for i, r in enumerate(runs) if BINDER_RE.search(r)), None)
@@ -384,7 +419,7 @@ def _order_finding(where: str, node: dict) -> str | None:
         # future edit to BINDER_RE would turn it into an AttributeError inside a
         # linter: exit 2 "could not run" for what is really a clean step.
         bind = BINDER_RE.search(run)
-        if bind is None or run.index(BAND_VERIFIER) < bind.start():
+        if bind is None or guards[verify].index(BAND_VERIFIER) < bind.start():
             return None
         return (
             f"{where} binds the band earlier in the same step than it runs "
@@ -602,6 +637,35 @@ def check_cadence() -> int:
 # secrets
 
 
+# An expression, then inside it a named secret or a string literal to skip.
+EXPRESSION_RE = re.compile(r"\$\{\{((?:'[^']*'|[^'}]|\}(?!\}))*)\}\}")
+SECRET_REF_RE = re.compile(
+    r"(?<![\w.-])secrets\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*'([^']*)'\s*\])|'[^']*'",
+    re.IGNORECASE,
+)
+
+
+def _strings(node):
+    """Every string value in a YAML node. YAML comments are not values."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, (dict, list)):
+        for value in node.values() if isinstance(node, dict) else node:
+            yield from _strings(value)
+
+
+def _secret_refs(doc: dict) -> set[str]:
+    """Names read as `secrets.NAME` or `secrets['NAME']` in any expression."""
+    names: set[str] = set()
+    for text in _strings(doc):
+        for expression in EXPRESSION_RE.findall(text):
+            for match in SECRET_REF_RE.finditer(expression):
+                name = match.group(1) or match.group(2)
+                if name:
+                    names.add(name)
+    return names
+
+
 def check_secrets() -> int:
     """A member declares the secrets it needs, by name and typed; no `inherit`.
 
@@ -628,27 +692,39 @@ def check_secrets() -> int:
     the moment an adopter adds the first one. It is not a no-op: the caller-side
     half below goes red on `secrets: inherit` and on a secret passed to a member
     that never declared it, both of which are reachable in this repo today.
+
+    A member that reads a secret it does not declare is reported too. That
+    holds even when the member has other triggers: they can see the repository
+    secret, but a call still gets an empty string. GITHUB_TOKEN is always
+    supplied and needs no declaration.
     """
     errors: list[str] = []
     declared: dict[str, set[str]] = {}
 
     for path in workflows():
         data = load(path)
-        # Same `on:`-spelling quirk events() documents: PyYAML resolves the bare
-        # key to True. Only the mapping form can carry a secrets: block.
-        node = data.get("on", data.get(True))
-        # `workflow_call:` (null) and `workflow_call: {}` are the same workflow
-        # to GitHub. Both must register as members, or a caller passing a secret
-        # to a null-spelled member reads as "unknown member" and goes unchecked.
-        if not isinstance(node, dict) or "workflow_call" not in node:
+        # Every `on:` spelling makes a member, or a caller passing a secret to
+        # it reads as "unknown member" and goes unchecked. Only the mapping form
+        # can carry a secrets: block.
+        if "workflow_call" not in events(data):
             continue
-        call = node["workflow_call"]
+        node = data.get("on", data.get(True))
+        call = node["workflow_call"] if isinstance(node, dict) else None
         if call is not None and not isinstance(call, dict):
             raise PolicyError(f"{path.name}: workflow_call is not a mapping")
         secrets = (call or {}).get("secrets") or {}
         if not isinstance(secrets, dict):
             raise PolicyError(f"{path.name}: workflow_call.secrets is not a mapping")
         declared[path.name] = set(secrets)
+        # GitHub matches secret names without regard to case.
+        known = {str(n).upper() for n in secrets} | {"GITHUB_TOKEN"}
+        for name in sorted(_secret_refs(data)):
+            if name.upper() not in known:
+                errors.append(
+                    f"{path.name} reads secret `{name}` without declaring it "
+                    "under workflow_call -- a caller cannot pass it, so it is "
+                    "silently empty"
+                )
         for name, spec in sorted(secrets.items()):
             # These two branches must not overlap. An earlier split tested
             # `"required" not in spec` here and the VALUE below, but every spec

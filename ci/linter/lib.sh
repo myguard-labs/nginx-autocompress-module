@@ -39,31 +39,40 @@ need() {
 LINT_EXCLUDE_RE='^ci/fuzz/corpus/|^ci/fuzz/regressions/|(^|/)vendor/|(^|/)objs/|(^|/)\.build/|(^|/)node_modules/|(^|/)\.venv/'
 
 # lint_files <match-regex> [explicit files...]
+# Each name ends in a NUL byte. git quotes unusual names in line output, and a
+# name may hold a newline.
 lint_files() {
     local match_re="$1"; shift
-    local list
     if [ "$#" -gt 0 ]; then
-        list=$(printf '%s\n' "$@")
+        local f
+        # The checkers match paths from the root, so ./x must read as x.
+        for f in "$@"; do
+            while [[ $f == ./* ]]; do f=${f#./}; done
+            printf '%s\0' "$f"
+        done
     elif [ "${LINT_MODE:-all}" = "staged" ]; then
-        list=$(git diff --cached --name-only --diff-filter=ACMR) || die "git diff --cached failed"
+        git diff --cached --name-only -z --diff-filter=ACMR || die "git diff --cached failed"
     else
-        list=$(git ls-files) || die "git ls-files failed"
-    fi
-    printf '%s\n' "$list" \
+        git ls-files -z || die "git ls-files failed"
+    fi \
         | matching -Ev "$LINT_EXCLUDE_RE" \
         | matching -E "$match_re" \
-        | while read -r f; do if [ -f "$f" ]; then printf '%s\n' "$f"; fi; done
+        | while IFS= read -r -d '' f; do
+            # A leading dash would read as an option.
+            [[ $f != -* ]] || f=./$f
+            if [ -f "$f" ]; then printf '%s\0' "$f"; fi
+        done
 }
 
-# grep, but no match is not a failure.
-matching() { grep "$@" || [ "$?" -eq 1 ]; }
+# grep over NUL-ended names, byte by byte; no match is not a failure.
+matching() { LC_ALL=C grep -z "$@" || [ "$?" -eq 1 ]; }
 
 # select_files <match-regex> [explicit files...]
-# Not `mapfile < <(lint_files ...)`: that loses the exit status.
+# A shell variable cannot hold a NUL byte, so mapfile reads the list directly and
+# wait gives the exit status of lint_files.
 select_files() {
-    local list
-    list=$(lint_files "$@") || die "could not list the files to lint"
     FILES=()
     # shellcheck disable=SC2034 # the checkers use it
-    [ -z "$list" ] || mapfile -t FILES <<<"$list"
+    mapfile -d '' -t FILES < <(lint_files "$@")
+    wait "$!" || die "could not list the files to lint"
 }

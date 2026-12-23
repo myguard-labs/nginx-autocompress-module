@@ -3,6 +3,7 @@
 ## Set up
 
 ```sh
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/bin:$PATH"
 ci/tools/install-tools.sh packages rust nightly deny
 ci/linter/install-linters.sh
 git config core.hooksPath .githooks
@@ -18,6 +19,9 @@ ci/run.sh                   # build, Clippy, unit tests, request tests, Valgrind
 ci/run.sh asan fuzz         # the stages that need nightly Rust
 NGINX=oldest ci/run.sh build test
 ```
+
+The CI tests are stages of `ci/run.sh`. To repeat a failed one, run the command that
+the job shows.
 
 For one request test, build first and give it the paths:
 

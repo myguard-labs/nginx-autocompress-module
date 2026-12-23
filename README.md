@@ -192,8 +192,6 @@ every run.
 ## CI
 
 A pull request starts [`ci.yml`](.github/workflows/ci.yml), which calls the others.
-The tests are stages of `ci/run.sh`, so you can repeat a failed one with the command
-that the job shows.
 
 | Check | Workflow | When | What |
 | --- | --- | --- | --- |

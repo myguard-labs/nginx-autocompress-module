@@ -1,0 +1,19 @@
+name: Test
+on:
+  pull_request:
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 18880
+      TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+    steps:
+      - run: |
+          python3 -m py_compile ci/tools/test_runtime.py
+      - run: |
+          # prove runs below
+          true  # then ci/tools/coverage.sh
+      - run: |
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+      - run: |
+          prove ci/t

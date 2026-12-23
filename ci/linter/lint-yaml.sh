@@ -50,7 +50,10 @@ need yamllint "apt-get install yamllint"
 say "yamllint"
 yamllint "${FILES[@]}" || rc=1
 
-mapfile -t WF < <(printf '%s\n' "${FILES[@]}" | grep -E '^\.github/workflows/' || true)
+WF=()
+for f in "${FILES[@]}"; do
+    if [[ $f == .github/workflows/* ]]; then WF+=("$f"); fi
+done
 if [ "${#WF[@]}" -gt 0 ]; then
     need actionlint "go install github.com/rhysd/actionlint/cmd/actionlint@latest  (see install-linters.sh)"
     say "actionlint (${#WF[@]} workflow(s))"
