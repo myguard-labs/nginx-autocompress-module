@@ -122,7 +122,7 @@ def setUpModule():
             proxy_hide_header Cache-Control;
             proxy_hide_header Content-Digest;
         }}
-        location /expires/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; expires 1h; }}
+        location /expires/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; expires max; }}
     """
     # Headers that nginx itself adds, each in a location with gzip on and one with gzip off.
     for name, lines in LOCAL.items():
@@ -210,7 +210,7 @@ class Accepted(unittest.TestCase):
         for name in ("alone", "second-line"):
             with self.subTest(name):
                 headers = self.accepted(f"/expires/named/{name}").headers
-                self.assertEqual(headers["cache-control"], "max-age=3600")
+                self.assertEqual(headers["cache-control"], "max-age=315360000")
 
 
 class Declined(unittest.TestCase):
