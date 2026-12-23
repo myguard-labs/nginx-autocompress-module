@@ -16,6 +16,10 @@ Changes with nginx-filter-zlibng2-module
        supported version and Angie. Valgrind, ASan and fuzzing moved to the monthly
        CI Deep, which now has every test. A release needs a green one on its commit.
 
+    *) CI: the weekly version update also moves Angie, and takes a new nginx or
+       Angie only with a good PGP signature. Its pull request merges without
+       Valgrind, ASan or fuzzing.
+
     *) CI follows nginx-skeleton-module: linters, security scanners, fuzzing,
        AddressSanitizer, CodeQL, monthly tests, and weekly version updates. Tests moved to ci/t, tools to ci/tools.
 

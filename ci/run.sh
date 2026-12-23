@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The checks that CI runs, as stages. The workflows call this same script.
 #
-#   ci/run.sh                 every stage of the pull request but asan and fuzz,
-#                             which need nightly Rust
+#   ci/run.sh                 build, clippy, unit, test and valgrind; asan and fuzz
+#                             need nightly Rust
 #   ci/run.sh <stage>...      only these, in this order; the first is usually build
 #
 # Stages: build, clippy, unit, test, valgrind, asan, fuzz, coverage. NGINX=stable or
