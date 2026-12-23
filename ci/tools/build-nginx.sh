@@ -17,8 +17,9 @@ build() {
     # gcc 15 and newer reject a table in the HTTP/2 code of the oldest nginx, and
     # nginx builds with -Werror. Only that warning, only there, and only for a
     # compiler that knows it.
+    # shellcheck disable=SC2086  # CC can be a command with arguments, as in nginx
     if [ "$NGINX_RELEASE" = "nginx-$NGINX_OLDEST" ] &&
-        "$cc" -Werror -Wno-error=unterminated-string-initialization -x c -E /dev/null \
+        $cc -Werror -Wno-error=unterminated-string-initialization -x c -E /dev/null \
             >/dev/null 2>&1; then
         cc_opt="${cc_opt:+$cc_opt }-Wno-error=unterminated-string-initialization"
     fi
