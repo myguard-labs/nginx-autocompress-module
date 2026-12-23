@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/tools/dispatch-run.sh lint.yml
+      - run: exec ci/tools/dispatch-run.sh lint.yml
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/tools/dispatch-run.sh codeql.yml
+      - run: exec ci/tools/dispatch-run.sh codeql.yml
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -90,7 +90,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/tools/dispatch-run.sh build-test.yml max_parallel=2
+      - run: exec ci/tools/dispatch-run.sh build-test.yml max_parallel=2
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -106,7 +106,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/tools/dispatch-run.sh valgrind.yml
+      - run: exec ci/tools/dispatch-run.sh valgrind.yml
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -122,7 +122,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/tools/dispatch-run.sh fuzzing.yml "fuzz_seconds=$FUZZ_SECONDS"
+      - run: exec ci/tools/dispatch-run.sh fuzzing.yml "fuzz_seconds=$FUZZ_SECONDS"
         env:
           GH_TOKEN: ${{ github.token }}
           # As text, a manual 0 (replay only) is not false. The schedule has no input.
@@ -141,7 +141,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/tools/dispatch-run.sh security-scanners.yml
+      - run: exec ci/tools/dispatch-run.sh security-scanners.yml
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -158,7 +158,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/tools/dispatch-run.sh asan.yml
+      - run: exec ci/tools/dispatch-run.sh asan.yml
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -193,7 +193,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/tools/dispatch-run.sh ci.yml
+      - run: exec ci/tools/dispatch-run.sh ci.yml
         env:
           GH_TOKEN: ${{ github.token }}
 

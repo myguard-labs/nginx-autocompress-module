@@ -8,6 +8,10 @@
 # not succeed, or when it has not ended after WAIT_SECONDS. A run that this gives up
 # on is cancelled.
 #
+# A workflow step must say "run: exec ci/tools/dispatch-run.sh ...". A cancel of
+# the job signals only the step's own process: without exec that is the shell around
+# this script, which does not pass the signal on, and the started run goes on.
+#
 # Needs GH_TOKEN with "actions: write", and GITHUB_REPOSITORY, GITHUB_REF_NAME and
 # GITHUB_SHA as GitHub Actions sets them.
 set -euo pipefail

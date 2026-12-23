@@ -734,9 +734,13 @@ def check_deep() -> int:
     deep = dict(jobs(load(WORKFLOWS / "ci-deep.yml")))
     started: set[str] = set()
     all_jobs = list(deep.values())
-    for node in deep.values():
+    for job, node in deep.items():
         for _, run in _runs(node):
-            started |= set(DISPATCH_RE.findall(run))
+            names = DISPATCH_RE.findall(run)
+            started |= set(names)
+            # A cancel signals only the step's own process: see dispatch-run.sh.
+            if names and not run.lstrip().startswith("exec ci/tools/dispatch-run.sh"):
+                errors.append(f"job {job} of ci-deep.yml starts a run without exec")
     for name in sorted(started - NOT_TESTS):
         path = WORKFLOWS / name
         if not path.is_file() or "workflow_dispatch" not in events(load(path)):

@@ -843,6 +843,8 @@ deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a workflow that is no longe
     "sed -i '/dispatch-run.sh asan.yml/d' .github/workflows/ci-deep.yml"
 deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete without a job" \
     "sed -i 's/coverage, ci]/coverage]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
+    "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
 
 # dispatch-run.sh with a stub for GitHub. It logs its arguments.
 run="$badroot/run"
@@ -884,6 +886,44 @@ run_ 1 "has not ended after 0 seconds" 1 "a run that never starts" \
     "$(state_ queued null)" WAIT_SECONDS=0
 run_ 1 "main moved" 1 "a run of another commit" "$(state_ completed '"success"' def)"
 run_ 1 "cannot be read" 1 "a run that cannot be read" ""
+
+# A cancel as GitHub sends it: "bash -e <file>" runs the step, and only that process
+# gets INT, later TERM. set -m, or the background job would ignore INT.
+# signal_ <cancels> <exit> <description> <line of the step>
+signal_() {
+    local pid got i
+    : > "$run/log"
+    printf '%s\n' "$4" > "$run/step.sh"
+    set -m
+    env "PATH=$run:$PATH" "STUB_LOG=$run/log" "STUB_RUN=$(state_ queued null)" \
+        GITHUB_REPOSITORY=o/r GITHUB_REF_NAME=main GITHUB_SHA=abc \
+        POLL_SECONDS=20 WAIT_SECONDS=60 bash -e "$run/step.sh" >"$run/step.out" 2>&1 &
+    pid=$!
+    set +m
+    # The first read of the run comes after the traps are set.
+    for ((i = 0; i < 100; i++)); do
+        ! grep -q '^api repos/o/r/actions/runs/7 --jq' "$run/log" || break
+        sleep 0.1
+    done
+    kill -INT "$pid"
+    for ((i = 0; i < 20; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -TERM "$pid" 2>/dev/null
+    for ((i = 0; i < 50; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null; got=$?
+    # Without exec the script is still there.
+    kill -KILL -- "-$pid" 2>/dev/null
+    case_ 0 "dispatch-run: $3, exit $2 and cancels: $1" \
+        test "$got:$(grep -c '/cancel$' "$run/log")" = "$2:$1"
+}
+signal_ 1 130 "a cancelled step with exec" "exec ci/tools/dispatch-run.sh x.yml"
+signal_ 0 143 "a cancelled step without exec" "ci/tools/dispatch-run.sh x.yml"
 
 # notify-failure.sh: one issue, then comments on it.
 note="$badroot/note"
