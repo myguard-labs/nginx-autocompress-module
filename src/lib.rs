@@ -30,8 +30,8 @@ const _: () = assert!(
 
 /// nginx's default level is 1, and a default looks the same as a 1 in the
 /// configuration. zlib-ng's level 1 would make the output 21 to 28% larger, so it
-/// is only for bodies of at most `filter::SMALL_BODY` bytes: they fit in one packet
-/// all the same.
+/// is only for bodies of at most `filter::SMALL_BODY` bytes: they usually fit in one
+/// packet all the same.
 const MIN_LEVEL: ngx_int_t = 2;
 const MIN_BUFFER_SIZE: usize = 1024;
 

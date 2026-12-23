@@ -229,8 +229,8 @@ These runs are from before the default level used zlib-ng's level 1 for bodies o
 | 1 KiB | 16.4, 12.4 us | 550, 737 B |
 
 Text that hardly repeats grows more: 1,000 random hex digits take 1,011 bytes instead of
-546. The response still fits one network packet. `gzip_comp_level 2` gives the old size
-and time.
+546. With few response headers that still fits one network packet. `gzip_comp_level 2`
+gives the old size and time.
 
 ## License
 
