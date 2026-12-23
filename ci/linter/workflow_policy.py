@@ -674,7 +674,8 @@ def check_cadence() -> int:
 
 # Stages whose result depends on the server, so each must run on every one.
 PER_SERVER = {"build", "test", "valgrind", "asan"}
-RUN_STAGES_RE = re.compile(r"ci/run\.sh((?:[ \t]+[\w$-]+)*)")
+# Only a command at the start of a line: text in an echo does not run a stage.
+RUN_STAGES_RE = re.compile(r"(?m)^[ \t]*(?:\./)?ci/run\.sh((?:[ \t]+[\w$-]+)*)")
 DISPATCH_RE = re.compile(r"ci/tools/dispatch-run\.sh[ \t]+([\w.-]+\.ya?ml)")
 # Not tests: CI Deep has no run of these to start.
 NOT_TESTS = {"ci-deep.yml", "bump.yml"}
@@ -687,6 +688,8 @@ def _legs(node: dict) -> list[dict]:
         return [{}]
     if "exclude" in matrix:
         raise PolicyError("matrix exclude is not supported here: leave the value out")
+    if "include" in matrix and len(matrix) > 1:
+        raise PolicyError("matrix include next to other keys is not supported here")
     legs = matrix.get("include")
     if isinstance(legs, list):
         return [leg for leg in legs if isinstance(leg, dict)]
@@ -707,14 +710,25 @@ def _runs(node: dict):
                 str(value),
             )
 
-        env = {k: expand(v) for k, v in (node.get("env") or {}).items()}
         for step in node.get("steps") or []:
             if not isinstance(step, dict) or not isinstance(step.get("run"), str):
                 continue
+            # The step's environment wins over that of its job.
+            env = {**(node.get("env") or {}), **(step.get("env") or {})}
+            env = {k: expand(v) for k, v in env.items()}
             run = re.sub(r"(?m)(^|[ \t])#.*", "", expand(step["run"]))
             for key, value in env.items():
                 run = re.sub(rf"\$(?:{key}\b|\{{{key}\}})", lambda _, v=value: v, run)
             yield env.get("NGINX", "mainline"), run
+
+
+def _load_deep(path: pathlib.Path) -> dict:
+    """A workflow of CI Deep. The server is read from jobs and steps only."""
+    doc = load(path)
+    env = doc.get("env") or {}
+    if not isinstance(env, dict) or "NGINX" in env:
+        raise PolicyError(f"{path.name}: a workflow-level env sets NGINX")
+    return doc
 
 
 def check_deep() -> int:
@@ -733,7 +747,7 @@ def check_deep() -> int:
     if not stages or not servers:
         raise PolicyError("no stages in ci/run.sh, or no servers in ci/tools/env.sh")
 
-    deep = dict(jobs(load(WORKFLOWS / "ci-deep.yml")))
+    deep = dict(jobs(_load_deep(WORKFLOWS / "ci-deep.yml")))
     started: set[str] = set()
     all_jobs = list(deep.values())
     for job, node in deep.items():
@@ -745,12 +759,13 @@ def check_deep() -> int:
                 errors.append(f"job {job} of ci-deep.yml starts a run without exec")
     for name in sorted(started - NOT_TESTS):
         path = WORKFLOWS / name
-        if not path.is_file() or "workflow_dispatch" not in events(load(path)):
+        doc = _load_deep(path) if path.is_file() else {}
+        if "workflow_dispatch" not in events(doc):
             errors.append(f"ci-deep.yml starts {name}, which cannot be started")
             continue
         # ci.yml is started for its badge. It does not stand in for the others.
         if name != "ci.yml":
-            all_jobs += [node for _, node in jobs(load(path))]
+            all_jobs += [node for _, node in jobs(doc)]
 
     found: dict[str, set[str]] = {}
     for node in all_jobs:

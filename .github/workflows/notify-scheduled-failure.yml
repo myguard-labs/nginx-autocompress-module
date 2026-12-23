@@ -20,9 +20,11 @@ permissions:
 jobs:
   notify:
     name: Open or update the issue
+    # A job over its time limit makes the run "cancelled", not "timed_out".
     if: >-
       github.event.workflow_run.event == 'schedule'
-      && contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion)
+      && contains(fromJSON('["failure","timed_out","cancelled","startup_failure"]'),
+      github.event.workflow_run.conclusion)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -849,6 +849,15 @@ deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cance
 deep_ 2 "matrix exclude is not supported" "a server that a matrix excludes" \
     "sed -i 's/^\( *\)nginx: .*oldest, angie\]/&\n\1exclude:\n\1  - nginx: angie/' .github/workflows/asan.yml"
 
+deep_ 2 "matrix include next to other keys" "a matrix that mixes include and a key" \
+    "sed -i 's/^\( *\)include:$/\1other: [x]\n&/' .github/workflows/build-test.yml"
+deep_ 1 "stage asan is not run on angie" "a step that overrides the server of its job" \
+    "sed -i 's/^\( *\)- run: .*ci\/run.sh asan$/&\n\1  env:\n\1    NGINX: mainline/' .github/workflows/asan.yml"
+deep_ 2 "a workflow-level env sets NGINX" "a server set for a whole workflow" \
+    "sed -i 's/^jobs:$/env:\n  NGINX: mainline\n&/' .github/workflows/asan.yml"
+deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a stage that is only printed" \
+    "sed -i 's/run: \(.*ci\/run.sh asan\)$/run: echo \1/' .github/workflows/asan.yml"
+
 # dispatch-run.sh with a stub for GitHub. It logs its arguments.
 run="$badroot/run"
 mkdir "$run"

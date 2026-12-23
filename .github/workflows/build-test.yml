@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       # Six self-hosted runners are shared with other projects.
-      max-parallel: ${{ inputs.max_parallel || 3 }}
+      max-parallel: ${{ fromJSON(inputs.max_parallel || 3) }}
       matrix:
         include:
           - nginx: mainline
