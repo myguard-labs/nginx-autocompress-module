@@ -19,3 +19,9 @@ void zlibng_set_gzip_vary(ngx_http_request_t *r) { r->gzip_vary = 1; }
 void zlibng_set_need_in_memory(ngx_http_request_t *r) { r->main_filter_need_in_memory = 1; }
 void zlibng_clear_content_length(ngx_http_request_t *r) { ngx_http_clear_content_length(r); }
 void zlibng_clear_accept_ranges(ngx_http_request_t *r) { ngx_http_clear_accept_ranges(r); }
+
+/* Whether nginx has read an upstream's response to its end. No without buffering. */
+ngx_uint_t zlibng_upstream_ended(ngx_http_request_t *r) {
+    ngx_event_pipe_t *p = r->upstream ? r->upstream->pipe : NULL;
+    return p && (p->upstream_done || p->upstream_eof) && !p->upstream_error;
+}

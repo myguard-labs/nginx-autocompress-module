@@ -117,8 +117,9 @@ The [nginx documentation][gzip] describes them all. What to know here:
 - `gzip_buffers`: number and size of the output buffers, `32 4k` by default. Their
   product limits the compressed data that nginx holds for one response while the
   client is slow. A size below 1k counts as 1k. The first buffer is smaller when
-  the response is known to be short, and at most 8k when its length is unknown and
-  more buffers are allowed.
+  the response is known to be short, or when nginx has all of a short response before
+  the module compresses any of it. Otherwise it is at most 8k when the length is
+  unknown and more buffers are allowed.
 - `gzip_proxied`: `off` by default. nginx then compresses nothing for requests with
   a `Via` header, which many proxies and content delivery networks add. Behind one
   of those, use `any` or one of the finer choices.

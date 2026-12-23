@@ -1,6 +1,7 @@
 """The compressed body: round trips, flushes, slow clients, broken upstreams."""
 
 import ctypes
+import io
 import random
 import re
 import socket
@@ -24,15 +25,27 @@ FLUSHES = [NOISE[:size] for size in (1, 5000, 8192, 1, 60000, 100)]
 # Noise grows by 5 bytes per block of the compressor; the end shrinks a little.
 BLOCKS = 11 * 16383
 GROWING = NOISE[:BLOCKS] + b"a" * 20
-BODIES = {"data": DATA, "noise": NOISE, "growing": GROWING}
+# A short start, then far more from another file.
+PAGE = b'start <!--# include virtual="/noise.html" -->'
+BODIES = {"data": DATA, "noise": NOISE, "growing": GROWING, "page": PAGE}
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
 # Each ends inside NEEDLE, so sub_filter holds it back and passes on only a flush.
 PARTIAL = [b"<p>N", b"E", b"E", b"D", b"LE</p>"]
 
 # gzip_buffers by location: the default, the smallest, and two others.
 BUFFERS = {"up": (32, 4096), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
-FIRST = 8192  # the first buffer for an unknown length
-MARGIN = 64  # what the first buffer has more than a known length
+FIRST = 8192  # the most for the first buffer if nginx cannot know the length
+MARGIN = 64  # what the first buffer has more than a length that nginx knows
+
+
+def unknown_first(name):
+    """The size of the first buffer if nginx cannot know the length."""
+    number, size = BUFFERS[name]
+    return min(size, FIRST) if number > 1 else size
+
+
+# Bodies that fit in a buffer of each of those sizes, and one byte more.
+WHOLE = sorted({1000} | {size + more for _, size in BUFFERS.values() for more in (0, 1)})
 
 decoded = threading.Semaphore(0)
 
@@ -82,6 +95,24 @@ def known(request):
 def unknown(request):
     name, size = request.argument.split("/")
     chunked(BODIES[name][: int(size)], 100_000)(request)
+
+
+def late(request):
+    """Holds the end back until nginx has passed on some of the data."""
+    name, size = request.argument.split("/")
+    start = len(nginx.module_log())
+    request.start_chunked()
+    request.chunk(BODIES[name][: int(size)])
+    wait_for(lambda: nginx.output_buffers(start), "the first output buffer", 60)
+    request.chunk(b"")
+
+
+def together(request):
+    """Header, data and end in one write, so that nginx reads them in one go."""
+    connection, request.wfile = request.wfile, io.BytesIO()
+    unknown(request)
+    connection.write(request.wfile.getvalue())
+    request.wfile = connection
 
 
 def broken(request):
@@ -152,13 +183,15 @@ class TlsClient:
 
 def setUpModule():
     global nginx, upstream
-    pages = {f"{size}.html": DATA[:size] for size in SIZES} | {"noise.html": NOISE}
+    pages = {f"{size}.html": DATA[:size] for size in (*SIZES, *WHOLE)} | {"noise.html": NOISE}
     root = web_root(pages, unittest.addModuleCleanup)
 
     upstream = Upstream(
         {
             "known": known,
             "unknown": unknown,
+            "late": late,
+            "together": together,
             "flushes": flushes,
             "pieces": pieces,
             "broken": broken,
@@ -166,7 +199,8 @@ def setUpModule():
         }
     )
     unittest.addModuleCleanup(upstream.stop)
-    proxy = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
+    origin = f"http://127.0.0.1:{upstream.port}"
+    proxy = f"proxy_pass {origin}/;"
     buffers = "".join(
         f"""
         location /{name}/ {{
@@ -176,6 +210,8 @@ def setUpModule():
             location /{name}/wide/ {{ {proxy} gzip_buffers {number} 256k; }}
             location /{name}/flushed/ {{ {proxy} proxy_buffering off; }}
             location /{name}/file/ {{ alias {root}/; }}
+            location /{name}/ssi/ {{ alias {root}/; ssi on; }}
+            location /{name}/page {{ proxy_pass {origin}/together/page/{len(PAGE)}; ssi on; }}
         }}
         """
         for name, (number, size) in BUFFERS.items()
@@ -216,27 +252,67 @@ class RoundTrip(unittest.TestCase):
 class Buffers(unittest.TestCase):
     """The size of a buffer may change how a body is sent, never the body."""
 
-    def exchange(self, location, length_is, body, size):
+    def fetch(self, path, plain):
         """Returns the compressed size and the buffers used for it."""
         start = len(nginx.module_log())
-        path = f"/{location}/{length_is}/{body}/{size}"
         packed = fetch(nginx.port, path, GZIP).body
-        self.assertTrue(gunzip(packed) == BODIES[body][:size])
+        self.assertTrue(gunzip(packed) == plain)
         return len(packed), nginx.output_buffers(start)
 
+    def exchange(self, location, length_is, body, size):
+        return self.fetch(f"/{location}/{length_is}/{body}/{size}", BODIES[body][:size])
+
     def test_first_buffer_fits_a_small_response(self):
-        for name, (number, size) in BUFFERS.items():
+        for name in BUFFERS:
             with self.subTest(name):
                 _, buffers = self.exchange(name, "known", "data", 100)
                 self.assertEqual(buffers, [100 + MARGIN])
-                _, buffers = self.exchange(name, "unknown", "data", 100)
-                self.assertEqual(buffers, [min(size, FIRST) if number > 1 else size])
+
+    def test_end_that_comes_later(self):
+        for name in BUFFERS:
+            with self.subTest(name):
+                _, buffers = self.exchange(name, "late", "data", 100)
+                self.assertEqual(buffers, [unknown_first(name)])
+
+    def test_small_body_with_its_end(self):
+        """No length, but all of the body is there when its first buffer is made."""
+        for name, (number, size) in BUFFERS.items():
+            for plain in (1000, size):
+                fitting = min(plain + MARGIN, size)
+                with self.subTest(name, plain=plain):
+                    # nginx makes this page itself and marks its last buffer.
+                    path = f"/{name}/ssi/{plain}.html"
+                    # It reads a file in pieces of 32 KiB.
+                    first = fitting if plain <= 32768 else size
+                    self.assertEqual(self.fetch(path, DATA[:plain])[1], [first])
+                    # An upstream's end is a call of its own. With one buffer the
+                    # module does not rely on having seen it all.
+                    _, buffers = self.exchange(name, "together", "data", plain)
+                    self.assertEqual(buffers, [fitting if number > 1 else size])
+
+    def test_large_body_with_its_end(self):
+        """One byte over a buffer, so it is like a body of which the end is not there."""
+        for name, (_, size) in BUFFERS.items():
+            with self.subTest(name):
+                path = f"/{name}/ssi/{size + 1}.html"
+                self.assertEqual(self.fetch(path, DATA[: size + 1])[1], [unknown_first(name)])
+                _, buffers = self.exchange(name, "together", "data", size + 1)
+                self.assertEqual(buffers, [unknown_first(name)])
+
+    def test_more_after_the_end_of_the_upstream(self):
+        """SSI adds a file to a page that is all there; a small buffer must not serve both."""
+        for name, (number, size) in BUFFERS.items():
+            with self.subTest(name):
+                _, buffers = self.fetch(f"/{name}/page", b"start " + NOISE)
+                self.assertEqual(buffers[0], len(b"start ") + MARGIN if number > 1 else size)
+                self.assertLessEqual(set(buffers[1:]), {size})
+                self.assertLessEqual(len(buffers), number)
 
     def test_bodies_that_just_fit(self):
         """Plain or compressed, one byte around the size of one and of two buffers."""
         for name, (number, size) in BUFFERS.items():
-            for length_is in ("known", "unknown"):
-                first = min(size, FIRST) if length_is == "unknown" and number > 1 else size
+            for length_is in ("known", "late"):
+                first = unknown_first(name) if length_is == "late" else size
                 for total in (n + d for n in (first, first + size) for d in (-1, 0, 1)):
                     with self.subTest(name, length_is=length_is, total=total):
                         self.exchange(name, length_is, "data", total)

@@ -38,8 +38,9 @@ const OK: ngx_int_t = NGX_OK as ngx_int_t;
 const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
 const AGAIN: ngx_int_t = NGX_AGAIN as ngx_int_t;
 
-/// The size of the first output buffer if the length of the response is unknown.
-const FIRST_SIZE: i64 = 8192;
+/// The most for the first output buffer if nothing tells how long the response is and
+/// there are more buffers.
+const FIRST_SIZE: usize = 8192;
 
 /// What gzip can add to a body that it cannot shrink: 18 bytes of header and
 /// trailer, and 5 for every 16 KB.
@@ -64,6 +65,7 @@ unsafe extern "C" {
     fn zlibng_set_need_in_memory(r: *mut ngx_http_request_t);
     fn zlibng_clear_content_length(r: *mut ngx_http_request_t);
     fn zlibng_clear_accept_ranges(r: *mut ngx_http_request_t);
+    fn zlibng_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
 }
 
 /// Puts the filters at the head of nginx's chain.
@@ -381,7 +383,7 @@ struct Ctx {
     free: *mut ngx_chain_t,
     /// Output buffers allocated so far.
     bufs: usize,
-    /// The size of the next one.
+    /// The size of the next one; 0 is for `first_size()` to decide.
     buf_size: usize,
     /// All output buffers are busy.
     nomem: bool,
@@ -503,14 +505,14 @@ impl Ctx {
             if entry.is_null() {
                 return Err(Failed);
             }
-            let buffers = (*loc_conf(r)).buffers;
             // Most responses are small, so the first buffer is no larger than this
             // one should need. If it is too small, the rest takes another buffer
             // or, if there is only one, another round.
             let first = match (*r).headers_out.content_length_n {
-                length @ 0.. => length.saturating_add(MARGIN),
-                _ if buffers.num > 1 => FIRST_SIZE,
-                _ => i64::MAX,
+                length @ 0.. => length
+                    .saturating_add(MARGIN)
+                    .min((*loc_conf(r)).buffers.size as i64),
+                _ => 0,
             };
             let shared: *mut Shared = (*entry).data.cast();
             let ctx = Self {
@@ -527,7 +529,7 @@ impl Ctx {
                 busy: ptr::null_mut(),
                 free: ptr::null_mut(),
                 bufs: 0,
-                buf_size: first.min(buffers.size as i64) as usize,
+                buf_size: first as usize,
                 nomem: false,
                 failed: false,
                 sizes: &raw mut (*shared).sizes,
@@ -659,6 +661,45 @@ impl Ctx {
         Ok(true)
     }
 
+    /// The size of the first output buffer for a response of unknown length, asked
+    /// before the compressor has seen any of it. If all of the body is here, the buffer
+    /// is no larger than it should need, as for a known length: nginx takes a small one
+    /// from the request pool, but calls malloc() for one of 4 KiB.
+    unsafe fn first_size(&self, r: *mut ngx_http_request_t) -> usize {
+        // SAFETY: r is live, and so are in_buf, if it is not null, and the buffers in
+        // the input, which are all from this call of the filter.
+        unsafe {
+            // Both pointers are null in a buffer that only marks the end.
+            let length = |b: *mut ngx_buf_t| (*b).last.addr() - (*b).pos.addr();
+            let buffers = (*loc_conf(r)).buffers;
+
+            let mut waiting = if self.in_buf.is_null() {
+                0
+            } else {
+                length(self.in_buf)
+            };
+            let mut ended = self.flush == FlushCompress::Finish;
+            let mut link = self.input;
+            while !link.is_null() && waiting <= buffers.size {
+                waiting += length((*link).buf);
+                ended |= (*(*link).buf).last_buf() != 0;
+                link = (*link).next;
+            }
+
+            // nginx sends the end of an upstream's response in a later call, so its
+            // pipe is asked. More can follow even so, from a filter that adds to the
+            // body. A single buffer is used for all of that, so it must not be small.
+            let several = buffers.num > 1;
+            if waiting <= buffers.size && (ended || (several && zlibng_upstream_ended(r) != 0)) {
+                buffers.size.min(waiting + MARGIN as usize)
+            } else if several {
+                buffers.size.min(FIRST_SIZE)
+            } else {
+                buffers.size
+            }
+        }
+    }
+
     /// Makes sure there is an output buffer with room. False if all are busy.
     unsafe fn make_room(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
         // SAFETY: r is live. Buffers in the free list are ours and fully sent;
@@ -679,6 +720,9 @@ impl Ctx {
             if self.bufs >= buffers.num as usize {
                 self.nomem = true;
                 return Ok(false);
+            }
+            if self.buf_size == 0 {
+                self.buf_size = self.first_size(r);
             }
             let b = ngx_create_temp_buf((*r).pool, self.buf_size);
             if b.is_null() {
