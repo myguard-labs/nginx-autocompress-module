@@ -1,9 +1,9 @@
 name: Bump versions
 
-# Weekly: opens a pull request with the newest nginx, actions and linters, so that
-# CI tells whether the module still works with them. It merges by itself when every
-# required check is green. Also checks the dependencies against new security
-# advisories.
+# Weekly: opens a pull request with the newest nginx, Angie, actions and linters, so
+# that CI tells whether the module still works with them. It merges by itself when
+# every required check is green. CONTRIBUTING.md says what those do not cover. Also
+# checks the dependencies against new security advisories.
 
 on:
   schedule:
@@ -40,6 +40,9 @@ jobs:
         with:
           persist-credentials: false
       - run: .github/scripts/compute-versions.sh
+        env:
+          # Reads the releases of Angie; the job's own token is enough.
+          GH_TOKEN: ${{ github.token }}
       - run: ci/tools/bump-actions.sh
         env:
           GH_TOKEN: ${{ secrets.BUMP_PR_TOKEN }}

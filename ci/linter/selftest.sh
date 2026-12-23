@@ -13,8 +13,9 @@
 # Usage:  ci/linter/selftest.sh
 # Exit:   0 all controls held, 1 one or more did not.
 #
-# Runs in about a second: no linter needs to be installed (LINT_ONLY values are
-# either bogus or rejected before dispatch; lint-nginx.sh is plain grep).
+# Runs in under a minute and needs jq and gpg. No linter needs to be installed
+# (LINT_ONLY values are either bogus or rejected before dispatch; lint-nginx.sh is
+# plain grep).
 #
 # Extend: add a case() line. Keep each case asserting a specific exit status,
 # and prefer a case where the OLD, broken behaviour would have passed.
@@ -385,6 +386,141 @@ pins_() {
 pins_ 0 2.0.0 2.0.0 "equal pins, already newest"
 pins_ 1 2.0.0 1.0.0 "one pin behind, the first already newest"
 pins_ 1 1.0.0 0.9.0 "pins that disagree before a bump"
+
+# compute-versions.sh, on a copy with stubs for the network and throw-away keys, one
+# for each project and one that has expired.
+srv="${badroot:?}/srv"
+srv_keys="$srv/.github/scripts/release-keys"
+mkdir -p "$srv_keys" "$srv/bin" "$srv/www" "$srv/made"
+mkdir -m 700 "$srv/gpg"
+cp .github/scripts/compute-versions.sh "$srv/.github/scripts/"
+gpg_() {
+    gpg --no-options --homedir "$srv/gpg" --batch --yes --pinentry-mode loopback \
+        --passphrase '' "$@" 2>> "$srv/gpg.log"
+}
+gpg_ --quick-gen-key nginx@example.org ed25519 sign never
+gpg_ --quick-gen-key angie@example.org ed25519 sign never
+gpg_ --faked-system-time 20200101T000000 --quick-gen-key expired@example.org ed25519 sign 1y
+for name in nginx angie; do gpg_ --export "$name@example.org" > "$srv_keys/$name.gpg"; done
+# sign_ <signer> <file> [gpg option]...
+sign_() { gpg_ --local-user "$1@example.org" --armor --output "$2.asc" "${@:3}" --detach-sign "$2"; }
+for name in nginx-1.31.1 nginx-1.31.2 nginx-1.30.2 angie-1.12.6 angie-1.12.10 angie-1.13.0; do
+    mkdir "$srv/made/$name"
+    tar -czf "$srv/www/$name.tar.gz" -C "$srv/made" "$name"
+    sign_ "${name%%-*}" "$srv/www/$name.tar.gz"
+done
+printf '<a href="/download/nginx-%s.tar.gz">\n' 1.31.2 1.31.1 1.30.2 1.26.3 > "$srv/www/download.html"
+cp -r "$srv/www" "$srv/www.orig"
+# curl gives the file with the last part of the URL as its name.
+cat > "$srv/bin/curl" <<'STUB'
+#!/bin/sh
+while [ "$#" -gt 1 ]; do [ "$1" != -o ] || out="$2"; shift; done
+cp "$STUB_WWW/${1##*/}" "$out" 2>/dev/null || exit 22
+STUB
+cat > "$srv/bin/gh" <<'STUB'
+#!/bin/sh
+[ "$*" = "api repos/webserver-llc/angie/releases/latest --jq $4" ] || exit 9
+printf '%s\n' "$STUB_ANGIE" | jq -r "$4" || exit 1
+exit "${STUB_RC:-0}"
+STUB
+chmod +x "$srv/bin/"*
+# srv_env <mainline> <stable> <angie>: versions.env with these. The checksum is "old"
+# for a version that the site does not have.
+srv_env() {
+    local pin version sum release
+    for pin in "NGINX_MAINLINE NGINX_MAINLINE nginx-$1" "NGINX_STABLE NGINX_STABLE nginx-$2" \
+        "NGINX_OLDEST NGINX_OLDEST nginx-1.26.3" "ANGIE_VERSION ANGIE angie-$3"; do
+        read -r version sum release <<< "$pin"
+        printf '%s=%s\n' "$version" "${release#*-}"
+        printf '%s_SHA256=%s\n' "$sum" "$(sha256sum "$srv/www.orig/$release.tar.gz" 2>/dev/null |
+            grep -oE '^[0-9a-f]{64}' || echo old)"
+    done
+}
+srv_before=(1.31.1 1.30.1 1.12.7)
+# srv_ <exit> <output text> <description> <mainline> <stable> <Angie> [variable]...
+# The versions are those that must be pinned after it, and every other line must be as
+# before. Call it after a change to $srv/www, which it puts back.
+srv_() {
+    local want="$1" text="$2" desc="$3" after=("${@:4:3}"); shift 6
+    srv_env "${srv_before[@]}" > "$srv/.github/versions.env"
+    srv_env "${after[@]}" > "$srv/after.env"
+    case_ "$want" "compute-versions: $desc" says_ "$text" env "PATH=$srv/bin:$PATH" \
+        "STUB_WWW=$srv/www" 'STUB_ANGIE={"tag_name": "Angie-1.12.10"}' "$@" \
+        "$srv/.github/scripts/compute-versions.sh"
+    case_ 0 "compute-versions: $desc, pins" diff "$srv/after.env" "$srv/.github/versions.env"
+    rm -rf "$srv/www"
+    cp -r "$srv/www.orig" "$srv/www"
+}
+kept=("${srv_before[@]}")
+srv_ 0 "ANGIE_VERSION: 1.12.7 -> 1.12.10" "newer versions" 1.31.2 1.30.2 1.12.10
+srv_before=(1.31.2 1.30.2 1.12.10)
+srv_ 0 "ANGIE_VERSION: stays 1.12.10" "the same versions" "${srv_before[@]}"
+# No download then either.
+rm "$srv/www/"*.tar.gz*
+srv_ 0 "ANGIE_VERSION: stays 1.12.10" "the same versions need no tarball" "${srv_before[@]}"
+srv_before=(1.31.10 1.30.10 1.12.10)
+srv_ 0 "ANGIE_VERSION: stays 1.12.10" "older versions" "${srv_before[@]}" \
+    'STUB_ANGIE={"tag_name": "Angie-1.12.6"}'
+srv_before=("${kept[@]}")
+# The nginx versions come first, and are newer in all of these: they must not move alone.
+srv_ 1 "no release version found for ANGIE_VERSION" "Angie marked as a pre-release" "${kept[@]}" \
+    'STUB_ANGIE={"tag_name": "Angie-1.13.0", "prerelease": true}'
+srv_ 1 "no release version found for ANGIE_VERSION" "Angie marked as a draft" "${kept[@]}" \
+    'STUB_ANGIE={"tag_name": "Angie-1.13.0", "draft": true}'
+srv_ 1 "found for ANGIE_VERSION: '1.13.0-rc1'" "a pre-release by its name" "${kept[@]}" \
+    'STUB_ANGIE={"tag_name": "Angie-1.13.0-rc1"}'
+srv_ 1 "no release version found for ANGIE_VERSION" "an answer without a version" "${kept[@]}" \
+    'STUB_ANGIE={"message": "x"}'
+srv_ 1 "release of Angie cannot be read" "an answer that is no JSON" "${kept[@]}" 'STUB_ANGIE=<html>'
+srv_ 1 "release of Angie cannot be read" "a failing call" "${kept[@]}" STUB_RC=1
+echo '<html>' > "$srv/www/download.html"
+srv_ 1 "no release version found for NGINX_MAINLINE" "a page without nginx versions" "${kept[@]}"
+rm "$srv/www/download.html"
+srv_ 1 "page of nginx cannot be read" "no nginx page" "${kept[@]}"
+for name in nginx-1.31.2 angie-1.12.10; do
+    file="$srv/www/$name.tar.gz"
+    rm "$file"
+    srv_ 1 "$name.tar.gz cannot be downloaded" "$name without a tarball" "${kept[@]}"
+    rm "$file.asc"
+    srv_ 1 "the signature of $name.tar.gz cannot be downloaded" "$name without a signature" "${kept[@]}"
+    echo x > "$file.asc"
+    srv_ 1 "$name.tar.gz has no good signature" "$name with an unreadable signature" "${kept[@]}"
+    tar -czf "$file" -C "$srv/made" "$name" --owner=x
+    srv_ 1 "$name.tar.gz has no good signature" "$name changed after signing" "${kept[@]}"
+    # The key of the other project is as unknown here as any other.
+    other=nginx
+    [ "${name%%-*}" != nginx ] || other=angie
+    sign_ "$other" "$file"
+    srv_ 1 "$name.tar.gz has no good signature" "$name signed with another key" "${kept[@]}"
+    # A good signature, but of a text that is in the signature file itself.
+    echo hello | gpg_ --local-user "${name%%-*}@example.org" --clearsign > "$file.asc"
+    srv_ 1 "$name.tar.gz has no good signature" "$name with a signed text" "${kept[@]}"
+    old=nginx-1.31.1
+    [ "$other" = angie ] || old=angie-1.12.6
+    cp "$srv/www/$old.tar.gz" "$file"
+    cp "$srv/www/$old.tar.gz.asc" "$file.asc"
+    srv_ 1 "holds something else than $name" "$old under the name of $name" "${kept[@]}"
+    # The key is pinned, the signature is from before its end.
+    cp "$srv_keys/${name%%-*}.gpg" "$srv/key"
+    gpg_ --export expired@example.org > "$srv_keys/${name%%-*}.gpg"
+    sign_ expired "$file" --faked-system-time 20200201T000000
+    srv_ 1 "$name.tar.gz has no good signature" "$name signed with an expired key" "${kept[@]}"
+    : > "$srv_keys/${name%%-*}.gpg"
+    srv_ 1 "cannot be used" "$name with an empty key file" "${kept[@]}"
+    cp "$srv/key" "$srv_keys/${name%%-*}.gpg"
+done
+gpgconf --homedir "$srv/gpg" --kill all
+# The keys in the repository are the ones named here, and no others. In the colon format
+# the line after "pub" has the fingerprint.
+# key_ <nginx or angie> <fingerprint>
+key_() {
+    case_ 0 "release-keys: $1.gpg has exactly the key that was checked" \
+        test "$(gpg --no-options --homedir "$srv/gpg" --show-keys --with-colons \
+            ".github/scripts/release-keys/$1.gpg" 2>/dev/null |
+            awk -F: '$1 == "pub" { getline; print $10 }')" = "$2"
+}
+key_ nginx 43387825DDB1BB97EC36BA5D007C8D7C15D87369
+key_ angie EB8EAF3D4EF1B1ECF34865A2617AB978CB849A76
 
 # lint-nginx.sh on one file: the file name is printed, and NOLINT-nginx holds for
 # the include order.

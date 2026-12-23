@@ -66,10 +66,18 @@ the default branch has its `workflow_dispatch` trigger, and it fails when the br
 moves while it runs.
 
 Bump versions (`bump.yml`) runs weekly: it checks the dependencies against new
-security advisories, and opens a pull request with newer versions of nginx, actions
-and linters, which merges by itself when the required checks are green. When a
+security advisories, and opens a pull request with newer versions of nginx, Angie,
+actions and linters, which merges by itself when the required checks are green. When a
 scheduled run of CI Deep, CodeQL or Bump versions fails, an issue is opened, or the
 open one gets a comment.
+
+Known limit: Valgrind, ASan and fuzzing are not among those checks, so the pull request
+of the weekly bump merges without them. A fault that only they see can be on `master`
+until the next CI Deep.
+
+The bump takes a new nginx or Angie only with a good PGP signature by a key in
+`.github/scripts/release-keys/`. When a project signs with another key, the run fails:
+compare the new key with the project's site, then add it to that project's file.
 
 The versions and checksums of what CI downloads are in `.github/versions.env`. Two
 kinds are elsewhere: `ci/tools/build-zstd.sh` and `ci/tools/build-brotli.sh` name the
@@ -102,6 +110,7 @@ ci/fuzz/                fuzzer of src/cache.rs; regressions/ has inputs that fai
 ci/tools/               builds nginx, installs tools, checks memory, bumps versions
 ci/linter/              the linters, see its README
 .github/versions.env    pinned versions and checksums
+.github/scripts/        finds newer nginx and Angie; the keys that sign them
 ```
 
 ## Rules
