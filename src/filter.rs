@@ -559,13 +559,14 @@ impl Ctx {
     #[inline(never)]
     fn release(&mut self) {
         if let Some(compressor) = self.compressor.take() {
-            let idle = cache::put(compressor);
+            cache::put(compressor);
             // SAFETY: the log is that of the request pool, which is live.
             unsafe {
                 log_line!(
                     NGX_LOG_DEBUG,
                     self.log,
-                    "zlibng: compressor returned, {idle} idle"
+                    "zlibng: compressor returned, {} idle",
+                    cache::idle()
                 );
             }
         }

@@ -39,6 +39,7 @@ fuzz_target!(|data: &[u8]| {
         response(&mut plan);
     }
     cache::clear();
+    assert_eq!(cache::idle(), 0, "clear() left a compressor");
 });
 
 fn response(plan: &mut Plan) {
