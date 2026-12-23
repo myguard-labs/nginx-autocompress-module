@@ -23,11 +23,10 @@ use nginx_sys::{
     NGX_AGAIN, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
     NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_OK, ngx_alloc_chain_link,
     ngx_buf_t, ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_create_temp_buf,
-    ngx_http_gzip_ok, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
-    ngx_http_request_t, ngx_http_test_content_type, ngx_http_top_body_filter,
-    ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_http_weak_etag, ngx_int_t,
-    ngx_list_push, ngx_log_t, ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t,
-    ngx_sprintf, ngx_table_elt_t, ngx_uint_t,
+    ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt, ngx_http_request_t,
+    ngx_http_test_content_type, ngx_http_top_body_filter, ngx_http_top_header_filter,
+    ngx_http_variable_value_t, ngx_int_t, ngx_list_push, ngx_log_t, ngx_pcalloc, ngx_pnalloc,
+    ngx_pool_cleanup_add, ngx_pool_t, ngx_sprintf, ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::{ngx_log_error, ngx_string};
 
@@ -59,12 +58,8 @@ static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
 // src/request.c
 unsafe extern "C" {
     fn zlibng_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn zlibng_gzip_tested(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn zlibng_gzip_ok(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn zlibng_set_gzip_vary(r: *mut ngx_http_request_t);
-    fn zlibng_set_need_in_memory(r: *mut ngx_http_request_t);
-    fn zlibng_clear_content_length(r: *mut ngx_http_request_t);
-    fn zlibng_clear_accept_ranges(r: *mut ngx_http_request_t);
+    fn zlibng_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn zlibng_mark_gzip(r: *mut ngx_http_request_t);
     fn zlibng_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
 }
 
@@ -280,16 +275,9 @@ unsafe fn pass_unchanged(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed
 /// behind that.
 unsafe fn accepted(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: r is live, see the module comment.
-    unsafe {
-        // From here on the answer depends on the client, so nginx sends Vary,
-        // even if this client gets the plain body.
-        zlibng_set_gzip_vary(r);
-
-        if zlibng_gzip_tested(r) == 0 {
-            ngx_http_gzip_ok(r);
-        }
-        zlibng_gzip_ok(r) != 0
-    }
+    // From here on the answer depends on the client, so nginx sends Vary,
+    // even if this client gets the plain body.
+    unsafe { zlibng_accepted(r) != 0 }
 }
 
 /// Sets up the compression and marks the response as gzip.
@@ -315,11 +303,7 @@ unsafe fn start(r: *mut ngx_http_request_t) -> Result<(), Failed> {
         });
         (*out).content_encoding = header;
 
-        // zlib-ng reads the body from memory, so files must be read, not sent.
-        zlibng_set_need_in_memory(r);
-        zlibng_clear_content_length(r);
-        zlibng_clear_accept_ranges(r);
-        ngx_http_weak_etag(r);
+        zlibng_mark_gzip(r);
     }
     Ok(())
 }

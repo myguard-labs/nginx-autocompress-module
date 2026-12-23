@@ -89,7 +89,8 @@ FREE = {
     "wanted": [("Want-Content-Digest", "sha-256=1"), ("X-Content-Digest", "sha-256=:AA==:")],
 }
 
-CASES = FIXED | FREE
+# An upstream that offers ranges; a compressed body has none.
+CASES = FIXED | FREE | {"accept-ranges": [("Accept-Ranges", "bytes")]}
 
 
 def setUpModule():
@@ -203,6 +204,9 @@ class Accepted(unittest.TestCase):
         for name in FREE:
             with self.subTest(name):
                 self.accepted(f"/up/named/{name}")
+
+    def test_upstream_accept_ranges(self):
+        self.accepted("/up/named/accept-ranges")
 
     def test_removed_header(self):
         for name in ("alone", "second-line", "content-digest"):

@@ -13,12 +13,23 @@
 #include <ngx_http.h>
 
 ngx_uint_t zlibng_header_only(ngx_http_request_t *r) { return r->header_only; }
-ngx_uint_t zlibng_gzip_tested(ngx_http_request_t *r) { return r->gzip_tested; }
-ngx_uint_t zlibng_gzip_ok(ngx_http_request_t *r) { return r->gzip_ok; }
-void zlibng_set_gzip_vary(ngx_http_request_t *r) { r->gzip_vary = 1; }
-void zlibng_set_need_in_memory(ngx_http_request_t *r) { r->main_filter_need_in_memory = 1; }
-void zlibng_clear_content_length(ngx_http_request_t *r) { ngx_http_clear_content_length(r); }
-void zlibng_clear_accept_ranges(ngx_http_request_t *r) { ngx_http_clear_accept_ranges(r); }
+
+/* Whether this client gets gzip. Vary is set first: nginx sends it either way. */
+ngx_uint_t zlibng_accepted(ngx_http_request_t *r) {
+    r->gzip_vary = 1;
+    if (!r->gzip_tested) {
+        ngx_http_gzip_ok(r);
+    }
+    return r->gzip_ok;
+}
+
+/* What a compressed response needs. zlib-ng reads the body from memory. */
+void zlibng_mark_gzip(ngx_http_request_t *r) {
+    r->main_filter_need_in_memory = 1;
+    ngx_http_clear_content_length(r);
+    ngx_http_clear_accept_ranges(r);
+    ngx_http_weak_etag(r);
+}
 
 /* Whether nginx has read an upstream's response to its end. No without buffering. */
 ngx_uint_t zlibng_upstream_ended(ngx_http_request_t *r) {
