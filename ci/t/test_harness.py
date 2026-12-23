@@ -27,12 +27,17 @@ from harness import Nginx
 # A shell's background job starts with SIGINT ignored.
 signal.signal(signal.SIGINT, signal.default_int_handler)
 nginx = Nginx("", {root!r})
+# Not one long sleep: a signal that arrives after Python's last check and before the system
+# call starts does not interrupt it, and Python runs the handler only when the call returns.
+def wait_for_signal():
+    for _ in range(600):
+        time.sleep(0.1)
 class Waiting(unittest.TestCase):
     def test_first(self):
         print(nginx.process.pid, *nginx.workers(), flush=True)
-        time.sleep(60)
+        wait_for_signal()
     def test_second(self):
-        time.sleep(60)
+        wait_for_signal()
 unittest.main()
 """
 

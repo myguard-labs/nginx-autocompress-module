@@ -1,5 +1,6 @@
 """The compressed body: round trips, flushes, slow clients, broken upstreams."""
 
+import ctypes
 import random
 import re
 import socket
@@ -323,9 +324,22 @@ class Flush(unittest.TestCase):
 
 
 class SlowClient(unittest.TestCase):
-    def cpu_ticks(self):
-        stat = Path(f"/proc/{nginx.worker()}/stat").read_text().rpartition(") ")[2].split()
-        return int(stat[11]) + int(stat[12])
+    def cpu_wanted(self):
+        """Nanoseconds the worker has run or waited to run."""
+        stat = Path(f"/proc/{nginx.worker()}/schedstat").read_text().split()
+        return int(stat[0]) + int(stat[1])
+
+    def worker_rests(self):
+        """Whether the worker wants next to no CPU for 0.3 s and sleeps at the end.
+
+        A worker that is runnable but gets no CPU adds no wait time, so it must sleep too.
+        """
+        wanted = self.cpu_wanted()
+        time.sleep(0.3)
+        delta = self.cpu_wanted() - wanted
+        stat = Path(f"/proc/{nginx.worker()}/stat").read_text()
+        state = stat.rsplit(")", 1)[1].split()[0]
+        return delta < 50_000_000 and state == "S"
 
     def test_stalled_client_holds_few_buffers(self):
         noise = f"unknown/noise/{len(NOISE)}"
@@ -341,10 +355,9 @@ class SlowClient(unittest.TestCase):
                 sock = connect(nginx.port, path, GZIP, receive_buffer=4096)
                 self.addCleanup(sock.close)
                 wait_for(lambda first=start: nginx.output_buffers(first), "output")
-                time.sleep(0.3)
-                ticks = self.cpu_ticks()
-                time.sleep(0.3)
-                self.assertLess(self.cpu_ticks() - ticks, 5, "the worker is spinning")
+                # A slow worker may still be filling the sockets; a spinning one never rests,
+                # also on a busy host, where it mostly waits for the CPU.
+                wait_for(self.worker_rests, "an idle worker: the worker is spinning", 60)
                 body = harness.Response(read_all(sock)).body
                 self.assertTrue(gunzip(body) == NOISE)
                 buffers = nginx.output_buffers(start)
@@ -373,6 +386,20 @@ class PoolMemory(unittest.TestCase):
     SHORT, LONG = MIB, 48 * MIB
     # Half of what one lost chain link for every read would add.
     MAX_GROWTH = LONG // READ * 16 // 2
+
+    def setUp(self):
+        # No huge pages for nginx, which inherits this: khugepaged or a page fault
+        # can add 2 MiB to the worker at any time, and under Valgrind, with its large
+        # memory areas, that happens between the two readings.
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+        pr_set_thp_disable = 41
+        pr_get_thp_disable = 42
+        # Turn huge pages off only when they are on now, and restore them only then.
+        if prctl(pr_get_thp_disable, 0, 0, 0, 0) == 0:
+            if prctl(pr_set_thp_disable, 1, 0, 0, 0):
+                raise OSError(ctypes.get_errno(), "PR_SET_THP_DISABLE failed")
+            self.addCleanup(prctl, pr_set_thp_disable, 0, 0, 0, 0)
 
     def peak(self, server):
         status = Path(f"/proc/{server.worker()}/status").read_text(encoding="ascii")
