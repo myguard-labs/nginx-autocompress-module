@@ -815,6 +815,8 @@ case_ 1 "bump-pr: nothing changed, no call to GitHub" grep -q . "$pr/log"
 
 policy_msg_ docs-call-only-badge docs 'badge for member\.yml, which only others call'
 policy_msg_ docs-badge-in-code docs 'ci\.yml has runs of its own but no badge'
+policy_msg_ docs-badge-in-fence docs 'ci\.yml has runs of its own but no badge'
+policy_msg_ docs-badge-in-comment docs 'ci\.yml has runs of its own but no badge'
 
 # deep_ <exit> <output text> <description> <command that breaks a copy of the tree>
 deep_() {

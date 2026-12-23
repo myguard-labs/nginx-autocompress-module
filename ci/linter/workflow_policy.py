@@ -551,9 +551,13 @@ def check_ports() -> int:
 # docs
 
 
-# A fenced block, or a span between as many backticks as opened it.
-CODE_RE = re.compile(
-    r"(?ms)^ {0,3}(```|~~~).*?(?:^ {0,3}\1|\Z)|(?<!`)(`+)(?!`).+?(?<!`)\2(?!`)"
+# What a README shows as text or not at all: a fenced block, which only a fence
+# at least as long closes, a span between as many backticks as opened it, and an
+# HTML comment.
+NO_BADGE_RE = re.compile(
+    r"(?ms)^ {0,3}(([`~])\2{2,}).*?(?:^ {0,3}\1\2*[ \t]*$|\Z)"
+    r"|(?<!`)(`+)(?!`).+?(?<!`)\3(?!`)"
+    r"|<!--.*?(?:-->|\Z)"
 )
 
 
@@ -572,7 +576,8 @@ def check_docs() -> int:
     say "no status" for ever. One that only reacts to other runs (`workflow_run`)
     needs none: it is not a result.
 
-    A badge address in a code span or block is text, not a badge.
+    A badge address in a code span or block is text, not a badge, and one in an
+    HTML comment is not shown at all.
     """
     errors: list[str] = []
     readme = ROOT / "README.md"
@@ -580,7 +585,7 @@ def check_docs() -> int:
         print("lint-docs-drift: no README.md", file=sys.stderr)
         return 2
     text = readme.read_text(encoding="utf-8")
-    text = CODE_RE.sub("", text)
+    text = NO_BADGE_RE.sub("", text)
 
     paths = workflows()
     names = {p.name for p in paths}

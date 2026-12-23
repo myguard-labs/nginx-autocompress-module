@@ -1,0 +1,8 @@
+name: Member
+on:
+  workflow_call: {}
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
