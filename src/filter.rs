@@ -18,7 +18,7 @@ use core::mem::{MaybeUninit, replace, size_of};
 use core::{ptr, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use flate2::{FlushCompress, Status};
+use flate2::{CompressError, FlushCompress, Status};
 use nginx_sys::{
     NGX_AGAIN, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
     NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_OK, ngx_alloc_chain_link,
@@ -199,17 +199,21 @@ pub unsafe extern "C" fn gzip_ratio(
     _data: usize,
 ) -> ngx_int_t {
     // SAFETY: r is live and v is the variable to fill in. The context is null or
-    // was set by attach(), and no filter is running. Two u64 and a dot fit in data.
+    // was set by attach(). body_filter() can be on the stack, with a `&mut Ctx`: a
+    // later filter evaluates limit_rate, which can use this variable. So this makes
+    // no reference and reads only the sizes, which are no part of the Ctx. Two u64
+    // and a dot fit in data.
     unsafe {
-        let ctx: *const Ctx = (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
-        let Some(&Ctx {
-            sizes: (plain, packed @ 1..),
-            ..
-        }) = ctx.as_ref()
-        else {
+        let shared = shared(r);
+        let (plain, packed) = if shared.is_null() {
+            (0, 0)
+        } else {
+            (*shared).sizes
+        };
+        if packed == 0 {
             (*v).set_not_found(1);
             return OK;
-        };
+        }
         let data: *mut u8 = ngx_pnalloc((*r).pool, 2 * 20 + 1).cast();
         if data.is_null() {
             return ERROR;
@@ -224,7 +228,17 @@ pub unsafe extern "C" fn gzip_ratio(
     OK
 }
 
-/// Where the response is in the compressor. Lives in the request pool.
+/// What the request's context for this module points to. Lives in the request pool.
+struct Shared {
+    /// `body_filter` has a `&mut` to this while the next filters run.
+    ctx: Ctx,
+    /// The size of the whole body before and after compression, once it is done.
+    /// `gzip_ratio` reads this while the next filters run, so it is outside of `Ctx`
+    /// and used through raw pointers only.
+    sizes: (u64, u64),
+}
+
+/// Where the response is in the compressor.
 struct Ctx {
     /// Present from the first compressor call to the last.
     compressor: Option<Compressor>,
@@ -254,36 +268,51 @@ struct Ctx {
     buf_size: usize,
     /// All output buffers are busy.
     nomem: bool,
-    /// The response was cut off; nothing may follow, or it could look complete.
+    /// The response was cut off, and the compressor may be in any state: it must not
+    /// run again. nginx sends nothing more after an error either, whoever calls this
+    /// filter again: ngx_http_output_filter() sets c->error, ngx_http_write_filter()
+    /// checks it.
     failed: bool,
-    /// The size of the whole body before and after compression, once it is done.
-    sizes: (u64, u64),
+    /// The ones in `Shared`.
+    sizes: *mut (u64, u64),
 }
 
 const _: () = assert!(
-    align_of::<Ctx>() <= align_of::<usize>(),
+    align_of::<Shared>() <= align_of::<usize>(),
     "nginx's pools align to a word only, this module needs more"
 );
 
+/// The request's context for this module, or null.
+unsafe fn shared(r: *mut ngx_http_request_t) -> *mut Shared {
+    // SAFETY: r is live, and nginx has a place for every module's context.
+    unsafe { (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast() }
+}
+
 /// Runs when nginx destroys the request pool.
 unsafe extern "C" fn cleanup(data: *mut c_void) {
-    // SAFETY: data is the Ctx written by attach(), and its memory is still there.
+    // SAFETY: data is the Shared written by attach(), and its memory is still there.
     // The reference is exclusive: nginx runs a cleanup once, and destroys the pool
     // only when it is done with the request, so never from inside a filter.
-    let ctx = unsafe { &mut *data.cast::<Ctx>() };
+    let ctx = unsafe { &mut (*data.cast::<Shared>()).ctx };
     _ = catch_unwind(AssertUnwindSafe(|| ctx.release()));
 }
 
 unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_chain_t) -> ngx_int_t {
     // SAFETY: r is live. The context is null or set by attach(), and only this
-    // call uses it. A filter that runs before this one can start a second header
-    // pass for the same request (ngx_http_filter_finalize_request), but then this
-    // function is not on the stack and nginx has cleared the context. The filters
-    // after this one never re-enter it.
+    // call uses the Ctx in it: gzip_ratio(), which the filters after this one can
+    // call, reads only the sizes next to it. A filter that runs before this one can
+    // start a second header pass for the same request
+    // (ngx_http_filter_finalize_request), but then this function is not on the stack
+    // and nginx has cleared the context. The filters after this one never re-enter it.
     unsafe {
         contained(r, "body filter", || {
-            let ctx: *mut Ctx = (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast();
-            match ctx.as_mut() {
+            let shared = shared(r);
+            let ctx = if shared.is_null() {
+                None
+            } else {
+                Some(&mut (*shared).ctx)
+            };
+            match ctx {
                 Some(ctx) if ctx.failed || !ctx.done => {
                     // Stays set after an error or a panic.
                     if replace(&mut ctx.failed, true) {
@@ -336,10 +365,10 @@ unsafe fn flush_buf(r: *mut ngx_http_request_t) -> Result<*mut ngx_buf_t, Failed
 impl Ctx {
     /// Gives the request a context. The length of the response must still be there.
     unsafe fn attach(r: *mut ngx_http_request_t) -> Result<(), Failed> {
-        // SAFETY: r is live. The cleanup data has room for a Ctx, at nginx's
+        // SAFETY: r is live. The cleanup data has room for a Shared, at nginx's
         // word alignment, which is enough: see the assertion above.
         unsafe {
-            let entry = ngx_pool_cleanup_add((*r).pool, size_of::<Self>());
+            let entry = ngx_pool_cleanup_add((*r).pool, size_of::<Shared>());
             if entry.is_null() {
                 return Err(Failed);
             }
@@ -352,7 +381,8 @@ impl Ctx {
                 _ if buffers.num > 1 => FIRST_SIZE,
                 _ => i64::MAX,
             };
-            (*entry).data.cast::<Self>().write(Self {
+            let shared: *mut Shared = (*entry).data.cast();
+            let ctx = Self {
                 compressor: None,
                 done: false,
                 log: (*(*r).pool).log,
@@ -369,8 +399,9 @@ impl Ctx {
                 buf_size: first.min(buffers.size as i64) as usize,
                 nomem: false,
                 failed: false,
-                sizes: (0, 0),
-            });
+                sizes: &raw mut (*shared).sizes,
+            };
+            shared.write(Shared { ctx, sizes: (0, 0) });
             (*entry).handler = Some(cleanup);
             *(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index) = (*entry).data;
         }
@@ -550,7 +581,6 @@ impl Ctx {
                 (*b).last.cast::<MaybeUninit<u8>>(),
                 (*b).end.offset_from((*b).last) as usize,
             );
-            let size = room.len();
 
             // Not taken in the header filter: an upstream can send its header long
             // before the body. Out of the context during the call, so that a panic
@@ -574,10 +604,28 @@ impl Ctx {
                     self.in_buf = ptr::null_mut();
                 }
             }
+            self.handle(r, flush, status, sizes, consumed + produced != 0)
+        }
+    }
 
+    /// Does what the result of a compressor call asks for: `flush` is what the call
+    /// had to do, `sizes` are the totals after it, and `progress` is whether it read
+    /// or wrote anything. True if the output should be sent now.
+    unsafe fn handle(
+        &mut self,
+        r: *mut ngx_http_request_t,
+        flush: FlushCompress,
+        status: Result<Status, CompressError>,
+        sizes: (u64, u64),
+        progress: bool,
+    ) -> Result<bool, Failed> {
+        // SAFETY: r is live, and out_buf is the buffer that the compressor wrote to.
+        // The sizes live as long as the request, and nothing has a reference to them.
+        unsafe {
+            let b = self.out_buf;
             if matches!(status, Ok(Status::StreamEnd)) {
                 self.done = true;
-                self.sizes = sizes;
+                self.sizes.write(sizes);
                 self.release();
                 if (*b).pos == (*b).last {
                     (*b).set_temporary(0);
@@ -589,7 +637,7 @@ impl Ctx {
 
             // More calls are needed, but not if they change nothing.
             let more = !self.in_buf.is_null() || flush == FlushCompress::Finish;
-            if status.is_err() || (more && consumed + produced == 0) {
+            if status.is_err() || (more && !progress) {
                 ngx_log_error!(
                     NGX_LOG_ALERT,
                     (*(*r).connection).log,
@@ -598,7 +646,7 @@ impl Ctx {
                 return Err(Failed);
             }
 
-            self.redo = produced == size;
+            self.redo = (*b).last == (*b).end;
             if self.redo {
                 self.queue(r, b)?;
             } else if !more && flush == FlushCompress::Sync {
