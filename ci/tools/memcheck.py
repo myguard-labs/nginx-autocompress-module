@@ -31,7 +31,11 @@ TESTS = TOOLS.parent / "t"
 # the whole file. body is far longer than the others, so it is split.
 # A file that runs whole is one name in the middle line. Longest first.
 CHECKED = {
-    "body": [["RoundTrip", "Buffers"], ["Flush", "PoolMemory", "SmallBody", "Tls"], ["SlowClient"]],
+    "body": [
+        ["RoundTrip", "Buffers"],
+        ["Flush", "NoBuffer", "PoolMemory", "SmallBody", "Tls"],
+        ["SlowClient"],
+    ],
     **{name: [[]] for name in ("header", "cache", "coexist", "http2", "proxy_cache")},
     "memory": [["Lifecycle"]],
 }

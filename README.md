@@ -173,6 +173,8 @@ The [nginx documentation][gzip] describes them all. What to know here:
   fits a response that is known to be short and, if more than one buffer is allowed,
   one of unknown length that nginx passes on all at once. For other responses of
   unknown length it is then at most 8k.
+- `gzip_no_buffer`: `off` by default. `on` passes on what is compressed each time
+  the input is used up, not only when a buffer is full.
 - `gzip_proxied`: `off` by default. nginx then compresses nothing for requests with
   a `Via` header, which many proxies and content delivery networks add. Behind one
   of those, use `any` or one of the finer choices.
@@ -185,8 +187,8 @@ The [nginx documentation][gzip] describes them all. What to know here:
 
 ### Directives without effect
 
-nginx accepts them, but the module ignores them: `gzip_window`, `gzip_hash`,
-`postpone_gzipping` and `gzip_no_buffer`. `gzip_vary` makes no difference where
+nginx accepts them, but the module ignores them: `gzip_window`, `gzip_hash`
+and `postpone_gzipping`. `gzip_vary` makes no difference where
 `gzip` is on, not even `gzip_vary off`: see below.
 
 ### Vary and `$gzip_ratio`

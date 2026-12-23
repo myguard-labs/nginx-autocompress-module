@@ -888,6 +888,18 @@ impl Ctx {
                 }
                 return Ok(true);
             }
+
+            // gzip_no_buffer: what there is goes out once the input is used up, not
+            // only when the buffer is full. nginx complains about an empty buffer.
+            if (*loc_conf(r)).no_buffer != 0
+                && self.input.is_null()
+                && self.in_buf.is_none()
+                && self.out_buf.is_some()
+                && (*b).pos != (*b).last
+            {
+                self.queue(r, b)?;
+                return Ok(true);
+            }
             Ok(false)
         }
     }
