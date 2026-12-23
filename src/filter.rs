@@ -363,6 +363,8 @@ struct Ctx {
     compressor: Option<Compressor>,
     /// The level of that compressor. Chosen before it is taken, never changed after.
     level: u32,
+    /// What `first_size()` makes of it if the whole body is here and small.
+    small_level: u32,
     /// The last byte is compressed; whatever follows passes through.
     done: bool,
     /// The request pool's log.
@@ -533,6 +535,7 @@ impl Ctx {
             let ctx = Self {
                 compressor: None,
                 level,
+                small_level: (*conf).small_level as u32,
                 done: false,
                 log: (*(*r).pool).log,
                 input: ptr::null_mut(),
@@ -667,6 +670,8 @@ impl Ctx {
                 } else if (*b).flush() != 0 {
                     if self.compressor.is_none() && (*b).pos == (*b).last {
                         // Nothing is compressed yet: only the header must go out.
+                        // A body that comes in pieces keeps its level.
+                        self.small_level = self.level;
                         self.queue(r, flush_buf(r)?)?;
                         continue;
                     }
@@ -683,8 +688,10 @@ impl Ctx {
     /// The size of the first output buffer for a response of unknown length, asked
     /// before the compressor has seen any of it. If all of the body is here, the buffer
     /// is no larger than it should need, as for a known length: nginx takes a small one
-    /// from the request pool, but calls malloc() for one of 4 KiB.
-    unsafe fn first_size(&self, r: *mut ngx_http_request_t) -> usize {
+    /// from the request pool, but calls malloc() for one of 4 KiB. This also chooses the
+    /// level of a small body that is all here. A filter before this one can still add to
+    /// it: that costs some bytes, because the level stays.
+    unsafe fn first_size(&mut self, r: *mut ngx_http_request_t) -> usize {
         // SAFETY: r is live, and so are in_buf, if it is not null, and the buffers in
         // the input, which are all from this call of the filter.
         unsafe {
@@ -710,7 +717,11 @@ impl Ctx {
             // body. A single buffer is used for all of that, so it must not be small.
             let several = buffers.num > 1;
             if waiting <= buffers.size && (ended || (several && zlibng_upstream_ended(r) != 0)) {
-                buffers.size.min(waiting + MARGIN as usize)
+                let length = waiting as i64;
+                if length <= SMALL_BODY {
+                    self.level = self.small_level;
+                }
+                buffers.size.min(most_output(self.level, length) as usize)
             } else if several {
                 buffers.size.min(FIRST_SIZE)
             } else {
