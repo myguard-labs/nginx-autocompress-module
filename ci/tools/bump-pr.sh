@@ -75,7 +75,7 @@ read -r oid got_tree signed <<<"$commit"
 [ "$signed" = true ] || { echo "error: commit $oid is not signed" >&2; exit 1; }
 
 pr="$(gh api "repos/$repo/pulls" -f "base=$base" -f "head=$branch" -f "title=$title" \
-    -f "body=Weekly update of the pinned nginx, action and linter versions. nginx tarballs are pinned by checksum; their PGP signatures were not checked." \
+    -f "body=Weekly update of the pinned nginx, Angie, action and linter versions. New nginx and Angie tarballs had a good PGP signature by a key in this repository." \
     --jq '"\(.node_id) \(.head.sha) \(.html_url)"')"
 read -r id pr_head url <<<"$pr"
 echo "opened $url"

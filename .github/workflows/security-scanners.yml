@@ -2,14 +2,16 @@ name: Security Scanners
 
 # Semgrep over the Rust and C code, flawfinder and cppcheck over the C code, and
 # cargo-deny over the dependencies. The thresholds are in ci/linter/.
-# ci.yml calls this. It has no pull_request trigger of its own, or it would run
-# twice for one change.
+# ci.yml calls this, and ci-deep.yml starts a run of it. It has no pull_request
+# trigger of its own, or it would run twice for one change.
 
 on:
   workflow_call: {}
+  workflow_dispatch: {}
 
 concurrency:
-  group: security-scanners-${{ github.workflow }}-${{ github.ref }}
+  # A run that was started by hand or by CI Deep has a group of its own.
+  group: security-scanners-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:

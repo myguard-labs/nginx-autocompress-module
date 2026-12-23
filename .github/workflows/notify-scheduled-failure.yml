@@ -1,0 +1,42 @@
+name: Notify scheduled failure
+
+# Nobody watches a run that the schedule started. When one fails, this opens an
+# issue, or adds to the one that is open. It checks out this repository's default
+# branch, never the code of the run that it reports.
+
+on: # zizmor: ignore[dangerous-triggers] runs nothing from the reported run
+  workflow_run:
+    workflows: [CI Deep, Bump versions, CodeQL]
+    types: [completed]
+
+concurrency:
+  # By event: a pull request's or manual run must not replace a waiting scheduled notice.
+  group: notify-scheduled-failure-${{ github.event.workflow_run.event }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    name: Open or update the issue
+    # A job over its time limit makes the run "cancelled", not "timed_out".
+    if: >-
+      github.event.workflow_run.event == 'schedule'
+      && contains(fromJSON('["failure","timed_out","cancelled","startup_failure"]'),
+      github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # to open or comment on the issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/tools/notify-failure.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}

@@ -2,7 +2,8 @@
 # ci/linter/install-linters.sh -- install every linter ci/linter/ needs.
 #
 # Order of preference, per tool: apt-get (distro-managed, no PEP 668 fight)
-# -> pipx/pip (Python tools apt does not carry) -> upstream binary (actionlint)
+# -> pipx/pip (Python tools apt does not carry) -> upstream binary (actionlint,
+# gitleaks)
 # -> ci/tools/install-tools.sh (rustfmt, cargo-deny). Nothing here is a silent
 # skip: a tool that fails to install prints why and the script exits non-zero,
 # so a half-installed toolchain cannot masquerade as a working gate.
@@ -101,6 +102,7 @@ if [ "$CHECK" -eq 1 ]; then
     step "linter status"
     for e in "${APT_TOOLS[@]}" "${PIPX_TOOLS[@]}"; do report "${e%%:*}"; done
     report actionlint
+    report gitleaks
     report rustfmt
     report cargo-deny
     for e in "${PY_MODULES[@]}"; do
@@ -230,6 +232,32 @@ if [ "$FORCE" -eq 1 ] || ! have actionlint; then
     install_actionlint || { echo "actionlint install failed" >&2; rc=1; }
 else
     echo "present: $(command -v actionlint)"
+fi
+
+install_gitleaks() {
+    # A release binary like actionlint: pinned by version AND sha256, from the
+    # release's gitleaks_<ver>_checksums.txt.
+    local ver="8.30.1"
+    local sha="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    local tmp
+    tmp="$(mktemp -d)"
+    curl -fsSL --retry 3 --max-time 300 -o "$tmp/gl.tgz" \
+        "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" || return 1
+    if ! printf '%s  %s\n' "$sha" "$tmp/gl.tgz" | sha256sum -c - >/dev/null 2>&1; then
+        echo "gitleaks ${ver}: sha256 mismatch" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    tar -xzf "$tmp/gl.tgz" -C "$tmp" gitleaks || return 1
+    $SUDO install -m0755 "$tmp/gitleaks" /usr/local/bin/gitleaks || return 1
+    rm -rf "$tmp"
+}
+
+step "gitleaks"
+if [ "$FORCE" -eq 1 ] || ! have gitleaks; then
+    install_gitleaks || { echo "gitleaks install failed" >&2; rc=1; }
+else
+    echo "present: $(command -v gitleaks)"
 fi
 
 step "Rust tools"

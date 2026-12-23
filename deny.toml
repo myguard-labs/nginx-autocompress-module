@@ -18,3 +18,5 @@ deny = [{ crate = "libz-sys" }]
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# nginx-sys and ngx, see Cargo.toml.
+allow-git = ["https://github.com/nginx/ngx-rust"]

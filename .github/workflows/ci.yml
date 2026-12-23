@@ -1,20 +1,22 @@
 name: CI
 
-# The only workflow that a pull request starts; it calls all others. There is no
-# push trigger: the merge commit has the tested tree only if master did not move
-# after the run.
+# The only workflow that a pull request starts; it calls the others that a pull
+# request needs. CI Deep starts a run of it too. There is no push trigger: the
+# merge commit has the tested tree only if master did not move after the run.
 #
-# Jobs run side by side. Five of them take a self-hosted runner, of which there are
-# six; Lint and CodeQL use GitHub's.
+# Jobs run side by side. At most four self-hosted runners at once (the security
+# scan and three servers), of six; Lint and CodeQL use GitHub's. Valgrind, ASan and
+# fuzzing are only in CI Deep.
 
 on:
   pull_request:
   workflow_dispatch: {}
 
 concurrency:
+  # A run that was started by hand or by CI Deep has a group of its own.
   # A called workflow has the same github.workflow, so its group needs another
   # prefix, or it would cancel this run.
-  group: orchestrator-${{ github.workflow }}-${{ github.ref }}
+  group: orchestrator-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -27,21 +29,12 @@ jobs:
   security-scanners:
     name: Security Scanners
     uses: $/.github/workflows/security-scanners.yml
-  fuzzing:
-    name: Fuzzing
-    uses: $/.github/workflows/fuzzing.yml
-  valgrind:
-    name: Valgrind
-    uses: $/.github/workflows/valgrind.yml
   codeql:
     name: CodeQL
     permissions:
       contents: read
       security-events: write # to upload the results
     uses: $/.github/workflows/codeql.yml
-  asan:
-    name: ASan
-    uses: $/.github/workflows/asan.yml
   lint:
     name: Lint
     uses: $/.github/workflows/lint.yml

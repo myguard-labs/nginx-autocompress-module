@@ -7,6 +7,7 @@
     ci/linter/workflow_policy.py ports       per-job test port bands
     ci/linter/workflow_policy.py docs        README <-> workflows drift
     ci/linter/workflow_policy.py cadence     one PR entry point per member
+    ci/linter/workflow_policy.py deep        CI Deep has every test
     ci/linter/workflow_policy.py secrets     typed per-member secrets, no inherit
 
 Each subcommand is wrapped by a ci/linter/lint-*.sh so run-all.sh picks it up by
@@ -550,6 +551,16 @@ def check_ports() -> int:
 # docs
 
 
+# What a README shows as text or not at all: a fenced block, which only a fence
+# at least as long closes, a span between as many backticks as opened it, and an
+# HTML comment.
+NO_BADGE_RE = re.compile(
+    r"(?ms)^ {0,3}(([`~])\2{2,}).*?(?:^ {0,3}\1\2*[ \t]*$|\Z)"
+    r"|(?<!`)(`+)(?!`).+?(?<!`)\3(?!`)"
+    r"|<!--.*?(?:-->|\Z)"
+)
+
+
 def check_docs() -> int:
     """Every workflow with runs of its own has a badge; no README link is dead.
 
@@ -560,9 +571,13 @@ def check_docs() -> int:
     deliberately NOT exact job counts or durations, which are the brittle claims
     that get a drift check deleted.
 
-    A workflow whose only trigger is `workflow_call` needs no badge: its jobs run
-    as part of the caller's run, it has none of its own, and its badge would say
-    "no status" for ever.
+    A workflow whose only trigger is `workflow_call` must have no badge: its jobs
+    run as part of the caller's run, it has none of its own, and its badge would
+    say "no status" for ever. One that only reacts to other runs (`workflow_run`)
+    needs none: it is not a result.
+
+    A badge address in a code span or block is text, not a badge, and one in an
+    HTML comment is not shown at all.
     """
     errors: list[str] = []
     readme = ROOT / "README.md"
@@ -570,10 +585,23 @@ def check_docs() -> int:
         print("lint-docs-drift: no README.md", file=sys.stderr)
         return 2
     text = readme.read_text(encoding="utf-8")
+    text = NO_BADGE_RE.sub("", text)
 
     paths = workflows()
     names = {p.name for p in paths}
-    own_runs = [p.name for p in paths if events(load(p)) != {"workflow_call"}]
+    triggers = {p.name: events(load(p)) for p in paths}
+    own_runs = [
+        n for n, t in triggers.items() if t not in ({"workflow_call"}, {"workflow_run"})
+    ]
+    for name, trigger in triggers.items():
+        if (
+            trigger == {"workflow_call"}
+            and f"/actions/workflows/{name}/badge.svg" in text
+        ):
+            errors.append(
+                f"README.md has a badge for {name}, which only others call: it can "
+                'only say "no status"'
+            )
     for name in own_runs:
         if f"/actions/workflows/{name}/badge.svg" not in text:
             errors.append(
@@ -638,6 +666,139 @@ def check_cadence() -> int:
         "lint-ci-cadence",
         errors,
         "every workflow_call member has ci.yml as its only PR entry point",
+    )
+
+
+# --------------------------------------------------------------------------
+# deep
+
+# Stages whose result depends on the server, so each must run on every one.
+PER_SERVER = {"build", "test", "valgrind", "asan"}
+# Only a command at the start of a line: text in an echo does not run a stage.
+RUN_STAGES_RE = re.compile(r"(?m)^[ \t]*(?:\./)?ci/run\.sh((?:[ \t]+[\w$-]+)*)")
+DISPATCH_RE = re.compile(r"ci/tools/dispatch-run\.sh[ \t]+([\w.-]+\.ya?ml)")
+# Not tests: CI Deep has no run of these to start.
+NOT_TESTS = {"ci-deep.yml", "bump.yml"}
+
+
+def _legs(node: dict) -> list[dict]:
+    """The matrix values of each run of a job; one empty set without a matrix."""
+    matrix = (node.get("strategy") or {}).get("matrix")
+    if not isinstance(matrix, dict):
+        return [{}]
+    if "exclude" in matrix:
+        raise PolicyError("matrix exclude is not supported here: leave the value out")
+    if "include" in matrix and len(matrix) > 1:
+        raise PolicyError("matrix include next to other keys is not supported here")
+    legs = matrix.get("include")
+    if isinstance(legs, list):
+        return [leg for leg in legs if isinstance(leg, dict)]
+    legs = [{}]
+    for key, values in matrix.items():
+        legs = [{**leg, key: value} for leg in legs for value in values]
+    return legs
+
+
+def _runs(node: dict):
+    """(server, run text) of every step of every run of a job, comments removed."""
+    for leg in _legs(node):
+
+        def expand(value, leg=leg):
+            return re.sub(
+                r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}",
+                lambda m: str(leg.get(m.group(1), "")),
+                str(value),
+            )
+
+        for step in node.get("steps") or []:
+            if not isinstance(step, dict) or not isinstance(step.get("run"), str):
+                continue
+            # The step's environment wins over that of its job.
+            env = {**(node.get("env") or {}), **(step.get("env") or {})}
+            env = {k: expand(v) for k, v in env.items()}
+            run = re.sub(r"(?m)(^|[ \t])#.*", "", expand(step["run"]))
+            for key, value in env.items():
+                run = re.sub(rf"\$(?:{key}\b|\{{{key}\}})", lambda _, v=value: v, run)
+            yield env.get("NGINX", "mainline"), run
+
+
+def _load_deep(path: pathlib.Path) -> dict:
+    """A workflow of CI Deep. The server is read from jobs and steps only."""
+    doc = load(path)
+    env = doc.get("env") or {}
+    if not isinstance(env, dict) or "NGINX" in env:
+        raise PolicyError(f"{path.name}: a workflow-level env sets NGINX")
+    return doc
+
+
+def check_deep() -> int:
+    """CI Deep, with the workflows that it starts, has every test.
+
+    A test that CI Deep does not have can rot unseen: it is the one run that is
+    said to contain all of them, and a release is to ask for it.
+    """
+    errors: list[str] = []
+    stages = set(re.findall(r"(?m)^stage_(\w+)\(\)", (ROOT / "ci/run.sh").read_text()))
+    servers = set(
+        re.findall(
+            r"(?m)^\s+(\w+)\) NGINX_RELEASE=", (ROOT / "ci/tools/env.sh").read_text()
+        )
+    )
+    if not stages or not servers:
+        raise PolicyError("no stages in ci/run.sh, or no servers in ci/tools/env.sh")
+
+    deep = dict(jobs(_load_deep(WORKFLOWS / "ci-deep.yml")))
+    started: set[str] = set()
+    all_jobs = list(deep.values())
+    for job, node in deep.items():
+        for _, run in _runs(node):
+            names = DISPATCH_RE.findall(run)
+            started |= set(names)
+            # A cancel signals only the step's own process: see dispatch-run.sh.
+            if names and not run.lstrip().startswith("exec ci/tools/dispatch-run.sh"):
+                errors.append(f"job {job} of ci-deep.yml starts a run without exec")
+    for name in sorted(started - NOT_TESTS):
+        path = WORKFLOWS / name
+        doc = _load_deep(path) if path.is_file() else {}
+        if "workflow_dispatch" not in events(doc):
+            errors.append(f"ci-deep.yml starts {name}, which cannot be started")
+            continue
+        # ci.yml is started for its badge. It does not stand in for the others.
+        if name != "ci.yml":
+            all_jobs += [node for _, node in jobs(doc)]
+
+    found: dict[str, set[str]] = {}
+    for node in all_jobs:
+        for server, run in _runs(node):
+            for words in RUN_STAGES_RE.findall(run):
+                for stage in words.split():
+                    found.setdefault(stage, set()).add(server)
+    for stage in sorted(stages):
+        if stage not in found:
+            errors.append(f"stage {stage} of ci/run.sh is not in CI Deep")
+        elif stage in PER_SERVER:
+            for server in sorted(servers - found[stage]):
+                errors.append(f"stage {stage} is not run on {server} in CI Deep")
+
+    for job, node in jobs(load(WORKFLOWS / "ci.yml")):
+        member = str(node.get("uses", "")).rpartition("/")[2]
+        if member not in started:
+            errors.append(f"job {job} of ci.yml is not started by CI Deep")
+
+    if "ci.yml" not in started:
+        errors.append("ci.yml is not started by CI Deep")
+
+    # The job that says a run was complete must wait for every other job.
+    needs = (deep.get("complete") or {}).get("needs") or []
+    for job in sorted(set(deep) - {"complete"} - set(needs)):
+        errors.append(f"job complete of ci-deep.yml does not need {job}")
+    if "complete" not in deep:
+        errors.append("ci-deep.yml has no job complete")
+
+    return report(
+        "lint-ci-deep",
+        errors,
+        f"CI Deep has {len(stages)} stages, on {len(servers)} servers where it matters",
     )
 
 
@@ -838,6 +999,7 @@ COMMANDS = {
     "ports": check_ports,
     "docs": check_docs,
     "cadence": check_cadence,
+    "deep": check_deep,
     "secrets": check_secrets,
 }
 

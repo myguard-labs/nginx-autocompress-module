@@ -137,7 +137,7 @@ unsafe fn eligible(r: *mut ngx_http_request_t) -> bool {
 
         if (*conf).enable == 0
             || !matches!(
-                (*out).status as u32,
+                (*out).status as ngx_int_t,
                 NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
             )
             || (!encoding.is_null() && (*encoding).value.len != 0)
@@ -165,7 +165,7 @@ unsafe fn start(r: *mut ngx_http_request_t) -> Result<(), Failed> {
     // SAFETY: r is live; ngx_list_push returns room for one header or null.
     unsafe {
         // The answer to HEAD has the headers of GET, but no body to compress.
-        if (*r).method != NGX_HTTP_HEAD as usize {
+        if (*r).method != NGX_HTTP_HEAD {
             Ctx::attach(r)?;
         }
 

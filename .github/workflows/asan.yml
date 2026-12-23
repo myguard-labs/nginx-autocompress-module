@@ -2,14 +2,14 @@ name: ASan
 
 # The request tests with AddressSanitizer in nginx, the module and zlib-ng. Next to
 # Valgrind it also sees overflows on the stack and of global data.
-# ci.yml calls this. It has no pull_request trigger of its own, or it would run
-# twice for one change.
+# ci-deep.yml starts a run of this, or a person does. No pull request does.
 
 on:
-  workflow_call: {}
+  workflow_dispatch: {}
 
 concurrency:
-  group: asan-${{ github.workflow }}-${{ github.ref }}
+  # A run that was started by hand or by CI Deep has a group of its own.
+  group: asan-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -17,9 +17,17 @@ permissions:
 
 jobs:
   asan:
-    name: Request tests
+    name: Request tests (${{ matrix.nginx }})
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # Six self-hosted runners are shared with other projects.
+      max-parallel: 1
+      matrix:
+        nginx: [mainline, stable, oldest, angie]
+    env:
+      NGINX: ${{ matrix.nginx }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

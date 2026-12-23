@@ -13,8 +13,9 @@
 # Usage:  ci/linter/selftest.sh
 # Exit:   0 all controls held, 1 one or more did not.
 #
-# Runs in about a second: no linter needs to be installed (LINT_ONLY values are
-# either bogus or rejected before dispatch; lint-nginx.sh is plain grep).
+# Runs in under a minute and needs jq and gpg. No linter needs to be installed
+# (LINT_ONLY values are either bogus or rejected before dispatch; lint-nginx.sh is
+# plain grep).
 #
 # Extend: add a case() line. Keep each case asserting a specific exit status,
 # and prefer a case where the OLD, broken behaviour would have passed.
@@ -386,6 +387,141 @@ pins_ 0 2.0.0 2.0.0 "equal pins, already newest"
 pins_ 1 2.0.0 1.0.0 "one pin behind, the first already newest"
 pins_ 1 1.0.0 0.9.0 "pins that disagree before a bump"
 
+# compute-versions.sh, on a copy with stubs for the network and throw-away keys, one
+# for each project and one that has expired.
+srv="${badroot:?}/srv"
+srv_keys="$srv/.github/scripts/release-keys"
+mkdir -p "$srv_keys" "$srv/bin" "$srv/www" "$srv/made"
+mkdir -m 700 "$srv/gpg"
+cp .github/scripts/compute-versions.sh "$srv/.github/scripts/"
+gpg_() {
+    gpg --no-options --homedir "$srv/gpg" --batch --yes --pinentry-mode loopback \
+        --passphrase '' "$@" 2>> "$srv/gpg.log"
+}
+gpg_ --quick-gen-key nginx@example.org ed25519 sign never
+gpg_ --quick-gen-key angie@example.org ed25519 sign never
+gpg_ --faked-system-time 20200101T000000 --quick-gen-key expired@example.org ed25519 sign 1y
+for name in nginx angie; do gpg_ --export "$name@example.org" > "$srv_keys/$name.gpg"; done
+# sign_ <signer> <file> [gpg option]...
+sign_() { gpg_ --local-user "$1@example.org" --armor --output "$2.asc" "${@:3}" --detach-sign "$2"; }
+for name in nginx-1.31.1 nginx-1.31.2 nginx-1.30.2 angie-1.12.6 angie-1.12.10 angie-1.13.0; do
+    mkdir "$srv/made/$name"
+    tar -czf "$srv/www/$name.tar.gz" -C "$srv/made" "$name"
+    sign_ "${name%%-*}" "$srv/www/$name.tar.gz"
+done
+printf '<a href="/download/nginx-%s.tar.gz">\n' 1.31.2 1.31.1 1.30.2 1.26.3 > "$srv/www/download.html"
+cp -r "$srv/www" "$srv/www.orig"
+# curl gives the file with the last part of the URL as its name.
+cat > "$srv/bin/curl" <<'STUB'
+#!/bin/sh
+while [ "$#" -gt 1 ]; do [ "$1" != -o ] || out="$2"; shift; done
+cp "$STUB_WWW/${1##*/}" "$out" 2>/dev/null || exit 22
+STUB
+cat > "$srv/bin/gh" <<'STUB'
+#!/bin/sh
+[ "$*" = "api repos/webserver-llc/angie/releases/latest --jq $4" ] || exit 9
+printf '%s\n' "$STUB_ANGIE" | jq -r "$4" || exit 1
+exit "${STUB_RC:-0}"
+STUB
+chmod +x "$srv/bin/"*
+# srv_env <mainline> <stable> <angie>: versions.env with these. The checksum is "old"
+# for a version that the site does not have.
+srv_env() {
+    local pin version sum release
+    for pin in "NGINX_MAINLINE NGINX_MAINLINE nginx-$1" "NGINX_STABLE NGINX_STABLE nginx-$2" \
+        "NGINX_OLDEST NGINX_OLDEST nginx-1.26.3" "ANGIE_VERSION ANGIE angie-$3"; do
+        read -r version sum release <<< "$pin"
+        printf '%s=%s\n' "$version" "${release#*-}"
+        printf '%s_SHA256=%s\n' "$sum" "$(sha256sum "$srv/www.orig/$release.tar.gz" 2>/dev/null |
+            grep -oE '^[0-9a-f]{64}' || echo old)"
+    done
+}
+srv_before=(1.31.1 1.30.1 1.12.7)
+# srv_ <exit> <output text> <description> <mainline> <stable> <Angie> [variable]...
+# The versions are those that must be pinned after it, and every other line must be as
+# before. Call it after a change to $srv/www, which it puts back.
+srv_() {
+    local want="$1" text="$2" desc="$3" after=("${@:4:3}"); shift 6
+    srv_env "${srv_before[@]}" > "$srv/.github/versions.env"
+    srv_env "${after[@]}" > "$srv/after.env"
+    case_ "$want" "compute-versions: $desc" says_ "$text" env "PATH=$srv/bin:$PATH" \
+        "STUB_WWW=$srv/www" 'STUB_ANGIE={"tag_name": "Angie-1.12.10"}' "$@" \
+        "$srv/.github/scripts/compute-versions.sh"
+    case_ 0 "compute-versions: $desc, pins" diff "$srv/after.env" "$srv/.github/versions.env"
+    rm -rf "$srv/www"
+    cp -r "$srv/www.orig" "$srv/www"
+}
+kept=("${srv_before[@]}")
+srv_ 0 "ANGIE_VERSION: 1.12.7 -> 1.12.10" "newer versions" 1.31.2 1.30.2 1.12.10
+srv_before=(1.31.2 1.30.2 1.12.10)
+srv_ 0 "ANGIE_VERSION: stays 1.12.10" "the same versions" "${srv_before[@]}"
+# No download then either.
+rm "$srv/www/"*.tar.gz*
+srv_ 0 "ANGIE_VERSION: stays 1.12.10" "the same versions need no tarball" "${srv_before[@]}"
+srv_before=(1.31.10 1.30.10 1.12.10)
+srv_ 0 "ANGIE_VERSION: stays 1.12.10" "older versions" "${srv_before[@]}" \
+    'STUB_ANGIE={"tag_name": "Angie-1.12.6"}'
+srv_before=("${kept[@]}")
+# The nginx versions come first, and are newer in all of these: they must not move alone.
+srv_ 1 "no release version found for ANGIE_VERSION" "Angie marked as a pre-release" "${kept[@]}" \
+    'STUB_ANGIE={"tag_name": "Angie-1.13.0", "prerelease": true}'
+srv_ 1 "no release version found for ANGIE_VERSION" "Angie marked as a draft" "${kept[@]}" \
+    'STUB_ANGIE={"tag_name": "Angie-1.13.0", "draft": true}'
+srv_ 1 "found for ANGIE_VERSION: '1.13.0-rc1'" "a pre-release by its name" "${kept[@]}" \
+    'STUB_ANGIE={"tag_name": "Angie-1.13.0-rc1"}'
+srv_ 1 "no release version found for ANGIE_VERSION" "an answer without a version" "${kept[@]}" \
+    'STUB_ANGIE={"message": "x"}'
+srv_ 1 "release of Angie cannot be read" "an answer that is no JSON" "${kept[@]}" 'STUB_ANGIE=<html>'
+srv_ 1 "release of Angie cannot be read" "a failing call" "${kept[@]}" STUB_RC=1
+echo '<html>' > "$srv/www/download.html"
+srv_ 1 "no release version found for NGINX_MAINLINE" "a page without nginx versions" "${kept[@]}"
+rm "$srv/www/download.html"
+srv_ 1 "page of nginx cannot be read" "no nginx page" "${kept[@]}"
+for name in nginx-1.31.2 angie-1.12.10; do
+    file="$srv/www/$name.tar.gz"
+    rm "$file"
+    srv_ 1 "$name.tar.gz cannot be downloaded" "$name without a tarball" "${kept[@]}"
+    rm "$file.asc"
+    srv_ 1 "the signature of $name.tar.gz cannot be downloaded" "$name without a signature" "${kept[@]}"
+    echo x > "$file.asc"
+    srv_ 1 "$name.tar.gz has no good signature" "$name with an unreadable signature" "${kept[@]}"
+    tar -czf "$file" -C "$srv/made" "$name" --owner=x
+    srv_ 1 "$name.tar.gz has no good signature" "$name changed after signing" "${kept[@]}"
+    # The key of the other project is as unknown here as any other.
+    other=nginx
+    [ "${name%%-*}" != nginx ] || other=angie
+    sign_ "$other" "$file"
+    srv_ 1 "$name.tar.gz has no good signature" "$name signed with another key" "${kept[@]}"
+    # A good signature, but of a text that is in the signature file itself.
+    echo hello | gpg_ --local-user "${name%%-*}@example.org" --clearsign > "$file.asc"
+    srv_ 1 "$name.tar.gz has no good signature" "$name with a signed text" "${kept[@]}"
+    old=nginx-1.31.1
+    [ "$other" = angie ] || old=angie-1.12.6
+    cp "$srv/www/$old.tar.gz" "$file"
+    cp "$srv/www/$old.tar.gz.asc" "$file.asc"
+    srv_ 1 "holds something else than $name" "$old under the name of $name" "${kept[@]}"
+    # The key is pinned, the signature is from before its end.
+    cp "$srv_keys/${name%%-*}.gpg" "$srv/key"
+    gpg_ --export expired@example.org > "$srv_keys/${name%%-*}.gpg"
+    sign_ expired "$file" --faked-system-time 20200201T000000
+    srv_ 1 "$name.tar.gz has no good signature" "$name signed with an expired key" "${kept[@]}"
+    : > "$srv_keys/${name%%-*}.gpg"
+    srv_ 1 "cannot be used" "$name with an empty key file" "${kept[@]}"
+    cp "$srv/key" "$srv_keys/${name%%-*}.gpg"
+done
+gpgconf --homedir "$srv/gpg" --kill all
+# The keys in the repository are the ones named here, and no others. In the colon format
+# the line after "pub" has the fingerprint.
+# key_ <nginx or angie> <fingerprint>
+key_() {
+    case_ 0 "release-keys: $1.gpg has exactly the key that was checked" \
+        test "$(gpg --no-options --homedir "$srv/gpg" --show-keys --with-colons \
+            ".github/scripts/release-keys/$1.gpg" 2>/dev/null |
+            awk -F: '$1 == "pub" { getline; print $10 }')" = "$2"
+}
+key_ nginx 43387825DDB1BB97EC36BA5D007C8D7C15D87369
+key_ angie EB8EAF3D4EF1B1ECF34865A2617AB978CB849A76
+
 # lint-nginx.sh on one file: the file name is printed, and NOLINT-nginx holds for
 # the include order.
 ngx="$badroot/ngx"
@@ -410,7 +546,7 @@ inst="$badroot/inst"
 pin_() { sed -n "s/.*\"$1:$1==\([0-9.]*\)\".*/\1/p" ci/linter/install-linters.sh; }
 mkdir -p "$inst/path" "$inst/pipx-bin"
 for t in shellcheck cppcheck flawfinder yamllint python3 zizmor codespell \
-    pre-commit actionlint rustfmt cargo-deny; do
+    pre-commit actionlint gitleaks rustfmt cargo-deny; do
     printf '#!/bin/sh\nexit 0\n' > "$inst/path/$t"
 done
 printf '#!/bin/sh\nexit 1\n' > "$inst/path/sudo"
@@ -531,7 +667,12 @@ import workflow_policy as policy
 ran = set()
 for _, call in policy.jobs(policy.load(policy.WORKFLOWS / "ci.yml")):
     member = policy.load(policy.WORKFLOWS / call["uses"].rpartition("/")[2])
-    ran |= {f"{call['name']} / {job['name']}" for _, job in policy.jobs(member)}
+    ran |= {
+        f"{call['name']} / "
+        + job["name"].replace("${{ matrix.nginx }}", str(leg.get("nginx", "")))
+        for _, job in policy.jobs(member)
+        for leg in policy._legs(job)
+    }
 with open("ci/tools/required-checks.json") as f:
     rules = json.load(f)["rules"]
 wanted = {c["context"] for r in rules for c in r["parameters"]["required_status_checks"]}
@@ -544,10 +685,11 @@ case_ 0 "required checks: the same as the jobs of ci.yml" required_ .
 renamed="$badroot/renamed"
 mkdir -p "$renamed/.github"
 cp -r .github/workflows "$renamed/.github/"
-sed -i 's/^    name: Memcheck$/    name: Renamed/' "$renamed/.github/workflows/valgrind.yml"
+sed -i 's/^    name: Semgrep, C scanners, cargo-deny$/    name: Renamed/' \
+    "$renamed/.github/workflows/security-scanners.yml"
 export -f required_
 case_ 1 "required checks: a renamed job is noticed" \
-    says_ "only in ci.yml: Valgrind / Renamed" bash -c 'required_ "$1"' _ "$renamed"
+    says_ "only in ci.yml: Security Scanners / Renamed" bash -c 'required_ "$1"' _ "$renamed"
 
 # bump-pr.sh, in a repository of its own with a stub for GitHub. The stub logs its
 # arguments, makes the commit from what it is sent, and refuses auto-merge as GitHub
@@ -667,6 +809,248 @@ case_ 0 "bump-pr: nothing changed" says_ "nothing changed" "${clean_env[@]}" \
     "PATH=$pr/bin:$PATH" "STUB_LOG=$pr/log" GH_TOKEN=stub-token GITHUB_REPOSITORY=o/r \
     "$pr/ci/tools/bump-pr.sh"
 case_ 1 "bump-pr: nothing changed, no call to GitHub" grep -q . "$pr/log"
+
+# ----------------------------------------------------------------------------
+# CI Deep, the badges, the runs that CI Deep starts, and the scan for secrets.
+
+policy_msg_ docs-call-only-badge docs 'badge for member\.yml, which only others call'
+policy_msg_ docs-badge-in-code docs 'ci\.yml has runs of its own but no badge'
+policy_msg_ docs-badge-in-fence docs 'ci\.yml has runs of its own but no badge'
+policy_msg_ docs-badge-in-comment docs 'ci\.yml has runs of its own but no badge'
+
+# deep_ <exit> <output text> <description> <command that breaks a copy of the tree>
+deep_() {
+    local tree="$badroot/deep"
+    rm -rf "$tree"
+    mkdir -p "$tree/.github" "$tree/ci/tools"
+    cp -r .github/workflows "$tree/.github/"
+    cp ci/run.sh "$tree/ci/"
+    cp ci/tools/env.sh "$tree/ci/tools/"
+    (cd "$tree" && bash -c "$4")
+    case_ "$1" "ci-deep: $3" says_ "$2" env "WORKFLOW_POLICY_ROOT=$tree" \
+        python3 ci/linter/workflow_policy.py deep
+}
+deep_ 0 "lint-ci-deep: CI Deep has" "the tree as it is" true
+deep_ 1 "stage new of ci/run.sh is not in CI Deep" "a stage that CI Deep does not run" \
+    "printf 'stage_new() {\n    true\n}\n' >> ci/run.sh"
+deep_ 1 "job extra of ci.yml is not started by CI Deep" "a job of ci.yml that CI Deep lacks" \
+    "printf '  extra:\n    name: Extra\n    uses: \$/.github/workflows/extra.yml\n' >> .github/workflows/ci.yml"
+deep_ 1 "stage asan is not run on angie" "a server that a workflow leaves out" \
+    "sed -i 's/oldest, angie]/oldest]/' .github/workflows/asan.yml"
+deep_ 1 "stage test is not run on beta" "a new server" \
+    "printf '    beta) NGINX_RELEASE=beta ;;\n' >> ci/tools/env.sh"
+deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a workflow that is no longer started" \
+    "sed -i '/dispatch-run.sh asan.yml/d' .github/workflows/ci-deep.yml"
+deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete without a job" \
+    "sed -i 's/coverage, ci]/coverage]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
+    "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
+
+deep_ 2 "matrix exclude is not supported" "a server that a matrix excludes" \
+    "sed -i 's/^\( *\)nginx: .*oldest, angie\]/&\n\1exclude:\n\1  - nginx: angie/' .github/workflows/asan.yml"
+
+deep_ 2 "matrix include next to other keys" "a matrix that mixes include and a key" \
+    "sed -i 's/^\( *\)include:$/\1other: [x]\n&/' .github/workflows/build-test.yml"
+deep_ 1 "stage asan is not run on angie" "a step that overrides the server of its job" \
+    "sed -i 's/^\( *\)- run: .*ci\/run.sh asan$/&\n\1  env:\n\1    NGINX: mainline/' .github/workflows/asan.yml"
+deep_ 2 "a workflow-level env sets NGINX" "a server set for a whole workflow" \
+    "sed -i 's/^jobs:$/env:\n  NGINX: mainline\n&/' .github/workflows/asan.yml"
+deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a stage that is only printed" \
+    "sed -i 's/run: \(.*ci\/run.sh asan\)$/run: echo \1/' .github/workflows/asan.yml"
+
+# dispatch-run.sh with a stub for GitHub. It logs its arguments.
+run="$badroot/run"
+mkdir "$run"
+cat > "$run/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+case "$*" in
+    "api -X POST repos/o/r/actions/workflows/x.yml/dispatches "*)
+        [ -z "${STUB_HOLD:-}" ] || sleep "$STUB_HOLD"
+        [ -z "${STUB_START_RC:-}" ] || exit "$STUB_START_RC"
+        printf '%s' "${STUB_ANSWER-{\"workflow_run_id\": 7\}}" ;;
+    "api -X POST repos/o/r/actions/runs/7/cancel") ;;
+    "api repos/o/r/actions/runs/7 --jq "*) [ -n "$STUB_RUN" ] || exit 1; jq -r "$4" <<<"$STUB_RUN" ;;
+    *) echo "stub: unexpected call" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$run/gh"
+# state_ <status> <conclusion as JSON> [commit]
+state_() { printf '{"status":"%s","conclusion":%s,"head_sha":"%s"}' "$1" "$2" "${3:-abc}"; }
+# run_ <exit> <output text> <cancels> <description> <run state> [variable]...
+run_() {
+    local want="$1" text="$2" cancels="$3" desc="$4" state="$5"; shift 5
+    : > "$run/log"
+    case_ "$want" "dispatch-run: $desc" says_ "$text" env "PATH=$run:$PATH" "STUB_LOG=$run/log" \
+        "STUB_RUN=$state" GITHUB_REPOSITORY=o/r GITHUB_REF_NAME=main GITHUB_SHA=abc \
+        POLL_SECONDS=0 WAIT_SECONDS=60 "$@" timeout 60 ci/tools/dispatch-run.sh x.yml n=1
+    case_ 0 "dispatch-run: $desc, cancels: $cancels" \
+        test "$(grep -c '/cancel$' "$run/log")" -eq "$cancels"
+}
+run_ 0 "x.yml: success" 0 "a green run" "$(state_ completed '"success"')"
+case_ 0 "dispatch-run: asks for the run's ID, and passes ref and inputs" \
+    grep -qF -- '-f ref=main -F return_run_details=true -f inputs[n]=1' "$run/log"
+run_ 1 "x.yml: failure" 0 "a failed run" "$(state_ completed '"failure"')"
+run_ 1 "x.yml: cancelled" 0 "a cancelled run" "$(state_ completed '"cancelled"')"
+run_ 1 "x.yml: skipped" 0 "a skipped run" "$(state_ completed '"skipped"')"
+run_ 1 "could not be started" 0 "a refused start" "" STUB_START_RC=1
+run_ 1 "GitHub named no run" 0 "an answer without a run" "" STUB_ANSWER=
+run_ 1 "has not ended after 0 seconds" 1 "a run that never starts" \
+    "$(state_ queued null)" WAIT_SECONDS=0
+run_ 1 "main moved" 1 "a run of another commit" "$(state_ completed '"success"' def)"
+run_ 1 "cannot be read" 1 "a run that cannot be read" ""
+
+# A cancel as GitHub sends it: "bash -e <file>" runs the step, and only that process
+# gets INT, later TERM. set -m, or the background job would ignore INT.
+# signal_ <cancels> <exit> <description> <line of the step> [<logged call> <hold>]
+# The signal comes after that call is logged: by default the first read of the run.
+# With <hold> the stub keeps the dispatch call open for that many seconds.
+signal_() {
+    local pid got i
+    : > "$run/log"
+    printf '%s\n' "$4" > "$run/step.sh"
+    set -m
+    env "PATH=$run:$PATH" "STUB_LOG=$run/log" "STUB_RUN=$(state_ queued null)" \
+        GITHUB_REPOSITORY=o/r GITHUB_REF_NAME=main GITHUB_SHA=abc \
+        POLL_SECONDS=20 WAIT_SECONDS=60 "STUB_HOLD=${6:-}" bash -e "$run/step.sh" >"$run/step.out" 2>&1 &
+    pid=$!
+    set +m
+    for ((i = 0; i < 100; i++)); do
+        ! grep -q "${5:-^api repos/o/r/actions/runs/7 --jq}" "$run/log" || break
+        sleep 0.1
+    done
+    kill -INT "$pid"
+    for ((i = 0; i < 20; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -TERM "$pid" 2>/dev/null
+    for ((i = 0; i < 50; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null; got=$?
+    # Without exec the script is still there.
+    kill -KILL -- "-$pid" 2>/dev/null
+    case_ 0 "dispatch-run: $3, exit $2 and cancels: $1" \
+        test "$got:$(grep -c '/cancel$' "$run/log")" = "$2:$1"
+}
+signal_ 1 130 "a cancelled step with exec" "exec ci/tools/dispatch-run.sh x.yml"
+signal_ 0 143 "a cancelled step without exec" "ci/tools/dispatch-run.sh x.yml"
+signal_ 1 130 "a cancel while the run is being started" "exec ci/tools/dispatch-run.sh x.yml" \
+    "/dispatches " 1
+
+# notify-failure.sh: one issue, then comments on it.
+note="$badroot/note"
+mkdir "$note"
+cat > "$note/gh" <<'STUB'
+#!/bin/sh
+echo "$1 $2 $3" >> "$STUB_LOG"
+[ "$1 $2" != "issue list" ] || { echo "$STUB_OPEN"; exit "${STUB_LIST_RC:-0}"; }
+STUB
+chmod +x "$note/gh"
+# note_ <exit> <open issue> <list exit> <last call> <description>
+note_() {
+    : > "$note/log"
+    case_ "$1" "notify-failure: $5" env "PATH=$note:$PATH" "STUB_LOG=$note/log" "STUB_OPEN=$2" \
+        "STUB_LIST_RC=$3" GITHUB_REPOSITORY=o/r RUN_NAME=x RUN_CONCLUSION=failure RUN_URL=u \
+        ci/tools/notify-failure.sh
+    case_ 0 "notify-failure: $5, last call" \
+        bash -c 'tail -n 1 "$0" | grep -qF -- "$1"' "$note/log" "$4"
+}
+note_ 0 "" 0 "issue create" "no open issue, so one is opened"
+note_ 0 12 0 "issue comment 12" "the open issue gets a comment"
+note_ 1 "" 1 "issue list" "a list that cannot be read opens nothing"
+
+# lint-gitleaks.sh hands gitleaks what is staged; the stub looks at it.
+leak="$badroot/leak"
+mkdir -p "$leak/ci/linter" "$leak/bin"
+cp ci/linter/lib.sh ci/linter/lint-gitleaks.sh "$leak/ci/linter/"
+"${clean_env[@]}" git -C "$leak" init -q
+printf 'x\n' > "$leak/tracked"
+printf 'x\n' > "$leak/untracked"
+"${clean_env[@]}" git -C "$leak" add tracked ci
+cat > "$leak/bin/gitleaks" <<'STUB'
+#!/bin/sh
+for tree; do :; done
+[ -f "$tree/tracked" ] && [ ! -e "$tree/untracked" ] || exit 3
+[ -z "${TOKEN:-}" ] || ! grep -rqF -- "$TOKEN" "$tree" || exit 1
+exit "$STUB_RC"
+STUB
+chmod +x "$leak/bin/gitleaks"
+for pair in 0:0 1:1 126:2; do
+    case_ "${pair#*:}" "lint-gitleaks: gitleaks exit ${pair%:*}, staged files only" \
+        "${clean_env[@]}" "PATH=$leak/bin:$PATH" "STUB_RC=${pair%:*}" \
+        bash -c 'cd "$0" && exec ci/linter/lint-gitleaks.sh' "$leak"
+done
+# Built from parts, so that no scanner finds a token in this file.
+token="gh""p_$(printf '%s' 0123456789 abcdefghij KLMNOPQRST uvwxyz)"
+printf '%s\n' "$token" > "$leak/secret"
+"${clean_env[@]}" git -C "$leak" add secret
+rm "$leak/secret"
+case_ 1 "lint-gitleaks: a token that is staged and removed on disk is found" \
+    "${clean_env[@]}" "PATH=$leak/bin:$PATH" STUB_RC=0 "TOKEN=$token" \
+    bash -c 'cd "$0" && exec ci/linter/lint-gitleaks.sh' "$leak"
+"${clean_env[@]}" git -C "$leak" rm -q --cached secret
+rm "$leak/tracked"
+case_ 0 "lint-gitleaks: a tracked file deleted on disk is scanned from the index" \
+    "${clean_env[@]}" "PATH=$leak/bin:$PATH" STUB_RC=0 "TOKEN=$token" \
+    bash -c 'cd "$0" && exec ci/linter/lint-gitleaks.sh' "$leak"
+
+# release-check.sh with a stub for GitHub. STUB_RUNS are the runs and STUB_JOB the
+# conclusion of "Complete run"; the script's own jq filters run.
+rel="$badroot/release"
+mkdir "$rel"
+cat > "$rel/gh" <<'STUB'
+#!/bin/sh
+# api --paginate <path> --jq <filter>
+echo "$*" >> "$STUB_LOG"
+case "$3" in
+    */runs\?head_sha=*) [ -z "${STUB_LIST_RC:-}" ] || exit 1 ;;
+    */jobs\?*) [ -z "${STUB_JOBS_RC:-}" ] || exit 1 ;;
+esac
+case "$3" in
+    *"/workflows/ci-deep.yml/runs?head_sha="*)
+        printf '{"workflow_runs":[%s]}' "$STUB_RUNS" ;;
+    *"/runs/7/attempts/$STUB_ATTEMPT/jobs?"*)
+        printf '{"jobs":[{"name":"CI","conclusion":"success"}%s]}' \
+            "${STUB_JOB:+,{\"name\":\"Complete run\",\"conclusion\":\"$STUB_JOB\"\}}" ;;
+    *) exit 1 ;;
+esac | jq -r "$5"
+STUB
+chmod +x "$rel/gh"
+good=1111111111111111111111111111111111111111
+other=2222222222222222222222222222222222222222
+# rrun_ <status> <conclusion as JSON> [commit] [attempt]
+rrun_() {
+    printf '{"id":7,"run_attempt":%s,"status":"%s","conclusion":%s,"head_sha":"%s"}' \
+        "${4:-1}" "$1" "$2" "${3:-$good}"
+}
+# rel_ <exit> <output text> <description> <runs> <Complete run> [variable]...
+rel_() {
+    local want="$1" text="$2" desc="$3" runs="$4" job="$5"; shift 5
+    case_ "$want" "release-check: $desc" says_ "$text" env "PATH=$rel:$PATH" \
+        "STUB_LOG=$rel/log" "STUB_RUNS=$runs" "STUB_JOB=$job" STUB_ATTEMPT=1 "$@" \
+        ci/tools/release-check.sh "$good"
+}
+green="$(rrun_ completed '"success"')"
+rel_ 0 "every part passed" "a complete green run" "$green" success
+rel_ 1 "attempt 1: failure" "a red run" "$(rrun_ completed '"failure"')" success
+rel_ 1 "still in_progress" "a run that still runs" "$(rrun_ in_progress null)" success
+rel_ 1 "no complete green run" "a run of another commit" \
+    "$(rrun_ completed '"success"' "$other")" success
+rel_ 1 "no complete green run" "no run" "" success
+rel_ 1 '"Complete run": skipped' "one part, or too little fuzzing" "$green" skipped
+rel_ 1 '"Complete run": missing' "no job Complete run" "$green" ""
+rel_ 1 '"Complete run": failure' "a failed Complete run" "$green" failure
+rel_ 1 "attempt 2: failure" "a later attempt that failed" \
+    "$(rrun_ completed '"failure"' "$good" 2)" success STUB_ATTEMPT=2
+rel_ 0 "attempt 2: every part passed" "the jobs of the latest attempt are read" \
+    "$(rrun_ completed '"success"' "$good" 2)" success STUB_ATTEMPT=2
+rel_ 2 "runs of CI Deep cannot be read" "a list that cannot be read" "" success STUB_LIST_RC=1
+rel_ 2 "cannot be read" "jobs that cannot be read" "$green" success STUB_JOBS_RC=1
+case_ 2 "release-check: a short commit is refused" ci/tools/release-check.sh 1111111
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="
