@@ -330,10 +330,16 @@ class SlowClient(unittest.TestCase):
         return int(stat[0]) + int(stat[1])
 
     def worker_rests(self):
-        """Whether the worker wants next to no CPU for 0.3 s, running or waiting."""
+        """Whether the worker wants next to no CPU for 0.3 s and sleeps at the end.
+
+        A worker that is runnable but gets no CPU adds no wait time, so it must sleep too.
+        """
         wanted = self.cpu_wanted()
         time.sleep(0.3)
-        return self.cpu_wanted() - wanted < 50_000_000
+        delta = self.cpu_wanted() - wanted
+        stat = Path(f"/proc/{nginx.worker()}/stat").read_text()
+        state = stat.rsplit(")", 1)[1].split()[0]
+        return delta < 50_000_000 and state == "S"
 
     def test_stalled_client_holds_few_buffers(self):
         noise = f"unknown/noise/{len(NOISE)}"
