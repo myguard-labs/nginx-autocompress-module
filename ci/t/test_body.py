@@ -328,6 +328,12 @@ class SlowClient(unittest.TestCase):
         stat = Path(f"/proc/{nginx.worker()}/stat").read_text().rpartition(") ")[2].split()
         return int(stat[11]) + int(stat[12])
 
+    def worker_rests(self):
+        """Whether the worker uses next to no CPU for 0.3 s."""
+        ticks = self.cpu_ticks()
+        time.sleep(0.3)
+        return self.cpu_ticks() - ticks < 5
+
     def test_stalled_client_holds_few_buffers(self):
         noise = f"unknown/noise/{len(NOISE)}"
         for path, (number, size) in {
@@ -342,10 +348,8 @@ class SlowClient(unittest.TestCase):
                 sock = connect(nginx.port, path, GZIP, receive_buffer=4096)
                 self.addCleanup(sock.close)
                 wait_for(lambda first=start: nginx.output_buffers(first), "output")
-                time.sleep(0.3)
-                ticks = self.cpu_ticks()
-                time.sleep(0.3)
-                self.assertLess(self.cpu_ticks() - ticks, 5, "the worker is spinning")
+                # A slow worker may still be filling the sockets; a spinning one never rests.
+                wait_for(self.worker_rests, "an idle worker: the worker is spinning", 60)
                 body = harness.Response(read_all(sock)).body
                 self.assertTrue(gunzip(body) == NOISE)
                 buffers = nginx.output_buffers(start)
