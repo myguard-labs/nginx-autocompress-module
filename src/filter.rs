@@ -63,6 +63,7 @@ unsafe extern "C" {
     fn zlibng_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn zlibng_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn zlibng_mark_gzip(r: *mut ngx_http_request_t);
+    fn zlibng_rewritten(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn zlibng_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
 }
 
@@ -689,8 +690,7 @@ impl Ctx {
     /// before the compressor has seen any of it. If all of the body is here, the buffer
     /// is no larger than it should need, as for a known length: nginx takes a small one
     /// from the request pool, but calls malloc() for one of 4 KiB. This also chooses the
-    /// level of a small body that is all here. A filter before this one can still add to
-    /// it: that costs some bytes, because the level stays.
+    /// level of a small body that is all here, and the level stays.
     unsafe fn first_size(&mut self, r: *mut ngx_http_request_t) -> usize {
         // SAFETY: r is live, and so are in_buf, if it is not null, and the buffers in
         // the input, which are all from this call of the filter.
@@ -715,10 +715,12 @@ impl Ctx {
             // nginx sends the end of an upstream's response in a later call, so its
             // pipe is asked. More can follow even so, from a filter that adds to the
             // body. A single buffer is used for all of that, so it must not be small.
+            // SSI can add large files, so if a filter rewrites the body, only a last
+            // buffer proves that it is small.
             let several = buffers.num > 1;
             if waiting <= buffers.size && (ended || (several && zlibng_upstream_ended(r) != 0)) {
                 let length = waiting as i64;
-                if length <= SMALL_BODY {
+                if length <= SMALL_BODY && (ended || zlibng_rewritten(r) == 0) {
                     self.level = self.small_level;
                 }
                 buffers.size.min(most_output(self.level, length) as usize)

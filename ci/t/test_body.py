@@ -39,7 +39,8 @@ BODIES = {
     "long": LONG,
     "short": SHORT,
     # sub_filter holds the end back: it could be the start of NEEDLE.
-    "held": DATA[: SMALL - 2] + b"NEED",
+    "held": DATA[: SMALL - 4] + b"NEED",
+    "held_long": DATA[: SMALL - 2] + b"NEED",
     "all_held": b"NEED",
 }
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
@@ -376,7 +377,9 @@ class SmallBody(unittest.TestCase):
 
     def setUp(self):
         # Its own nginx: what a used compressor makes can depend on what came before.
-        root = web_root({f"{n}.html": DATA[:n] for n in (0, 1, 1024, 1025)}, self.addCleanup)
+        pages = {f"{n}.html": DATA[:n] for n in (0, 1, 1024, 1025)}
+        pages |= {f"{name}.html": BODIES[name] for name in ("held", "held_long")}
+        root = web_root(pages | {"noise.html": NOISE[:MIB]}, self.addCleanup)
         origin = f"http://127.0.0.1:{upstream.port}"
         self.nginx = Nginx(
             f"""
@@ -389,6 +392,13 @@ class SmallBody(unittest.TestCase):
             location /together/ {{ proxy_pass {origin}/together/data/; }}
             location /level3/ {{ proxy_pass {origin}/together/data/; gzip_comp_level 3; }}
             location /sub/ {{ proxy_pass {origin}/together/; sub_filter NEEDLE thread; }}
+            location /sub/file/ {{ alias {root}/; sub_filter NEEDLE thread; }}
+            location = /page {{ proxy_pass {origin}/together/page/{len(PAGE)}; ssi on; }}
+            location = /page2 {{
+                proxy_pass {origin}/together/page/{len(PAGE)};
+                ssi on;
+                gzip_comp_level 2;
+            }}
             """,
             root,
         )
@@ -424,11 +434,29 @@ class SmallBody(unittest.TestCase):
         self.assertEqual(self.fetch("/up/late/data/1000", DATA[:1000], nginx)[1], [2])
 
     def test_filter_that_holds_the_end_back(self):
-        """The body gets longer than 1024 bytes after level 1 was chosen, and keeps it."""
-        plain = BODIES["held"]
-        self.assertGreater(len(plain), SMALL)
-        _, levels = self.fetch(f"/sub/held/{len(plain)}", plain)
-        self.assertEqual(levels, [1])
+        """Only a last buffer shows that no more follows, not the end of the upstream."""
+        for name, level in (("held", 1), ("held_long", 2)):
+            plain = BODIES[name]
+            with self.subTest(name):
+                self.assertEqual(self.fetch(f"/sub/file/{name}.html", plain)[1], [level])
+                start = len(self.nginx.module_log())
+                _, levels = self.fetch(f"/sub/{name}/{len(plain)}", plain)
+                self.assertEqual(levels, [2])
+                # The upstream had ended: the buffer fits what was there.
+                held = len(plain) - len(b"NEED")
+                self.assertEqual(self.nginx.output_buffers(start), [held + MARGIN])
+
+    def test_large_file_in_a_small_page(self):
+        """SSI adds it after the end of the upstream, so the page is not small."""
+        plain = b"start " + NOISE[:MIB]
+        level2, levels = self.fetch("/page2", plain)
+        self.assertEqual(levels, [2])
+        start = len(self.nginx.module_log())
+        packed, levels = self.fetch("/page", plain)
+        self.assertEqual(levels, [2])
+        self.assertTrue(packed == level2)
+        # The upstream had ended: the buffer fits what was there.
+        self.assertEqual(self.nginx.output_buffers(start)[0], len(b"start ") + MARGIN)
 
     def test_flush_before_the_body(self):
         """sub_filter passes on only a flush, then all of the body with its end."""

@@ -31,6 +31,9 @@ void zlibng_mark_gzip(ngx_http_request_t *r) {
     ngx_http_weak_etag(r);
 }
 
+/* Whether a filter such as SSI or sub_filter rewrites this body. */
+ngx_uint_t zlibng_rewritten(ngx_http_request_t *r) { return r->filter_need_in_memory; }
+
 /* Whether nginx has read an upstream's response to its end. No without buffering. */
 ngx_uint_t zlibng_upstream_ended(ngx_http_request_t *r) {
     ngx_event_pipe_t *p = r->upstream ? r->upstream->pipe : NULL;
