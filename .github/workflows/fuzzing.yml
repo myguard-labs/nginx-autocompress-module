@@ -1,15 +1,20 @@
 name: Fuzzing
 
-# First every input that failed before, then a minute of new ones. ci-deep.yml has
-# the long run.
-# ci.yml calls this. It has no pull_request trigger of its own, or it would run
-# twice for one change.
+# First every input that failed before, then new ones: a minute by hand, an hour
+# from CI Deep.
+# ci-deep.yml starts a run of this, or a person does. No pull request does.
 
 on:
-  workflow_call: {}
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: How long to fuzz
+        type: number
+        default: 60
 
 concurrency:
-  group: fuzzing-${{ github.workflow }}-${{ github.ref }}
+  # A run that was started by hand or by CI Deep has a group of its own.
+  group: fuzzing-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -19,7 +24,7 @@ jobs:
   fuzz:
     name: Compressor reuse
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.fuzz_seconds > 60 && 300 || 20 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,10 +34,11 @@ jobs:
         run: ./ci/run.sh fuzz
         env:
           FUZZ_SECONDS: 0
-      - name: Fuzz for a minute
+      - name: Fuzz
         run: ./ci/run.sh fuzz
         env:
-          FUZZ_SECONDS: 60
+          # As text, 0 (replay only) is not false.
+          FUZZ_SECONDS: ${{ format('{0}', inputs.fuzz_seconds) || 60 }}
       - name: Keep the failing input
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

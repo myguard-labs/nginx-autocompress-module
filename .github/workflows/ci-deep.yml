@@ -1,13 +1,38 @@
 name: CI Deep
 
-# What takes too long for a pull request, or does not depend on one: the other
-# supported nginx versions, an hour of fuzzing, and the coverage report.
+# Every test, those of a pull request too, on every server where it applies: monthly
+# and by hand. Each job starts a workflow as a run of its own, so that its badge
+# has a result, and waits for it. Only the coverage report runs here.
+#
+# A run of every part, with an hour of fuzzing or more, has a successful job
+# "Complete run". In any other run that job is skipped.
+#
+# The order keeps at most four self-hosted runners busy, of the six that are shared:
+# first Build&Test on two servers, Valgrind and the fuzzer; then ASan and the security
+# scan instead of Build&Test; then the coverage report; CI runs last and alone.
+
+run-name: "CI Deep (${{ inputs.part || 'all' }})"
 
 on:
   schedule:
     - cron: "30 4 6 * *"
   workflow_dispatch:
     inputs:
+      part:
+        description: Run only one part; such a run is not a complete one
+        type: choice
+        default: all
+        options:
+          - all
+          - lint
+          - codeql
+          - build-test
+          - security
+          - valgrind
+          - asan
+          - fuzz
+          - coverage
+          - ci
       fuzz_seconds:
         description: How long to fuzz
         type: number
@@ -21,48 +46,126 @@ permissions:
   contents: read
 
 jobs:
-  nginx:
-    name: nginx ${{ matrix.nginx }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        nginx: [stable, oldest]
-    env:
-      NGINX: ${{ matrix.nginx }}
+  lint:
+    name: Lint
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'lint') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # to start the run, and to cancel it
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ./ci/tools/install-tools.sh
-      - run: ./ci/run.sh build test valgrind
+      - run: ci/tools/dispatch-run.sh lint.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  codeql:
+    name: CodeQL
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'codeql') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # to start the run, and to cancel it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/tools/dispatch-run.sh codeql.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  build-test:
+    name: Build&Test
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'build-test') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # to start the run, and to cancel it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/tools/dispatch-run.sh build-test.yml max_parallel=2
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  valgrind:
+    name: Valgrind
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'valgrind') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # to start the run, and to cancel it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/tools/dispatch-run.sh valgrind.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   fuzz:
-    name: Fuzz for an hour
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 300
+    name: Fuzzing
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'fuzz') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # to start the run, and to cancel it
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ./ci/tools/install-tools.sh packages rust nightly
-      - run: ./ci/run.sh fuzz
+      - run: ci/tools/dispatch-run.sh fuzzing.yml "fuzz_seconds=$FUZZ_SECONDS"
         env:
+          GH_TOKEN: ${{ github.token }}
           # As text, a manual 0 (replay only) is not false. The schedule has no input.
           FUZZ_SECONDS: ${{ format('{0}', inputs.fuzz_seconds) || 3600 }}
-      - name: Keep the failing input
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+
+  security:
+    name: Security Scanners
+    needs: [build-test]
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'security') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # to start the run, and to cancel it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: fuzz-crashes
-          path: .build/crashes/
-          if-no-files-found: ignore
-          include-hidden-files: true
-          retention-days: 14
+          persist-credentials: false
+      - run: ci/tools/dispatch-run.sh security-scanners.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  asan:
+    name: ASan
+    needs: [build-test]
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'asan') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # to start the run, and to cancel it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/tools/dispatch-run.sh asan.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   coverage:
     name: Coverage report
+    needs: [build-test, security]
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'coverage') }}
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     steps:
@@ -76,3 +179,36 @@ jobs:
           name: coverage
           path: target/coverage/*.txt
           retention-days: 90
+
+  ci:
+    name: CI
+    needs: [lint, codeql, build-test, security, valgrind, asan, fuzz, coverage]
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'ci') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # to start the run, and to cancel it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/tools/dispatch-run.sh ci.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  complete:
+    name: Complete run
+    needs: [lint, codeql, build-test, security, valgrind, asan, fuzz, coverage, ci]
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'schedule'
+      || (inputs.part == 'all' && inputs.fuzz_seconds >= 3600)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part ran and passed
+        run: test "$NOT_PASSED" = false
+        env:
+          NOT_PASSED: >-
+            ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+            || contains(needs.*.result, 'skipped') }}

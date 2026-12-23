@@ -1,15 +1,23 @@
 name: Build&Test
 
 # Clippy, the build with the newest and the oldest supported Rust, the exported
-# symbols, the unit tests, and all request tests against nginx mainline.
-# ci.yml calls this. It has no pull_request trigger of its own, or it would run
-# twice for one change.
+# symbols, the unit tests, and all request tests against nginx mainline. The build
+# and the request tests also against nginx stable, the oldest nginx and Angie.
+# ci.yml calls this, and ci-deep.yml starts a run of it. It has no pull_request
+# trigger of its own, or it would run twice for one change.
 
 on:
   workflow_call: {}
+  workflow_dispatch:
+    inputs:
+      max_parallel:
+        description: How many servers at once
+        type: number
+        default: 3
 
 concurrency:
-  group: build-test-${{ github.workflow }}-${{ github.ref }}
+  # A run that was started by hand or by CI Deep has a group of its own.
+  group: build-test-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -17,12 +25,30 @@ permissions:
 
 jobs:
   test:
-    name: Build and test
+    name: Build and test (${{ matrix.nginx }})
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # Six self-hosted runners are shared with other projects.
+      max-parallel: ${{ inputs.max_parallel || 3 }}
+      matrix:
+        include:
+          - nginx: mainline
+            stages: build clippy unit test
+          - nginx: stable
+            stages: build test
+          - nginx: oldest
+            stages: build test
+          - nginx: angie
+            stages: build test
+    env:
+      NGINX: ${{ matrix.nginx }}
+      STAGES: ${{ matrix.stages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: ./ci/tools/install-tools.sh
-      - run: ./ci/run.sh build clippy unit test
+      # STAGES is a list of words.
+      - run: ./ci/run.sh $STAGES

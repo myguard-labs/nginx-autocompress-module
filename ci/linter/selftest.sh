@@ -410,7 +410,7 @@ inst="$badroot/inst"
 pin_() { sed -n "s/.*\"$1:$1==\([0-9.]*\)\".*/\1/p" ci/linter/install-linters.sh; }
 mkdir -p "$inst/path" "$inst/pipx-bin"
 for t in shellcheck cppcheck flawfinder yamllint python3 zizmor codespell \
-    pre-commit actionlint rustfmt cargo-deny; do
+    pre-commit actionlint gitleaks rustfmt cargo-deny; do
     printf '#!/bin/sh\nexit 0\n' > "$inst/path/$t"
 done
 printf '#!/bin/sh\nexit 1\n' > "$inst/path/sudo"
@@ -531,7 +531,12 @@ import workflow_policy as policy
 ran = set()
 for _, call in policy.jobs(policy.load(policy.WORKFLOWS / "ci.yml")):
     member = policy.load(policy.WORKFLOWS / call["uses"].rpartition("/")[2])
-    ran |= {f"{call['name']} / {job['name']}" for _, job in policy.jobs(member)}
+    ran |= {
+        f"{call['name']} / "
+        + job["name"].replace("${{ matrix.nginx }}", str(leg.get("nginx", "")))
+        for _, job in policy.jobs(member)
+        for leg in policy._legs(job)
+    }
 with open("ci/tools/required-checks.json") as f:
     rules = json.load(f)["rules"]
 wanted = {c["context"] for r in rules for c in r["parameters"]["required_status_checks"]}
@@ -544,10 +549,11 @@ case_ 0 "required checks: the same as the jobs of ci.yml" required_ .
 renamed="$badroot/renamed"
 mkdir -p "$renamed/.github"
 cp -r .github/workflows "$renamed/.github/"
-sed -i 's/^    name: Memcheck$/    name: Renamed/' "$renamed/.github/workflows/valgrind.yml"
+sed -i 's/^    name: Semgrep, C scanners, cargo-deny$/    name: Renamed/' \
+    "$renamed/.github/workflows/security-scanners.yml"
 export -f required_
 case_ 1 "required checks: a renamed job is noticed" \
-    says_ "only in ci.yml: Valgrind / Renamed" bash -c 'required_ "$1"' _ "$renamed"
+    says_ "only in ci.yml: Security Scanners / Renamed" bash -c 'required_ "$1"' _ "$renamed"
 
 # bump-pr.sh, in a repository of its own with a stub for GitHub. The stub logs its
 # arguments, makes the commit from what it is sent, and refuses auto-merge as GitHub
@@ -667,6 +673,122 @@ case_ 0 "bump-pr: nothing changed" says_ "nothing changed" "${clean_env[@]}" \
     "PATH=$pr/bin:$PATH" "STUB_LOG=$pr/log" GH_TOKEN=stub-token GITHUB_REPOSITORY=o/r \
     "$pr/ci/tools/bump-pr.sh"
 case_ 1 "bump-pr: nothing changed, no call to GitHub" grep -q . "$pr/log"
+
+# ----------------------------------------------------------------------------
+# CI Deep, the badges, the runs that CI Deep starts, and the scan for secrets.
+
+policy_msg_ docs-call-only-badge docs 'badge for member\.yml, which only others call'
+policy_msg_ docs-badge-in-code docs 'ci\.yml has runs of its own but no badge'
+
+# deep_ <exit> <output text> <description> <command that breaks a copy of the tree>
+deep_() {
+    local tree="$badroot/deep"
+    rm -rf "$tree"
+    mkdir -p "$tree/.github" "$tree/ci/tools"
+    cp -r .github/workflows "$tree/.github/"
+    cp ci/run.sh "$tree/ci/"
+    cp ci/tools/env.sh "$tree/ci/tools/"
+    (cd "$tree" && bash -c "$4")
+    case_ "$1" "ci-deep: $3" says_ "$2" env "WORKFLOW_POLICY_ROOT=$tree" \
+        python3 ci/linter/workflow_policy.py deep
+}
+deep_ 0 "lint-ci-deep: CI Deep has" "the tree as it is" true
+deep_ 1 "stage new of ci/run.sh is not in CI Deep" "a stage that CI Deep does not run" \
+    "printf 'stage_new() {\n    true\n}\n' >> ci/run.sh"
+deep_ 1 "job extra of ci.yml is not started by CI Deep" "a job of ci.yml that CI Deep lacks" \
+    "printf '  extra:\n    name: Extra\n    uses: \$/.github/workflows/extra.yml\n' >> .github/workflows/ci.yml"
+deep_ 1 "stage asan is not run on angie" "a server that a workflow leaves out" \
+    "sed -i 's/oldest, angie]/oldest]/' .github/workflows/asan.yml"
+deep_ 1 "stage test is not run on beta" "a new server" \
+    "printf '    beta) NGINX_RELEASE=beta ;;\n' >> ci/tools/env.sh"
+deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a workflow that is no longer started" \
+    "sed -i '/dispatch-run.sh asan.yml/d' .github/workflows/ci-deep.yml"
+deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete without a job" \
+    "sed -i 's/coverage, ci]/coverage]/' .github/workflows/ci-deep.yml"
+
+# dispatch-run.sh with a stub for GitHub. It logs its arguments.
+run="$badroot/run"
+mkdir "$run"
+cat > "$run/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+case "$*" in
+    "api -X POST repos/o/r/actions/workflows/x.yml/dispatches "*)
+        [ -z "${STUB_START_RC:-}" ] || exit "$STUB_START_RC"
+        printf '%s' "${STUB_ANSWER-{\"workflow_run_id\": 7\}}" ;;
+    "api -X POST repos/o/r/actions/runs/7/cancel") ;;
+    "api repos/o/r/actions/runs/7 --jq "*) [ -n "$STUB_RUN" ] || exit 1; jq -r "$4" <<<"$STUB_RUN" ;;
+    *) echo "stub: unexpected call" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$run/gh"
+# state_ <status> <conclusion as JSON> [commit]
+state_() { printf '{"status":"%s","conclusion":%s,"head_sha":"%s"}' "$1" "$2" "${3:-abc}"; }
+# run_ <exit> <output text> <cancels> <description> <run state> [variable]...
+run_() {
+    local want="$1" text="$2" cancels="$3" desc="$4" state="$5"; shift 5
+    : > "$run/log"
+    case_ "$want" "dispatch-run: $desc" says_ "$text" env "PATH=$run:$PATH" "STUB_LOG=$run/log" \
+        "STUB_RUN=$state" GITHUB_REPOSITORY=o/r GITHUB_REF_NAME=main GITHUB_SHA=abc \
+        POLL_SECONDS=0 WAIT_SECONDS=60 "$@" timeout 60 ci/tools/dispatch-run.sh x.yml n=1
+    case_ 0 "dispatch-run: $desc, cancels: $cancels" \
+        test "$(grep -c '/cancel$' "$run/log")" -eq "$cancels"
+}
+run_ 0 "x.yml: success" 0 "a green run" "$(state_ completed '"success"')"
+case_ 0 "dispatch-run: asks for the run's ID, and passes ref and inputs" \
+    grep -qF -- '-f ref=main -F return_run_details=true -f inputs[n]=1' "$run/log"
+run_ 1 "x.yml: failure" 0 "a failed run" "$(state_ completed '"failure"')"
+run_ 1 "x.yml: cancelled" 0 "a cancelled run" "$(state_ completed '"cancelled"')"
+run_ 1 "x.yml: skipped" 0 "a skipped run" "$(state_ completed '"skipped"')"
+run_ 1 "could not be started" 0 "a refused start" "" STUB_START_RC=1
+run_ 1 "GitHub named no run" 0 "an answer without a run" "" STUB_ANSWER=
+run_ 1 "has not ended after 0 seconds" 1 "a run that never starts" \
+    "$(state_ queued null)" WAIT_SECONDS=0
+run_ 1 "main moved" 1 "a run of another commit" "$(state_ completed '"success"' def)"
+run_ 1 "cannot be read" 1 "a run that cannot be read" ""
+
+# notify-failure.sh: one issue, then comments on it.
+note="$badroot/note"
+mkdir "$note"
+cat > "$note/gh" <<'STUB'
+#!/bin/sh
+echo "$1 $2 $3" >> "$STUB_LOG"
+[ "$1 $2" != "issue list" ] || { echo "$STUB_OPEN"; exit "${STUB_LIST_RC:-0}"; }
+STUB
+chmod +x "$note/gh"
+# note_ <exit> <open issue> <list exit> <last call> <description>
+note_() {
+    : > "$note/log"
+    case_ "$1" "notify-failure: $5" env "PATH=$note:$PATH" "STUB_LOG=$note/log" "STUB_OPEN=$2" \
+        "STUB_LIST_RC=$3" GITHUB_REPOSITORY=o/r RUN_NAME=x RUN_CONCLUSION=failure RUN_URL=u \
+        ci/tools/notify-failure.sh
+    case_ 0 "notify-failure: $5, last call" \
+        bash -c 'tail -n 1 "$0" | grep -qF -- "$1"' "$note/log" "$4"
+}
+note_ 0 "" 0 "issue create" "no open issue, so one is opened"
+note_ 0 12 0 "issue comment 12" "the open issue gets a comment"
+note_ 1 "" 1 "issue list" "a list that cannot be read opens nothing"
+
+# lint-gitleaks.sh hands gitleaks the tracked files only; the stub looks at them.
+leak="$badroot/leak"
+mkdir -p "$leak/ci/linter" "$leak/bin"
+cp ci/linter/lib.sh ci/linter/lint-gitleaks.sh "$leak/ci/linter/"
+"${clean_env[@]}" git -C "$leak" init -q
+printf 'x\n' > "$leak/tracked"
+printf 'x\n' > "$leak/untracked"
+"${clean_env[@]}" git -C "$leak" add tracked ci
+cat > "$leak/bin/gitleaks" <<'STUB'
+#!/bin/sh
+for tree; do :; done
+[ -f "$tree/tracked" ] && [ ! -e "$tree/untracked" ] || exit 3
+exit "$STUB_RC"
+STUB
+chmod +x "$leak/bin/gitleaks"
+for pair in 0:0 1:1 126:2; do
+    case_ "${pair#*:}" "lint-gitleaks: gitleaks exit ${pair%:*}, tracked files only" \
+        "${clean_env[@]}" "PATH=$leak/bin:$PATH" "STUB_RC=${pair%:*}" \
+        bash -c 'cd "$0" && exec ci/linter/lint-gitleaks.sh' "$leak"
+done
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

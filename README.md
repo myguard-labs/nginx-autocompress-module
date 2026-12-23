@@ -40,6 +40,8 @@ apt-get install build-essential cmake curl clang libclang-dev libpcre2-dev zlib1
 
 `ci/tools/install-tools.sh` installs these, a pinned Rust and what the tests need.
 
+It also builds for [Angie](https://angie.software/), a fork of nginx.
+
 The module needs an nginx built with `http_gzip` (the default). It reads
 nginx's own headers, so build nginx first and point `NGINX_BUILD_DIR` at its
 `objs` directory.

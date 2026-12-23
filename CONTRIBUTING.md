@@ -34,27 +34,44 @@ NGINX_BIN="$NGINX_BIN" MODULE_SO="$MODULE_SO" python3 ci/t/test_body.py
 
 A pull request starts `.github/workflows/ci.yml`, which calls these:
 
-- Lint: the other checkers of `ci/linter/`.
-- Build&Test: Clippy, the oldest and the newest supported Rust, unit tests, and all
-  request tests on nginx mainline.
+- Lint: the other checkers of `ci/linter/`, among them gitleaks.
+- Build&Test: all request tests on nginx mainline, stable and the oldest supported
+  version, and on Angie. On mainline also Clippy, the oldest and the newest supported
+  Rust, and the unit tests.
 - Security Scanners: Semgrep, flawfinder and cppcheck over the source; cargo-deny
   over the dependencies.
-- Fuzzing: inputs that failed before, then a minute of new ones: many responses
-  through the same compressors, some cut off.
-- Valgrind: the request tests with nginx under Valgrind.
 - CodeQL: CodeQL over the Rust code; it also runs monthly.
-- ASan: the request tests with AddressSanitizer in nginx, the module and zlib-ng.
 
-CI Deep (`ci-deep.yml`) runs monthly: all tests on nginx stable and on the oldest
-supported version, an hour of fuzzing, and a coverage report. Bump versions
-(`bump.yml`) runs weekly: it checks the dependencies against new security
-advisories, and opens a pull request with newer versions of nginx, actions and
-linters, which merges by itself when the required checks are green.
+Valgrind, ASan and fuzzing are not part of a pull request. CI Deep (`ci-deep.yml`)
+runs monthly and has every test: it starts Lint, CodeQL, Build&Test, Security
+Scanners, Valgrind and ASan (all servers), Fuzzing (an hour) and at the end CI, each
+as a run of its own, and makes a coverage report.
+
+To run the long tests by hand, locally or on GitHub:
+
+```sh
+ci/run.sh build valgrind              # NGINX=stable, oldest or angie for another server
+ci/run.sh asan
+FUZZ_SECONDS=3600 ci/run.sh fuzz
+gh workflow run ci-deep.yml --ref <branch>                  # every part
+gh workflow run ci-deep.yml --ref <branch> -f part=asan     # one part
+```
+
+A run of every part with an hour of fuzzing or more, and only such a run, has a
+successful job "Complete run". CI Deep can start a workflow on a branch only after
+the default branch has its `workflow_dispatch` trigger, and it fails when the branch
+moves while it runs.
+
+Bump versions (`bump.yml`) runs weekly: it checks the dependencies against new
+security advisories, and opens a pull request with newer versions of nginx, actions
+and linters, which merges by itself when the required checks are green. When a
+scheduled run of CI Deep, CodeQL or Bump versions fails, an issue is opened, or the
+open one gets a comment.
 
 The versions and checksums of what CI downloads are in `.github/versions.env`. Two
 kinds are elsewhere: `ci/tools/build-zstd.sh` and `ci/tools/build-brotli.sh` name the
 commits that they fetch, and `ci/linter/install-linters.sh` has the version and
-checksum of actionlint.
+checksum of actionlint and gitleaks.
 
 ## Where things are
 
@@ -74,5 +91,6 @@ ci/linter/              the linters, see its README
 - A new test must fail when the code it covers is broken. Try that, and say in the
   test what makes it fail.
 - An input that the fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file.
-- A new workflow must be called by `ci.yml`, unless it runs on a schedule. One with
-  runs of its own needs a badge in the README.
+- A new workflow with tests must be started by `ci-deep.yml`, and be called by
+  `ci.yml` if a pull request is to run it. One with runs of its own needs a badge in
+  the README.

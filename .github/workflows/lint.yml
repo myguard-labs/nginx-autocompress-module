@@ -2,14 +2,16 @@ name: Lint
 
 # The checkers of ci/linter/, the same as in the commit hook, except those in
 # security-scanners.yml. On GitHub's runners: nothing here needs an nginx.
-# ci.yml calls this. It has no pull_request trigger of its own, or it would run
-# twice for one change.
+# ci.yml calls this, and ci-deep.yml starts a run of it. It has no pull_request
+# trigger of its own, or it would run twice for one change.
 
 on:
   workflow_call: {}
+  workflow_dispatch: {}
 
 concurrency:
-  group: lint-${{ github.workflow }}-${{ github.ref }}
+  # A run that was started by hand or by CI Deep has a group of its own.
+  group: lint-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -31,4 +33,4 @@ jobs:
       - run: ci/linter/run-all.sh
         env:
           # One line: selftest.sh reads it.
-          LINT_ONLY: nginx python sh yaml spelling ci-runners ci-cadence ci-secrets docs-drift
+          LINT_ONLY: nginx python sh yaml spelling ci-runners ci-cadence ci-deep ci-secrets docs-drift gitleaks
