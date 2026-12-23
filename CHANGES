@@ -5,6 +5,10 @@ Changes with nginx-filter-zlibng2-module
 
     *) Feature: the $gzip_ratio variable covers responses of this module.
 
+    *) Change: a response with "Cache-Control: no-transform", "Content-Digest",
+       "Repr-Digest" or "Digest" is not compressed; nginx's own gzip does
+       compress it.
+
     *) Change: "Vary: Accept-Encoding" is sent without "gzip_vary on".
 
     *) Bugfix: the build now stops for every nginx without http_gzip; with

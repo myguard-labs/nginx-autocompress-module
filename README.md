@@ -144,7 +144,7 @@ log. It is `-` if the response was not compressed.
 
 ## Behaviour
 
-A response is compressed only if all of these hold, as without the module:
+A response is compressed only if all of these hold, as with nginx's own gzip:
 
 - `gzip` is on for the location.
 - The status is 200, 403 or 404.
@@ -153,6 +153,20 @@ A response is compressed only if all of these hold, as without the module:
 - Its type is in `gzip_types`.
 - The client accepts gzip, and `gzip_proxied`, `gzip_http_version` and
   `gzip_disable` allow it.
+
+Unlike nginx's own gzip, the module leaves a response alone if it has one of these
+headers, from the upstream or from `add_header`:
+
+- `Cache-Control` with the directive `no-transform`, which forbids a proxy to change
+  the body.
+- `Content-Digest`, `Repr-Digest` or the older `Digest`. These hold a checksum of the
+  body as it was, which would be wrong for the compressed one.
+
+nginx's own gzip then does not compress it either. The response keeps its length,
+strong `ETag` and byte ranges, and gets no `Vary` from `gzip`, because every client
+gets the same body. A header that nginx removes, for example with `proxy_hide_header`,
+does not count, and neither does a checksum in a trailer, after the body. Without the
+module, nginx compresses all these responses.
 
 A `HEAD` request gets the same headers as `GET`, without a body. The `zstd` and
 `brotli` filter modules, when loaded, take precedence over this module.

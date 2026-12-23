@@ -112,8 +112,13 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment.
     unsafe {
         contained(r, "header filter", || {
-            if eligible(r) {
-                start(r)?;
+            if compressible(r) {
+                if fixed(r) {
+                    return pass_unchanged(r);
+                }
+                if accepted(r) {
+                    start(r)?;
+                }
             }
             next_header(r)
         })
@@ -126,29 +131,108 @@ unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
     unsafe { (*(*r).loc_conf.add(ngx_http_zlibng_filter_module.ctx_index)).cast() }
 }
 
-/// Stock gzip's rules, in stock gzip's order, but for `gzip_disable degradation`:
-/// only an nginx built with the degradation module has the function behind it.
-unsafe fn eligible(r: *mut ngx_http_request_t) -> bool {
+/// Whether stock gzip would compress the response for a client that takes gzip.
+/// These are its rules, in its order.
+unsafe fn compressible(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: r is live, see the module comment.
     unsafe {
         let conf = loc_conf(r);
         let out = &raw mut (*r).headers_out;
         let encoding = (*out).content_encoding;
 
-        if (*conf).enable == 0
-            || !matches!(
+        (*conf).enable != 0
+            && matches!(
                 (*out).status as ngx_int_t,
                 NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
             )
-            || (!encoding.is_null() && (*encoding).value.len != 0)
-            || ((*out).content_length_n != -1
-                && (*out).content_length_n < (*conf).min_length as i64)
-            || ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()
-            || zlibng_header_only(r) != 0
-        {
-            return false;
-        }
+            && (encoding.is_null() || (*encoding).value.len == 0)
+            && ((*out).content_length_n == -1
+                || (*out).content_length_n >= (*conf).min_length as i64)
+            && !ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()
+            && zlibng_header_only(r) == 0
+    }
+}
 
+/// Whether the response has a header that forbids another body or that is only true
+/// for this one. Stock gzip has no such rule.
+unsafe fn fixed(r: *mut ngx_http_request_t) -> bool {
+    // SAFETY: r is live. Every part of nginx's list has nelts headers.
+    unsafe {
+        let mut part = &raw const (*r).headers_out.headers.part;
+        while !part.is_null() {
+            let headers: *const ngx_table_elt_t = (*part).elts.cast();
+            for i in 0..(*part).nelts {
+                let header = &*headers.add(i);
+                // nginx does not send a header with hash 0.
+                if header.hash != 0 && fixes(header.key.as_bytes(), header.value.as_bytes()) {
+                    return true;
+                }
+            }
+            part = (*part).next;
+        }
+    }
+    false
+}
+
+/// `fixed()` for one header.
+fn fixes(name: &[u8], value: &[u8]) -> bool {
+    // Most names have another length, so few are compared.
+    match name.len() {
+        // RFC 9530, and RFC 3230 for the old one. All three are taken after the
+        // content coding, so gzip makes each of them wrong.
+        6 => name.eq_ignore_ascii_case(b"Digest"),
+        11 => name.eq_ignore_ascii_case(b"Repr-Digest"),
+        14 => name.eq_ignore_ascii_case(b"Content-Digest"),
+        13 => name.eq_ignore_ascii_case(b"Cache-Control") && no_transform(value),
+        _ => false,
+    }
+}
+
+/// Whether a `Cache-Control` value has the directive `no-transform`. A directive is
+/// known by its name alone (RFC 9111, section 5.2), so an argument changes nothing.
+fn no_transform(value: &[u8]) -> bool {
+    let (mut quoted, mut escaped) = (false, false);
+    value
+        .split(|&c| {
+            match c {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = quoted,
+                b'"' => quoted = !quoted,
+                _ => return c == b',' && !quoted,
+            }
+            false
+        })
+        .filter_map(|directive| directive.split(|&c| c == b'=').next())
+        .any(|name| name.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
+}
+
+/// Sends the headers on so that stock gzip, which comes later, leaves the response
+/// alone too. It would send Vary even without compressing, but no client gets another
+/// body. It skips a response with a content coding, so it sees one, which is not sent.
+unsafe fn pass_unchanged(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed> {
+    let mut identity = ngx_table_elt_t {
+        hash: 0,
+        key: ngx_string!("Content-Encoding"),
+        value: ngx_string!("identity"),
+        lowcase_key: ptr::null_mut(),
+        next: ptr::null_mut(),
+    };
+    // SAFETY: r is live, and the pointer to identity is gone before this returns.
+    unsafe {
+        let encoding = &raw mut (*r).headers_out.content_encoding;
+        let before = encoding.replace(&raw mut identity);
+        let rc = next_header(r);
+        encoding.write(before);
+        rc
+    }
+}
+
+/// Whether this client gets gzip: stock gzip's rules again, but for `gzip_disable
+/// degradation`. Only an nginx built with the degradation module has the function
+/// behind that.
+unsafe fn accepted(r: *mut ngx_http_request_t) -> bool {
+    // SAFETY: r is live, see the module comment.
+    unsafe {
         // From here on the answer depends on the client, so nginx sends Vary,
         // even if this client gets the plain body.
         zlibng_set_gzip_vary(r);
