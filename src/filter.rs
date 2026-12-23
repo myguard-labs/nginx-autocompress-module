@@ -604,25 +604,26 @@ impl Ctx {
                     self.in_buf = ptr::null_mut();
                 }
             }
-            self.handle(r, flush, status, sizes, consumed + produced != 0)
+            self.handle(r, b, flush, status, sizes, consumed + produced != 0)
         }
     }
 
-    /// Does what the result of a compressor call asks for: `flush` is what the call
-    /// had to do, `sizes` are the totals after it, and `progress` is whether it read
-    /// or wrote anything. True if the output should be sent now.
+    /// Does what the result of a compressor call asks for: `b` is the output buffer
+    /// that the call wrote to, `flush` is what it had to do, `sizes` are the totals
+    /// after it, and `progress` is whether it read or wrote anything. True if the
+    /// output should be sent now.
     unsafe fn handle(
         &mut self,
         r: *mut ngx_http_request_t,
+        b: *mut ngx_buf_t,
         flush: FlushCompress,
         status: Result<Status, CompressError>,
         sizes: (u64, u64),
         progress: bool,
     ) -> Result<bool, Failed> {
-        // SAFETY: r is live, and out_buf is the buffer that the compressor wrote to.
+        // SAFETY: r is live, and b is the output buffer that compress() took.
         // The sizes live as long as the request, and nothing has a reference to them.
         unsafe {
-            let b = self.out_buf;
             if matches!(status, Ok(Status::StreamEnd)) {
                 self.done = true;
                 self.sizes.write(sizes);

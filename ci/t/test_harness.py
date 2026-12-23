@@ -1,5 +1,6 @@
 """The test harness itself: what it leaves behind, and what it accepts."""
 
+import contextlib
 import gzip
 import os
 import runpy
@@ -55,6 +56,18 @@ class Started(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 """
+
+
+@contextlib.contextmanager
+def killed_at_end(process):
+    """Popen's own context waits without a limit; this one first kills the group that the
+    process leads, so that a wait that timed out ends the test."""
+    with process:
+        try:
+            yield
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
 
 
 class Lifecycle(unittest.TestCase):
@@ -152,8 +165,7 @@ class Lifecycle(unittest.TestCase):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        with holder:
-            self.addCleanup(holder.kill)
+        with killed_at_end(holder):
             handles = [self.watch(int(pid)) for pid in holder.stdout.readline().split()]
             self.assertEqual(len(handles), 2)
             # The whole group, as a terminal does.
@@ -230,8 +242,7 @@ class Memcheck(unittest.TestCase):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        with run:
-            self.addCleanup(run.kill)
+        with killed_at_end(run):
             wait_for((root / "test_first.py.started").exists, "the first group", 20)
             os.killpg(run.pid, signal.SIGINT)
             self.assertNotEqual(run.wait(20), 0)
