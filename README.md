@@ -220,9 +220,17 @@ ratios of 0.94 to 1.00 at 1 KiB, 0.76 to 0.91 at 4 KiB, 0.68 to 0.77 at 16 KiB,
 every run.
 
 These runs are from before the default level used zlib-ng's level 1 for bodies of up to
-1024 bytes. The 1 KiB page now takes 737 bytes instead of 550. Text that hardly repeats
-grows more: 1,000 random hex digits take 1,011 bytes instead of 546. The response still
-fits one network packet. `gzip_comp_level 2` gives the size and time in the table.
+1024 bytes. Both versions were measured in the same run, on the HTML test page:
+
+| file size | worker CPU time old, new | bytes old, new |
+| --- | --- | --- |
+| 256 B | 14.4, 11.6 us | 204, 242 B |
+| 512 B | 15.4, 12.1 us | 334, 426 B |
+| 1 KiB | 16.4, 12.4 us | 550, 737 B |
+
+Text that hardly repeats grows more: 1,000 random hex digits take 1,011 bytes instead of
+546. The response still fits one network packet. `gzip_comp_level 2` gives the old size
+and time.
 
 ## License
 
