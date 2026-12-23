@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! Idle compressors, kept for the next response: creating one costs time and
-//! about 340 KiB.
+//! about 340 KiB. A worker keeps up to 16, about 5.4 MiB.
 //!
 //! A worker runs all filters on one thread, so a thread-local list is one list
 //! per worker without a lock.
@@ -12,7 +12,7 @@ use core::mem::ManuallyDrop;
 
 use flate2::{Compress, Compression};
 
-const MAX_IDLE: usize = 8;
+const MAX_IDLE: usize = 16;
 
 pub struct Compressor {
     pub stream: Compress,
@@ -52,16 +52,19 @@ pub fn take(level: u32) -> (Compressor, bool) {
 }
 
 /// Keeps a compressor. If there are enough, it replaces the one idle longest.
-/// Returns how many are idle now.
-pub fn put(compressor: Compressor) -> usize {
+pub fn put(compressor: Compressor) {
     IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
         // The most recent one comes first.
         let free = idle.iter().position(Option::is_none);
         idle[..=free.unwrap_or(MAX_IDLE - 1)].rotate_right(1);
         idle[0] = Some(compressor);
-        idle.iter().flatten().count()
-    })
+    });
+}
+
+/// How many are idle. Only for the debug line and the tests.
+pub fn idle() -> usize {
+    IDLE.with(|idle| idle.borrow().iter().flatten().count())
 }
 
 /// Frees the idle compressors, when the worker ends.
