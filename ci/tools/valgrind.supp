@@ -18,3 +18,14 @@
    fun:ngx_set_environment
    fun:ngx_worker_process_init
 }
+# A table that nginx copies to an aligned address, unless it is aligned already, and
+# keeps until the process ends. Only the pointer into the block is left.
+{
+   nginx-crc32-table
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:malloc
+   fun:ngx_alloc
+   fun:ngx_crc32_table_init
+   fun:main
+}

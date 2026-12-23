@@ -551,14 +551,18 @@ def check_ports() -> int:
 
 
 def check_docs() -> int:
-    """Every workflow is documented, and every documented workflow exists.
+    """Every workflow with runs of its own has a badge; no README link is dead.
 
     The drift this catches is silent in both directions and neither direction
-    fails anything else: a workflow added without a README row is a gate nobody
-    knows exists (so nobody notices when it is later removed), and a README row
-    for a deleted workflow is a badge that 404s and a claim of coverage the repo
-    does not have. Structural facts only -- deliberately NOT exact job counts or
-    durations, which are the brittle claims that get a drift check deleted.
+    fails anything else: a workflow added without a badge is a result nobody
+    sees, and a badge or link for a deleted workflow is a broken image and a
+    claim of coverage the repo does not have. Structural facts only --
+    deliberately NOT exact job counts or durations, which are the brittle claims
+    that get a drift check deleted.
+
+    A workflow whose only trigger is `workflow_call` needs no badge: its jobs run
+    as part of the caller's run, it has none of its own, and its badge would say
+    "no status" for ever.
     """
     errors: list[str] = []
     readme = ROOT / "README.md"
@@ -567,26 +571,30 @@ def check_docs() -> int:
         return 2
     text = readme.read_text(encoding="utf-8")
 
-    names = {p.name for p in workflows()}
-    for name in sorted(names):
-        if name not in text:
+    paths = workflows()
+    names = {p.name for p in paths}
+    own_runs = [p.name for p in paths if events(load(p)) != {"workflow_call"}]
+    for name in own_runs:
+        if f"/actions/workflows/{name}/badge.svg" not in text:
             errors.append(
-                f"{name} exists under .github/workflows/ but is not mentioned "
-                "in README.md -- an undocumented gate"
+                f"{name} has runs of its own but no badge in README.md -- "
+                "nobody sees its result"
             )
-    # Only PATH-QUALIFIED references. A bare "ci.yml" in prose could mean any
-    # file; ".github/workflows/ci.yml" is unambiguously a claim that this repo
-    # has that workflow, which is the claim worth checking.
-    for ref in sorted(set(re.findall(r"\.github/workflows/([\w.-]+\.ya?ml)", text))):
+    # Only PATH-QUALIFIED references: badge and run pages (actions/workflows/)
+    # and files (.github/workflows/). A bare "ci.yml" in prose could mean any
+    # file.
+    refs = re.findall(r"(?:\.github|actions)/workflows/([\w.-]+\.ya?ml)", text)
+    for ref in sorted(set(refs)):
         if ref not in names:
             errors.append(
-                f"README.md references .github/workflows/{ref}, which does not "
+                f"README.md links to the workflow {ref}, which does not "
                 "exist -- a dead link or a stale badge"
             )
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in README.md",
+        f"{len(names)} workflow(s), a badge for each of the {len(own_runs)} "
+        "with runs of its own",
     )
 
 

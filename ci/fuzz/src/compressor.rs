@@ -42,7 +42,9 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn response(plan: &mut Plan) {
-    let level = u32::from(plan.byte() % 9) + 1;
+    // The module's levels: it runs level 1 as 2 (MIN_LEVEL in lib.rs), and take()
+    // would give a corrupt stream after a cut-off response at level 1.
+    let level = u32::from(plan.byte() % 9 + 1).max(2);
     let (mut compressor, _) = cache::take(level);
     let (mut plain, mut packed) = (Vec::new(), Vec::new());
     loop {

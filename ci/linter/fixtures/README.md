@@ -15,6 +15,9 @@ encodes a bypass that valid YAML used to walk straight through:
 | `clean/` | a plain, correct workflow — the checks are green |
 | `bypass-yaml-extension/` | `.yaml`, invisible while `workflows()` globbed `*.yml` |
 | `bypass-inline-events/` | `on: [pull_request]`, `on: pull_request`, inline `pull_request_target` |
+| `docs-no-badge/` | a workflow with runs of its own and no README badge |
+| `docs-stale-badge/` | a README badge for a workflow that does not exist |
+| `docs-call-only-ok/` | green: a `workflow_call`-only workflow needs no badge |
 
 ## Why a scanner will flag these, and why that is correct
 

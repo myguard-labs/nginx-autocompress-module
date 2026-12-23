@@ -8,9 +8,9 @@
 //! per worker without a lock.
 
 use core::cell::RefCell;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::mem::ManuallyDrop;
 
-use flate2::{Compress, Compression, FlushCompress, Status};
+use flate2::{Compress, Compression};
 
 const MAX_IDLE: usize = 8;
 
@@ -37,15 +37,10 @@ pub fn take(level: u32) -> (Compressor, bool) {
     });
     match idle {
         Some(mut compressor) => {
-            // The last response may have been cut off anywhere, and zlib-ng's
-            // reset keeps level 1's open block: only finishing closes it.
-            let mut rest = [const { MaybeUninit::uninit() }; 4096];
-            while matches!(
-                compressor
-                    .stream
-                    .compress_uninit(&[], &mut rest, FlushCompress::Finish),
-                Ok(Status::Ok)
-            ) {}
+            // The last response may have been cut off anywhere. reset() is enough at
+            // levels 2 to 9, all that the module asks for (MIN_LEVEL in lib.rs).
+            // zlib-ng's level 1 keeps its open block across reset(): it would need
+            // the old stream finished first, or the next one is corrupt.
             compressor.stream.reset();
             (compressor, true)
         }

@@ -1,8 +1,9 @@
 name: Bump versions
 
 # Weekly: opens a pull request with the newest nginx, actions and linters, so that
-# CI tells whether the module still works with them. Also checks the dependencies
-# against new security advisories.
+# CI tells whether the module still works with them. It merges by itself when every
+# required check is green. Also checks the dependencies against new security
+# advisories.
 
 on:
   schedule:
@@ -45,5 +46,6 @@ jobs:
       - run: ci/tools/bump-tools.sh
       - run: ci/tools/bump-pr.sh
         env:
-          # The default token may not open pull requests in this organisation.
+          # The default token may not open pull requests in this organisation, and
+          # one that it opened would start no CI.
           GH_TOKEN: ${{ secrets.BUMP_PR_TOKEN }}

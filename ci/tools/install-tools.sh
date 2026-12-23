@@ -23,13 +23,18 @@ install_packages() {
     command -v make >/dev/null || packages+=(make)
     command -v cmake >/dev/null || packages+=(cmake)
     command -v curl >/dev/null || packages+=(curl)
+    # curl and git need them, and --no-install-recommends leaves them out.
+    [ -f /etc/ssl/certs/ca-certificates.crt ] || packages+=(ca-certificates)
     command -v git >/dev/null || packages+=(git)
     command -v clang >/dev/null || packages+=(clang libclang-dev)
     command -v python3 >/dev/null || packages+=(python3)
     [ -f /usr/include/pcre2.h ] || packages+=(libpcre2-dev)
     [ -f /usr/include/zlib.h ] || packages+=(zlib1g-dev)
+    [ -f /usr/include/openssl/ssl.h ] || packages+=(libssl-dev)
+    command -v openssl >/dev/null || packages+=(openssl)
     [ -f /usr/include/zstd.h ] || packages+=(libzstd-dev)
     command -v zstd >/dev/null || packages+=(zstd)
+    command -v brotli >/dev/null || packages+=(brotli)
     command -v valgrind >/dev/null || packages+=(valgrind libc6-dbg)
     if [ "${#packages[@]}" -gt 0 ]; then
         local sudo=()

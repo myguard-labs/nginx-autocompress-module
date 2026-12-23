@@ -1,6 +1,10 @@
 """The compressed body: round trips, flushes, slow clients, broken upstreams."""
 
 import random
+import re
+import socket
+import ssl
+import subprocess
 import threading
 import time
 import unittest
@@ -83,6 +87,66 @@ def broken(request):
     request.start_chunked()
     request.chunk(DATA[:5000])
     request.close_connection = True
+
+
+def connect_tcp(port):
+    sock = socket.create_connection(("127.0.0.1", port))
+    sock.settimeout(120)
+    return sock
+
+
+class TlsClient:
+    """A TLS client that sees the records and how the connection ends."""
+
+    def __init__(self, sock, context):
+        self.sock = sock
+        self.received, self.to_send = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = context.wrap_bio(self.received, self.to_send)
+        self.pending = b""  # the start of a record
+        self.data_records = 0
+        self.closed_cleanly = None
+        self.call(self.tls.do_handshake)
+
+    def call(self, function, *args):
+        while True:
+            try:
+                result = function(*args)
+            except ssl.SSLWantReadError:
+                self.sock.sendall(self.to_send.read())
+                self.receive()
+            else:
+                self.sock.sendall(self.to_send.read())
+                return result
+
+    def receive(self):
+        data = self.sock.recv(1 << 18)
+        if not data:
+            self.received.write_eof()
+            return
+        self.received.write(data)
+        self.pending += data
+        # A record: the type, a version, the length of what follows.
+        while len(self.pending) >= 5:
+            end = 5 + int.from_bytes(self.pending[3:5], "big")
+            if len(self.pending) < end:
+                break
+            self.data_records += self.pending[0] == 23
+            self.pending = self.pending[end:]
+
+    def send(self, data):
+        self.call(self.tls.write, data)
+
+    def read_all(self):
+        parts = []
+        try:
+            while part := self.call(self.tls.read, 1 << 18):
+                parts.append(part)
+            self.closed_cleanly = True
+        except ssl.SSLZeroReturnError:
+            self.closed_cleanly = True
+        except ssl.SSLEOFError:
+            self.closed_cleanly = False
+        return b"".join(parts)
 
 
 def setUpModule():
@@ -300,6 +364,109 @@ class SlowClient(unittest.TestCase):
                 self.assertNotIn("compressor returned", "\n".join(nginx.module_log(start)))
                 body = harness.Response(read_all(sock)).body
                 self.assertTrue(gunzip(body) == b"".join(PIECES))
+
+
+class PoolMemory(unittest.TestCase):
+    """A long response takes no more of the request pool than a short one."""
+
+    READ = 256
+    SHORT, LONG = MIB, 48 * MIB
+    # Half of what one lost chain link for every read would add.
+    MAX_GROWTH = LONG // READ * 16 // 2
+
+    def peak(self, server):
+        status = Path(f"/proc/{server.worker()}/status").read_text(encoding="ascii")
+        return int(re.search(r"VmHWM:\s+(\d+) kB", status)[1]) << 10
+
+    def test_long_response(self):
+        pages = {"short.html": bytes(self.SHORT), "long.html": bytes(self.LONG)}
+        root = web_root(pages, self.addCleanup)
+        server = Nginx(f"gzip on; output_buffers 1 {self.READ};", root)
+        self.addCleanup(server.stop)
+        peaks = []
+        for name, plain in pages.items():
+            sock = connect(server.port, f"/{name}", GZIP)
+            sock.settimeout(300)
+            self.assertTrue(gunzip(harness.Response(read_all(sock)).body) == plain)
+            peaks.append(self.peak(server))
+        self.assertLess(peaks[1] - peaks[0], self.MAX_GROWTH)
+
+
+def nginx_has_ssl():
+    version = subprocess.run([harness.NGINX_BIN, "-V"], capture_output=True, check=True)
+    return b"--with-http_ssl_module" in version.stderr
+
+
+@unittest.skipUnless(nginx_has_ssl(), "nginx is built without TLS")
+class Tls(unittest.TestCase):
+    """nginx's TLS code looks at the flush flag and at what is still buffered."""
+
+    BULK = DATA[: 4 * MIB]
+
+    def setUp(self):
+        self.go_on = threading.Event()
+        self.origin = Upstream({"small": chunked(b"small", 5), "invalid": self.invalid})
+        self.addCleanup(self.origin.stop)
+        page = b'<!--# include virtual="/small" -->' + self.BULK
+        root = web_root({"page.html": page}, self.addCleanup)
+        key, certificate = root / "key.pem", root / "certificate.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"]
+            + ["-nodes", "-subj", "/CN=test", "-keyout", key, "-out", certificate],
+            capture_output=True,
+            check=True,
+        )
+        proxy = f"proxy_pass http://127.0.0.1:{self.origin.port};"
+        self.nginx = Nginx(
+            f"""
+            ssl_certificate {certificate};
+            ssl_certificate_key {key};
+            gzip on;
+            gzip_min_length 0;
+            gzip_http_version 1.0;
+            location = /page.html {{ ssi on; gzip_buffers 1 1k; }}
+            location = /small {{ {proxy} proxy_buffering off; }}
+            location = /invalid {{ {proxy} }}
+            """,
+            root,
+            listen="ssl",
+        )
+        self.addCleanup(self.nginx.stop)
+
+    def invalid(self, request):
+        """Breaks off with an error once the compressor holds the first piece."""
+        request.start_chunked()
+        request.chunk(b"first")
+        if self.go_on.wait(120):
+            request.wfile.write(b"no chunk size\r\n")
+        request.close_connection = True
+
+    def request(self, path):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        sock = connect_tcp(self.nginx.port)
+        self.addCleanup(sock.close)
+        tls = TlsClient(sock, context)
+        tls.send(f"GET {path} HTTP/1.0\r\nAccept-Encoding: gzip\r\n\r\n".encode())
+        return tls
+
+    def test_flush_ends_with_its_buffer(self):
+        """Only the first output buffer is flushed; it is used for all the others too."""
+        tls = self.request("/page.html")
+        response = harness.Response(tls.read_all())
+        self.assertTrue(gunzip(response.body) == b"small" + self.BULK)
+        # A flush ends a TLS record; without one nginx fills them, 16 KB each.
+        self.assertLess(tls.data_records, 2 * len(response.raw) / 16384)
+
+    def test_cut_off_response_has_no_clean_end(self):
+        """With data still in the compressor, nginx leaves out TLS's closing message."""
+        tls = self.request("/invalid")
+        wait_for(lambda: "compressor created" in self.nginx.log_text(), "the first piece", 60)
+        self.go_on.set()
+        tls.read_all()
+        self.assertIn("upstream sent invalid chunked response", self.nginx.log_text())
+        self.assertFalse(tls.closed_cleanly)
 
 
 if __name__ == "__main__":
