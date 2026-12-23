@@ -692,23 +692,21 @@ impl Ctx {
     /// from the request pool, but calls malloc() for one of 4 KiB. This also chooses the
     /// level of a small body that is all here, and the level stays.
     unsafe fn first_size(&mut self, r: *mut ngx_http_request_t) -> usize {
-        // SAFETY: r is live, and so are in_buf, if it is not null, and the buffers in
-        // the input, which are all from this call of the filter.
+        // SAFETY: r is live. in_buf and the buffers in the input are null or live: they
+        // are all from this call of the filter, and nothing writes to them here.
         unsafe {
             // Both pointers are null in a buffer that only marks the end.
-            let length = |b: *mut ngx_buf_t| (*b).last.addr() - (*b).pos.addr();
+            let length = |b: &ngx_buf_t| b.last.addr() - b.pos.addr();
             let buffers = (*loc_conf(r)).buffers;
 
-            let mut waiting = if self.in_buf.is_null() {
-                0
-            } else {
-                length(self.in_buf)
-            };
+            let mut waiting = self.in_buf.as_ref().map_or(0, length);
             let mut ended = self.flush == FlushCompress::Finish;
             let mut link = self.input;
             while !link.is_null() && waiting <= buffers.size {
-                waiting += length((*link).buf);
-                ended |= (*(*link).buf).last_buf() != 0;
+                if let Some(b) = (*link).buf.as_ref() {
+                    waiting += length(b);
+                    ended |= b.last_buf() != 0;
+                }
                 link = (*link).next;
             }
 
