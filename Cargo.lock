@@ -394,5 +394,6 @@ dependencies = [
 name = "zlibng-unit"
 version = "0.0.0"
 dependencies = [
+ "cc",
  "flate2",
 ]
