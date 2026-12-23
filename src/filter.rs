@@ -41,8 +41,11 @@ const AGAIN: ngx_int_t = NGX_AGAIN as ngx_int_t;
 /// there are more buffers.
 const FIRST_SIZE: usize = 8192;
 
+/// The longest body, in bytes, that is compressed at `LocConf::small_level`.
+const SMALL_BODY: i64 = 1024;
+
 /// What gzip can add to a body that it cannot shrink: 18 bytes of header and
-/// trailer, and 5 for every 16 KB.
+/// trailer, and 5 for every 16 KB. Level 1 can add more, see `most_output()`.
 const MARGIN: i64 = 64;
 
 /// The most input for one compressor call; zlib counts in 32 bits.
@@ -358,6 +361,8 @@ struct Shared {
 struct Ctx {
     /// Present from the first compressor call to the last.
     compressor: Option<Compressor>,
+    /// The level of that compressor. Chosen before it is taken, never changed after.
+    level: u32,
     /// The last byte is compressed; whatever follows passes through.
     done: bool,
     /// The request pool's log.
@@ -469,6 +474,14 @@ unsafe fn next_body(
     }
 }
 
+/// The room that a body of this length should need at most.
+fn most_output(level: u32, length: i64) -> i64 {
+    // zlib-ng's level 1 does not store what it cannot shrink: a byte takes up to 9
+    // bits. The rest is gzip's frame and a second block, if the end comes later.
+    let growth = if level == 1 { length / 8 + 22 } else { 0 };
+    length.saturating_add(growth.max(MARGIN))
+}
+
 /// `ngx_free_chain()`, which is a macro: the link goes back to the pool.
 unsafe fn free_chain(pool: *mut ngx_pool_t, link: *mut ngx_chain_t) {
     // SAFETY: the caller owns the link, which came from this pool.
@@ -502,18 +515,24 @@ impl Ctx {
             if entry.is_null() {
                 return Err(Failed);
             }
+            let conf = loc_conf(r);
+            let length = (*r).headers_out.content_length_n;
+            let level = if (0..=SMALL_BODY).contains(&length) {
+                (*conf).small_level
+            } else {
+                (*conf).level
+            } as u32;
             // Most responses are small, so the first buffer is no larger than this
             // one should need. If it is too small, the rest takes another buffer
             // or, if there is only one, another round.
-            let first = match (*r).headers_out.content_length_n {
-                length @ 0.. => length
-                    .saturating_add(MARGIN)
-                    .min((*loc_conf(r)).buffers.size as i64),
+            let first = match length {
+                0.. => most_output(level, length).min((*conf).buffers.size as i64),
                 _ => 0,
             };
             let shared: *mut Shared = (*entry).data.cast();
             let ctx = Self {
                 compressor: None,
+                level,
                 done: false,
                 log: (*(*r).pool).log,
                 input: ptr::null_mut(),
@@ -541,7 +560,8 @@ impl Ctx {
     /// Takes a compressor for this response. Not inlined: finding the thread-local list
     /// takes a call, which the compiler would move to where every body call makes it.
     #[inline(never)]
-    fn acquire(&self, level: u32) -> Compressor {
+    fn acquire(&self) -> Compressor {
+        let level = self.level;
         let (compressor, used) = cache::take(level);
         // SAFETY: the log is that of the request pool, which is live.
         unsafe {
@@ -770,7 +790,7 @@ impl Ctx {
             // drops it.
             let mut compressor = match self.compressor.take() {
                 Some(compressor) => compressor,
-                None => self.acquire((*loc_conf(r)).level as u32),
+                None => self.acquire(),
             };
             let stream = &mut compressor.stream;
             let (total_in, total_out) = (stream.total_in(), stream.total_out());

@@ -27,7 +27,18 @@ BLOCKS = 11 * 16383
 GROWING = NOISE[:BLOCKS] + b"a" * 20
 # A short start, then far more from another file.
 PAGE = b'start <!--# include virtual="/noise.html" -->'
-BODIES = {"data": DATA, "noise": NOISE, "growing": GROWING, "page": PAGE}
+SMALL = 1024  # the longest body of known length that level 1 takes
+# Level 1 stores nothing: it makes 9 bits of these bytes, and 8 of the others.
+LONG = bytes(byte for byte in NOISE[: 4 * SMALL] if byte >= 144)
+SHORT = bytes(byte for byte in NOISE[: 4 * SMALL] if byte < 144)
+BODIES = {
+    "data": DATA,
+    "noise": NOISE,
+    "growing": GROWING,
+    "page": PAGE,
+    "long": LONG,
+    "short": SHORT,
+}
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
 # Each ends inside NEEDLE, so sub_filter holds it back and passes on only a flush.
 PARTIAL = [b"<p>N", b"E", b"E", b"D", b"LE</p>"]
@@ -317,13 +328,28 @@ class Buffers(unittest.TestCase):
                     with self.subTest(name, length_is=length_is, total=total):
                         self.exchange(name, length_is, "data", total)
                         # gzip's frame, and the header of each stored block.
-                        plain = total - 18
+                        body, plain = "noise", total - 18
                         plain -= 5 * -(-plain // (16383 + 5))
-                        packed, buffers = self.exchange(name, length_is, "noise", plain)
+                        if length_is == "known" and plain <= SMALL:
+                            # Level 1: 10 bits for each of two blocks, because an
+                            # upstream's end is a call of its own.
+                            body, plain = "short", total - 18 - 3
+                        packed, buffers = self.exchange(name, length_is, body, plain)
                         self.assertEqual(packed, total)
                         self.assertEqual(buffers, [first] + [size] * (len(buffers) - 1))
                         self.assertLessEqual(len(buffers), number)
                         self.assertEqual(len(buffers) > 1, total > first and number > 1)
+
+    def test_small_known_body_that_does_not_shrink(self):
+        """Level 1 adds more than MARGIN to it, and the first buffer has room for that."""
+        spare = set()
+        for size in (1, 7, 335, 336, 344, 1000, 1015, 1016, 1023, SMALL):
+            with self.subTest(size=size):
+                packed, buffers = self.exchange("up", "known", "long", size)
+                self.assertEqual(buffers, [size + max(MARGIN, size // 8 + 22)])
+                spare.add(buffers[0] - packed)
+        # Not a byte more than needed.
+        self.assertEqual(min(spare), 0)
 
     def test_known_body_that_outgrows_its_first_buffer(self):
         for name in ("up/wide", "one/wide"):
@@ -333,6 +359,43 @@ class Buffers(unittest.TestCase):
                 self.assertEqual(buffers[0], size + MARGIN)
                 over.add(packed - buffers[0])
             self.assertLessEqual({-1, 0, 1}, over)
+
+
+class SmallBody(unittest.TestCase):
+    """At level 1, nginx's default, a known length of up to 1024 bytes runs as level 1."""
+
+    def setUp(self):
+        # Its own nginx: what a used compressor makes can depend on what came before.
+        root = web_root({f"{n}.html": DATA[:n] for n in (0, 1, 1024, 1025)}, self.addCleanup)
+        self.nginx = Nginx(
+            f"""
+            gzip on;
+            gzip_min_length 0;
+            location /file/ {{ alias {root}/; }}
+            location /level2/ {{ alias {root}/; gzip_comp_level 2; }}
+            location /known/ {{ proxy_pass http://127.0.0.1:{upstream.port}/known/data/; }}
+            """,
+            root,
+        )
+        self.addCleanup(self.nginx.stop)
+
+    def fetch(self, path, size):
+        """Returns the compressed body and the levels it was compressed at."""
+        start = len(self.nginx.module_log())
+        packed = fetch(self.nginx.port, path, GZIP).body
+        self.assertEqual(gunzip(packed), DATA[:size])
+        log = "\n".join(self.nginx.module_log(start))
+        return packed, [int(level) for level in re.findall(r"compressor \w+, level (\d)", log)]
+
+    def test_level_depends_on_the_length(self):
+        for size, level in ((0, 1), (1, 1), (SMALL, 1), (SMALL + 1, 2)):
+            with self.subTest(size=size):
+                level2, levels = self.fetch(f"/level2/{size}.html", size)
+                self.assertEqual(levels, [2])
+                for path in (f"/file/{size}.html", f"/known/{size}"):
+                    packed, levels = self.fetch(path, size)
+                    self.assertEqual(levels, [level])
+                    self.assertEqual(packed == level2, level == 2)
 
 
 class Flush(unittest.TestCase):
