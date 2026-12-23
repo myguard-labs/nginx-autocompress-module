@@ -379,6 +379,7 @@ class SmallBody(unittest.TestCase):
         # Its own nginx: what a used compressor makes can depend on what came before.
         pages = {f"{n}.html": DATA[:n] for n in (0, 1, 1024, 1025)}
         pages |= {f"{name}.html": BODIES[name] for name in ("held", "held_long")}
+        pages["before.html"] = b"before "
         root = web_root(pages | {"noise.html": NOISE[:MIB]}, self.addCleanup)
         origin = f"http://127.0.0.1:{upstream.port}"
         self.nginx = Nginx(
@@ -398,6 +399,11 @@ class SmallBody(unittest.TestCase):
                 proxy_pass {origin}/together/page/{len(PAGE)};
                 ssi on;
                 gzip_comp_level 2;
+            }}
+            # The short page goes out first, while the proxied one waits.
+            location /before/ {{
+                proxy_pass {origin}/together/data/;
+                add_before_body /before.html;
             }}
             # Stored, so all of the body goes through a temporary file.
             location /stored/ {{
@@ -478,6 +484,14 @@ class SmallBody(unittest.TestCase):
                 self.assertEqual(levels, [level])
                 first = small_first(size) if level == 1 else unknown_first("up")
                 self.assertEqual(self.nginx.output_buffers(start)[0], first)
+
+    def test_page_behind_a_page_added_before_it(self):
+        """The upstream has ended, but the page waits behind the added one."""
+        size = 4 * SMALL
+        start = len(self.nginx.module_log())
+        _, levels = self.fetch(f"/before/{size}", b"before " + DATA[:size])
+        self.assertEqual(levels, [2])
+        self.assertEqual(self.nginx.output_buffers(start)[0], unknown_first("up"))
 
     def test_large_file_in_a_small_page(self):
         """SSI adds it after the end of the upstream, so the page is not small."""
