@@ -1,5 +1,7 @@
 """Which responses are compressed, and what their headers say."""
 
+import base64
+import hashlib
 import re
 import unittest
 
@@ -24,12 +26,77 @@ def chunked(request):
     request.chunk(b"")
 
 
+LOCAL = {
+    "no_transform": ["Cache-Control 'public, no-transform'"],
+    "no_transform_second": ["Cache-Control public", "Cache-Control no-transform"],
+    "content_digest": ["Content-Digest 'sha-256=:AA==:'"],
+    "repr_digest": ["Repr-Digest 'sha-256=:AA==:'"],
+    "digest": ["Digest 'sha-256=AA=='"],
+}
+
+
+def named(request):
+    """The page with the header lines of the case that the path names."""
+    request.send_response(200)
+    for name, value in CASES[request.argument]:
+        request.send_header(name, value)
+    request.send_header("Content-Type", "text/html")
+    request.send_header("Content-Length", str(len(PAGE)))
+    request.send_header("ETag", '"v1"')
+    request.end_headers()
+    request.wfile.write(PAGE)
+
+
+SHA256 = base64.b64encode(hashlib.sha256(PAGE).digest()).decode()
+
+# Header lines that forbid compression, or that gzip would make untrue.
+FIXED = {
+    "alone": [("Cache-Control", "no-transform")],
+    "any-case": [("cache-control", "No-TRANSFORM")],
+    "first": [("Cache-Control", "no-transform,max-age=60")],
+    "between": [("Cache-Control", "public , \t no-transform \t, max-age=60")],
+    "last": [("Cache-Control", "public,,no-transform")],
+    # No argument is defined for it, but the name decides what a directive is.
+    "argument": [("Cache-Control", "no-transform=1")],
+    "after-quotes": [("Cache-Control", 'private="a, b", no-transform')],
+    "after-escapes": [("Cache-Control", r'ext="a\"b\\", no-transform')],
+    "second-line": [("Cache-Control", "max-age=60"), ("Cache-Control", "no-transform")],
+    "first-line": [("Cache-Control", "no-transform"), ("Cache-Control", "max-age=60")],
+    # nginx keeps 20 headers in one piece of memory, and then takes another.
+    "far": [(f"X-{n}", "x") for n in range(45)] + [("Cache-Control", "no-transform")],
+    "content-digest": [("Content-Digest", f"sha-256=:{SHA256}:")],
+    "content-digest-any-case": [("CONTENT-digest", f"sha-256=:{SHA256}:")],
+    "repr-digest": [("Repr-Digest", f"sha-256=:{SHA256}:")],
+    "digest": [("Digest", f"sha-256={SHA256}")],
+}
+
+# Header lines that look like it.
+FREE = {
+    "other": [("Cache-Control", "public, max-age=60")],
+    "longer": [("Cache-Control", "no-transformation")],
+    "suffix": [("Cache-Control", "x-no-transform")],
+    "shorter": [("Cache-Control", "no-transfor")],
+    "two-words": [("Cache-Control", "no-transform x")],
+    "value": [("Cache-Control", "ext=no-transform")],
+    "quoted": [("Cache-Control", 'ext="no-transform"')],
+    "quoted-list": [("Cache-Control", 'ext="a, no-transform, b"')],
+    "quoted-escape": [("Cache-Control", r'ext="a\", no-transform, b"')],
+    "across-lines": [("Cache-Control", "no-"), ("Cache-Control", "transform")],
+    "other-name": [("X-Cache-Control", "no-transform"), ("Pragma", "no-transform")],
+    "wanted": [("Want-Content-Digest", "sha-256=1"), ("X-Content-Digest", "sha-256=:AA==:")],
+}
+
+CASES = FIXED | FREE
+
+
 def setUpModule():
     global module, plain
     pages = {f"page.{suffix}": PAGE for suffix in ("html", "txt", "bin")}
     pages |= {f"{size}.html": PAGE[:size] for size in (19, 20)}
     root = web_root(pages, unittest.addModuleCleanup)
-    upstream = Upstream({"encoded": encoded, "partial": partial, "chunked": chunked})
+    upstream = Upstream(
+        {"encoded": encoded, "partial": partial, "chunked": chunked, "named": named}
+    )
     unittest.addModuleCleanup(upstream.stop)
 
     alias = f"alias {root}/;"
@@ -49,7 +116,21 @@ def setUpModule():
         location = /403 {{ return 403; }}
         location = /500 {{ return 500; }}
         location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
+        location /up_off/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; gzip off; }}
+        location /hidden/ {{
+            proxy_pass http://127.0.0.1:{upstream.port}/;
+            proxy_hide_header Cache-Control;
+            proxy_hide_header Content-Digest;
+        }}
+        location /expires/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; expires max; }}
     """
+    # Headers that nginx itself adds, each in a location with gzip on and one with gzip off.
+    for name, lines in LOCAL.items():
+        added = " ".join(f"add_header {line};" for line in lines)
+        http += f"""
+            location /{name}/ {{ {alias} {added} }}
+            location /{name}_off/ {{ {alias} {added} gzip off; }}
+        """
     module = Nginx(http, root)
     unittest.addModuleCleanup(module.stop)
     # The module sends Vary by itself.
@@ -114,6 +195,23 @@ class Accepted(unittest.TestCase):
             headers.pop("date")
         self.assertEqual(head.headers, get.headers)
 
+    def test_like_no_transform(self):
+        """Not quite the headers of test_upstream in Unchanged."""
+        for name in FREE:
+            with self.subTest(name):
+                self.accepted(f"/up/named/{name}")
+
+    def test_removed_header(self):
+        for name in ("alone", "second-line", "content-digest"):
+            with self.subTest(name):
+                headers = self.accepted(f"/hidden/named/{name}").headers
+                self.assertFalse({"cache-control", "content-digest"} & headers.keys())
+        # "expires" writes the first Cache-Control and marks the second as removed.
+        for name in ("alone", "second-line"):
+            with self.subTest(name):
+                headers = self.accepted(f"/expires/named/{name}").headers
+                self.assertEqual(headers["cache-control"], "max-age=315360000")
+
 
 class Declined(unittest.TestCase):
     def declined(self, path, headers=GZIP, **options):
@@ -165,6 +263,52 @@ class Declined(unittest.TestCase):
 
     def test_head_without_gzip(self):
         self.declined("/page.html", {}, method="HEAD")
+
+
+class Unchanged(unittest.TestCase):
+    """Responses that must reach the client as they are."""
+
+    def unchanged(self, path, off, headers=GZIP, **options):
+        """The answer is byte for byte that of a location with gzip off."""
+        response = fetch(module.port, path, headers, **options)
+        reference = fetch(module.port, off, headers, **options)
+        without_date = [re.sub(rb"\r\nDate: [^\r]*", b"", r.raw) for r in (response, reference)]
+        self.assertEqual(*without_date)
+        # No client gets another body, so a cache needs no Vary.
+        for name in ("content-encoding", "vary"):
+            self.assertNotIn(name, response.headers)
+        self.assertRegex(response.headers["etag"], r'^"')
+        return response
+
+    def test_upstream(self):
+        for name in FIXED:
+            for headers in (GZIP, {}):
+                with self.subTest(name=name, headers=headers):
+                    path = f"named/{name}"
+                    response = self.unchanged(f"/up/{path}", f"/up_off/{path}", headers)
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers["content-length"], str(len(PAGE)))
+                    self.assertEqual(response.headers["etag"], '"v1"')
+                    self.assertEqual(response.body, PAGE)
+
+    def test_local(self):
+        for name in LOCAL:
+            paths = f"/{name}/page.html", f"/{name}_off/page.html"
+            with self.subTest(name):
+                response = self.unchanged(*paths)
+                self.assertEqual(response.headers["accept-ranges"], "bytes")
+                self.assertEqual(response.headers["content-length"], str(len(PAGE)))
+                self.assertEqual(response.body, PAGE)
+                self.assertEqual(self.unchanged(*paths, method="HEAD").wire, b"")
+                part = self.unchanged(*paths, {**GZIP, "Range": "bytes=5-9"})
+                self.assertEqual((part.status, part.body), (206, PAGE[5:10]))
+
+    def test_nginx_compresses_these(self):
+        """The difference with nginx's own gzip that the README describes."""
+        for path in ("/up/named/alone", "/up/named/content-digest", "/no_transform/page.html"):
+            with self.subTest(path):
+                response = fetch(plain.port, path, GZIP)
+                self.assertEqual(response.headers["content-encoding"], "gzip")
 
 
 class Vary(unittest.TestCase):
