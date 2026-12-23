@@ -218,9 +218,22 @@ fn fixes(name: &[u8], value: &[u8]) -> bool {
         6 => name.eq_ignore_ascii_case(b"Digest"),
         11 => name.eq_ignore_ascii_case(b"Repr-Digest"),
         14 => name.eq_ignore_ascii_case(b"Content-Digest"),
-        13 => name.eq_ignore_ascii_case(b"Cache-Control") && no_transform(value),
+        13 => {
+            name.eq_ignore_ascii_case(b"Cache-Control")
+                && may_have_no_transform(value)
+                && no_transform(value)
+        }
         _ => false,
     }
+}
+
+/// False when a value cannot hold `no-transform`, because the twelve bytes are not
+/// in it. Most values do not, and this is quicker than to parse them.
+fn may_have_no_transform(value: &[u8]) -> bool {
+    // Compares only around a "-", which the name has once, as its third byte.
+    value.len() >= 12
+        && (2..=value.len() - 10)
+            .any(|i| value[i] == b'-' && value[i - 2..i + 10].eq_ignore_ascii_case(b"no-transform"))
 }
 
 /// Whether a `Cache-Control` value has the directive `no-transform`. A directive is

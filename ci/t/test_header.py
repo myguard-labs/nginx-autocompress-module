@@ -60,6 +60,8 @@ FIXED = {
     "argument": [("Cache-Control", "no-transform=1")],
     "after-quotes": [("Cache-Control", 'private="a, b", no-transform')],
     "after-escapes": [("Cache-Control", r'ext="a\"b\\", no-transform')],
+    # Other words with a "-" come first, one of them with the whole name in it.
+    "after-dashes": [("Cache-Control", "max-age=60, x-no-transform, No-Transform")],
     "second-line": [("Cache-Control", "max-age=60"), ("Cache-Control", "no-transform")],
     "first-line": [("Cache-Control", "no-transform"), ("Cache-Control", "max-age=60")],
     # nginx keeps 20 headers in one piece of memory, and then takes another.
@@ -81,6 +83,7 @@ FREE = {
     "quoted": [("Cache-Control", 'ext="no-transform"')],
     "quoted-list": [("Cache-Control", 'ext="a, no-transform, b"')],
     "quoted-escape": [("Cache-Control", r'ext="a\", no-transform, b"')],
+    "quoted-any-case": [("Cache-Control", 'private="No-Transform"')],
     "across-lines": [("Cache-Control", "no-"), ("Cache-Control", "transform")],
     "other-name": [("X-Cache-Control", "no-transform"), ("Pragma", "no-transform")],
     "wanted": [("Want-Content-Digest", "sha-256=1"), ("X-Content-Digest", "sha-256=:AA==:")],
