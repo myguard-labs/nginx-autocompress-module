@@ -790,6 +790,60 @@ for pair in 0:0 1:1 126:2; do
         bash -c 'cd "$0" && exec ci/linter/lint-gitleaks.sh' "$leak"
 done
 
+# release-check.sh with a stub for GitHub. STUB_RUNS are the runs and STUB_JOB the
+# conclusion of "Complete run"; the script's own jq filters run.
+rel="$badroot/release"
+mkdir "$rel"
+cat > "$rel/gh" <<'STUB'
+#!/bin/sh
+# api --paginate <path> --jq <filter>
+echo "$*" >> "$STUB_LOG"
+case "$3" in
+    */runs\?head_sha=*) [ -z "${STUB_LIST_RC:-}" ] || exit 1 ;;
+    */jobs\?*) [ -z "${STUB_JOBS_RC:-}" ] || exit 1 ;;
+esac
+case "$3" in
+    *"/workflows/ci-deep.yml/runs?head_sha="*)
+        printf '{"workflow_runs":[%s]}' "$STUB_RUNS" ;;
+    *"/runs/7/attempts/$STUB_ATTEMPT/jobs?"*)
+        printf '{"jobs":[{"name":"CI","conclusion":"success"}%s]}' \
+            "${STUB_JOB:+,{\"name\":\"Complete run\",\"conclusion\":\"$STUB_JOB\"\}}" ;;
+    *) exit 1 ;;
+esac | jq -r "$5"
+STUB
+chmod +x "$rel/gh"
+good=1111111111111111111111111111111111111111
+other=2222222222222222222222222222222222222222
+# rrun_ <status> <conclusion as JSON> [commit] [attempt]
+rrun_() {
+    printf '{"id":7,"run_attempt":%s,"status":"%s","conclusion":%s,"head_sha":"%s"}' \
+        "${4:-1}" "$1" "$2" "${3:-$good}"
+}
+# rel_ <exit> <output text> <description> <runs> <Complete run> [variable]...
+rel_() {
+    local want="$1" text="$2" desc="$3" runs="$4" job="$5"; shift 5
+    case_ "$want" "release-check: $desc" says_ "$text" env "PATH=$rel:$PATH" \
+        "STUB_LOG=$rel/log" "STUB_RUNS=$runs" "STUB_JOB=$job" STUB_ATTEMPT=1 "$@" \
+        ci/tools/release-check.sh "$good"
+}
+green="$(rrun_ completed '"success"')"
+rel_ 0 "every part passed" "a complete green run" "$green" success
+rel_ 1 "attempt 1: failure" "a red run" "$(rrun_ completed '"failure"')" success
+rel_ 1 "still in_progress" "a run that still runs" "$(rrun_ in_progress null)" success
+rel_ 1 "no complete green run" "a run of another commit" \
+    "$(rrun_ completed '"success"' "$other")" success
+rel_ 1 "no complete green run" "no run" "" success
+rel_ 1 '"Complete run": skipped' "one part, or too little fuzzing" "$green" skipped
+rel_ 1 '"Complete run": missing' "no job Complete run" "$green" ""
+rel_ 1 '"Complete run": failure' "a failed Complete run" "$green" failure
+rel_ 1 "attempt 2: failure" "a later attempt that failed" \
+    "$(rrun_ completed '"failure"' "$good" 2)" success STUB_ATTEMPT=2
+rel_ 0 "attempt 2: every part passed" "the jobs of the latest attempt are read" \
+    "$(rrun_ completed '"success"' "$good" 2)" success STUB_ATTEMPT=2
+rel_ 2 "runs of CI Deep cannot be read" "a list that cannot be read" "" success STUB_LIST_RC=1
+rel_ 2 "cannot be read" "jobs that cannot be read" "$green" success STUB_JOBS_RC=1
+case_ 2 "release-check: a short commit is refused" ci/tools/release-check.sh 1111111
+
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="
 else

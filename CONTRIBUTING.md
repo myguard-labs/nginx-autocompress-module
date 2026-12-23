@@ -54,8 +54,11 @@ ci/run.sh build valgrind              # NGINX=stable, oldest or angie for anothe
 ci/run.sh asan
 FUZZ_SECONDS=3600 ci/run.sh fuzz
 gh workflow run ci-deep.yml --ref <branch>                  # every part
-gh workflow run ci-deep.yml --ref <branch> -f part=asan     # one part
+gh workflow run ci-deep.yml --ref <branch> -f part=valgrind # one part: or asan
+gh workflow run ci-deep.yml --ref <branch> -f part=fuzz -f fuzz_seconds=600
 ```
+
+The local commands need the tools from "Set up"; `asan` and `fuzz` need nightly Rust.
 
 A run of every part with an hour of fuzzing or more, and only such a run, has a
 successful job "Complete run". CI Deep can start a workflow on a branch only after
@@ -72,6 +75,21 @@ The versions and checksums of what CI downloads are in `.github/versions.env`. T
 kinds are elsewhere: `ci/tools/build-zstd.sh` and `ci/tools/build-brotli.sh` name the
 commits that they fetch, and `ci/linter/install-linters.sh` has the version and
 checksum of actionlint and gitleaks.
+
+## Release
+
+A release needs a complete green CI Deep on the exact commit to be released, with the
+job "Complete run". A run on another commit does not count, and neither does a partial
+run: one part, or less than an hour of fuzzing. A commit added after the run needs a
+new run.
+
+```sh
+gh workflow run ci-deep.yml --ref master
+ci/tools/release-check.sh "$(git rev-parse <commit>)"   # exit 0: that run is there
+```
+
+The script only reads from GitHub. It does not approve a release or a tag; that is
+decided apart from it.
 
 ## Where things are
 

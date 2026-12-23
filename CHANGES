@@ -14,7 +14,7 @@ Changes with nginx-filter-zlibng2-module
 
     *) CI: a pull request builds and tests on nginx mainline, stable, the oldest
        supported version and Angie. Valgrind, ASan and fuzzing moved to the monthly
-       CI Deep, which now has every test.
+       CI Deep, which now has every test. A release needs a green one on its commit.
 
     *) CI follows nginx-skeleton-module: linters, security scanners, fuzzing,
        AddressSanitizer, CodeQL, monthly tests, and weekly version updates. Tests moved to ci/t, tools to ci/tools.
