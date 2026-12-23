@@ -386,9 +386,12 @@ class PoolMemory(unittest.TestCase):
         prctl = ctypes.CDLL(None, use_errno=True).prctl
         prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
         pr_set_thp_disable = 41
-        if prctl(pr_set_thp_disable, 1, 0, 0, 0):
-            raise OSError(ctypes.get_errno(), "PR_SET_THP_DISABLE failed")
-        self.addCleanup(prctl, pr_set_thp_disable, 0, 0, 0, 0)
+        pr_get_thp_disable = 42
+        # Turn huge pages off only when they are on now, and restore them only then.
+        if prctl(pr_get_thp_disable, 0, 0, 0, 0) == 0:
+            if prctl(pr_set_thp_disable, 1, 0, 0, 0):
+                raise OSError(ctypes.get_errno(), "PR_SET_THP_DISABLE failed")
+            self.addCleanup(prctl, pr_set_thp_disable, 0, 0, 0, 0)
 
     def peak(self, server):
         status = Path(f"/proc/{server.worker()}/status").read_text(encoding="ascii")
