@@ -6,8 +6,8 @@ Changes with nginx-filter-zlibng2-module
     *) Feature: the $gzip_ratio variable covers responses of this module.
 
     *) Change: a response with "Cache-Control: no-transform", "Content-Digest",
-       "Repr-Digest" or "Digest" is not compressed; nginx's own gzip does
-       compress it.
+       "Repr-Digest", "Content-MD5" or "Digest" is not compressed; nginx's own
+       gzip does compress it.
 
     *) Change: with "gzip_comp_level 1", the default, a body of up to 1024 bytes
        is compressed at zlib-ng's level 1. That is faster, but small pages get

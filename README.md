@@ -165,8 +165,8 @@ headers, from the upstream or from `add_header`:
 
 - `Cache-Control` with the directive `no-transform`, which forbids a proxy to change
   the body.
-- `Content-Digest`, `Repr-Digest` or the older `Digest`. These hold a checksum of the
-  body as it was, which would be wrong for the compressed one.
+- `Content-Digest`, `Repr-Digest`, `Content-MD5` or the older `Digest`. These hold a
+  checksum of the body as it was, which would be wrong for the compressed one.
 
 nginx's own gzip then does not compress it either. The response keeps its length,
 strong `ETag` and byte ranges, and gets no `Vary` from `gzip`, because every client
