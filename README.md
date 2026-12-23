@@ -29,6 +29,30 @@ to gzip with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x.
 Decompression (`gunzip`), compressed access logs and `gzip_static` keep using
 nginx's own code.
 
+## Comparison
+
+nginx can also use zlib-ng without this module, with the
+[patch of the zlib-ng project](https://github.com/zlib-ng/patches/tree/master/nginx). It
+links nginx to zlib-ng instead of zlib and leaves the gzip code of nginx as it is.
+
+| | nginx | nginx with the patch | nginx with this module |
+| --- | --- | --- | --- |
+| Library for gzip responses | zlib | zlib-ng | zlib-ng |
+| Installation | none | patch and build nginx | build and load a module |
+| `gunzip` and compressed logs | zlib | zlib-ng | zlib |
+| Default level, 1 | zlib's level 1 | zlib-ng's level 1: larger output | zlib-ng's level 2; level 1 up to 1 KiB |
+| Compressor | new for each response | new for each response | reused; up to 16 idle per worker |
+| Memory per compressor | about 264 KiB, less for a short response of known length | about 422 KiB | about 340 KiB |
+| Memory kept when idle | none | none | up to about 5.4 MiB per worker |
+| Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | has none yet |
+| `Vary: Accept-Encoding` | with `gzip_vary on` | with `gzip_vary on` | always, where `gzip` is on |
+| `Cache-Control: no-transform` | compressed | compressed | left alone |
+| `Content-Digest`, `Repr-Digest`, `Digest` | compressed, checksum wrong | compressed, checksum wrong | left alone |
+| `gzip_window`, `gzip_hash`, `postpone_gzipping`, `gzip_no_buffer`, `gzip_disable degradation` | work | work | no effect |
+
+This comes from the source code of nginx 1.31.11 and the patch for nginx 1.30.0. Speed and
+size were measured against nginx without the patch only: see [Performance](#performance).
+
 ## Build
 
 Install Rust 1.85 or later, a C compiler, `make`, `cmake`, `curl`, `clang` with
