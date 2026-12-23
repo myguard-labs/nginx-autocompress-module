@@ -62,16 +62,19 @@ class Config(unittest.TestCase):
         self.check("/on", 2, 20, (), (32, 4096))
 
     def test_levels(self):
-        """Level 1, nginx's default, runs as level 2; the others as they are."""
+        """Level 1, nginx's default, runs as level 2 for all but small bodies; the
+        others as they are."""
         self.start("")
-        start = len(self.nginx.module_log())
-        for level in range(1, 10):
-            self.packed(f"/ref{level}/page.html")
-        log = "\n".join(self.nginx.module_log(start))
-        self.assertEqual(
-            [int(level) for level in re.findall(r"compressor \w+, level (\d)", log)],
-            [2, 2, 3, 4, 5, 6, 7, 8, 9],
-        )
+        for page, first in (("page", 2), ("1024", 1)):
+            with self.subTest(page):
+                start = len(self.nginx.module_log())
+                for level in range(1, 10):
+                    self.packed(f"/ref{level}/{page}.html")
+                log = "\n".join(self.nginx.module_log(start))
+                self.assertEqual(
+                    [int(level) for level in re.findall(r"compressor \w+, level (\d)", log)],
+                    [first, *range(2, 10)],
+                )
 
     def test_small_buffers_are_1k(self):
         self.start(f"gzip on; gzip_buffers 3 512; location /s/ {{ alias {self.root}/; }}")

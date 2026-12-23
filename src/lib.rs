@@ -29,7 +29,9 @@ const _: () = assert!(
 );
 
 /// nginx's default level is 1, and a default looks the same as a 1 in the
-/// configuration. zlib-ng's level 1 would make the output 21 to 28% larger.
+/// configuration. zlib-ng's level 1 would make the output 21 to 28% larger, so it
+/// is only for bodies of at most `filter::SMALL_BODY` bytes: they usually fit in one
+/// packet all the same.
 const MIN_LEVEL: ngx_int_t = 2;
 const MIN_BUFFER_SIZE: usize = 1024;
 
@@ -43,7 +45,10 @@ struct LocConf {
     /// The gzip module's own configuration, of a type it keeps private.
     gzip: *mut c_void,
     enable: ngx_flag_t,
+    /// At least `MIN_LEVEL`.
     level: ngx_int_t,
+    /// The level for a small body: what the configuration says.
+    small_level: ngx_int_t,
     min_length: isize,
     buffers: ngx_bufs_t,
     types: ngx_hash_t,
@@ -139,8 +144,8 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: &mut LocConf, conf: &mut LocConf) -> 
         let gzip = current_conf(cf, &raw const ngx_http_gzip_filter_module);
         conf.gzip = gzip;
         conf.enable = setting(cf, gzip, "gzip", ngx_conf_set_flag_slot)?;
-        conf.level = setting(cf, gzip, "gzip_comp_level", ngx_conf_set_num_slot)?;
-        conf.level = conf.level.max(MIN_LEVEL);
+        conf.small_level = setting(cf, gzip, "gzip_comp_level", ngx_conf_set_num_slot)?;
+        conf.level = conf.small_level.max(MIN_LEVEL);
         conf.min_length = setting(cf, gzip, "gzip_min_length", ngx_conf_set_size_slot)?;
         conf.buffers = setting(cf, gzip, "gzip_buffers", ngx_conf_set_bufs_slot)?;
         conf.buffers.size = conf.buffers.size.max(MIN_BUFFER_SIZE);

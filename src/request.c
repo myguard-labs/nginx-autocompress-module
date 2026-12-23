@@ -31,8 +31,21 @@ void zlibng_mark_gzip(ngx_http_request_t *r) {
     ngx_http_weak_etag(r);
 }
 
-/* Whether nginx has read an upstream's response to its end. No without buffering. */
+/* Whether a filter such as SSI or sub_filter rewrites this body. */
+ngx_uint_t zlibng_rewritten(ngx_http_request_t *r) { return r->filter_need_in_memory; }
+
+extern ngx_module_t ngx_http_copy_filter_module;
+
+/*
+ * Whether nginx has read an upstream's response to its end and is passing on the last
+ * of it now. No without buffering. A response in a temporary file can come in parts:
+ * the pipe sends what is in the file (out) before what is still in memory (in), and the
+ * copy filter reads the file in pieces of output_buffers and keeps the rest (in). With
+ * add_before_body the added page goes out first, and the body waits (postponed).
+ */
 ngx_uint_t zlibng_upstream_ended(ngx_http_request_t *r) {
     ngx_event_pipe_t *p = r->upstream ? r->upstream->pipe : NULL;
-    return p && (p->upstream_done || p->upstream_eof) && !p->upstream_error;
+    ngx_output_chain_ctx_t *copy = ngx_http_get_module_ctx(r, ngx_http_copy_filter_module);
+    return p && (p->upstream_done || p->upstream_eof) && !p->upstream_error
+           && !p->writing && !(p->out && p->in) && !(copy && copy->in) && !r->postponed;
 }

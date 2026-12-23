@@ -17,6 +17,7 @@ PIECES = 4
 PIECE = 20_000
 PAGE = random.Random(0).randbytes(50_000).hex().encode()
 NOISE = random.Random(1).randbytes(8 << 20)
+SMALL = PAGE[:1000]  # level 1
 BODIES = [random.Random(n).randbytes(PIECES * PIECE // 2).hex().encode() for n in range(CLIENTS)]
 
 # All responses, and the test itself, move from piece to piece together.
@@ -43,6 +44,13 @@ def held(request):
         request.chunk(b"")
 
 
+def cut_off(request):
+    """Closes the connection halfway through a small body of known length."""
+    request.start(headers={"Content-Length": str(len(SMALL))})
+    request.wfile.write(SMALL[: len(SMALL) // 2])
+    request.close_connection = True
+
+
 def header_first(request):
     request.start_chunked()
     if body_wanted.wait(10):
@@ -56,9 +64,15 @@ class Cache(unittest.TestCase):
     def setUp(self):
         # A test that timed out breaks the shared barrier; the next test starts whole.
         step.reset()
-        root = web_root({"page.html": PAGE, "noise.html": NOISE}, self.addCleanup)
+        pages = {"page.html": PAGE, "noise.html": NOISE, "small.html": SMALL, "cut.html": SMALL}
+        self.root = root = web_root(pages, self.addCleanup)
         upstream = Upstream(
-            {"interleaved": interleaved, "header_first": header_first, "held": held}
+            {
+                "interleaved": interleaved,
+                "header_first": header_first,
+                "held": held,
+                "cut_off": cut_off,
+            }
         )
         self.addCleanup(upstream.stop)
         self.nginx = Nginx(
@@ -66,6 +80,11 @@ class Cache(unittest.TestCase):
             gzip on;
             location /level3/ {{ alias {root}/; gzip_comp_level 3; }}
             location /level9/ {{ alias {root}/; gzip_comp_level 9; }}
+            location /pieces/ {{
+                alias {root}/;
+                output_buffers 1 256;
+                open_file_cache max=1;
+            }}
             location /whole/ {{ alias {root}/; gzip_buffers 40 256k; }}
             location /up/ {{
                 proxy_pass http://127.0.0.1:{upstream.port}/;
@@ -92,6 +111,9 @@ class Cache(unittest.TestCase):
         self.assertEqual(response.headers["content-encoding"], "gzip")
         self.assertTrue(gunzip(response.body) == PAGE)
         return response.body
+
+    def small(self, path="/small.html"):
+        self.assertTrue(gunzip(fetch(self.nginx.port, path, GZIP).body) == SMALL)
 
     def test_reuse_only_at_the_same_level(self):
         first = {level: self.page(f"/level{level}/page.html") for level in (3, 9)}
@@ -192,6 +214,42 @@ class Cache(unittest.TestCase):
         self.assertEqual(self.events(), ["returned, 1 idle"])
         self.page()
         self.assertEqual(self.events(), ["reused, level 2", "returned, 1 idle"])
+
+    def test_cut_off_small_response_frees_its_compressor(self):
+        """Its stream did not end, so it is not used again."""
+        for path in ("/buffered/cut_off", "/up/cut_off"):
+            with self.subTest(path):
+                start = self.seen
+                read_all(connect(self.nginx.port, path, GZIP))
+                wait_for(
+                    lambda first=start: any("returned" in m for m in self.nginx.module_log(first)),
+                    "the end of the request",
+                )
+                self.small()
+                new, reused = "created, level 1", "reused, level 1"
+                self.assertEqual(self.events(), [new, "returned, 0 idle", new, "returned, 1 idle"])
+                # One whose stream ended is used again, here by a response that is cut
+                # off too, so the next round starts without one.
+                read_all(connect(self.nginx.port, path, GZIP))
+                wait_for(
+                    lambda: "compressor returned, 0 idle" in self.nginx.module_log(self.seen),
+                    "the end of the request",
+                )
+                self.assertEqual(self.events(), [reused, "returned, 0 idle"])
+
+    def test_file_that_became_shorter_does_not_spoil_the_next_response(self):
+        """Nothing is flushed when it breaks off, so level 1 has an open block then."""
+        self.small("/pieces/cut.html")
+        self.assertEqual(self.events(), ["created, level 1", "returned, 1 idle"])
+        # nginx has the old size in its cache.
+        os.truncate(self.root / "cut.html", 768)
+        read_all(connect(self.nginx.port, "/pieces/cut.html", GZIP))
+        # The data first: that is what matters.
+        self.small()
+        self.assertEqual(
+            self.events(),
+            ["reused, level 1", "returned, 0 idle", "created, level 1", "returned, 1 idle"],
+        )
 
     def test_finished_response_passes_through(self):
         """A client that takes the rest after the end does not start a compressor."""

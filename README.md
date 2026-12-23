@@ -20,8 +20,8 @@ to gzip with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x.
 
 - Works with an unpatched nginx and its `gzip` directives. Loading the module is
   all it takes; without it nginx's own gzip code does the work again.
-- Faster than stock gzip for typical web responses, without larger output at
-  the default level. See [Performance](#performance).
+- Faster than stock gzip for typical web responses. At the default level only
+  small pages, up to 1 KiB, get larger. See [Performance](#performance).
 - Small: no directives of its own and as little custom code as possible.
 
 ## Out of scope
@@ -108,9 +108,14 @@ The [nginx documentation][gzip] describes them all. What to know here:
 - `gzip`: `off` unless you set it.
 - `gzip_types`: only `text/html` unless you name more types. CSS, JavaScript and
   JSON are not compressed by default. `text/html` is always included.
-- `gzip_comp_level`: 1 to 9. Level 1, nginx's default, runs as zlib-ng's level 2:
-  level 1 of zlib-ng gives 21 to 28% more bytes than level 1 of nginx, and the
-  module cannot tell a default from a 1 in the configuration.
+- `gzip_comp_level`: 1 to 9. Level 1, nginx's default, runs as zlib-ng's level 2 for
+  bodies of more than 1024 bytes: level 1 of zlib-ng gives 21 to 28% more bytes than
+  level 1 of nginx, and the module cannot tell a default from a 1 in the
+  configuration. Up to 1024 bytes it runs as zlib-ng's level 1, if the length is known
+  or nginx passes on the whole body at once. That takes less time, but makes small pages
+  larger; see [Performance](#performance). `gzip_comp_level 2` avoids it: all bodies
+  then run as level 2. Use that for a small proxied page of unknown length to which
+  `add_after_body` adds a large file, because all of it can run as level 1.
 - `gzip_min_length`: 20 bytes by default. Gzip makes responses under about 200
   bytes larger, so 256 is a better value. It only works for responses whose
   length is known.
@@ -118,7 +123,7 @@ The [nginx documentation][gzip] describes them all. What to know here:
   product limits the compressed data that nginx holds for one response while the
   client is slow. A size below 1k counts as 1k. The first buffer can be smaller: it
   fits a response that is known to be short and, if more than one buffer is allowed,
-  one of unknown length that nginx already has in full. For other responses of
+  one of unknown length that nginx passes on all at once. For other responses of
   unknown length it is then at most 8k.
 - `gzip_proxied`: `off` by default. nginx then compresses nothing for requests with
   a `Via` header, which many proxies and content delivery networks add. Behind one
@@ -190,9 +195,8 @@ secret away (BREACH). This holds for every gzip, also nginx's own.
 ## Performance
 
 The target was at most 0.75 times stock gzip's CPU time from 16 KiB up. It is
-not met reliably: the run below, of the current code, misses it at 64 and
-256 KiB by up to 0.01, and only one of the eight runs before it met it at every
-size.
+not met reliably: the run below misses it at 64 and 256 KiB by up to 0.01, and only
+one of the eight runs before it met it at every size.
 
 nginx worker CPU time per response and compressed size, without and with the
 module, both with `gzip on` and nginx's default settings:
@@ -214,6 +218,19 @@ Other work kept this host busy. The nine runs, most of earlier versions, gave
 ratios of 0.94 to 1.00 at 1 KiB, 0.76 to 0.91 at 4 KiB, 0.68 to 0.77 at 16 KiB,
 0.75 to 0.76 at 64 KiB and 0.73 to 0.76 at 256 KiB. The sizes were the same in
 every run.
+
+These runs are from before the default level used zlib-ng's level 1 for bodies of up to
+1024 bytes. Both versions were measured in the same run, on the HTML test page:
+
+| file size | worker CPU time old, new | bytes old, new |
+| --- | --- | --- |
+| 256 B | 14.4, 11.6 us | 204, 242 B |
+| 512 B | 15.4, 12.1 us | 334, 426 B |
+| 1 KiB | 16.4, 12.4 us | 550, 737 B |
+
+Text that hardly repeats grows more: 1,000 random hex digits take 1,011 bytes instead of
+546. With few response headers that still fits one network packet. `gzip_comp_level 2`
+gives the old size and time.
 
 ## License
 

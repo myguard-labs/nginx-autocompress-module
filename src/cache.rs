@@ -37,10 +37,8 @@ pub fn take(level: u32) -> (Compressor, bool) {
     });
     match idle {
         Some(mut compressor) => {
-            // The last response may have been cut off anywhere. reset() is enough at
-            // levels 2 to 9, all that the module asks for (MIN_LEVEL in lib.rs).
-            // zlib-ng's level 1 keeps its open block across reset(): it would need
-            // the old stream finished first, or the next one is corrupt.
+            // The last response may have been cut off anywhere. reset() is enough for
+            // that at levels 2 to 9, and put() keeps no such compressor of level 1.
             compressor.stream.reset();
             (compressor, true)
         }
@@ -52,7 +50,13 @@ pub fn take(level: u32) -> (Compressor, bool) {
 }
 
 /// Keeps a compressor. If there are enough, it replaces the one idle longest.
-pub fn put(compressor: Compressor) {
+/// `ended` is whether it has reported the end of its stream.
+pub fn put(compressor: Compressor, ended: bool) {
+    // zlib-ng's level 1 keeps an open block across reset(), and the next response
+    // would be corrupt. Only the end of the stream closes it for sure.
+    if compressor.level == 1 && !ended {
+        return;
+    }
     IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
         // The most recent one comes first.

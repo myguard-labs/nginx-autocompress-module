@@ -53,7 +53,7 @@ fn gunzip(packed: &[u8], size: usize) -> Vec<u8> {
 fn a_compressor_is_reused_for_its_own_level_only() {
     let (first, used) = take(2);
     assert!(!used);
-    put(first);
+    put(first, true);
     assert_eq!(idle(), 1);
 
     let (other, used) = take(3);
@@ -62,9 +62,9 @@ fn a_compressor_is_reused_for_its_own_level_only() {
     assert!(used);
     let (_, used) = take(2);
     assert!(!used, "one compressor was handed out twice");
-    put(other);
+    put(other, true);
     assert_eq!(idle(), 1);
-    put(same);
+    put(same, true);
     assert_eq!(idle(), 2);
 }
 
@@ -78,7 +78,7 @@ fn the_compressor_that_is_idle_longest_makes_room() {
     let counts: Vec<_> = all
         .into_iter()
         .map(|compressor| {
-            put(compressor);
+            put(compressor, true);
             idle()
         })
         .collect();
@@ -94,9 +94,13 @@ fn the_compressor_that_is_idle_longest_makes_room() {
     assert!(!take(2).1);
 }
 
-/// The levels that the module asks for. Level 1 is not one of them: `take` would
-/// have to finish a cut-off stream before `reset`, or the next one is corrupt.
-const LEVELS: core::ops::RangeInclusive<u32> = 2..=9;
+const LEVELS: core::ops::RangeInclusive<u32> = 1..=9;
+
+/// Whether `put` keeps a compressor of this level: at level 1, `reset` is not enough
+/// after a stream that did not end.
+fn kept(level: u32, ended: bool) -> bool {
+    level != 1 || ended
+}
 
 /// Fails without the `reset` in `take`.
 #[test]
@@ -111,10 +115,10 @@ fn a_response_that_was_cut_off_leaves_nothing_behind() {
                     .stream
                     .compress_vec(&plain[..input], &mut start, flush);
                 assert!(matches!(status, Ok(Status::Ok | Status::BufError)));
-                put(compressor);
+                put(compressor, false);
 
                 let (mut compressor, used) = take(level);
-                assert!(used);
+                assert_eq!(used, kept(level, false));
                 let packed = compress(&mut compressor, &plain);
                 assert!(
                     gunzip(&packed, plain.len()) == plain,
@@ -122,7 +126,7 @@ fn a_response_that_was_cut_off_leaves_nothing_behind() {
                 );
                 let fresh = compress(&mut cache_miss(level), &plain);
                 assert!(packed == fresh, "level {level}: output depends on the past");
-                put(compressor);
+                put(compressor, true);
             }
         }
     }
@@ -180,7 +184,7 @@ fn feed(compressor: &mut Compressor, plain: &[u8], cut: Cut) -> (Vec<u8>, bool) 
 }
 
 /// Cuts responses off at many places, then compresses another body with the same
-/// compressor. Fails without the `reset` in `take`, and at level 1 as it is.
+/// compressor. Fails without the `reset` in `take`, and if `put` ignores `ended`.
 #[test]
 fn any_cut_off_response_leaves_correct_data() {
     let text = text();
@@ -234,11 +238,11 @@ fn any_cut_off_response_leaves_correct_data() {
                             calls,
                         };
                         let (mut compressor, _) = take(level);
-                        feed(&mut compressor, &plain[..length], cut);
-                        put(compressor);
+                        let (_, ended) = feed(&mut compressor, &plain[..length], cut);
+                        put(compressor, ended);
 
                         let (mut compressor, used) = take(level);
-                        assert!(used);
+                        assert_eq!(used, kept(level, ended));
                         let (body, how) = (count % next.len(), count / next.len() % 2);
                         count += 1;
                         let (packed, ended) =
@@ -249,12 +253,48 @@ fn any_cut_off_response_leaves_correct_data() {
                         if same_bytes {
                             assert!(packed == fresh[body][how], "{case}: depends on the past");
                         }
-                        put(compressor);
+                        put(compressor, true);
                     }
                 }
             }
         }
     }
+}
+
+/// Cuts a level 1 stream off after every byte of a small body, and after every byte
+/// of its output, then compresses another body with what `take` gives. Fails if `put`
+/// ignores `ended`: the next body does not unpack.
+#[test]
+fn a_level_1_stream_cut_off_anywhere_leaves_correct_data() {
+    let text = text();
+    let (body, next) = (&text[..1024], &text[5000..6024]);
+    let size = compress(&mut cache_miss(1), body).len();
+    // The input, the flush after it, and the room for the output.
+    let inputs = (0..=body.len()).flat_map(|n| {
+        [FlushCompress::None, FlushCompress::Sync].map(|flush| (&body[..n], flush, 4096))
+    });
+    let outputs = (0..size).map(|room| (body, FlushCompress::Finish, room));
+    let mut reused = 0;
+    for (input, flush, room) in inputs.chain(outputs) {
+        let case = format!("{flush:?} after {} bytes in {room}", input.len());
+        let (mut compressor, _) = take(1);
+        let mut start = Vec::with_capacity(room);
+        let status = compressor.stream.compress_vec(input, &mut start, flush);
+        assert!(
+            matches!(status, Ok(Status::Ok | Status::BufError)),
+            "{case}"
+        );
+        put(compressor, false);
+
+        let (mut compressor, used) = take(1);
+        let packed = compress(&mut compressor, next);
+        assert!(gunzip(&packed, next.len()) == next, "{case}");
+        reused += u32::from(used);
+        // This one did end, so the next round starts with it.
+        put(compressor, true);
+        assert_eq!(idle(), 1);
+    }
+    assert_eq!(reused, 0, "a compressor was kept");
 }
 
 /// A compressor that no response used before.
@@ -265,10 +305,10 @@ fn cache_miss(level: u32) -> Compressor {
 /// Fails if `clear` does nothing: a worker would end with its compressors.
 #[test]
 fn clear_frees_all() {
-    put(take(2).0);
-    put(take(3).0);
+    put(take(2).0, true);
+    put(take(3).0, true);
     clear();
     assert!(!take(2).1);
-    put(take(3).0);
+    put(take(3).0, true);
     assert_eq!(idle(), 1);
 }

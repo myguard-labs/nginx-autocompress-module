@@ -27,7 +27,22 @@ BLOCKS = 11 * 16383
 GROWING = NOISE[:BLOCKS] + b"a" * 20
 # A short start, then far more from another file.
 PAGE = b'start <!--# include virtual="/noise.html" -->'
-BODIES = {"data": DATA, "noise": NOISE, "growing": GROWING, "page": PAGE}
+SMALL = 1024  # the longest body that level 1 takes
+# Level 1 stores nothing: it makes 9 bits of these bytes, and 8 of the others.
+LONG = bytes(byte for byte in NOISE[: 4 * SMALL] if byte >= 144)
+SHORT = bytes(byte for byte in NOISE[: 4 * SMALL] if byte < 144)
+BODIES = {
+    "data": DATA,
+    "noise": NOISE,
+    "growing": GROWING,
+    "page": PAGE,
+    "long": LONG,
+    "short": SHORT,
+    # sub_filter holds the end back: it could be the start of NEEDLE.
+    "held": DATA[: SMALL - 4] + b"NEED",
+    "held_long": DATA[: SMALL - 2] + b"NEED",
+    "all_held": b"NEED",
+}
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
 # Each ends inside NEEDLE, so sub_filter holds it back and passes on only a flush.
 PARTIAL = [b"<p>N", b"E", b"E", b"D", b"LE</p>"]
@@ -42,6 +57,11 @@ def unknown_first(name):
     """The size of the first buffer if nginx cannot know the length."""
     number, size = BUFFERS[name]
     return min(size, FIRST) if number > 1 else size
+
+
+def small_first(size):
+    """The first buffer for a small body that is all there: level 1 can add more than MARGIN."""
+    return size + max(MARGIN, size // 8 + 22)
 
 
 # Bodies that fit in a buffer of each of those sizes, and one byte more.
@@ -278,7 +298,7 @@ class Buffers(unittest.TestCase):
         """No length, but all of the body is there when its first buffer is made."""
         for name, (number, size) in BUFFERS.items():
             for plain in (1000, size):
-                fitting = min(plain + MARGIN, size)
+                fitting = min(small_first(plain) if plain <= SMALL else plain + MARGIN, size)
                 with self.subTest(name, plain=plain):
                     # nginx makes this page itself and marks its last buffer.
                     path = f"/{name}/ssi/{plain}.html"
@@ -317,13 +337,29 @@ class Buffers(unittest.TestCase):
                     with self.subTest(name, length_is=length_is, total=total):
                         self.exchange(name, length_is, "data", total)
                         # gzip's frame, and the header of each stored block.
-                        plain = total - 18
+                        body, plain = "noise", total - 18
                         plain -= 5 * -(-plain // (16383 + 5))
-                        packed, buffers = self.exchange(name, length_is, "noise", plain)
+                        if length_is == "known" and plain <= SMALL:
+                            # Level 1: 10 bits for each of two blocks, because an
+                            # upstream's end is a call of its own.
+                            body, plain = "short", total - 18 - 3
+                        packed, buffers = self.exchange(name, length_is, body, plain)
                         self.assertEqual(packed, total)
                         self.assertEqual(buffers, [first] + [size] * (len(buffers) - 1))
                         self.assertLessEqual(len(buffers), number)
                         self.assertEqual(len(buffers) > 1, total > first and number > 1)
+
+    def test_small_body_that_does_not_shrink(self):
+        """Level 1 adds more than MARGIN to it, and the first buffer has room for that."""
+        for length_is in ("known", "together"):
+            spare = set()
+            for size in (1, 7, 335, 336, 344, 1000, 1015, 1016, 1023, SMALL):
+                with self.subTest(length_is=length_is, size=size):
+                    packed, buffers = self.exchange("up", length_is, "long", size)
+                    self.assertEqual(buffers, [small_first(size)])
+                    spare.add(buffers[0] - packed)
+            # Not a byte more than needed.
+            self.assertEqual(min(spare), 0)
 
     def test_known_body_that_outgrows_its_first_buffer(self):
         for name in ("up/wide", "one/wide"):
@@ -333,6 +369,146 @@ class Buffers(unittest.TestCase):
                 self.assertEqual(buffers[0], size + MARGIN)
                 over.add(packed - buffers[0])
             self.assertLessEqual({-1, 0, 1}, over)
+
+
+class SmallBody(unittest.TestCase):
+    """At level 1, nginx's default, a body of up to 1024 bytes runs as level 1 if its
+    length is known or all of it is there when its first buffer is made."""
+
+    def setUp(self):
+        # Its own nginx: what a used compressor makes can depend on what came before.
+        pages = {f"{n}.html": DATA[:n] for n in (0, 1, 1024, 1025)}
+        pages |= {f"{name}.html": BODIES[name] for name in ("held", "held_long")}
+        pages["before.html"] = b"before "
+        root = web_root(pages | {"noise.html": NOISE[:MIB]}, self.addCleanup)
+        origin = f"http://127.0.0.1:{upstream.port}"
+        self.nginx = Nginx(
+            f"""
+            gzip on;
+            gzip_min_length 0;
+            location /file/ {{ alias {root}/; }}
+            location /ssi/ {{ alias {root}/; ssi on; }}
+            location /level2/ {{ alias {root}/; gzip_comp_level 2; }}
+            location /known/ {{ proxy_pass {origin}/known/data/; }}
+            location /together/ {{ proxy_pass {origin}/together/data/; }}
+            location /level3/ {{ proxy_pass {origin}/together/data/; gzip_comp_level 3; }}
+            location /sub/ {{ proxy_pass {origin}/together/; sub_filter NEEDLE thread; }}
+            location /sub/file/ {{ alias {root}/; sub_filter NEEDLE thread; }}
+            location = /page {{ proxy_pass {origin}/together/page/{len(PAGE)}; ssi on; }}
+            location = /page2 {{
+                proxy_pass {origin}/together/page/{len(PAGE)};
+                ssi on;
+                gzip_comp_level 2;
+            }}
+            # The short page goes out first, while the proxied one waits.
+            location /before/ {{
+                proxy_pass {origin}/together/data/;
+                add_before_body /before.html;
+            }}
+            # Stored, so all of the body goes through a temporary file.
+            location /stored/ {{
+                proxy_pass {origin}/together/data/;
+                proxy_store {root}$uri;
+                output_buffers 1 1k;
+            }}
+            # nginx may not send right after the header. Its buffers get full, so it puts
+            # the start of the body in a temporary file and keeps the rest in memory.
+            location /spilled/ {{
+                proxy_pass {origin}/together/data/;
+                proxy_buffer_size 1k;
+                proxy_buffers 3 1k;
+                proxy_busy_buffers_size 1k;
+                proxy_temp_file_write_size 1k;
+                postpone_output 0;
+                limit_rate 2000;
+            }}
+            """,
+            root,
+        )
+        self.addCleanup(self.nginx.stop)
+
+    def fetch(self, path, plain, server=None):
+        """Returns the compressed body and the levels it was compressed at."""
+        server = server or self.nginx
+        start = len(server.module_log())
+        packed = fetch(server.port, path, GZIP).body
+        self.assertEqual(gunzip(packed), plain)
+        log = "\n".join(server.module_log(start))
+        return packed, [int(level) for level in re.findall(r"compressor \w+, level (\d)", log)]
+
+    def test_level_depends_on_the_length(self):
+        for size, level in ((0, 1), (1, 1), (SMALL, 1), (SMALL + 1, 2)):
+            with self.subTest(size=size):
+                plain = DATA[:size]
+                level2, levels = self.fetch(f"/level2/{size}.html", plain)
+                self.assertEqual(levels, [2])
+                files = (f"/file/{size}.html", f"/ssi/{size}.html")
+                for path in (*files, f"/known/{size}", f"/together/{size}"):
+                    with self.subTest(path):
+                        packed, levels = self.fetch(path, plain)
+                        self.assertEqual(levels, [level])
+                        self.assertEqual(packed == level2, level == 2)
+
+    def test_configured_level_stays(self):
+        self.assertEqual(self.fetch("/level3/1000", DATA[:1000])[1], [3])
+
+    def test_end_that_comes_later(self):
+        """Nothing tells that this is all of the body."""
+        self.assertEqual(self.fetch("/up/late/data/1000", DATA[:1000], nginx)[1], [2])
+
+    def test_filter_that_holds_the_end_back(self):
+        """Only a last buffer shows that no more follows, not the end of the upstream."""
+        for name, level in (("held", 1), ("held_long", 2)):
+            plain = BODIES[name]
+            with self.subTest(name):
+                self.assertEqual(self.fetch(f"/sub/file/{name}.html", plain)[1], [level])
+                start = len(self.nginx.module_log())
+                _, levels = self.fetch(f"/sub/{name}/{len(plain)}", plain)
+                self.assertEqual(levels, [2])
+                # The upstream had ended: the buffer fits what was there.
+                held = len(plain) - len(b"NEED")
+                self.assertEqual(self.nginx.output_buffers(start), [held + MARGIN])
+
+    def test_body_that_nginx_passes_on_in_parts(self):
+        """The upstream has ended, but the first part is not all of the body."""
+        for path, size, level in (
+            ("/stored", SMALL, 1),
+            ("/stored", SMALL + 1, 2),
+            ("/stored", 4 * SMALL, 2),
+            ("/spilled", SMALL, 1),
+            ("/spilled", 4500, 2),
+        ):
+            with self.subTest(path, size=size):
+                start = len(self.nginx.module_log())
+                _, levels = self.fetch(f"{path}/{size}", DATA[:size])
+                self.assertEqual(levels, [level])
+                first = small_first(size) if level == 1 else unknown_first("up")
+                self.assertEqual(self.nginx.output_buffers(start)[0], first)
+
+    def test_page_behind_a_page_added_before_it(self):
+        """The upstream has ended, but the page waits behind the added one."""
+        size = 4 * SMALL
+        start = len(self.nginx.module_log())
+        _, levels = self.fetch(f"/before/{size}", b"before " + DATA[:size])
+        self.assertEqual(levels, [2])
+        self.assertEqual(self.nginx.output_buffers(start)[0], unknown_first("up"))
+
+    def test_large_file_in_a_small_page(self):
+        """SSI adds it after the end of the upstream, so the page is not small."""
+        plain = b"start " + NOISE[:MIB]
+        level2, levels = self.fetch("/page2", plain)
+        self.assertEqual(levels, [2])
+        start = len(self.nginx.module_log())
+        packed, levels = self.fetch("/page", plain)
+        self.assertEqual(levels, [2])
+        self.assertTrue(packed == level2)
+        # The upstream had ended: the buffer fits what was there.
+        self.assertEqual(self.nginx.output_buffers(start)[0], len(b"start ") + MARGIN)
+
+    def test_flush_before_the_body(self):
+        """sub_filter passes on only a flush, then all of the body with its end."""
+        path = f"/sub/together/all_held/{len(BODIES['all_held'])}"
+        self.assertEqual(self.fetch(path, BODIES["all_held"], nginx)[1], [2])
 
 
 class Flush(unittest.TestCase):

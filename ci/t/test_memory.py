@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 import harness
-from harness import GZIP, Nginx, connect, fetch, gunzip, wait_for, web_root
+from harness import GZIP, Nginx, Upstream, connect, fetch, gunzip, wait_for, web_root
 
 LEVELS = range(1, 10)
 SIZES = (100, 8192, 100_000, 1 << 20)
@@ -23,15 +23,30 @@ WARMUP, REQUESTS, STEP = 1000, 10_000, 500
 MAX_GROWTH = 2048  # KiB
 
 
+# The client is gone; lets the upstream end the response that it holds back.
+gone = threading.Event()
+
+
+def half(request):
+    """Sends half of a small body of known length, then waits longer than any test does."""
+    request.start(headers={"Content-Length": "1000"})
+    request.wfile.write(DATA[:500])
+    gone.wait(120)
+    request.close_connection = True
+
+
 class Server(unittest.TestCase):
     def setUp(self):
+        upstream = Upstream({"half": half})
+        self.addCleanup(upstream.stop)
         pages = {f"{size}.html": DATA[:size] for size in SIZES} | {"noise.html": NOISE}
         root = web_root(pages, self.addCleanup)
         levels = "".join(
             f"location /level{level}/ {{ alias {root}/; gzip_comp_level {level}; }}\n"
             for level in LEVELS
         )
-        self.nginx = Nginx(f"gzip on;\n{levels}", root)
+        origin = f"proxy_pass http://127.0.0.1:{upstream.port}/; proxy_buffering off;"
+        self.nginx = Nginx(f"gzip on;\n{levels} location /up/ {{ {origin} }}", root)
         self.addCleanup(self.nginx.stop)
 
     def get(self, level, size):
@@ -63,6 +78,32 @@ class Lifecycle(Server):
                 wait_for(self.all_returned, "the compressor to come back", 60)
                 # The same compressor, cut off in the middle of a stream.
                 self.get(level, SIZES[2])
+
+    def test_client_aborts_of_small_responses(self):
+        """These run at level 1, whose compressor is freed if its stream did not end."""
+        self.addCleanup(gone.set)
+        for _ in range(3):
+            gone.clear()
+            start = len(self.nginx.module_log())
+            with connect(self.nginx.port, "/up/half", GZIP) as sock:
+                self.assertTrue(sock.recv(1000))
+                wait_for(
+                    lambda first=start: self.nginx.output_buffers(first),
+                    "the compressor to run",
+                )
+            wait_for(self.all_returned, "the compressor to come back", 60)
+            gone.set()
+            self.get(1, SIZES[0])
+            events = [m for m in self.nginx.module_log(start) if m.startswith("compressor")]
+            self.assertIn(events[0], ("compressor created, level 1", "compressor reused, level 1"))
+            self.assertEqual(
+                events[1:],
+                [
+                    "compressor returned, 0 idle",
+                    "compressor created, level 1",
+                    "compressor returned, 1 idle",
+                ],
+            )
 
     def test_reload_under_load(self):
         stop = threading.Event()

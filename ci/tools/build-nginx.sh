@@ -10,7 +10,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 build() {
     local dir="$1" cc_opt="${2:-}" cc="${CC:-cc}" arg
     local args=(--with-compat --with-http_sub_module --with-http_gunzip_module
-        --with-http_gzip_static_module --with-http_ssl_module --with-http_v2_module "${@:3}")
+        --with-http_gzip_static_module --with-http_ssl_module --with-http_v2_module
+        --with-http_addition_module "${@:3}")
     for arg in "${@:3}"; do
         [[ $arg != --with-cc=* ]] || cc="${arg#--with-cc=}"
     done
