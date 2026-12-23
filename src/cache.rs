@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! Idle compressors, kept for the next response: creating one costs time and
-//! about 340 KiB.
+//! about 340 KiB. A worker keeps up to 16, about 5.4 MiB.
 //!
 //! A worker runs all filters on one thread, so a thread-local list is one list
 //! per worker without a lock.
@@ -12,7 +12,7 @@ use core::mem::ManuallyDrop;
 
 use flate2::{Compress, Compression};
 
-const MAX_IDLE: usize = 8;
+const MAX_IDLE: usize = 16;
 
 pub struct Compressor {
     pub stream: Compress,

@@ -16,7 +16,7 @@ use cache::{Compressor, clear, idle, put, take};
 use flate2::{Decompress, FlushCompress, FlushDecompress, Status};
 
 /// The idle compressors are per thread, and so is each test: all start empty.
-const MAX_IDLE: usize = 8;
+const MAX_IDLE: usize = 16;
 
 /// Text that compresses, with enough of it for several blocks.
 fn text() -> Vec<u8> {
@@ -68,11 +68,13 @@ fn a_compressor_is_reused_for_its_own_level_only() {
     assert_eq!(idle(), 2);
 }
 
-/// Fails without the `rotate_right` in `put`, or with a rotation of all slots.
+/// Fails without the `rotate_right` in `put`, or with another limit than `MAX_IDLE`.
 #[test]
 fn the_compressor_that_is_idle_longest_makes_room() {
-    let levels = 1..=MAX_IDLE as u32 + 1;
-    let all: Vec<_> = levels.clone().map(|level| take(level).0).collect();
+    // One more than the list holds. The levels tell which of them are left: the
+    // one idle longest, then the next, then the rest.
+    let levels = [3, 4].into_iter().chain([2; MAX_IDLE - 1]);
+    let all: Vec<_> = levels.map(|level| take(level).0).collect();
     let counts: Vec<_> = all
         .into_iter()
         .map(|compressor| {
@@ -80,12 +82,16 @@ fn the_compressor_that_is_idle_longest_makes_room() {
             idle()
         })
         .collect();
-    assert_eq!(counts, [1, 2, 3, 4, 5, 6, 7, 8, 8]);
+    let mut expected: Vec<_> = (1..=MAX_IDLE).collect();
+    expected.push(MAX_IDLE);
+    assert_eq!(counts, expected);
 
-    for level in levels.rev() {
-        let (_, used) = take(level);
-        assert_eq!(used, level != 1, "level {level}");
+    assert!(!take(3).1, "the oldest one is still there");
+    assert!(take(4).1, "more than one made room");
+    for n in 1..MAX_IDLE {
+        assert!(take(2).1, "compressor {n} of level 2");
     }
+    assert!(!take(2).1);
 }
 
 /// The levels that the module asks for. Level 1 is not one of them: `take` would

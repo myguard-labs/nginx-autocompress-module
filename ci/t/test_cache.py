@@ -11,7 +11,7 @@ from pathlib import Path
 import harness
 from harness import GZIP, Nginx, Upstream, connect, fetch, gunzip, read_all, wait_for, web_root
 
-MAX_IDLE = 8
+MAX_IDLE = 16
 CLIENTS = MAX_IDLE + 2
 PIECES = 4
 PIECE = 20_000
@@ -23,6 +23,8 @@ BODIES = [random.Random(n).randbytes(PIECES * PIECE // 2).hex().encode() for n i
 step = threading.Barrier(CLIENTS + 1, timeout=10)
 # The upstream has sent its header; the test lets it go on.
 body_wanted = threading.Event()
+# The end of the responses that the test holds open, one event for each round.
+ends = {}
 
 
 def interleaved(request):
@@ -32,6 +34,13 @@ def interleaved(request):
         request.chunk(body[position : position + PIECE])
         step.wait()
     request.chunk(b"")
+
+
+def held(request):
+    request.start_chunked()
+    request.chunk(PAGE)
+    if ends[request.argument].wait(10):
+        request.chunk(b"")
 
 
 def header_first(request):
@@ -48,7 +57,9 @@ class Cache(unittest.TestCase):
         # A test that timed out breaks the shared barrier; the next test starts whole.
         step.reset()
         root = web_root({"page.html": PAGE, "noise.html": NOISE}, self.addCleanup)
-        upstream = Upstream({"interleaved": interleaved, "header_first": header_first})
+        upstream = Upstream(
+            {"interleaved": interleaved, "header_first": header_first, "held": held}
+        )
         self.addCleanup(upstream.stop)
         self.nginx = Nginx(
             f"""
@@ -111,6 +122,33 @@ class Cache(unittest.TestCase):
             Counter(self.interleave()[:CLIENTS]),
             {"reused, level 2": MAX_IDLE, "created, level 2": CLIENTS - MAX_IDLE},
         )
+
+    def at_once(self, name, count):
+        """Has `count` responses under way at once, then ends them; returns how many
+        compressors were created and reused for them."""
+        end = ends[name] = threading.Event()
+        start = self.seen
+        socks = [connect(self.nginx.port, f"/up/held/{name}", GZIP) for _ in range(count)]
+
+        def lines(*prefixes):
+            return sum(m.startswith(prefixes) for m in self.nginx.module_log(start))
+
+        # No response can end before all of them have a compressor.
+        wait_for(
+            lambda: lines("compressor created", "compressor reused") == count,
+            "a compressor for every response",
+        )
+        end.set()
+        for sock in socks:
+            self.assertTrue(gunzip(harness.Response(read_all(sock)).body) == PAGE)
+        wait_for(lambda: lines("compressor returned") == count, "every compressor to come back")
+        return Counter(m for m in self.events() if not m.startswith("returned"))
+
+    def test_as_many_compressors_stay_as_were_in_use_up_to_the_limit(self):
+        created, reused = "created, level 2", "reused, level 2"
+        self.assertEqual(self.at_once("first", MAX_IDLE), {created: MAX_IDLE})
+        self.assertEqual(self.at_once("second", MAX_IDLE), {reused: MAX_IDLE})
+        self.assertEqual(self.at_once("third", MAX_IDLE + 1), {reused: MAX_IDLE, created: 1})
 
     def test_a_full_cache_makes_room_for_other_levels(self):
         self.interleave()

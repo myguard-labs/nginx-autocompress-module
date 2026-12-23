@@ -181,6 +181,7 @@ which nginx then replaces.
 
 A slow client costs about 340 KiB for the compressor while the response is being
 compressed, plus up to 128 KiB of output buffers with the default `gzip_buffers`.
+Each worker keeps up to 16 idle compressors for the next responses, about 5.4 MiB.
 
 Set `gzip off` for responses in which a secret, such as a session or CSRF token,
 stands next to text that a visitor controls: the compressed size can then give the
