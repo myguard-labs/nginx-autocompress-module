@@ -9,6 +9,11 @@ Changes with nginx-filter-zlibng2-module
        "Repr-Digest" or "Digest" is not compressed; nginx's own gzip does
        compress it.
 
+    *) Change: with "gzip_comp_level 1", the default, a body of up to 1024 bytes
+       is compressed at zlib-ng's level 1. That is faster, but small pages get
+       larger: 737 bytes instead of 550 for 1 KiB of HTML, still one network
+       packet. "gzip_comp_level 2" gives the old behaviour.
+
     *) Change: "Vary: Accept-Encoding" is sent without "gzip_vary on".
 
     *) Bugfix: the build now stops for every nginx without http_gzip; with
