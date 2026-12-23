@@ -559,7 +559,8 @@ impl Ctx {
     #[inline(never)]
     fn release(&mut self) {
         if let Some(compressor) = self.compressor.take() {
-            cache::put(compressor);
+            // done is set when the compressor reports the end, and only then.
+            cache::put(compressor, self.done);
             // SAFETY: the log is that of the request pool, which is live.
             unsafe {
                 log_line!(

@@ -43,12 +43,10 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn response(plan: &mut Plan) {
-    // The module's levels: it runs level 1 as 2 (MIN_LEVEL in lib.rs), and take()
-    // would give a corrupt stream after a cut-off response at level 1.
-    let level = u32::from(plan.byte() % 9 + 1).max(2);
+    let level = u32::from(plan.byte() % 9 + 1);
     let (mut compressor, _) = cache::take(level);
     let (mut plain, mut packed) = (Vec::new(), Vec::new());
-    loop {
+    let ended = loop {
         let step = plan.byte();
         // A repeated piece compresses, and makes more input than the plan has bytes.
         let piece = plan
@@ -58,17 +56,17 @@ fn response(plan: &mut Plan) {
             0 => FlushCompress::Finish,
             1 | 2 => FlushCompress::Sync,
             // The client is gone.
-            3 => break,
+            3 => break false,
             _ => FlushCompress::None,
         };
         plain.extend_from_slice(&piece);
         let room = usize::from(plan.byte()) * 17 + 1;
         if feed(&mut compressor, &piece, flush, room, &mut packed) {
             assert!(gunzip(&packed, plain.len()) == plain, "level {level}");
-            break;
+            break true;
         }
-    }
-    cache::put(compressor);
+    };
+    cache::put(compressor, ended);
 }
 
 /// Compresses one piece the way the body filter does: again while an output buffer
