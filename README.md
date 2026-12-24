@@ -233,8 +233,8 @@ nginx refuses to start, and names the directive, if its gzip module has changed
 in a way that this module does not understand.
 
 Under a hard address-space limit (`ulimit -v`, `vm.overcommit_memory=2`), running
-out of memory normally ends only the request, but in rare cases the whole worker,
-which nginx then replaces.
+out of memory normally ends only the request, with "no memory for a compressor" in the
+error log. Very rarely it still ends the whole worker, which nginx then replaces.
 
 A slow client costs about 340 KiB for the compressor while the response is being
 compressed, plus up to 128 KiB of output buffers with the default `gzip_buffers`.

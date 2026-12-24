@@ -264,6 +264,7 @@ class Cache(unittest.TestCase):
         self.assertEqual(self.events(), ["created, level 2", "returned, 1 idle"])
 
     def test_failed_creation_ends_only_that_request(self):
+        self.page("/level3/page.html")
         # Room for nginx's own small allocations, not for a compressor.
         worker = self.nginx.worker()
         pages = int(Path(f"/proc/{worker}/statm").read_text().split()[0])
@@ -272,10 +273,12 @@ class Cache(unittest.TestCase):
         resource.prlimit(worker, resource.RLIMIT_AS, (limit, before[1]))
         self.assertEqual(read_all(connect(self.nginx.port, "/page.html", GZIP)), b"")
         log = self.nginx.log_text()
-        self.assertIn("panicked at", log)
-        self.assertIn("zlibng: panic in the body filter, request ended", log)
-        # Requests that need no compressor go on; then so do the others.
+        self.assertEqual(log.count("zlibng: no memory for a compressor, request ended"), 1)
+        self.assertNotIn("panic", log)
+        # Requests that need no new compressor go on; then so do the others.
         self.assertTrue(fetch(self.nginx.port, "/page.html").body == PAGE)
+        self.page("/level3/page.html")
+        self.assertIn("reused, level 3", self.events())
         resource.prlimit(worker, resource.RLIMIT_AS, before)
         self.page()
         self.assertEqual(self.nginx.worker(), worker)

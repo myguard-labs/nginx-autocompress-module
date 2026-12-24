@@ -12,8 +12,12 @@
 #[path = "../../../src/cache.rs"]
 mod cache;
 
-use cache::{Compressor, clear, idle, put, take};
+use cache::{Compressor, clear, idle, put};
 use flate2::{Decompress, FlushCompress, FlushDecompress, Status};
+
+fn take(level: u32) -> (Compressor, bool) {
+    cache::take(level).expect("no memory")
+}
 
 /// The idle compressors are per thread, and so is each test: all start empty.
 const MAX_IDLE: usize = 16;

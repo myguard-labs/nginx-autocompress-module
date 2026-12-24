@@ -13,6 +13,10 @@ Changes with nginx-filter-zlibng2-module
     *) Feature: a worker frees idle compressors that were only needed for a
        peak, at most one per 1024 compressed responses.
 
+    *) Change: without memory for a new compressor, the request ends with a line
+       in the error log and no panic message. Ending the whole worker, which
+       was rare, is now much less likely.
+
     *) Change: a response with "Cache-Control: no-transform", "Content-Digest",
        "Repr-Digest", "Content-MD5" or "Digest" is not compressed; nginx's own
        gzip does compress it.

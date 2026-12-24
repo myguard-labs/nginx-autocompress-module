@@ -9,7 +9,9 @@
 //! per worker without a lock.
 
 use core::cell::RefCell;
+use core::hint::black_box;
 use core::mem::ManuallyDrop;
+use std::collections::TryReserveError;
 
 use flate2::{Compress, Compression};
 
@@ -19,6 +21,11 @@ const MAX_IDLE: usize = 16;
 /// load that goes up and down creates at most one more per 1024 responses, and all but
 /// one of 16 are gone about 16,000 responses after a peak.
 const FREE_EVERY: u32 = 1024;
+
+/// What a new compressor takes from malloc. It asks for 350,448 bytes in two blocks, at
+/// every level: 104 bytes for flate2 and the rest for zlib-ng. The other 1808 bytes are
+/// for what malloc adds. ci/unit/tests/memory.rs measures it.
+pub const NEW_SIZE: usize = 344 * 1024;
 
 pub struct Compressor {
     pub stream: Compress,
@@ -46,8 +53,8 @@ thread_local! {
 }
 
 /// A compressor at the start of a gzip stream, and whether it was used before.
-/// Panics if a new one is needed and there is no memory for it.
-pub fn take(level: u32) -> (Compressor, bool) {
+/// An error if a new one is needed and there is no memory for it.
+pub fn take(level: u32) -> Result<(Compressor, bool), TryReserveError> {
     let idle = IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
         let same_level =
@@ -59,18 +66,37 @@ pub fn take(level: u32) -> (Compressor, bool) {
             // The last response may have been cut off anywhere. reset() is enough for
             // that at levels 2 to 9, and put() keeps no such compressor of level 1.
             compressor.stream.reset();
-            (compressor, true)
+            Ok((compressor, true))
         }
         None => {
+            check_memory()?;
             let stream = Compress::new_gzip(Compression::new(level), 15);
             let compressor = Compressor {
                 stream,
                 level,
                 returned: 0,
             };
-            (compressor, false)
+            Ok((compressor, false))
         }
     }
+}
+
+/// An error if there is no memory for a new compressor. flate2 cannot report that: it
+/// panics without the large block, and without the small one it aborts the worker. So
+/// this asks for as much in one block, and gives it back at once. An abort is still
+/// possible, if malloc has this much but then not the small block.
+///
+/// The block is made small before it is freed. If glibc frees one this large, it no
+/// longer gives blocks of that size pages of their own, and then the compressors of a
+/// peak do not go back to the system.
+fn check_memory() -> Result<(), TryReserveError> {
+    let mut block = Vec::<u8>::new();
+    block.try_reserve_exact(NEW_SIZE)?;
+    // Or the compiler can leave the allocation out.
+    black_box(&mut block).push(0);
+    block.shrink_to_fit();
+    black_box(&block);
+    Ok(())
 }
 
 /// Keeps a compressor. If there are enough, it replaces the one idle longest.
