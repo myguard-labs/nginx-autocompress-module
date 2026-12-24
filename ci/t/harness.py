@@ -8,6 +8,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,8 +34,16 @@ GZIP = {"Accept-Encoding": "gzip"}
 # How long nginx may take to get a worker and answer; Valgrind runs use the same code.
 START_SECONDS = 60
 
-# How long the master may take to stop before its process group is killed.
-STOP_SECONDS = 10
+# How long the master may take to stop before its process group is killed, which fails the
+# test. Long, so that a slow host or Valgrind's leak check is not taken for a hang.
+STOP_SECONDS = 60
+# The same when Python exits, after an interrupted run: ci/run.sh kills a part that still
+# runs 15 seconds after SIGTERM, and nginx would be left behind then.
+EXIT_SECONDS = 10
+
+# A crash or a fault that a client cannot see, for example after the response is out.
+# stop() fails when the error log has a line with one of these.
+BAD_LOG = ("exited on signal", "[alert]", "zlibng: panic")
 
 # A finally or atexit handler only runs if SIGTERM ends Python the normal way. As a
 # KeyboardInterrupt, because unittest catches SystemExit in a test and goes on.
@@ -76,7 +85,8 @@ class Nginx:
         self.work = Path(tempfile.mkdtemp(prefix="zlibng-test-"))
         self.log = self.work / "error.log"
         self.process = None
-        atexit.register(self.stop)
+        self.expected_log = []
+        atexit.register(self.stop, EXIT_SECONDS)
         for _ in range(5):
             self.port = free_port()
             if self._start(http, root, module, listen, outer):
@@ -184,16 +194,50 @@ http {{
         log = "\n".join(self.module_log(start))
         return [int(size) for size in re.findall(r"output buffer \d+, (\d+) bytes", log)]
 
-    def stop(self):
-        if self.process and not self._exited():
-            # Not terminate(): that reaps a master which has just ended.
-            os.kill(self.process.pid, signal.SIGTERM)
-            deadline = time.monotonic() + STOP_SECONDS
-            while not self._exited() and time.monotonic() < deadline:
-                time.sleep(0.02)
-        if self.process:
+    def expect_log(self, text):
+        """Lets stop() accept the error log lines with this text, which a test provokes."""
+        # A part of a marker would accept every line with that marker.
+        if any(text in marker for marker in BAD_LOG):
+            raise ValueError(f"{text!r} does not name one line")
+        self.expected_log.append(text)
+
+    def _bad_log_lines(self):
+        if not self.log.exists():
+            return []
+        with self.log.open(errors="replace") as log:
+            return [
+                line.rstrip("\n")
+                for line in log
+                if any(marker in line for marker in BAD_LOG)
+                and not any(text in line for text in self.expected_log)
+            ]
+
+    def stop(self, seconds=None):
+        """Stops nginx and removes its directory, then fails if it did not stop cleanly
+        or its error log has a bad line. While another exception is on its way, that is
+        only printed, so that it does not take the other's place."""
+        problems = []
+        # A reaped master was already looked at.
+        if self.process and self.process.returncode is None:
+            if not self._exited():
+                # Not terminate(): that reaps a master which has just ended.
+                os.kill(self.process.pid, signal.SIGTERM)
+                deadline = time.monotonic() + (STOP_SECONDS if seconds is None else seconds)
+                while not self._exited() and time.monotonic() < deadline:
+                    time.sleep(0.02)
             self._kill()
-        shutil.rmtree(self.work, ignore_errors=True)
+            # Not 0 after a crash, and when it had to be killed here.
+            if self.process.returncode:
+                problems.append(f"nginx did not stop cleanly: status {self.process.returncode}")
+        try:
+            problems += self._bad_log_lines()
+        finally:
+            shutil.rmtree(self.work, ignore_errors=True)
+        if problems:
+            message = "\n".join([f"nginx in {self.work} failed:", *problems[:20]])
+            if sys.exc_info()[1] is None:
+                raise AssertionError(message)
+            print(message, file=sys.stderr)
 
 
 class Upstream(ThreadingHTTPServer):

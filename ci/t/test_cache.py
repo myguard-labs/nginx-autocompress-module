@@ -274,6 +274,7 @@ class Cache(unittest.TestCase):
         self.assertEqual(self.events(), ["created, level 1", "returned, 1 idle"])
         # nginx has the old size in its cache.
         os.truncate(self.root / "cut.html", 768)
+        self.nginx.expect_log("pread() read only 0 of 232 from")
         read_all(connect(self.nginx.port, "/pieces/cut.html", GZIP))
         # The data first: that is what matters.
         self.small()
