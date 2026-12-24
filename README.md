@@ -64,8 +64,8 @@ compressor. The rest of nginx's gzip code stays as it is.
 | `Cache-Control: no-transform` | compressed | compressed | left alone |
 | `Content-Digest`, `Repr-Digest`, `Digest` | compressed, checksum wrong | compressed, checksum wrong | left alone |
 | `Content-MD5` | compressed, checksum wrong | compressed, checksum wrong | left alone |
-| `gzip_disable degradation`, if nginx is built with it | works | works | no effect yet \* |
-| `gzip_no_buffer` | damages larger responses | damages larger responses | no effect yet \* |
+| `gzip_disable degradation`, if nginx is built with it | works | works | works |
+| `gzip_no_buffer` | damages larger responses | damages larger responses | works |
 | `gzip_window` | works | works, saves no memory | no effect yet \* |
 | `gzip_hash` | works | no effect at level 1 | no effect |
 | `postpone_gzipping` | works | works | no effect |
@@ -173,18 +173,22 @@ The [nginx documentation][gzip] describes them all. What to know here:
   fits a response that is known to be short and, if more than one buffer is allowed,
   one of unknown length that nginx passes on all at once. For other responses of
   unknown length it is then at most 8k.
+- `gzip_no_buffer`: `off` by default. `on` passes on what is compressed each time
+  the input is used up, not only when a buffer is full.
 - `gzip_proxied`: `off` by default. nginx then compresses nothing for requests with
   a `Via` header, which many proxies and content delivery networks add. Behind one
   of those, use `any` or one of the finer choices.
 - `gzip_http_version`: 1.1 by default, so HTTP/1.0 clients get plain responses.
-- `gzip_disable`: works, except for its value `degradation`.
+- `gzip_disable`: works. Its value `degradation` exists only in an nginx built with
+  `--with-http_degradation_module`. A module built against such an nginx does not
+  load in one without it, not even with `--with-compat`.
 
 [gzip]: https://nginx.org/en/docs/http/ngx_http_gzip_module.html
 
 ### Directives without effect
 
-nginx accepts them, but the module ignores them: `gzip_window`, `gzip_hash`,
-`postpone_gzipping` and `gzip_no_buffer`. `gzip_vary` makes no difference where
+nginx accepts them, but the module ignores them: `gzip_window`, `gzip_hash`
+and `postpone_gzipping`. `gzip_vary` makes no difference where
 `gzip` is on, not even `gzip_vary off`: see below.
 
 ### Vary and `$gzip_ratio`

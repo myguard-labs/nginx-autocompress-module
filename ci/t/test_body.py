@@ -46,6 +46,8 @@ BODIES = {
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
 # Each ends inside NEEDLE, so sub_filter holds it back and passes on only a flush.
 PARTIAL = [b"<p>N", b"E", b"E", b"D", b"LE</p>"]
+# Enough for the compressor to write something, and less than a 64k buffer holds.
+STALL = 64 << 10
 
 # gzip_buffers by location: the default, the smallest, and two others.
 BUFFERS = {"up": (32, 4096), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
@@ -68,6 +70,7 @@ def small_first(size):
 WHOLE = sorted({1000} | {size + more for _, size in BUFFERS.values() for more in (0, 1)})
 
 decoded = threading.Semaphore(0)
+go_on = threading.Semaphore(0)
 
 
 def chunked(data, size):
@@ -133,6 +136,14 @@ def together(request):
     unknown(request)
     connection.write(request.wfile.getvalue())
     request.wfile = connection
+
+
+def stalls(request):
+    """Sends part of the body, then waits for the client."""
+    request.start_chunked()
+    request.chunk(DATA[:STALL])
+    go_on.acquire(timeout=60)
+    request.chunk(b"")
 
 
 def broken(request):
@@ -216,6 +227,7 @@ def setUpModule():
             "pieces": pieces,
             "broken": broken,
             "partial": partial,
+            "stalls": stalls,
         }
     )
     unittest.addModuleCleanup(upstream.stop)
@@ -573,6 +585,71 @@ class Flush(unittest.TestCase):
                 decoder = zlib.decompressobj(31)
                 decoder.decompress(raw.partition(b"\r\n\r\n")[2])
                 self.assertFalse(decoder.eof)
+
+
+class NoBuffer(unittest.TestCase):
+    """gzip_no_buffer passes on what there is once the input is used up."""
+
+    def setUp(self):
+        origin = f"http://127.0.0.1:{upstream.port}"
+        self.nginx = Nginx(
+            f"""
+            gzip on;
+            gzip_http_version 1.0;
+            gzip_buffers 1 64k;
+            location /on/ {{ proxy_pass {origin}/stalls/; gzip_no_buffer on; }}
+            location /off/ {{ proxy_pass {origin}/stalls/; }}
+            location /small/ {{
+                proxy_pass {origin}/unknown/;
+                gzip_no_buffer on;
+                gzip_buffers 1 1k;
+            }}
+            """,
+            "/",
+        )
+        self.addCleanup(self.nginx.stop)
+
+    def early(self, path, wait):
+        """What a client can unpack while the upstream waits, then checks the rest."""
+        # HTTP/1.0: the body is the bare gzip stream.
+        with connect(self.nginx.port, path, GZIP, version="1.0") as sock:
+            sock.settimeout(wait)
+            received, plain = b"", b""
+            decoder = zlib.decompressobj(31)
+            try:
+                while not plain:
+                    part = sock.recv(65536)
+                    self.assertTrue(part, "the response ended early")
+                    received += part
+                    body = received.partition(b"\r\n\r\n")[2]
+                    decoder = zlib.decompressobj(31)
+                    plain = decoder.decompress(body)
+            except TimeoutError:
+                pass
+            finally:
+                go_on.release()
+            self.assertFalse(decoder.eof)
+            sock.settimeout(30)
+            whole = (received + read_all(sock)).partition(b"\r\n\r\n")[2]
+        self.assertTrue(gunzip(whole) == DATA[:STALL])
+        return plain
+
+    def test_output_arrives_while_the_upstream_waits(self):
+        plain = self.early("/on/", 10)
+        self.assertTrue(plain)
+        self.assertTrue(DATA.startswith(plain))
+
+    def test_without_it_output_waits_for_a_full_buffer(self):
+        self.assertEqual(self.early("/off/", 1), b"")
+
+    def test_one_small_buffer_and_a_slow_client(self):
+        size = 4 * MIB
+        sock = connect(self.nginx.port, f"/small/noise/{size}", GZIP, receive_buffer=4096)
+        self.addCleanup(sock.close)
+        time.sleep(0.3)
+        body = harness.Response(read_all(sock)).body
+        self.assertTrue(gunzip(body) == NOISE[:size])
+        self.assertNotIn("[alert]", self.nginx.log_text())
 
 
 class SlowClient(unittest.TestCase):

@@ -82,7 +82,7 @@ refused() {
         fail "$1"
     fi
 }
-for name in gzip_comp_level gzip_min_length gzip_buffers gzip_types; do
+for name in gzip_comp_level gzip_min_length gzip_buffers gzip_types gzip_no_buffer; do
     refused "an nginx without $name is refused" "$name" "s/\\b$name\\b/\U$name/g"
 done
 # Both names stay, but each has the other's handler.

@@ -278,9 +278,7 @@ unsafe fn pass_unchanged(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed
     }
 }
 
-/// Whether this client gets gzip: stock gzip's rules again, but for `gzip_disable
-/// degradation`. Only an nginx built with the degradation module has the function
-/// behind that.
+/// Whether this client gets gzip: stock gzip's rules again.
 unsafe fn accepted(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: r is live, see the module comment.
     // From here on the answer depends on the client, so nginx sends Vary,
@@ -888,6 +886,18 @@ impl Ctx {
                     (*b).set_flush(1);
                     self.queue(r, b)?;
                 }
+                return Ok(true);
+            }
+
+            // gzip_no_buffer: what there is goes out once the input is used up, not
+            // only when the buffer is full. nginx complains about an empty buffer.
+            if (*loc_conf(r)).no_buffer != 0
+                && self.input.is_null()
+                && self.in_buf.is_none()
+                && self.out_buf.is_some()
+                && (*b).pos != (*b).last
+            {
+                self.queue(r, b)?;
                 return Ok(true);
             }
             Ok(false)

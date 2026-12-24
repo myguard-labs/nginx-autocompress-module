@@ -12,6 +12,9 @@ build() {
     local args=(--with-compat --with-http_sub_module --with-http_gunzip_module
         --with-http_gzip_static_module --with-http_ssl_module --with-http_v2_module
         --with-http_addition_module "${@:3}")
+    # "gzip_disable degradation" needs its module. Only mainline has it, so that stable,
+    # oldest and Angie test the module with an nginx that does not.
+    [ "$NGINX" != mainline ] || args+=(--with-http_degradation_module)
     for arg in "${@:3}"; do
         [[ $arg != --with-cc=* ]] || cc="${arg#--with-cc=}"
     done
