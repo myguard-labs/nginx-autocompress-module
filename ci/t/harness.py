@@ -77,8 +77,9 @@ def wait_for(condition, what, seconds=10):
 class Nginx:
     """One nginx with a single worker on a free loopback port.
 
-    add_cleanup takes its stop(); without one, the caller stops it. The module has no directives, so the same configuration works without it;
-    nginx's own gzip then does the work.
+    add_cleanup takes its stop(); without one, the caller stops it. The module has no
+    directives, so the same configuration works without it; nginx's own gzip then does
+    the work.
     """
 
     def __init__(self, http, root, add_cleanup=None, module=True, listen="", outer=""):

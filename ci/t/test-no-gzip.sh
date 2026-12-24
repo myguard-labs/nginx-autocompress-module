@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # A build against nginx without http_gzip must fail and say why.
+# It shares target/check with test-flags.sh older.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../tools/env.sh"
@@ -11,7 +12,7 @@ unpack_nginx "$NGINX_RELEASE" "$NGINX_SHA256" "$work"
 (cd "$work" && ./configure --with-compat --without-http_gzip_module >configure.log)
 
 if NGINX_BUILD_DIR="$work/objs" \
-    CARGO_TARGET_DIR="$ROOT/target/no-gzip" \
+    CARGO_TARGET_DIR="$ROOT/target/check" \
     cargo check --locked --manifest-path "$ROOT/Cargo.toml" >"$work/check.log" 2>&1; then
     echo "error: build without http_gzip succeeded" >&2
     exit 1
