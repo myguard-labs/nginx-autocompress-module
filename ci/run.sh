@@ -11,12 +11,15 @@
 #
 # The test stage runs its parts side by side; CHECK_JOBS sets how many at once, 1 is
 # one after the other. CARGO_BUILD_JOBS (default 8) bounds the compile jobs.
+# clippy and unit that come before test run as parts of it.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/tools/env.sh"
 cd "$ROOT"
 # What run_parts has running, for stop_parts.
 declare -A running=()
+# The stages that the test stage runs as its own parts.
+beside=()
 export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
@@ -63,7 +66,7 @@ stop_parts() {
 # run_parts <at a time> <command>...: the commands side by side. Each one's output is
 # printed whole when it ends, and those that failed are added to FAILED.
 run_parts() {
-    local jobs="$1" next=0 pid i status seconds
+    local jobs="$1" next=0 pid i status seconds label
     shift
     local parts=("$@") command
     running=() # process ID: index in parts
@@ -79,9 +82,14 @@ run_parts() {
             set -m
             (
                 read -ra command <<<"${parts[next]}"
-                status=0
                 SECONDS=0
-                "${command[@]}" </dev/null >"$parts_dir/$next.out" 2>&1 || status=$?
+                # Not behind "||", which would switch errexit off in a function.
+                set +e
+                (
+                    set -e
+                    "${command[@]}"
+                ) </dev/null >"$parts_dir/$next.out" 2>&1
+                status=$?
                 echo "$status $SECONDS" >"$parts_dir/$next.status"
             ) &
             running[$!]="$next"
@@ -101,17 +109,24 @@ run_parts() {
             if [ -f "$parts_dir/$i.status" ]; then
                 read -r status seconds <"$parts_dir/$i.status" || status=unknown
             fi
-            echo "== ${parts[i]}: $seconds s, exit status $status"
+            label="${parts[i]#with_filters }"
+            label="${label/#stage_/stage }"
+            echo "== $label: $seconds s, exit status $status"
             cat "$parts_dir/$i.out"
-            [ "$status" = 0 ] || FAILED+=("${parts[i]}")
+            [ "$status" = 0 ] || FAILED+=("$label")
         done
     done
     rm -rf "${parts_dir:?}"
     trap - EXIT INT TERM
 }
 
-stage_test() {
+# with_filters <command>...: the zstd and brotli modules, and then the command.
+with_filters() {
     ./ci/tools/build-filter.sh zstd brotli
+    "$@"
+}
+
+stage_test() {
     # The parts share the downloaded tarballs, so these are fetched before them.
     local tmp
     tmp="$(mktemp -d)"
@@ -122,8 +137,16 @@ stage_test() {
     # The request tests first: all but one are short, so the builds start soon.
     local variants variant name jobs compile parts=()
     for name in "${REQUEST_TESTS[@]}"; do
-        parts+=("python3 ci/t/test_$name.py")
+        # Only coexist loads the other modules, so only it waits for their build.
+        if [ "$name" = coexist ]; then
+            parts+=("with_filters python3 ci/t/test_$name.py")
+        else
+            parts+=("python3 ci/t/test_$name.py")
+        fi
     done
+    # After memory, which is the longest.
+    parts=("${parts[0]}" "${beside[@]/#/stage_}" "${parts[@]:1}")
+    beside=()
     variants="$(./ci/t/test-flags.sh --list)"
     for variant in $variants; do
         parts+=("./ci/t/test-flags.sh $variant")
@@ -133,8 +156,9 @@ stage_test() {
     FAILED=()
     jobs="$(python3 ci/tools/memcheck.py --jobs "$PART_MIB")"
     echo "== ${#parts[@]} parts, $jobs at a time"
-    # At most five parts compile (test-flags.sh and test-no-gzip.sh). Side by side
-    # each gets half the jobs: 2.5 times CARGO_BUILD_JOBS in all.
+    # At most eight parts compile (test-flags.sh, test-no-gzip.sh, the other modules,
+    # clippy and unit). Side by side each gets half the jobs: 4 times CARGO_BUILD_JOBS
+    # in all.
     compile="$CARGO_BUILD_JOBS"
     [ "$jobs" -eq 1 ] || compile=$(((compile + 1) / 2))
     CARGO_BUILD_JOBS="$compile" run_parts "$jobs" "${parts[@]}"
@@ -223,7 +247,13 @@ fi
 for stage in "$@"; do
     declare -F "stage_$stage" >/dev/null || { echo "error: no stage $stage" >&2; exit 2; }
 done
-for stage in "$@"; do
+while [ "$#" -gt 0 ]; do
+    stage="$1"
+    shift
+    if [[ $stage =~ ^(clippy|unit)$ && " $* " == *" test "* ]]; then
+        beside+=("$stage")
+        continue
+    fi
     echo "== stage $stage"
     "stage_$stage"
 done

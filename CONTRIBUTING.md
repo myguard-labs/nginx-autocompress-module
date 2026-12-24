@@ -21,7 +21,8 @@ NGINX=oldest ci/run.sh build test   # or stable, or angie
 ```
 
 The CI tests are stages of `ci/run.sh`. To repeat a failed one, run the command that
-the job shows.
+the job shows. `clippy` and `unit` that are named before `test` run beside its parts,
+and their output is printed with theirs.
 
 For one request test, build first and give it the paths:
 
