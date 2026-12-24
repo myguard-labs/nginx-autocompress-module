@@ -16,7 +16,11 @@ use cache::{Compressor, clear, idle, put};
 use flate2::{Decompress, FlushCompress, FlushDecompress, Status};
 
 fn take(level: u32) -> (Compressor, bool) {
-    cache::take(level).expect("no memory")
+    take_window(level, 15)
+}
+
+fn take_window(level: u32, window: u8) -> (Compressor, bool) {
+    cache::take(level, window).expect("no memory")
 }
 
 /// The idle compressors are per thread, and so is each test: all start empty.
@@ -32,7 +36,8 @@ fn text() -> Vec<u8> {
 }
 
 fn compress(compressor: &mut Compressor, plain: &[u8]) -> Vec<u8> {
-    let mut packed = Vec::with_capacity(plain.len() + 1024);
+    // Level 1 makes up to 9 bits of a byte.
+    let mut packed = Vec::with_capacity(plain.len() * 9 / 8 + 1024);
     let status = compressor
         .stream
         .compress_vec(plain, &mut packed, FlushCompress::Finish);
@@ -72,6 +77,76 @@ fn a_compressor_is_reused_for_its_own_level_only() {
     assert_eq!(idle(), 1);
     put(same, true);
     assert_eq!(idle(), 2);
+}
+
+/// Fails if `take` ignores the window: a client could not unpack the body.
+#[test]
+fn a_compressor_is_reused_for_its_own_window_only() {
+    for (idle_before, window) in WINDOWS.enumerate() {
+        let (compressor, used) = take_window(2, window);
+        assert!(!used, "window {window} got the compressor of another one");
+        put(compressor, true);
+        assert_eq!(idle(), idle_before + 1);
+    }
+    for window in WINDOWS {
+        assert!(take_window(2, window).1, "window {window}");
+        assert!(!take_window(2, window).1, "window {window}, twice");
+    }
+    assert_eq!(idle(), 0);
+}
+
+/// Unpacks a gzip member with a window of 2 to the power of `window` bytes, one byte at a
+/// time: zlib-ng can also look back in the output of the same call, however small the
+/// window. None if the member needs a larger window.
+fn gunzip_in_window(packed: &[u8], window: u8) -> Option<Vec<u8>> {
+    let mut decoder = Decompress::new_gzip(window);
+    let (mut plain, mut byte) = (Vec::new(), [0]);
+    loop {
+        let rest = &packed[decoder.total_in() as usize..];
+        let status = decoder.decompress(rest, &mut byte, FlushDecompress::None);
+        if decoder.total_out() as usize > plain.len() {
+            plain.push(byte[0]);
+        }
+        match status {
+            Ok(Status::StreamEnd) => return Some(plain),
+            Ok(Status::Ok) => {}
+            Ok(Status::BufError) => panic!("the member is cut off"),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Fails if `take` does not pass the window on, or if zlib-ng looks further back than
+/// that at some level.
+#[test]
+fn the_output_needs_no_larger_window() {
+    // For each window something that comes back just inside it, and just outside it.
+    let noise = noise(33_000);
+    let mut plain = text()[..20_000].to_vec();
+    for window in WINDOWS {
+        for distance in [(1 << window) - 300, (1 << window) + 10] {
+            plain.extend_from_slice(&noise[..distance]);
+            plain.extend_from_slice(&noise[..distance]);
+        }
+    }
+    for level in LEVELS {
+        let mut larger = usize::MAX;
+        for window in WINDOWS {
+            let (mut compressor, _) = take_window(level, window);
+            for _ in 0..2 {
+                let packed = compress(&mut compressor, &plain);
+                let unpacked = gunzip_in_window(&packed, window);
+                assert!(unpacked.as_ref() == Some(&plain), "level {level}, {window}");
+                if window > 9 {
+                    let unpacked = gunzip_in_window(&packed, window - 1);
+                    assert!(unpacked.is_none(), "level {level}: {window} is not used");
+                }
+                compressor.stream.reset();
+                assert!(packed.len() <= larger, "level {level}, {window}");
+                larger = packed.len();
+            }
+        }
+    }
 }
 
 /// Fails without the `rotate_right` in `put`, or with another limit than `MAX_IDLE`.
@@ -192,6 +267,8 @@ fn a_full_list_loses_only_one() {
 }
 
 const LEVELS: core::ops::RangeInclusive<u32> = 1..=9;
+/// What nginx allows for `gzip_window`: 512 bytes to 32 KiB.
+const WINDOWS: core::ops::RangeInclusive<u8> = 9..=15;
 
 /// Whether `put` keeps a compressor of this level: at level 1, `reset` is not enough
 /// after a stream that did not end.
@@ -203,10 +280,10 @@ fn kept(level: u32, ended: bool) -> bool {
 #[test]
 fn a_response_that_was_cut_off_leaves_nothing_behind() {
     let plain = text();
-    for level in LEVELS {
+    for (level, window) in LEVELS.flat_map(|level| [9, 12, 15].map(|w| (level, w))) {
         for flush in [FlushCompress::None, FlushCompress::Sync] {
             for (input, room) in [(0, 0), (1, 100), (70_000, 100), (plain.len(), 5000)] {
-                let (mut compressor, _) = take(level);
+                let (mut compressor, _) = take_window(level, window);
                 let mut start = Vec::with_capacity(room);
                 let status = compressor
                     .stream
@@ -214,15 +291,18 @@ fn a_response_that_was_cut_off_leaves_nothing_behind() {
                 assert!(matches!(status, Ok(Status::Ok | Status::BufError)));
                 put(compressor, false);
 
-                let (mut compressor, used) = take(level);
+                let (mut compressor, used) = take_window(level, window);
                 assert_eq!(used, kept(level, false));
                 let packed = compress(&mut compressor, &plain);
                 assert!(
                     gunzip(&packed, plain.len()) == plain,
-                    "level {level}, {flush:?} after {input} bytes in {room}"
+                    "level {level}, window {window}, {flush:?} after {input} bytes in {room}"
                 );
-                let fresh = compress(&mut cache_miss(level), &plain);
-                assert!(packed == fresh, "level {level}: output depends on the past");
+                let fresh = compress(&mut cache_miss(level, window), &plain);
+                assert!(
+                    packed == fresh,
+                    "level {level}, window {window}: output depends on the past"
+                );
                 put(compressor, true);
             }
         }
@@ -313,14 +393,16 @@ fn any_cut_off_response_leaves_correct_data() {
         ..whole
     };
 
-    for level in LEVELS {
+    for (level, window) in LEVELS.flat_map(|level| [9, 15].map(|w| (level, w))) {
         // A used compressor can choose a few matches differently than a new one at
         // levels 2, 7 and 8. The data is right, but the bytes are not comparable.
         let same_bytes = !matches!(level, 2 | 7 | 8);
         let next = [&text[..40_000], &noise[..40_000], &mixed[..], &[]];
         let fresh: Vec<_> = next
             .iter()
-            .map(|body| [whole, pieces].map(|how| feed(&mut cache_miss(level), body, how).0))
+            .map(|body| {
+                [whole, pieces].map(|how| feed(&mut cache_miss(level, window), body, how).0)
+            })
             .collect();
         let mut count = 0;
         for (kind, plain) in kinds.iter().enumerate() {
@@ -334,17 +416,19 @@ fn any_cut_off_response_leaves_correct_data() {
                             room,
                             calls,
                         };
-                        let (mut compressor, _) = take(level);
+                        let (mut compressor, _) = take_window(level, window);
                         let (_, ended) = feed(&mut compressor, &plain[..length], cut);
                         put(compressor, ended);
 
-                        let (mut compressor, used) = take(level);
+                        let (mut compressor, used) = take_window(level, window);
                         assert_eq!(used, kept(level, ended));
                         let (body, how) = (count % next.len(), count / next.len() % 2);
                         count += 1;
                         let (packed, ended) =
                             feed(&mut compressor, next[body], [whole, pieces][how]);
-                        let case = format!("level {level}, kind {kind}, {length} bytes, {cut:?}");
+                        let case = format!(
+                            "level {level}, window {window}, kind {kind}, {length} bytes, {cut:?}"
+                        );
                         assert!(ended, "{case}");
                         assert!(gunzip(&packed, next[body].len()) == next[body], "{case}");
                         if same_bytes {
@@ -365,7 +449,7 @@ fn any_cut_off_response_leaves_correct_data() {
 fn a_level_1_stream_cut_off_anywhere_leaves_correct_data() {
     let text = text();
     let (body, next) = (&text[..1024], &text[5000..6024]);
-    let size = compress(&mut cache_miss(1), body).len();
+    let size = compress(&mut cache_miss(1, 15), body).len();
     // The input, the flush after it, and the room for the output.
     let inputs = (0..=body.len()).flat_map(|n| {
         [FlushCompress::None, FlushCompress::Sync].map(|flush| (&body[..n], flush, 4096))
@@ -395,8 +479,10 @@ fn a_level_1_stream_cut_off_anywhere_leaves_correct_data() {
 }
 
 /// A compressor that no response used before.
-fn cache_miss(level: u32) -> Compressor {
-    std::thread::spawn(move || take(level).0).join().unwrap()
+fn cache_miss(level: u32, window: u8) -> Compressor {
+    std::thread::spawn(move || take_window(level, window).0)
+        .join()
+        .unwrap()
 }
 
 /// Fails if `clear` does nothing: a worker would end with its compressors.

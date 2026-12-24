@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! Idle compressors, kept for the next response: creating one costs time and
-//! about 340 KiB. A worker keeps up to 16, about 5.4 MiB, and frees those that
-//! were only needed for a peak, one at a time.
+//! about 340 KiB, less with a smaller window. A worker keeps up to 16, at most about
+//! 5.4 MiB, and frees those that were only needed for a peak, one at a time.
 //!
 //! A worker runs all filters on one thread, so a thread-local list is one list
 //! per worker without a lock.
@@ -24,12 +24,14 @@ const FREE_EVERY: u32 = 1024;
 
 /// What a new compressor takes from malloc. It asks for 350,448 bytes in two blocks, at
 /// every level: 104 bytes for flate2 and the rest for zlib-ng. The other 1808 bytes are
-/// for what malloc adds. ci/unit/tests/memory.rs measures it.
+/// for what malloc adds. ci/unit/tests/memory.rs measures it. This is for the largest
+/// window; a smaller one takes less.
 pub const NEW_SIZE: usize = 344 * 1024;
 
 pub struct Compressor {
     pub stream: Compress,
     level: u32,
+    window: u8,
     /// `Idle::returned` when it came back.
     returned: u32,
 }
@@ -54,12 +56,16 @@ thread_local! {
 
 /// A compressor at the start of a gzip stream, and whether it was used before.
 /// An error if a new one is needed and there is no memory for it.
-pub fn take(level: u32) -> Result<(Compressor, bool), TryReserveError> {
+///
+/// Its window is 2 to the power of `window` bytes, from 9 to 15. One with a larger window
+/// will not do: a client that keeps no more than that could not unpack the body.
+pub fn take(level: u32, window: u8) -> Result<(Compressor, bool), TryReserveError> {
     let idle = IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
-        let same_level =
-            |slot: &&mut Option<Compressor>| matches!(slot, Some(c) if c.level == level);
-        idle.list.iter_mut().find(same_level).and_then(Option::take)
+        let same_kind = |slot: &&mut Option<Compressor>| {
+            matches!(slot, Some(c) if c.level == level && c.window == window)
+        };
+        idle.list.iter_mut().find(same_kind).and_then(Option::take)
     });
     match idle {
         Some(mut compressor) => {
@@ -70,10 +76,11 @@ pub fn take(level: u32) -> Result<(Compressor, bool), TryReserveError> {
         }
         None => {
             check_memory()?;
-            let stream = Compress::new_gzip(Compression::new(level), 15);
+            let stream = Compress::new_gzip(Compression::new(level), window);
             let compressor = Compressor {
                 stream,
                 level,
+                window,
                 returned: 0,
             };
             Ok((compressor, false))

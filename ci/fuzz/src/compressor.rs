@@ -43,8 +43,10 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn response(plan: &mut Plan) {
-    let level = u32::from(plan.byte() % 9 + 1);
-    let (mut compressor, _) = cache::take(level).expect("no memory");
+    // One of the 9 levels, and one of the 7 windows that nginx allows.
+    let kind = plan.byte();
+    let (level, window) = (u32::from(kind % 9 + 1), 15 - kind / 9 % 7);
+    let (mut compressor, _) = cache::take(level, window).expect("no memory");
     let (mut plain, mut packed) = (Vec::new(), Vec::new());
     let ended = loop {
         let step = plan.byte();
@@ -62,7 +64,10 @@ fn response(plan: &mut Plan) {
         plain.extend_from_slice(&piece);
         let room = usize::from(plan.byte()) * 17 + 1;
         if feed(&mut compressor, &piece, flush, room, &mut packed) {
-            assert!(gunzip(&packed, plain.len()) == plain, "level {level}");
+            assert!(
+                gunzip(&packed, window) == plain,
+                "level {level}, window {window}"
+            );
             break true;
         }
     };
@@ -108,12 +113,23 @@ fn feed(
     }
 }
 
-/// Unpacks exactly one complete gzip member.
-fn gunzip(packed: &[u8], size: usize) -> Vec<u8> {
-    let mut decoder = Decompress::new_gzip(15);
-    let mut plain = Vec::with_capacity(size + 1);
-    let status = decoder.decompress_vec(packed, &mut plain, FlushDecompress::Finish);
-    assert!(matches!(status, Ok(Status::StreamEnd)), "{status:?}");
+/// Unpacks exactly one complete gzip member with a window of 2 to the power of `window`
+/// bytes. In small pieces: zlib-ng can also look back in the output of the same call,
+/// however small the window.
+fn gunzip(packed: &[u8], window: u8) -> Vec<u8> {
+    let mut decoder = Decompress::new_gzip(window);
+    let (mut plain, mut piece) = (Vec::new(), [0; 128]);
+    loop {
+        let before = (decoder.total_in(), decoder.total_out());
+        let rest = &packed[before.0 as usize..];
+        let status = decoder.decompress(rest, &mut piece, FlushDecompress::None);
+        plain.extend_from_slice(&piece[..(decoder.total_out() - before.1) as usize]);
+        match status {
+            Ok(Status::StreamEnd) => break,
+            Ok(Status::Ok) => {}
+            _ => panic!("window {window}: {status:?}"),
+        }
+    }
     assert_eq!(
         decoder.total_in(),
         packed.len() as u64,

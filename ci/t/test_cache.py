@@ -9,7 +9,18 @@ from collections import Counter
 from pathlib import Path
 
 import harness
-from harness import GZIP, Nginx, Upstream, connect, fetch, gunzip, read_all, wait_for, web_root
+from harness import (
+    GZIP,
+    Nginx,
+    Upstream,
+    connect,
+    fetch,
+    gunzip,
+    read_all,
+    unpacks_in_window,
+    wait_for,
+    web_root,
+)
 
 MAX_IDLE = 16
 CLIENTS = MAX_IDLE + 2
@@ -90,6 +101,11 @@ class Cache(unittest.TestCase):
                 proxy_pass http://127.0.0.1:{upstream.port}/;
                 proxy_buffering off;
             }}
+            location /up1k/ {{
+                proxy_pass http://127.0.0.1:{upstream.port}/;
+                proxy_buffering off;
+                gzip_window 1k;
+            }}
             location /buffered/ {{
                 proxy_pass http://127.0.0.1:{upstream.port}/;
                 postpone_output 0;  # so that the client gets the header at once
@@ -127,14 +143,19 @@ class Cache(unittest.TestCase):
             self.assertTrue(self.page(f"/level{level}/page.html") == first[level])
             self.assertEqual(self.events(), [f"reused, level {level}", "returned, 2 idle"])
 
-    def interleave(self):
-        """Has all responses under way at once; returns the compressor events."""
-        socks = [connect(self.nginx.port, f"/up/interleaved/{n}", GZIP) for n in range(CLIENTS)]
+    def interleave(self, locations=("up",)):
+        """Has all responses under way at once, in the locations by turns; returns the
+        compressor events."""
+        paths = [f"/{locations[n % len(locations)]}/interleaved/{n}" for n in range(CLIENTS)]
+        socks = [connect(self.nginx.port, path, GZIP) for path in paths]
         heads = [sock.recv(1) for sock in socks]
         for _ in range(PIECES):
             step.wait()
-        for head, sock, body in zip(heads, socks, BODIES, strict=True):
-            self.assertTrue(gunzip(harness.Response(head + read_all(sock)).body) == body)
+        for path, head, sock, body in zip(paths, heads, socks, BODIES, strict=True):
+            packed = harness.Response(head + read_all(sock)).body
+            self.assertTrue(gunzip(packed) == body)
+            if len(locations) > 1:
+                self.assertEqual(unpacks_in_window(packed, 10), path.startswith("/up1k/"), path)
         return self.events()
 
     def test_interleaved_responses_and_the_idle_limit(self):
@@ -142,6 +163,16 @@ class Cache(unittest.TestCase):
         self.assertEqual(self.interleave(), ["created, level 2"] * CLIENTS + returned)
         self.assertEqual(
             Counter(self.interleave()[:CLIENTS]),
+            {"reused, level 2": MAX_IDLE, "created, level 2": CLIENTS - MAX_IDLE},
+        )
+
+    def test_interleaved_responses_with_two_windows(self):
+        """A compressor never serves a location with another window."""
+        locations = ("up", "up1k")
+        self.interleave(locations)
+        # The locations change places: the first to come finds an idle one of the other.
+        self.assertEqual(
+            Counter(self.interleave(locations[::-1])[:CLIENTS]),
             {"reused, level 2": MAX_IDLE, "created, level 2": CLIENTS - MAX_IDLE},
         )
 

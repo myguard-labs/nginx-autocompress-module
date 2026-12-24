@@ -280,6 +280,22 @@ def gunzip(data):
     return plain
 
 
+def unpacks_in_window(data, bits):
+    """Whether a client that keeps only the last 2**bits bytes can unpack this member."""
+    decoder = zlib.decompressobj(16 + bits)
+    try:
+        # One byte at a time: zlib can also look back in the output of the same call.
+        for start in range(0, len(data), 256):
+            piece = data[start : start + 256]
+            while decoder.decompress(piece, 1) or decoder.unconsumed_tail:
+                piece = decoder.unconsumed_tail
+    except zlib.error:
+        return False
+    if not decoder.eof:
+        raise AssertionError("not a complete gzip member")
+    return True
+
+
 def connect(port, path, headers=(), method="GET", version="1.1", receive_buffer=None):
     """Sends a request and returns the socket."""
     sock = socket.socket()
