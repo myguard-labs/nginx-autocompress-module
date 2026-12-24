@@ -4,7 +4,7 @@
 
 ```sh
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/bin:$PATH"
-ci/tools/install-tools.sh packages rust nightly deny
+ci/tools/install-tools.sh packages valgrind rust nightly deny
 ci/linter/install-linters.sh
 git config core.hooksPath .githooks
 ```
@@ -21,7 +21,8 @@ NGINX=oldest ci/run.sh build test   # or stable, or angie
 ```
 
 The CI tests are stages of `ci/run.sh`. To repeat a failed one, run the command that
-the job shows.
+the job shows. `clippy` and `unit` that are named before `test` run beside its parts,
+and their output is printed with theirs.
 
 For one request test, build first and give it the paths:
 

@@ -7,7 +7,7 @@
 # README.md, ci/run.sh and ci/tools/env.sh.
 
 # shellcheck source=ci/linter/lib.sh
-. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
+. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh" || exit 2
 
 echo "lint-workflows"
 need python3 "apt-get install python3"

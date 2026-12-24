@@ -39,9 +39,7 @@ build_filter() (
     read -r sha args <"$NGINX_DIR/.stamp"
     read -ra args <<<"$args"
     stamp="$commits $sha ${args[*]}"
-    if [ -f "$module" ] && [ "$(cat "$work/.stamp" 2>/dev/null)" = "$stamp" ]; then
-        exit 0
-    fi
+    if [ -f "$module" ] && built "$work" "$stamp"; then exit 0; fi
     # A failed build leaves no module, not even an older one.
     rm -f "$module" "$work/.stamp"
 
@@ -63,11 +61,10 @@ build_filter() (
             >>"$build/cmake.log"
     fi
 
-    unpack_nginx "$NGINX_RELEASE" "$sha" "$build/nginx"
-    cd "$build/nginx"
-    ./configure "${args[@]}" --add-dynamic-module="$build/src" >configure.log
-    make -j"$CARGO_BUILD_JOBS" modules >make.log
-    cp "objs/$so" "$module"
+    configure_nginx "$NGINX_RELEASE" "$sha" "$build/nginx" "${args[@]}" \
+        --add-dynamic-module="$build/src"
+    make -C "$build/nginx" -j"$CARGO_BUILD_JOBS" modules >"$build/nginx/make.log"
+    cp "$build/nginx/objs/$so" "$module"
     echo "$stamp" >"$work/.stamp"
 )
 

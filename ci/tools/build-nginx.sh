@@ -32,14 +32,10 @@ build() {
     # configure takes only the last --with-cc-opt, so there is one.
     [ -z "$cc_opt" ] || args+=("--with-cc-opt=$cc_opt")
     local stamp="$NGINX_SHA256 ${args[*]}"
-    if [ -x "$dir/objs/${NGINX_BIN##*/}" ] && [ "$(cat "$dir/.stamp" 2>/dev/null)" = "$stamp" ]; then
-        return
-    fi
-    unpack_nginx "$NGINX_RELEASE" "$NGINX_SHA256" "$dir"
-    cd "$dir"
-    ./configure "${args[@]}" >configure.log
-    make -j"$CARGO_BUILD_JOBS" >make.log
-    echo "$stamp" >.stamp
+    if [ -x "$dir/objs/${NGINX_BIN##*/}" ] && built "$dir" "$stamp"; then return; fi
+    configure_nginx "$NGINX_RELEASE" "$NGINX_SHA256" "$dir" "${args[@]}"
+    make -C "$dir" -j"$CARGO_BUILD_JOBS" >"$dir/make.log"
+    echo "$stamp" >"$dir/.stamp"
 }
 
 # In the last two every pool allocation is one malloc, so that the tool sees where

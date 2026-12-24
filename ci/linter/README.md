@@ -6,6 +6,7 @@ clean, 1 findings, 2 a tool is missing or nothing was selected.
 
 ```sh
 ci/linter/install-linters.sh            # --check only reports what is missing
+LINT_ONLY="sh python" ci/linter/install-linters.sh   # only what these checkers run
 ci/linter/run-all.sh                    # all files; --staged for the staged ones
 LINT_ONLY="sh python" ci/linter/run-all.sh
 ```

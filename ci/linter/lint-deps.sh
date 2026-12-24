@@ -6,7 +6,7 @@
 # Usage: ci/linter/lint-deps.sh [files...]     Env: LINT_MODE=staged|all
 
 # shellcheck source=ci/linter/lib.sh
-. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
+. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh" || exit 2
 
 select_files '(^|/)(Cargo\.(toml|lock)|deny\.toml)$' "$@"
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-deps: no dependency files to check"; exit 0; }

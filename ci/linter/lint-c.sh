@@ -7,7 +7,7 @@
 # Env:   LINT_MODE=staged|all   LINT_SKIP_SEMGREP=1
 
 # shellcheck source=ci/linter/lib.sh
-. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
+. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh" || exit 2
 
 select_files '^src/.*\.[ch]$' "$@"
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-c: no C files to check"; exit 0; }

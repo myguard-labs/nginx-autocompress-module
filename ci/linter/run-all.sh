@@ -18,7 +18,7 @@
 
 set -uo pipefail
 
-ROOT="$(git rev-parse --show-toplevel)"
+ROOT="$(git rev-parse --show-toplevel)" || exit 2
 # Linting the wrong tree, or nothing, must not read as clean.
 cd "$ROOT" || exit 2
 

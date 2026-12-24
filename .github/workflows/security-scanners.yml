@@ -1,7 +1,8 @@
 name: Security Scanners
 
 # Semgrep over the Rust and C code, flawfinder and cppcheck over the C code, and
-# cargo-deny over the dependencies. The thresholds are in ci/linter/.
+# cargo-deny over the dependencies. The thresholds are in ci/linter/. On GitHub's
+# runners: nothing here needs an nginx, and the shared runners are left to the servers.
 # ci.yml calls this, and ci-deep.yml starts a run of it. It has no pull_request
 # trigger of its own, or it would run twice for one change.
 
@@ -20,14 +21,14 @@ permissions:
 jobs:
   scan:
     name: Semgrep, C scanners, cargo-deny
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # What is installed and what runs. One line: selftest.sh reads it.
+      LINT_ONLY: c deps rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: ci/linter/install-linters.sh
       - run: ci/linter/run-all.sh
-        env:
-          # One line: selftest.sh reads it.
-          LINT_ONLY: c deps rust

@@ -48,11 +48,18 @@ class Server(unittest.TestCase):
         self.nginx = Nginx(
             f"gzip on;\n{levels} location /up/ {{ {origin} }}", root, self.addCleanup
         )
+        # The last answer that unpacked to the page, by level and size.
+        self.unpacked = {}
 
     def get(self, level, size):
         response = fetch(self.nginx.port, f"/level{level}/{size}.html", GZIP)
         self.assertEqual(response.headers["content-encoding"], "gzip")
-        self.assertTrue(gunzip(response.body) == DATA[:size])
+        body = response.body
+        # The same bytes unpack to the same. Unpacking every answer, nginx waits
+        # for the test for about a fifth of the time.
+        if self.unpacked.get((level, size)) != body:
+            self.assertTrue(gunzip(body) == DATA[:size])
+            self.unpacked[level, size] = body
 
     def abort(self, level):
         """Reads the start of a large response and goes away."""

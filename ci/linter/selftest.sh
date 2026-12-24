@@ -9,7 +9,7 @@
 
 set -uo pipefail
 
-ROOT="$(git rev-parse --show-toplevel)"
+ROOT="$(git rev-parse --show-toplevel)" || exit 2
 cd "$ROOT" || exit 2
 
 rc=0
@@ -337,7 +337,7 @@ chmod +x "$inst/path/"*
 inst_() {
     local want="$1" desc="$2"; shift 2
     rm -f "$inst/pipx-bin/ruff" "$inst/github_path"
-    case_ "$want" "install-linters: $desc" env -u GITHUB_PATH \
+    case_ "$want" "install-linters: $desc" env -u GITHUB_PATH -u LINT_ONLY \
         "PATH=$inst/path:/usr/bin:/bin" "STUB_BIN=$inst/pipx-bin" \
         "STUB_DEST=$inst/pipx-bin" "STUB_PIN=$(pin_ ruff)" "$@" ci/linter/install-linters.sh
 }
@@ -345,6 +345,14 @@ inst_ 0 "in a GitHub job the pinned ruff wins" "GITHUB_PATH=$inst/github_path"
 case_ 0 "install-linters: the job's later steps get pipx's directory" \
     grep -qxF "$inst/pipx-bin" "$inst/github_path"
 inst_ 1 "outside a job an older ruff is reported"
+inst_ 0 "LINT_ONLY leaves out what its checkers do not run" LINT_ONLY=sh
+inst_ 1 "LINT_ONLY installs what its checker runs" LINT_ONLY=python
+inst_ 2 "a name in LINT_ONLY that is no checker is refused" LINT_ONLY=nosuchchecker
+# Every checker has its tools listed; one that has not would be refused here.
+for s in ci/linter/lint-*.sh; do
+    n="${s#ci/linter/lint-}"; n="${n%.sh}"
+    inst_ 0 "the tools of $n are known" "GITHUB_PATH=$inst/github_path" "LINT_ONLY=$n"
+done
 inst_ 1 "no bin directory from pipx is a failure" \
     "GITHUB_PATH=$inst/github_path" STUB_BIN=
 # apt succeeds here, and the python3 on PATH still has no yaml.
@@ -354,7 +362,7 @@ cp "$inst/noyaml/sudo" "$inst/noyaml/apt-get"
 printf '#!/bin/sh\nexit 1\n' > "$inst/noyaml/python3"
 chmod +x "$inst/noyaml/"*
 case_ 1 "install-linters: a python3 that cannot import yaml is a failure" \
-    says_ "$inst/noyaml/python3 cannot import yaml" env \
+    says_ "$inst/noyaml/python3 cannot import yaml" env -u LINT_ONLY \
     "PATH=$inst/noyaml:$inst/path:/usr/bin:/bin" "GITHUB_PATH=$inst/github_path" \
     "STUB_BIN=$inst/pipx-bin" "STUB_DEST=$inst/pipx-bin" "STUB_PIN=$(pin_ ruff)" \
     ci/linter/install-linters.sh
@@ -846,6 +854,15 @@ planted_ 0 ci/run.sh '# see %s/run.sh.' "a file that exists"
 planted_ 1 ci/run.sh '# see %s/gone.sh' "a missing file in a comment" "ci/run.sh:2: no file"
 planted_ 1 .github/workflows/x.yml '      - run: ./%s/tools/gone.py' "a missing file in a workflow" \
     ".github/workflows/x.yml:1: no file"
+
+# Outside a git checkout no linter can start: that is exit 2, never "clean".
+nogit="$badroot/nogit"
+mkdir -p "$nogit/ci"
+cp -r ci/linter "$nogit/ci/"
+for s in ci/linter/run-all.sh ci/linter/lint-*.sh; do
+    case_ 2 "outside a git checkout: $s exits 2" env -u GIT_DIR -u GIT_WORK_TREE \
+        "GIT_CEILING_DIRECTORIES=$badroot" bash -c 'cd "$0" && "$1"' "$nogit" "$s"
+done
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

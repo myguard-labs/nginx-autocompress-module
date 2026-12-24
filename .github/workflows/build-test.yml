@@ -13,7 +13,7 @@ on:
       max_parallel:
         description: How many servers at once
         type: number
-        default: 3
+        default: 4
 
 concurrency:
   # A run that was started by hand or by CI Deep has a group of its own.
@@ -31,24 +31,29 @@ jobs:
     strategy:
       fail-fast: false
       # Six self-hosted runners are shared with other projects.
-      max-parallel: ${{ fromJSON(inputs.max_parallel || 3) }}
+      max-parallel: ${{ fromJSON(inputs.max_parallel || 4) }}
       matrix:
         include:
           - nginx: mainline
             stages: build clippy unit test
+            tools: clippy
           - nginx: stable
             stages: build test
+            tools: stable
           - nginx: oldest
             stages: build test
+            tools: stable
           - nginx: angie
             stages: build test
+            tools: stable
     env:
       NGINX: ${{ matrix.nginx }}
       STAGES: ${{ matrix.stages }}
+      TOOLS: ${{ matrix.tools }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ./ci/tools/install-tools.sh
+      - run: ./ci/tools/install-tools.sh packages "$TOOLS"
       # STAGES is a list of words.
       - run: ./ci/run.sh $STAGES

@@ -7,6 +7,8 @@
 #   ci/t/test-flags.sh --list           the variants
 #
 # Each variant has its own build directories, so ci/run.sh runs them side by side.
+# Only older, which just runs cargo check, shares target/check with test-no-gzip.sh:
+# what both need is compiled once, and the one that starts second waits for the lock.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../tools/env.sh"
@@ -15,17 +17,11 @@ work="$ROOT/.build/flags"
 args=(--without-http-cache --without-pcre --without-http_rewrite_module)
 variants=(current oldest changed older)
 
-# configure <release> <sha256> <directory>
-configure() {
-    unpack_nginx "$@"
-    (cd "$3" && ./configure "${args[@]}" >configure.log)
-}
-
 # test_flags <release> <sha256> [<perl expression for ngx_http_request.h>]
 test_flags() {
     local nginx="$work/$variant-$1" stamp="$2 ${args[*]} ${3:-}"
-    if [ "$(cat "$nginx/.stamp" 2>/dev/null)" != "$stamp" ]; then
-        configure "$1" "$2" "$nginx"
+    if ! built "$nginx" "$stamp"; then
+        configure_nginx "$1" "$2" "$nginx" "${args[@]}"
         [ -z "${3:-}" ] || perl -pi -e "$3" "$nginx/src/http/ngx_http_request.h"
         make -C "$nginx" -j"$CARGO_BUILD_JOBS" >"$nginx/make.log"
         echo "$stamp" >"$nginx/.stamp"
@@ -41,7 +37,7 @@ test_flags() {
 test_older() {
     older="$(mktemp -d)"
     trap 'rm -rf "$older"' EXIT
-    configure "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" "$older/nginx"
+    configure_nginx "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" "$older/nginx" "${args[@]}"
     perl -pi -e 's/^(#define nginx_version\s+)(\d+)/$1 . ($2 - 1)/e' "$older/nginx/src/core/nginx.h"
     if NGINX_BUILD_DIR="$older/nginx/objs" \
         cargo check --locked --manifest-path "$ROOT/Cargo.toml" >"$older/check.log" 2>&1; then
@@ -71,7 +67,7 @@ for variant; do
             test_flags "$NGINX_RELEASE" "$NGINX_SHA256" \
                 's/^(\s+unsigned\s+)gzip_tested:1;/$1new_flag:1;\n$&/ and $n++; END { $n == 1 or die "no flag added" }'
             ;;
-        older) test_older ;;
+        older) CARGO_TARGET_DIR="$ROOT/target/check" test_older ;;
         *) echo "error: no variant $variant" >&2; exit 2 ;;
     esac
 done
