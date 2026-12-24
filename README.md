@@ -116,6 +116,9 @@ with `load_module` in the main context of `nginx.conf`:
 load_module /path/to/libngx_http_zlibng_filter_module.so;
 ```
 
+After you replace the file with a new version, restart nginx or do a binary upgrade.
+A reload keeps the old code, as with every dynamic module.
+
 The module loads only into the nginx version it was built for. Both must be
 configured with `--with-compat`, as the pinned test nginx is, or with the same
 arguments. nginx refuses a module that does not fit. The module needs nginx 1.26.3

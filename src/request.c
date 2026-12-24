@@ -4,8 +4,8 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Request flags and nginx macros. The flags are bit-fields, which the generated
- * Rust bindings put in the wrong place; here the compiler places them.
+ * Request flags and nginx macros. The flags are bit-fields, which bindgen 0.72
+ * put in the wrong place; here the compiler places them.
  */
 
 #include <ngx_config.h>
