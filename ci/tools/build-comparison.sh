@@ -22,15 +22,12 @@ print(pathlib.Path(path).parent / "src/zlib-ng")')"
 
 work="$ROOT/.build/comparison"
 stamp="$(sha256sum "${BASH_SOURCE[0]}") $zlib_ng"
-if [ "$(cat "$work/.stamp" 2>/dev/null)" = "$stamp" ]; then
-    exit 0
-fi
+if built "$work" "$stamp"; then exit 0; fi
 rm -rf "${work:?}"
 mkdir -p "$work"
 cd "$work"
 
-curl -sSfL --retry 3 --max-time 300 -o zlib-ng.patch "$PATCH_URL"
-echo "$PATCH_SHA256  zlib-ng.patch" | sha256sum --check --quiet
+download "$PATCH_URL" "$PATCH_SHA256" zlib-ng.patch
 cmake -S "$zlib_ng" -B zlib-ng -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
     -DZLIB_COMPAT=OFF -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$work/zlib" \
     -DCMAKE_INSTALL_LIBDIR=lib >cmake.log

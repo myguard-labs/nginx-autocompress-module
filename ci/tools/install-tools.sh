@@ -53,9 +53,8 @@ install_valgrind() {
 
 install_rustup() {
     if ! command -v rustup >/dev/null; then
-        curl -sSfL --retry 3 --max-time 300 -o "$tmp/rustup-init" \
-            "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init"
-        echo "$RUSTUP_SHA256  $tmp/rustup-init" | sha256sum --check
+        download "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init" \
+            "$RUSTUP_SHA256" "$tmp/rustup-init"
         chmod +x "$tmp/rustup-init"
         "$tmp/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
     fi
@@ -92,9 +91,8 @@ install_nightly() {
 
 install_deny() {
     local name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
-    curl -sSfL --retry 3 --max-time 300 -o "$tmp/deny.tar.gz" \
-        "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
-    echo "$CARGO_DENY_SHA256  $tmp/deny.tar.gz" | sha256sum --check
+    download "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz" \
+        "$CARGO_DENY_SHA256" "$tmp/deny.tar.gz"
     tar -xzf "$tmp/deny.tar.gz" -C "$tmp"
     mkdir -p "$cargo_bin"
     install -m 0755 "$tmp/$name/cargo-deny" "$cargo_bin/cargo-deny"

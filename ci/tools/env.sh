@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034  # used by the scripts that source this file
-# Settings and a function that the ci/ scripts share.
+# Settings and functions that the ci/ scripts share.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=ci/tools/versions-env.sh
@@ -22,23 +22,39 @@ MODULE_SO="$ROOT/target/release/libngx_http_zlibng_filter_module.so"
 export NGINX_BUILD_DIR="$NGINX_DIR/objs"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
-# unpack_nginx <release> <sha256> <directory>: the source of nginx-<version> or
-# angie-<version>, in a new directory.
-# A cached tarball is checked like a new one, and removed if it is wrong.
+# built <directory> <stamp>: was it built there with these inputs?
+built() { [ "$(cat "$1/.stamp" 2>/dev/null)" = "$2" ]; }
+
+# download <url> <sha256> <file>: fetch the file, if it is not there, and check it.
+# A cached file is checked like a new one, and removed if it is wrong.
+download() {
+    if [ ! -f "$3" ]; then
+        curl -sSfL --retry 3 --max-time 300 -o "$3.part" "$1" || return
+        mv "$3.part" "$3"
+    fi
+    if ! echo "$2  $3" | sha256sum --check --status; then
+        echo "error: sha256 mismatch for $3" >&2
+        rm -f "$3"
+        return 1
+    fi
+}
+
+# unpack_nginx <release> <sha256> [<directory>]: the source of nginx-<version> or
+# angie-<version>, in a new directory. Without one, only the tarball is fetched.
 unpack_nginx() {
     local tarball="$ROOT/.build/$1.tar.gz" url=https://nginx.org/download
     [ "${1%%-*}" != angie ] || url=https://download.angie.software/files
     mkdir -p "$ROOT/.build"
-    if [ ! -f "$tarball" ]; then
-        curl -sSfL --retry 3 --max-time 300 -o "$tarball.part" "$url/$1.tar.gz" || return
-        mv "$tarball.part" "$tarball"
-    fi
-    if ! echo "$2  $tarball" | sha256sum --check --status; then
-        echo "error: sha256 mismatch for $tarball" >&2
-        rm -f "$tarball"
-        return 1
-    fi
+    download "$url/$1.tar.gz" "$2" "$tarball" || return
+    [ -n "${3:-}" ] || return 0
     rm -rf "${3:?}"
     mkdir -p "$3"
     tar -xzf "$tarball" -C "$3" --strip-components=1
+}
+
+# configure_nginx <release> <sha256> <directory> [<configure argument>...]: a new
+# source tree, configured. The output is in <directory>/configure.log.
+configure_nginx() {
+    unpack_nginx "$1" "$2" "$3"
+    (cd "$3" && ./configure "${@:4}" >configure.log)
 }

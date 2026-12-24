@@ -128,11 +128,8 @@ with_filters() {
 
 stage_test() {
     # The parts share the downloaded tarballs, so these are fetched before them.
-    local tmp
-    tmp="$(mktemp -d)"
-    unpack_nginx "$NGINX_RELEASE" "$NGINX_SHA256" "$tmp/nginx"
-    unpack_nginx "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256" "$tmp/nginx"
-    rm -rf "${tmp:?}"
+    unpack_nginx "$NGINX_RELEASE" "$NGINX_SHA256"
+    unpack_nginx "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256"
 
     # The request tests first: all but one are short, so the builds start soon.
     local variants variant name jobs compile parts=()
