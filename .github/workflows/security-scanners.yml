@@ -23,12 +23,12 @@ jobs:
     name: Semgrep, C scanners, cargo-deny
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # What is installed and what runs. One line: selftest.sh reads it.
+      LINT_ONLY: c deps rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: ci/linter/install-linters.sh
       - run: ci/linter/run-all.sh
-        env:
-          # One line: selftest.sh reads it.
-          LINT_ONLY: c deps rust

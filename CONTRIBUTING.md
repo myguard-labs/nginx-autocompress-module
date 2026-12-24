@@ -4,7 +4,7 @@
 
 ```sh
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/bin:$PATH"
-ci/tools/install-tools.sh packages rust nightly deny
+ci/tools/install-tools.sh packages valgrind rust nightly deny
 ci/linter/install-linters.sh
 git config core.hooksPath .githooks
 ```
