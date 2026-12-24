@@ -14,6 +14,16 @@
 
 ngx_uint_t zlibng_header_only(ngx_http_request_t *r) { return r->header_only; }
 
+/* Angie's gzip also compresses 207 Multi-Status, and nginx's does not. */
+ngx_uint_t zlibng_angie_status(ngx_uint_t status) {
+#ifdef ANGIE_VERSION
+    return status == NGX_HTTP_MULTI_STATUS;
+#else
+    (void)status;
+    return 0;
+#endif
+}
+
 /* Whether this client gets gzip. Vary is set first: nginx sends it either way. */
 ngx_uint_t zlibng_accepted(ngx_http_request_t *r) {
     r->gzip_vary = 1;
