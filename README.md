@@ -4,8 +4,9 @@
 
 One module that compresses every response in the way that fits it best: with gzip, deflate, Brotli
 or Zstandard, whichever the browser accepts and the server can afford at that moment. A quiet server
-spends some extra CPU time on smaller pages, a busy one switches to something cheaper, and what you
-set yourself always wins. That is the goal. The first part of it works today:
+spends some extra CPU time on smaller pages, a busy one switches to something cheaper. One automatic
+setting does all of that: set it and forget it. What you set yourself always wins. That is the goal.
+The first part of it works today:
 
 | | Status |
 | --- | --- |
@@ -13,7 +14,7 @@ set yourself always wins. That is the goal. The first part of it works today:
 | Zstandard (`zstd`) | not implemented yet |
 | Brotli (`br`) | not implemented yet |
 | deflate, for the few clients that take no gzip | not implemented yet |
-| Choosing the coding by browser, traffic, CPU load and your preferences | not implemented yet |
+| The automatic setting, which chooses by browser, traffic, CPU load and your preferences | not implemented yet |
 
 Until the other codings are here, this module does the work of nginx's own `gzip`, with about a
 quarter less CPU time for pages of 16 KiB and up, and most of those pages also come out a little
