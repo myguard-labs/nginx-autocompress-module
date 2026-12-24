@@ -44,7 +44,7 @@ fuzz_target!(|data: &[u8]| {
 
 fn response(plan: &mut Plan) {
     let level = u32::from(plan.byte() % 9 + 1);
-    let (mut compressor, _) = cache::take(level);
+    let (mut compressor, _) = cache::take(level).expect("no memory");
     let (mut plain, mut packed) = (Vec::new(), Vec::new());
     let ended = loop {
         let step = plan.byte();

@@ -57,7 +57,7 @@ compressor. The rest of nginx's gzip code stays as it is.
 | Default level, 1 | zlib's level 1 | zlib-ng's level 1: 20 to 33% larger output | zlib-ng's level 2; level 1 up to 1 KiB |
 | Compressor | new for each response | new for each response | reused, if one is idle |
 | Memory per compressor | about 264 KiB, less for a short response of known length | about 422 KiB | about 340 KiB |
-| Idle compressors per worker | none | none | up to 16, about 5.4 MiB; planned: fewer after a peak \* |
+| Idle compressors per worker | none | none | up to 16, about 5.4 MiB, fewer after a peak |
 | Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | none until data comes |
 | An allocation fails | the request ends | the request ends | the request ends, very rarely the worker |
 | `Vary: Accept-Encoding` on what gzip may compress | with `gzip_vary on` | with `gzip_vary on` | always |
@@ -233,12 +233,14 @@ nginx refuses to start, and names the directive, if its gzip module has changed
 in a way that this module does not understand.
 
 Under a hard address-space limit (`ulimit -v`, `vm.overcommit_memory=2`), running
-out of memory normally ends only the request, but in rare cases the whole worker,
-which nginx then replaces.
+out of memory normally ends only the request, with "no memory for a compressor" in the
+error log. Very rarely it still ends the whole worker, which nginx then replaces.
 
 A slow client costs about 340 KiB for the compressor while the response is being
 compressed, plus up to 128 KiB of output buffers with the default `gzip_buffers`.
 Each worker keeps up to 16 idle compressors for the next responses, about 5.4 MiB.
+After a peak it frees those it no longer needs, one per 1024 compressed responses; a
+worker without traffic keeps them.
 
 Set `gzip off` for responses in which a secret, such as a session or CSRF token,
 stands next to text that a visitor controls: the compressed size can then give the

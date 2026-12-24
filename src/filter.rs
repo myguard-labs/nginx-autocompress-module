@@ -22,12 +22,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use flate2::{CompressError, FlushCompress, Status};
 use nginx_sys::{
     NGX_AGAIN, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
-    NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_OK, ngx_alloc_chain_link,
-    ngx_buf_t, ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_create_temp_buf,
-    ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt, ngx_http_request_t,
-    ngx_http_test_content_type, ngx_http_top_body_filter, ngx_http_top_header_filter,
-    ngx_http_variable_value_t, ngx_int_t, ngx_list_push, ngx_log_t, ngx_pcalloc, ngx_pnalloc,
-    ngx_pool_cleanup_add, ngx_pool_t, ngx_sprintf, ngx_table_elt_t, ngx_uint_t,
+    NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_LOG_EMERG, NGX_OK,
+    ngx_alloc_chain_link, ngx_buf_t, ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains,
+    ngx_create_temp_buf, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
+    ngx_http_request_t, ngx_http_test_content_type, ngx_http_top_body_filter,
+    ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_int_t, ngx_list_push, ngx_log_t,
+    ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_sprintf, ngx_table_elt_t,
+    ngx_uint_t,
 };
 use ngx::{ngx_log_error, ngx_string};
 
@@ -566,19 +567,26 @@ impl Ctx {
     /// Takes a compressor for this response. Not inlined: finding the thread-local list
     /// takes a call, which the compiler would move to where every body call makes it.
     #[inline(never)]
-    fn acquire(&self) -> Compressor {
+    fn acquire(&self) -> Result<Compressor, Failed> {
         let level = self.level;
-        let (compressor, used) = cache::take(level);
+        let taken = cache::take(level);
         // SAFETY: the log is that of the request pool, which is live.
         unsafe {
-            log_line!(
-                NGX_LOG_DEBUG,
-                self.log,
-                "zlibng: compressor {}, level {level}",
-                if used { "reused" } else { "created" }
-            );
+            match &taken {
+                Ok((_, used)) => log_line!(
+                    NGX_LOG_DEBUG,
+                    self.log,
+                    "zlibng: compressor {}, level {level}",
+                    if *used { "reused" } else { "created" }
+                ),
+                Err(_) => log_line!(
+                    NGX_LOG_EMERG,
+                    self.log,
+                    "zlibng: no memory for a compressor, request ended"
+                ),
+            }
         }
-        compressor
+        taken.map(|(compressor, _)| compressor).map_err(|_| Failed)
     }
 
     /// Gives the compressor back, if the context has one. Not inlined, like `acquire()`.
@@ -815,7 +823,7 @@ impl Ctx {
             // drops it.
             let mut compressor = match self.compressor.take() {
                 Some(compressor) => compressor,
-                None => self.acquire(),
+                None => self.acquire()?,
             };
             let stream = &mut compressor.stream;
             let (total_in, total_out) = (stream.total_in(), stream.total_out());

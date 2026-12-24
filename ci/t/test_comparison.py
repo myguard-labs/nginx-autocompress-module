@@ -102,8 +102,16 @@ class Case(unittest.TestCase):
 
     def compressors(self):
         """The sizes of the compressors allocated so far, and how many were freed."""
-        lines = self.trace.read_text().splitlines()
-        return [int(line.split()[1]) for line in lines if line != "free"], lines.count("free")
+        sizes, freed = [], 0
+        for line in self.trace.read_text().splitlines():
+            if line == "free":
+                freed += 1
+            elif line == "shrink":
+                # Not a compressor: the module only tried whether there is memory for one.
+                sizes.pop()
+            else:
+                sizes.append(int(line.split()[1]))
+        return sizes, freed
 
     def get(self, path, plain):
         """The compressed body, which must unpack to `plain`."""

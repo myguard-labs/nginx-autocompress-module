@@ -12,11 +12,17 @@
 #[path = "../../../src/cache.rs"]
 mod cache;
 
-use cache::{Compressor, clear, idle, put, take};
+use cache::{Compressor, clear, idle, put};
 use flate2::{Decompress, FlushCompress, FlushDecompress, Status};
+
+fn take(level: u32) -> (Compressor, bool) {
+    cache::take(level).expect("no memory")
+}
 
 /// The idle compressors are per thread, and so is each test: all start empty.
 const MAX_IDLE: usize = 16;
+/// One compressor at most is freed per this many responses.
+const FREE_EVERY: usize = 1024;
 
 /// Text that compresses, with enough of it for several blocks.
 fn text() -> Vec<u8> {
@@ -92,6 +98,97 @@ fn the_compressor_that_is_idle_longest_makes_room() {
         assert!(take(2).1, "compressor {n} of level 2");
     }
     assert!(!take(2).1);
+}
+
+/// Has one response of each level under way at once. Returns how many compressors
+/// were created for them.
+fn at_once(levels: &[u32]) -> usize {
+    let taken: Vec<_> = levels.iter().map(|&level| take(level)).collect();
+    let created = taken.iter().filter(|(_, used)| !used).count();
+    for (compressor, _) in taken {
+        put(compressor, true);
+    }
+    created
+}
+
+/// Fails if nothing is freed, if more than one is freed at once, or if one is freed
+/// that was in use during the last `FREE_EVERY` responses.
+#[test]
+fn compressors_of_a_peak_are_freed_one_at_a_time() {
+    assert_eq!(at_once(&[2; MAX_IDLE]), MAX_IDLE);
+    let mut freed_at = Vec::new();
+    for response in MAX_IDLE + 1..=(MAX_IDLE + 2) * FREE_EVERY {
+        let before = idle();
+        assert_eq!(at_once(&[2]), 0, "response {response}");
+        match before - idle() {
+            0 => {}
+            1 => freed_at.push(response),
+            n => panic!("response {response} freed {n}"),
+        }
+    }
+    // The peak is part of the first FREE_EVERY, so those free nothing.
+    let expected: Vec<_> = (2..=MAX_IDLE).map(|n| n * FREE_EVERY).collect();
+    assert_eq!(freed_at, expected);
+    assert_eq!(idle(), 1);
+}
+
+/// Fails if `put` frees a compressor without a look at when it was last used.
+#[test]
+fn a_steady_load_creates_no_more_compressors() {
+    let mut created = 0;
+    for _ in 0..4 * FREE_EVERY / MAX_IDLE {
+        created += at_once(&[2; MAX_IDLE]);
+    }
+    assert_eq!(created, MAX_IDLE);
+}
+
+/// Fails if a compressor is freed that was idle for less than `FREE_EVERY` responses.
+#[test]
+fn a_load_that_goes_up_and_down_creates_no_more_compressors() {
+    let mut created = 0;
+    let mut responses = 0;
+    // 4 at once, and 16 at once every 900 responses or so.
+    while responses < 20 * FREE_EVERY {
+        created += at_once(&[2; MAX_IDLE]);
+        responses += MAX_IDLE;
+        for _ in 0..220 {
+            created += at_once(&[2; 4]);
+            responses += 4;
+        }
+    }
+    assert_eq!(created, MAX_IDLE);
+}
+
+/// Fails if only compressors of the level in use are freed, or not the one idle longest.
+#[test]
+fn compressors_of_a_level_out_of_use_are_freed_first() {
+    let mut peak = [3; MAX_IDLE];
+    peak[MAX_IDLE / 2..].fill(2);
+    // Both levels in use: nothing is freed.
+    let rounds = 4 * FREE_EVERY / MAX_IDLE;
+    let created: usize = (0..rounds).map(|_| at_once(&peak)).sum();
+    assert_eq!(created, MAX_IDLE);
+
+    // Then only level 2, as many at once as before: all of level 3 go, none of level 2.
+    let half = &peak[MAX_IDLE / 2..];
+    let rounds = (MAX_IDLE / 2 + 1) * FREE_EVERY / half.len();
+    let created: usize = (0..rounds).map(|_| at_once(half)).sum();
+    assert_eq!(created, 0);
+    assert_eq!(idle(), half.len());
+    assert!(!take(3).1, "a compressor of level 3 is still there");
+}
+
+/// Fails if `put` makes room in a full list before it frees one: two would go.
+#[test]
+fn a_full_list_loses_only_one() {
+    at_once(&[2; MAX_IDLE]);
+    for _ in MAX_IDLE..2 * FREE_EVERY - 1 {
+        at_once(&[2]);
+    }
+    assert_eq!(idle(), MAX_IDLE);
+    // The response that frees one, with a compressor that is not from the list.
+    assert_eq!(at_once(&[3]), 1);
+    assert_eq!(idle(), MAX_IDLE);
 }
 
 const LEVELS: core::ops::RangeInclusive<u32> = 1..=9;
