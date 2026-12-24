@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Loaded into a test nginx with LD_PRELOAD by test_comparison.py; needs glibc.
-// Writes a line to the file $MALLOC_TRACE for each large block that is allocated or
-// freed. While the file $MALLOC_TRACE.fail exists, no large block can be allocated.
+// Writes a line to the file $MALLOC_TRACE for each large block that is allocated, freed
+// or made small. While the file $MALLOC_TRACE.fail exists, no large block can be allocated.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +17,7 @@
 
 extern void *__libc_malloc(size_t size);
 extern void *__libc_memalign(size_t alignment, size_t size);
+extern void *__libc_realloc(void *block, size_t size);
 extern void __libc_free(void *block);
 
 static int trace = -1;
@@ -59,6 +60,14 @@ int posix_memalign(void **block, size_t alignment, size_t size)
 {
     *block = allocate(alignment, size);
     return *block ? 0 : ENOMEM;
+}
+
+void *realloc(void *block, size_t size)
+{
+    if (trace >= 0 && size < LARGE && malloc_usable_size(block) >= LARGE) {
+        dprintf(trace, "shrink\n");
+    }
+    return __libc_realloc(block, size);
 }
 
 void free(void *block)

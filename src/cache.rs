@@ -88,7 +88,8 @@ pub fn take(level: u32) -> Result<(Compressor, bool), TryReserveError> {
 ///
 /// The block is made small before it is freed. If glibc frees one this large, it no
 /// longer gives blocks of that size pages of their own, and then the compressors of a
-/// peak do not go back to the system.
+/// peak do not go back to the system. The first compressor that is freed has the same
+/// effect, so this helps for the first peak; memory of later ones goes back only in part.
 fn check_memory() -> Result<(), TryReserveError> {
     let mut block = Vec::<u8>::new();
     block.try_reserve_exact(NEW_SIZE)?;
