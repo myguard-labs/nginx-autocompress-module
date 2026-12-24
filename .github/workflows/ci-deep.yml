@@ -2,8 +2,8 @@ name: CI Deep
 
 # Every test, those of a pull request too, on every server where it applies: monthly
 # and by hand. Each job starts a workflow as a run of its own, so that its badge
-# has a result, and waits for it. Only the coverage report and the comparison with the
-# zlib-ng patch run here.
+# has a result, and waits for it. Only the coverage report, the build with clang and the
+# comparison with the zlib-ng patch run here.
 #
 # A run of every part, with an hour of fuzzing or more, has a successful job
 # "Complete run". In any other run that job is skipped.
@@ -195,6 +195,8 @@ jobs:
           name: coverage
           path: target/coverage/*.txt
           retention-days: 90
+      - name: The README's build with clang
+        run: ./ci/run.sh clang
 
   ci:
     name: CI

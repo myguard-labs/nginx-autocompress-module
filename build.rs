@@ -31,17 +31,37 @@ fn main() {
     }
 
     let compiler = build.get_compiler();
-    if compiler.is_like_gnu() && has_lto(compiler.args()) {
+    if !has_lto(compiler.args()) {
+        return;
+    }
+    let fat = compiler.args().iter().any(|a| a == "-ffat-lto-objects");
+    if compiler.is_like_gnu() {
         // rustc cannot read an archive with LTO data only: the module would lack zlib-ng.
         assert!(
-            compiler.args().iter().any(|a| a == "-ffat-lto-objects"),
+            fat,
             "CFLAGS has -flto without -ffat-lto-objects: add that option and run \"cargo clean\""
         );
         // Only GNU ld with GCC's plugin uses GCC's LTO data; lld takes the ordinary code.
         // Without that linker, or when it belongs to another GCC, take that code too.
-        let option = ["-fuse-ld=bfd", "-fno-lto"].into_iter().find(|o| links(o));
-        if let Some(option) = option {
+        let mut options = ["-fuse-ld=bfd", "-fno-lto"].into_iter();
+        if let Some(option) = options.find(|option| link(&[option]).is_ok()) {
             println!("cargo::rustc-link-arg-cdylib={option}");
+        }
+    } else if compiler.is_like_clang() {
+        if env::var("CARGO_ENCODED_RUSTFLAGS").is_ok_and(|f| f.contains("linker-plugin-lto")) {
+            // lld would take the ordinary code.
+            assert!(
+                !fat,
+                "RUSTFLAGS=-Clinker-plugin-lto needs CC=clang CFLAGS=-flto, see the README"
+            );
+        }
+        if let Err(error) = link(&[]) {
+            panic!(
+                "this Rust cannot link what clang makes with -flto. Take Rust 1.94 or later \
+                 from rustup and a clang that is not newer than the LLVM in \"rustc -vV\". Or \
+                 build without it: set CFLAGS= to nothing and leave -Clinker-plugin-lto out of \
+                 RUSTFLAGS. Then run \"cargo clean\".\n{error}"
+            );
         }
     }
 }
@@ -61,16 +81,33 @@ pub fn has_lto<S: AsRef<OsStr>>(options: &[S]) -> bool {
         .is_some_and(|option| option != "-fno-lto")
 }
 
-/// Tries to link the object of src/request.c with this option, as rustc will.
-fn links(option: &str) -> bool {
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    Command::new(env::var_os("RUSTC_LINKER").unwrap_or_else(|| "cc".into()))
-        .args(["-shared", option, "-Wl,--whole-archive"])
-        .arg(out.join("libzlibng_request.a"))
-        .args(["-Wl,--no-whole-archive", "-o"])
+/// Lets rustc link the object of src/request.c with these options, as it will link the
+/// module. The error is what rustc printed.
+fn link(options: &[&str]) -> Result<(), String> {
+    let var = |name| env::var(name).expect("cargo sets it");
+    let out = PathBuf::from(var("OUT_DIR"));
+    let source = out.join("linker-test.rs");
+    fs::write(&source, "").expect("OUT_DIR is writable");
+    let mut rustc = Command::new(var("RUSTC"));
+    if let Ok(linker) = env::var("RUSTC_LINKER") {
+        rustc.arg(format!("-Clinker={linker}"));
+    }
+    let archive = out.join("libzlibng_request.a");
+    let output = rustc
+        .args(var("CARGO_ENCODED_RUSTFLAGS").split_terminator('\x1f'))
+        .args(["--crate-type=cdylib", "--target", &var("TARGET")])
+        .args(options.iter().map(|option| format!("-Clink-arg={option}")))
+        .arg("-Clink-arg=-Wl,--whole-archive")
+        .arg(format!("-Clink-arg={}", archive.display()))
+        .args(["-Clink-arg=-Wl,--no-whole-archive", "-o"])
         .arg(out.join("linker-test.so"))
+        .arg(source)
         .output()
-        .is_ok_and(|output| output.status.success())
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 /// nginx's own -D and -U options, so that src/request.c sees the structures as nginx

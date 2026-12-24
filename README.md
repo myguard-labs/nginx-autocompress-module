@@ -117,12 +117,32 @@ enough: it keeps the old code, as with every dynamic module.
 
 ### Compiler options
 
-If you set `CFLAGS`, as the build tools of distributions do, add `-flto=auto -ffat-lto-objects` to it.
-Your `CFLAGS` replace the ones of this project, and without these two options the module still works but
-takes up to 4% more CPU time. Cargo does not compile zlib-ng again when only `CC` or `CFLAGS` change.
-So run `cargo clean` after you change one of them, and before you build in a `target` directory from before
-this project set `CFLAGS` itself. If the link step fails with an older clang as C compiler, as it does with
-clang 14, set `CFLAGS=` to nothing.
+GCC is the default. If you set `CFLAGS`, as the build tools of distributions do, add
+`-flto=auto -ffat-lto-objects` to it. Your `CFLAGS` replace the ones of this project, and without these
+two options the module still works but takes up to 4% more CPU time. Cargo does not compile zlib-ng again
+when only `CC` or `CFLAGS` change. So run `cargo clean` after you change one of them, and before you build in
+a `target` directory from before this project set `CFLAGS` itself.
+
+You can also let clang optimise the C and the Rust code together:
+
+```sh
+CC=clang CFLAGS=-flto RUSTFLAGS=-Clinker-plugin-lto NGINX_BUILD_DIR=/path/to/nginx-source/objs \
+    cargo build --locked --release --target x86_64-unknown-linux-gnu
+```
+
+The module is then in `target/x86_64-unknown-linux-gnu/release/`. This needs amd64, Rust 1.94 or later
+from rustup, and a clang that is not newer than the LLVM of your Rust: `clang --version` and `rustc -vV`
+show both. Rust 1.94 has LLVM 21, Rust 1.99 has LLVM 23. Older clangs work; 18, 21 and 23 are tested. If
+something does not fit, the build stops with an error.
+
+Compared with the GCC build this takes 4 to 6% off the CPU time for pages of 64 KiB and more. Up to 4 KiB
+the average difference is at most 2%, either way. At 16 KiB it was mostly faster, but by how much depends on
+where the code lands in memory: 1 to 2% in the build as it is, 8 to 10% on average over eight random orders
+of the functions. We measured only `gzip_comp_level 1` on one Intel processor (i9-14900HX), so measure your
+own case.
+
+`CC=clang` alone gives a module without this. If that fails at the link step, as with clang 14, set
+`CFLAGS=` to nothing.
 
 ## Configure
 

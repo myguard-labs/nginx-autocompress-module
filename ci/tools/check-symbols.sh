@@ -30,9 +30,16 @@ grep -qx 'zng_deflateInit2' <<<"$all" || fail "native zlib-ng is not linked in" 
 compat="$(grep -E '^(deflate|inflate)(Init2?_?|End|Reset)?$' <<<"$all" || true)"
 [ -z "$compat" ] || fail "zlib-compatible names linked in (zlib-ng-compat?)" "$compat"
 
-# A C file that was compiled by itself leaves its name in the symbol table; LTO does not.
-if [ -z "${CC+set}${CFLAGS+set}" ] && readelf -sW "$so" | grep ' FILE .* deflate\.c$' >/dev/null; then
-    fail "no link-time optimisation over zlib-ng" "deflate.c was compiled by itself; run \"cargo clean\" if it is from an older build"
+# A file that was compiled by itself leaves its name in the symbol table; with LTO it does not.
+# With clang (see the README) the Rust code must be in it too, not only zlib-ng.
+alone=""
+case "${RUSTFLAGS:-}" in
+    *linker-plugin-lto*) alone='deflate\.c|.*-cgu\.[0-9]+' ;;
+    *) [ -n "${CC+set}${CFLAGS+set}" ] || alone='deflate\.c' ;;
+esac
+if [ -n "$alone" ]; then
+    files="$(readelf -sW "$so" | awk '$4 == "FILE" {print $NF}' | grep -xE "$alone" || true)"
+    [ -z "$files" ] || fail "no link-time optimisation, compiled by themselves; run \"cargo clean\" if they are from an older build" "$files"
 fi
 
 [ "$status" -eq 0 ] && echo "symbol check: ok"

@@ -33,6 +33,9 @@ Changes with nginx-filter-zlibng2-module
     *) Change: a build with GCC optimises zlib-ng across its files: up to 4% less
        CPU time. CFLAGS of your own replace that, see the README.
 
+    *) Feature: the README has a build with clang that optimises the C and the
+       Rust code together.
+
     *) Bugfix: the build now stops for every nginx without http_gzip; with
        --with-compat it built a module that nginx could not load.
 
