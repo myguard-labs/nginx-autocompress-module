@@ -9,9 +9,9 @@ name: CI Deep
 # "Complete run". In any other run that job is skipped.
 #
 # The order keeps at most four self-hosted runners busy, of the six that are shared:
-# first Build&Test on two servers, Valgrind and the fuzzer; then ASan and the security
-# scan instead of Build&Test; then the comparison, then the coverage report; CI runs
-# last and alone.
+# first Build&Test on two servers, Valgrind and the fuzzer; then ASan instead of
+# Build&Test; then the comparison, then the coverage report; CI runs last and alone.
+# Lint, CodeQL and the security scan use GitHub's runners.
 
 run-name: "CI Deep (${{ inputs.part || 'all' }})"
 
