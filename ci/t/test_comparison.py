@@ -101,7 +101,7 @@ class Case(unittest.TestCase):
 
     def start(self, http="", outer=""):
         """A new nginx; from here on self.compressors() tells what its worker allocates."""
-        work = Path(tempfile.mkdtemp(prefix="zlibng-trace-"))
+        work = Path(tempfile.mkdtemp(prefix="autocompress-trace-"))
         self.addCleanup(shutil.rmtree, work)
         self.trace = work / "trace"
         self.trace.touch()

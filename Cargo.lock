@@ -24,6 +24,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "autocompress-fuzz"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "libfuzzer-sys",
+]
+
+[[package]]
+name = "autocompress-unit"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "flate2",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.73.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -250,7 +266,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ngx-http-zlibng-filter-module"
+name = "ngx-http-autocompress-filter-module"
 version = "0.1.0"
 dependencies = [
  "cc",
@@ -380,20 +396,4 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
-]
-
-[[package]]
-name = "zlibng-fuzz"
-version = "0.0.0"
-dependencies = [
- "flate2",
- "libfuzzer-sys",
-]
-
-[[package]]
-name = "zlibng-unit"
-version = "0.0.0"
-dependencies = [
- "cc",
- "flate2",
 ]

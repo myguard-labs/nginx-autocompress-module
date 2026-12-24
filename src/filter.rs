@@ -33,7 +33,7 @@ use nginx_sys::{
 use ngx::{ngx_log_error, ngx_string};
 
 use crate::cache::{self, Compressor};
-use crate::{LocConf, ngx_http_zlibng_filter_module};
+use crate::{LocConf, ngx_http_autocompress_filter_module};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
 const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
@@ -68,12 +68,12 @@ static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
 
 // src/request.c
 unsafe extern "C" {
-    fn zlibng_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn zlibng_angie_status(status: ngx_uint_t) -> ngx_uint_t;
-    fn zlibng_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn zlibng_mark_gzip(r: *mut ngx_http_request_t);
-    fn zlibng_rewritten(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn zlibng_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_angie_status(status: ngx_uint_t) -> ngx_uint_t;
+    fn autocompress_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_mark_gzip(r: *mut ngx_http_request_t);
+    fn autocompress_rewritten(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
 }
 
 /// Puts the filters at the head of nginx's chain.
@@ -124,7 +124,7 @@ unsafe fn contained(
         log_line!(
             NGX_LOG_ALERT,
             (*(*r).connection).log,
-            "zlibng: panic in the {place}, request ended"
+            "autocompress: panic in the {place}, request ended"
         );
     }
     ERROR
@@ -160,7 +160,7 @@ unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
                 }
                 // From here on the answer depends on the client, so nginx sends Vary,
                 // even if this client gets the plain body.
-                if zlibng_accepted(r) != 0 {
+                if autocompress_accepted(r) != 0 {
                     start(r)?;
                 }
             }
@@ -172,7 +172,12 @@ unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
 /// The module's configuration for the location of the request.
 unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
     // SAFETY: r is live, and create_loc_conf made this module's entry.
-    unsafe { (*(*r).loc_conf.add(ngx_http_zlibng_filter_module.ctx_index)).cast() }
+    unsafe {
+        (*(*r)
+            .loc_conf
+            .add(ngx_http_autocompress_filter_module.ctx_index))
+        .cast()
+    }
 }
 
 /// Whether stock gzip, which is on, would compress the response for a client that takes
@@ -188,11 +193,11 @@ unsafe fn compressible(r: *mut ngx_http_request_t) -> bool {
         (matches!(
             (*out).status as ngx_int_t,
             NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
-        ) || zlibng_angie_status((*out).status) != 0)
+        ) || autocompress_angie_status((*out).status) != 0)
             && (encoding.is_null() || (*encoding).value.len == 0)
             && ((*out).content_length_n == -1 || (*out).content_length_n >= (*conf).min_length)
             && !ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()
-            && zlibng_header_only(r) == 0
+            && autocompress_header_only(r) == 0
     }
 }
 
@@ -305,7 +310,7 @@ unsafe fn start(r: *mut ngx_http_request_t) -> Result<(), Failed> {
         header.write(content_encoding(1, ngx_string!("gzip")));
         (*out).content_encoding = header.as_ptr();
 
-        zlibng_mark_gzip(r);
+        autocompress_mark_gzip(r);
     }
     Ok(())
 }
@@ -405,7 +410,7 @@ const _: () = assert!(
 /// The request's context for this module, or null.
 unsafe fn shared(r: *mut ngx_http_request_t) -> *mut Shared {
     // SAFETY: r is live, and nginx has a place for every module's context.
-    unsafe { (*(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index)).cast() }
+    unsafe { (*(*r).ctx.add(ngx_http_autocompress_filter_module.ctx_index)).cast() }
 }
 
 /// Runs when nginx destroys the request pool.
@@ -556,7 +561,7 @@ impl Ctx {
             };
             shared.write(Shared { ctx, sizes: (0, 0) });
             (*entry).handler = Some(cleanup);
-            *(*r).ctx.add(ngx_http_zlibng_filter_module.ctx_index) = (*entry).data;
+            *(*r).ctx.add(ngx_http_autocompress_filter_module.ctx_index) = (*entry).data;
         }
         Ok(())
     }
@@ -573,13 +578,13 @@ impl Ctx {
                 Ok((_, used)) => log_line!(
                     NGX_LOG_DEBUG,
                     self.log,
-                    "zlibng: compressor {}, level {level}",
+                    "autocompress: compressor {}, level {level}",
                     if *used { "reused" } else { "created" }
                 ),
                 Err(_) => log_line!(
                     NGX_LOG_EMERG,
                     self.log,
-                    "zlibng: no memory for a compressor, request ended"
+                    "autocompress: no memory for a compressor, request ended"
                 ),
             }
         }
@@ -597,7 +602,7 @@ impl Ctx {
                 log_line!(
                     NGX_LOG_DEBUG,
                     self.log,
-                    "zlibng: compressor returned, {} idle",
+                    "autocompress: compressor returned, {} idle",
                     cache::idle()
                 );
             }
@@ -656,7 +661,7 @@ impl Ctx {
                 &mut self.free,
                 &mut self.busy,
                 &mut self.out,
-                (&raw mut ngx_http_zlibng_filter_module).cast(),
+                (&raw mut ngx_http_autocompress_filter_module).cast(),
             );
             self.nomem = false;
             Ok(rc)
@@ -722,18 +727,18 @@ impl Ctx {
             // SSI can add large files, so if a filter rewrites the body, only a last
             // buffer proves that it is small.
             let several = num > 1;
-            let limit = if waiting <= size && (ended || (several && zlibng_upstream_ended(r) != 0))
-            {
-                let length = waiting as i64;
-                if length <= SMALL_BODY && (ended || zlibng_rewritten(r) == 0) {
-                    self.level = self.small_level;
-                }
-                most_output(self.level, length) as usize
-            } else if several {
-                FIRST_SIZE
-            } else {
-                size
-            };
+            let limit =
+                if waiting <= size && (ended || (several && autocompress_upstream_ended(r) != 0)) {
+                    let length = waiting as i64;
+                    if length <= SMALL_BODY && (ended || autocompress_rewritten(r) == 0) {
+                        self.level = self.small_level;
+                    }
+                    most_output(self.level, length) as usize
+                } else if several {
+                    FIRST_SIZE
+                } else {
+                    size
+                };
             limit.min(size)
         }
     }
@@ -764,14 +769,14 @@ impl Ctx {
                 self.buf_size = self.first_size(r);
             }
             let b = allocated(ngx_create_temp_buf((*r).pool, self.buf_size))?;
-            (*b.as_ptr()).tag = (&raw mut ngx_http_zlibng_filter_module).cast();
+            (*b.as_ptr()).tag = (&raw mut ngx_http_autocompress_filter_module).cast();
             (*b.as_ptr()).set_recycled(1);
             self.out_buf = Some(b);
             self.bufs += 1;
             log_line!(
                 NGX_LOG_DEBUG,
                 self.log,
-                "zlibng: output buffer {}, {} bytes",
+                "autocompress: output buffer {}, {} bytes",
                 self.bufs,
                 self.buf_size
             );
@@ -865,7 +870,7 @@ impl Ctx {
                 log_line!(
                     NGX_LOG_ALERT,
                     self.log,
-                    "zlibng: compression failed: {status:?}"
+                    "autocompress: compression failed: {status:?}"
                 );
                 return Err(Failed);
             }

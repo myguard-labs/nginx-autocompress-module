@@ -305,7 +305,7 @@ class Cache(unittest.TestCase):
         resource.prlimit(worker, resource.RLIMIT_AS, (limit, before[1]))
         self.assertEqual(read_all(connect(self.nginx.port, "/page.html", GZIP)), b"")
         log = self.nginx.log_text()
-        self.assertEqual(log.count("zlibng: no memory for a compressor, request ended"), 1)
+        self.assertEqual(log.count("autocompress: no memory for a compressor, request ended"), 1)
         self.assertNotIn("panic", log)
         # Requests that need no new compressor go on; then so do the others.
         self.assertTrue(fetch(self.nginx.port, "/page.html").body == PAGE)

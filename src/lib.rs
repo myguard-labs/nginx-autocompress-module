@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! nginx dynamic module: gzip responses with zlib-ng.
+//! nginx dynamic module for adaptive, resource-aware HTTP compression. So far it has one
+//! coding, gzip with zlib-ng.
 //!
 //! It has no directives of its own, but does what nginx's gzip directives say.
 
@@ -92,7 +93,8 @@ unsafe extern "C" fn init_main_conf(cf: *mut ngx_conf_t, _: *mut c_void) -> *mut
     // SAFETY: nginx passes a live configuration, now in the http block itself,
     // and this module's entry comes from create_loc_conf.
     unsafe {
-        let conf: *mut LocConf = current_conf(cf, &raw const ngx_http_zlibng_filter_module).cast();
+        let conf: *mut LocConf =
+            current_conf(cf, &raw const ngx_http_autocompress_filter_module).cast();
         (*conf).gzip = current_conf(cf, &raw const ngx_http_gzip_filter_module);
     }
     ptr::null_mut()
@@ -131,7 +133,7 @@ unsafe fn setting<T>(
     ngx_conf_log_error!(
         NGX_LOG_EMERG,
         cf,
-        "zlibng: directive \"{name}\" is missing in this nginx or works differently"
+        "autocompress: directive \"{name}\" is missing in this nginx or works differently"
     );
     None
 }
@@ -230,7 +232,7 @@ unsafe extern "C" fn exit_process(_cycle: *mut ngx_cycle_t) {
 }
 
 #[unsafe(no_mangle)]
-pub static mut ngx_http_zlibng_filter_module: ngx_module_t = ngx_module_t {
+pub static mut ngx_http_autocompress_filter_module: ngx_module_t = ngx_module_t {
     ctx: ptr::addr_of!(CTX).cast_mut().cast(),
     type_: NGX_HTTP_MODULE as _,
     exit_process: Some(exit_process),
@@ -242,17 +244,17 @@ pub static mut ngx_http_zlibng_filter_module: ngx_module_t = ngx_module_t {
 
 #[unsafe(no_mangle)]
 pub static mut ngx_modules: [*const ngx_module_t; 2] =
-    [&raw const ngx_http_zlibng_filter_module, ptr::null()];
+    [&raw const ngx_http_autocompress_filter_module, ptr::null()];
 
 #[unsafe(no_mangle)]
 pub static mut ngx_module_names: [*const c_char; 2] =
-    [c"ngx_http_zlibng_filter_module".as_ptr(), ptr::null()];
+    [c"ngx_http_autocompress_filter_module".as_ptr(), ptr::null()];
 
 /// Filters later in this list run before this one on a response: zstd and
 /// brotli win, and SSI, sub_filter, charset and friends see plain text.
 #[unsafe(no_mangle)]
 pub static mut ngx_module_order: [*const c_char; 19] = [
-    c"ngx_http_zlibng_filter_module".as_ptr(),
+    c"ngx_http_autocompress_filter_module".as_ptr(),
     c"ngx_http_zstd_filter_module".as_ptr(),
     c"ngx_http_brotli_filter_module".as_ptr(),
     c"ngx_pagespeed".as_ptr(),
