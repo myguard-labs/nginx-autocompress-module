@@ -47,7 +47,8 @@ const FIRST_SIZE: usize = 8192;
 const SMALL_BODY: i64 = 1024;
 
 /// What gzip can add to a body that it cannot shrink: 18 bytes of header and
-/// trailer, and 5 for every 16 KB. Level 1 can add more, see `most_output()`.
+/// trailer, and 5 for every 16 KB. Level 1 can add more, see `most_output()`, and so can
+/// a small window, by a few bytes.
 const MARGIN: i64 = 64;
 
 /// The most input for one compressor call; zlib counts in 32 bits.
@@ -369,6 +370,8 @@ struct Ctx {
     level: u32,
     /// What `first_size()` makes of it if the whole body is here and small.
     small_level: u32,
+    /// The window of that compressor, as `cache::take()` wants it.
+    window: u8,
     /// The last byte is compressed; whatever follows passes through.
     done: bool,
     /// The request pool's log.
@@ -540,6 +543,7 @@ impl Ctx {
                 compressor: None,
                 level,
                 small_level: (*conf).small_level as u32,
+                window: (*conf).window as u8,
                 done: false,
                 log: (*(*r).pool).log,
                 input: ptr::null_mut(),
@@ -569,7 +573,7 @@ impl Ctx {
     #[inline(never)]
     fn acquire(&self) -> Result<Compressor, Failed> {
         let level = self.level;
-        let taken = cache::take(level);
+        let taken = cache::take(level, self.window);
         // SAFETY: the log is that of the request pool, which is live.
         unsafe {
             match &taken {

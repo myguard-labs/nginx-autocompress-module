@@ -10,6 +10,8 @@ Changes with nginx-filter-zlibng2-module
 
     *) Feature: "gzip_no_buffer" works.
 
+    *) Feature: "gzip_window" works: a smaller window takes less memory.
+
     *) Feature: a worker frees idle compressors that were only needed for a
        peak, at most one per 1024 compressed responses.
 

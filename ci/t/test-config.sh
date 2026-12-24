@@ -64,7 +64,7 @@ postpone_gzipping 0;
 gunzip on;
 gunzip_buffers 32 4k;
 server { listen 127.0.0.1:8080;
-    location /low { gzip_comp_level 1; gzip_buffers 1 1; gzip_min_length 0; }
+    location /low { gzip_comp_level 1; gzip_buffers 1 1; gzip_min_length 0; gzip_window 512; }
     location /high { gzip_comp_level 9; gzip_buffers 1024 1m; gzip_types *; } }'; then
     pass "the gzip directives of nginx are accepted"
 else
@@ -82,7 +82,7 @@ refused() {
         fail "$1"
     fi
 }
-for name in gzip_comp_level gzip_min_length gzip_buffers gzip_types gzip_no_buffer; do
+for name in gzip_comp_level gzip_min_length gzip_buffers gzip_types gzip_no_buffer gzip_window; do
     refused "an nginx without $name is refused" "$name" "s/\\b$name\\b/\U$name/g"
 done
 # Both names stay, but each has the other's handler.

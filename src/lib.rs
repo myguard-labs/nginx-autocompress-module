@@ -49,6 +49,8 @@ struct LocConf {
     level: ngx_int_t,
     /// The level for a small body: what the configuration says.
     small_level: ngx_int_t,
+    /// `gzip_window`, for which the gzip module stores the power of two: 9 to 15.
+    window: usize,
     min_length: isize,
     no_buffer: ngx_flag_t,
     buffers: ngx_bufs_t,
@@ -147,6 +149,7 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: &mut LocConf, conf: &mut LocConf) -> 
         conf.enable = setting(cf, gzip, "gzip", ngx_conf_set_flag_slot)?;
         conf.small_level = setting(cf, gzip, "gzip_comp_level", ngx_conf_set_num_slot)?;
         conf.level = conf.small_level.max(MIN_LEVEL);
+        conf.window = setting(cf, gzip, "gzip_window", ngx_conf_set_size_slot)?;
         conf.min_length = setting(cf, gzip, "gzip_min_length", ngx_conf_set_size_slot)?;
         conf.no_buffer = setting(cf, gzip, "gzip_no_buffer", ngx_conf_set_flag_slot)?;
         conf.buffers = setting(cf, gzip, "gzip_buffers", ngx_conf_set_bufs_slot)?;

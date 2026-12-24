@@ -20,7 +20,7 @@ fn private_memory() -> usize {
     kib.parse::<usize>().unwrap() * 1024
 }
 
-/// Fails if a compressor takes more than `NEW_SIZE`, for example after an update of
+/// Fails if a compressor with the largest window takes more than `NEW_SIZE`, for example after an update of
 /// zlib-ng, or at least 8 KiB less. What malloc had free before makes the result up to
 /// 2 KiB too low, so a change of a few KiB can go unseen.
 #[test]
@@ -30,7 +30,7 @@ fn a_new_compressor_takes_new_size() {
     let before = private_memory();
     // Every level the same number of times.
     let levels = (1..=9).cycle().take(COUNT);
-    compressors.extend(levels.map(|level| cache::take(level).expect("no memory")));
+    compressors.extend(levels.map(|level| cache::take(level, 15).expect("no memory")));
     let taken = (private_memory() - before) / COUNT;
     let expected = cache::NEW_SIZE - 8191..=cache::NEW_SIZE;
     assert!(expected.contains(&taken), "{taken} bytes, not {expected:?}");

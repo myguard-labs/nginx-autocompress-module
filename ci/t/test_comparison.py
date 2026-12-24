@@ -257,6 +257,16 @@ class Module(Case):
         _, memory = self.cost("/page.html", PAGE)
         self.assert_in_range(memory / KIB, (330, 350))
 
+    def test_window(self):
+        size, memory = self.cost("/far.html", FAR)
+        # KiB for each compressor: about 230 and 218.
+        for window, limits in (("4k", (220, 240)), ("1k", (208, 228))):
+            with self.subTest(window):
+                small_size, small_memory = self.cost("/far.html", FAR, f"gzip_window {window};")
+                self.assertGreater(small_size, 3 * size)
+                self.assertLess(small_memory, 0.7 * memory)
+                self.assert_in_range(small_memory / KIB, limits)
+
     def test_hash_has_no_effect(self):
         default = self.cost("/page.html", PAGE)
         self.assertEqual(self.cost("/page.html", PAGE, "gzip_hash 512;"), default)

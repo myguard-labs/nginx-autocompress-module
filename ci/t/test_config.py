@@ -4,19 +4,23 @@ import random
 import re
 import unittest
 
-from harness import GZIP, Nginx, fetch, gunzip, web_root
+from harness import GZIP, Nginx, fetch, gunzip, unpacks_in_window, web_root
 
 WORDS = ["alpha", "beta", "gamma", "delta", "<div>", "</div>", "=", "item"]
 PAGE = " ".join(random.Random(0).choices(WORDS, k=8000)).encode()
 NOISE = random.Random(1).randbytes(300_000)
 SIZES = (6, 7, 19, 20, 1023, 1024)
+# What nginx allows for gzip_window, and the power of two.
+WINDOWS = {"512": 9, "1k": 10, "2k": 11, "4k": 12, "8k": 13, "16k": 14, "32k": 15}
+# For each window something that comes back just inside it.
+FAR = b"".join(NOISE[: (1 << bits) - 300] * 2 for bits in WINDOWS.values())
 
 
 class Config(unittest.TestCase):
     def setUp(self):
         pages = {f"page.{suffix}": PAGE for suffix in ("html", "txt", "bin")}
         pages |= {f"{size}.html": PAGE[:size] for size in SIZES}
-        self.root = web_root(pages | {"noise.html": NOISE}, self.addCleanup)
+        self.root = web_root(pages | {"noise.html": NOISE, "far.html": FAR}, self.addCleanup)
 
     def start(self, server, outer=""):
         refs = "".join(
@@ -75,6 +79,47 @@ class Config(unittest.TestCase):
                     [int(level) for level in re.findall(r"compressor \w+, level (\d)", log)],
                     [first, *range(2, 10)],
                 )
+
+    def check_window(self, location, bits):
+        """The body needs a window of 2**bits bytes, no larger and no smaller one."""
+        packed = self.packed(f"{location}/far.html")
+        self.assertTrue(unpacks_in_window(packed, bits), location)
+        if bits > 9:  # the smallest that zlib has
+            self.assertFalse(unpacks_in_window(packed, bits - 1), location)
+        return len(packed)
+
+    def test_windows(self):
+        root = self.root
+        self.start(
+            f"location /default/ {{ alias {root}/; }}"
+            + "".join(
+                f"location /{size}/ {{ alias {root}/; gzip_window {size}; }}" for size in WINDOWS
+            ),
+            outer="gzip on;",
+        )
+        default = self.check_window("/default", 15)
+        sizes = [self.check_window(f"/{size}", bits) for size, bits in WINDOWS.items()]
+        self.assertEqual(sizes[-1], default)
+        # Each larger window finds what the smaller ones do not.
+        self.assertEqual(sizes, sorted(set(sizes), reverse=True))
+
+    def test_window_inheritance_and_override(self):
+        root = self.root
+        self.start(
+            f"""
+            location /inherit/ {{ alias {root}/; }}
+            location /own/ {{
+                alias {root}/;
+                gzip_window 32k;
+                location /own/nested/ {{ alias {root}/; }}
+                location /own/other/ {{ alias {root}/; gzip_window 1k; }}
+            }}
+            """,
+            outer="gzip on; gzip_window 4k;",
+        )
+        for location, bits in (("inherit", 12), ("own", 15), ("own/nested", 15), ("own/other", 10)):
+            with self.subTest(location):
+                self.check_window(f"/{location}", bits)
 
     def test_small_buffers_are_1k(self):
         self.start(f"gzip on; gzip_buffers 3 512; location /s/ {{ alias {self.root}/; }}")
