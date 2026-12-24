@@ -57,7 +57,7 @@ compressor. The rest of nginx's gzip code stays as it is.
 | Default level, 1 | zlib's level 1 | zlib-ng's level 1: 20 to 33% larger output | zlib-ng's level 2; level 1 up to 1 KiB |
 | Compressor | new for each response | new for each response | reused, if one is idle |
 | Memory per compressor | about 264 KiB, less for a short response of known length | about 422 KiB | about 340 KiB |
-| Idle compressors per worker | none | none | up to 16, about 5.4 MiB; planned: fewer after a peak \* |
+| Idle compressors per worker | none | none | up to 16, about 5.4 MiB, fewer after a peak |
 | Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | none until data comes |
 | An allocation fails | the request ends | the request ends | the request ends, very rarely the worker |
 | `Vary: Accept-Encoding` on what gzip may compress | with `gzip_vary on` | with `gzip_vary on` | always |
