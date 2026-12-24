@@ -2,8 +2,8 @@
 
 **Adaptive, resource-aware HTTP compression for NGINX.**
 
-One module that compresses every response in the way that fits it best: with gzip, Brotli or
-Zstandard, whichever the browser accepts and the server can afford at that moment. A quiet server
+One module that compresses every response in the way that fits it best: with gzip, deflate, Brotli
+or Zstandard, whichever the browser accepts and the server can afford at that moment. A quiet server
 spends some extra CPU time on smaller pages, a busy one switches to something cheaper, and what you
 set yourself always wins. That is the goal. The first part of it works today:
 
@@ -12,6 +12,7 @@ set yourself always wins. That is the goal. The first part of it works today:
 | gzip, with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x | works, and is what the rest of this page describes |
 | Zstandard (`zstd`) | not implemented yet |
 | Brotli (`br`) | not implemented yet |
+| deflate, for the few clients that take no gzip | not implemented yet |
 | Choosing the coding by browser, traffic, CPU load and your preferences | not implemented yet |
 
 Until the other codings are here, this module does the work of nginx's own `gzip`, with about a
