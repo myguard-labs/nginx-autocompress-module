@@ -4,8 +4,8 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Request flags and nginx macros. The flags are bit-fields, which the generated
- * Rust bindings put in the wrong place; here the compiler places them.
+ * Request flags and nginx macros. The flags are bit-fields, which bindgen 0.72
+ * put in the wrong place; here the compiler places them.
  */
 
 #include <ngx_config.h>
@@ -13,6 +13,16 @@
 #include <ngx_http.h>
 
 ngx_uint_t zlibng_header_only(ngx_http_request_t *r) { return r->header_only; }
+
+/* Angie's gzip also compresses 207 Multi-Status, and nginx's does not. */
+ngx_uint_t zlibng_angie_status(ngx_uint_t status) {
+#ifdef ANGIE_VERSION
+    return status == NGX_HTTP_MULTI_STATUS;
+#else
+    (void)status;
+    return 0;
+#endif
+}
 
 /* Whether this client gets gzip. Vary is set first: nginx sends it either way. */
 ngx_uint_t zlibng_accepted(ngx_http_request_t *r) {

@@ -64,6 +64,7 @@ static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
 // src/request.c
 unsafe extern "C" {
     fn zlibng_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn zlibng_angie_status(status: ngx_uint_t) -> ngx_uint_t;
     fn zlibng_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn zlibng_mark_gzip(r: *mut ngx_http_request_t);
     fn zlibng_rewritten(r: *mut ngx_http_request_t) -> ngx_uint_t;
@@ -179,10 +180,12 @@ unsafe fn compressible(r: *mut ngx_http_request_t) -> bool {
         let out = &raw mut (*r).headers_out;
         let encoding = (*out).content_encoding;
 
-        matches!(
+        // The call is only for the other statuses.
+        (matches!(
             (*out).status as ngx_int_t,
             NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
-        ) && (encoding.is_null() || (*encoding).value.len == 0)
+        ) || zlibng_angie_status((*out).status) != 0)
+            && (encoding.is_null() || (*encoding).value.len == 0)
             && ((*out).content_length_n == -1
                 || (*out).content_length_n >= (*conf).min_length as i64)
             && !ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()

@@ -2,6 +2,7 @@
 
 import contextlib
 import gzip
+import io
 import os
 import runpy
 import select
@@ -97,8 +98,9 @@ class Lifecycle(unittest.TestCase):
 
     def start(self):
         nginx = Nginx("", self.root)
-        self.addCleanup(nginx.stop)
         handles = [self.watch(pid) for pid in (nginx.process.pid, *nginx.workers())]
+        # After watch(): cleanups run last first, and watch() kills what still runs.
+        self.addCleanup(nginx.stop)
         self.assertEqual(len(handles), 2)
         return nginx, handles
 
@@ -122,7 +124,10 @@ class Lifecycle(unittest.TestCase):
     def test_stop_kills_the_workers_of_a_paused_master(self):
         nginx, handles = self.start()
         os.kill(nginx.process.pid, signal.SIGSTOP)
-        with mock.patch.object(harness, "STOP_SECONDS", 0.5):
+        with (
+            mock.patch.object(harness, "STOP_SECONDS", 0.5),
+            self.assertRaisesRegex(AssertionError, "did not stop cleanly: status -9"),
+        ):
             nginx.stop()
         self.assertEqual(nginx.process.returncode, -signal.SIGKILL)
         self.assert_all_ended(handles)
@@ -131,7 +136,8 @@ class Lifecycle(unittest.TestCase):
         nginx, handles = self.start()
         signal.pidfd_send_signal(handles[0], signal.SIGKILL)
         self.assertTrue(self.ended(handles[0]))
-        nginx.stop()
+        with self.assertRaisesRegex(AssertionError, "did not stop cleanly: status -9"):
+            nginx.stop()
         self.assert_all_ended(handles)
 
     def test_stop_signals_nothing_after_the_master_was_reaped(self):
@@ -162,7 +168,7 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(handles, "no attempt got a worker")
         self.assert_all_ended(handles)
 
-    def check_signalled_test_run(self, number):
+    def check_signalled_test_run(self, number, pause=False):
         holder = subprocess.Popen(
             [sys.executable, "-c", HOLDER.format(root=self.root)],
             cwd=Path(__file__).parent,
@@ -173,9 +179,11 @@ class Lifecycle(unittest.TestCase):
         with killed_at_end(holder):
             handles = [self.watch(int(pid)) for pid in holder.stdout.readline().split()]
             self.assertEqual(len(handles), 2)
+            if pause:
+                signal.pidfd_send_signal(handles[0], signal.SIGSTOP)
             # The whole group, as a terminal does.
             os.killpg(holder.pid, number)
-            holder.wait(20)
+            holder.wait(15 if pause else 20)
         self.assert_all_ended(handles)
 
     def test_ctrl_c_stops_nginx(self):
@@ -183,6 +191,98 @@ class Lifecycle(unittest.TestCase):
 
     def test_sigterm_stops_nginx(self):
         self.check_signalled_test_run(signal.SIGTERM)
+
+    def test_sigterm_ends_a_paused_master_in_time(self):
+        """Within what ci/run.sh gives a part, although STOP_SECONDS is longer."""
+        self.check_signalled_test_run(signal.SIGTERM, pause=True)
+
+
+class ErrorLog(unittest.TestCase):
+    """stop() fails on what a client cannot see; without the check these pass."""
+
+    def setUp(self):
+        self.nginx = Nginx("", web_root({"page.html": b"page"}, self.addCleanup))
+        self.addCleanup(self.nginx.stop)
+
+    def write(self, *lines):
+        with self.nginx.log.open("a") as log:
+            log.writelines(f"{line}\n" for line in lines)
+
+    def assert_stop_fails(self, text):
+        with self.assertRaisesRegex(AssertionError, text):
+            self.nginx.stop()
+        self.assertIsNotNone(self.nginx.process.returncode)
+        self.assertFalse(self.nginx.work.exists())
+
+    # Each line has only its own marker, so that each case needs that one.
+    def test_exit_on_signal(self):
+        self.write("[notice] 1#1: worker process 2 exited on signal 11")
+        self.assert_stop_fails("exited on signal 11")
+
+    def test_alert(self):
+        self.write("[alert] 1#1: open socket #3 left in connection 2")
+        self.assert_stop_fails("left in connection")
+
+    def test_panic(self):
+        self.write("[error] 1#1: *1 zlibng: panic in the body filter, request ended")
+        self.assert_stop_fails("panic in the body filter")
+
+    def test_crashed_worker(self):
+        os.kill(self.nginx.worker(), signal.SIGABRT)
+        wait_for(lambda: "exited on signal" in self.nginx.log_text(), "the master's alert")
+        self.assert_stop_fails("exited on signal 6")
+
+    def test_expected_line(self):
+        self.nginx.expect_log("zlibng: panic in the body filter")
+        self.write("[error] 1#1: *1 zlibng: panic in the body filter, request ended")
+        self.nginx.stop()
+
+    def test_expected_line_hides_no_other(self):
+        self.nginx.expect_log("zlibng: panic in the body filter")
+        self.write(
+            "[error] 1#1: *1 zlibng: panic in the body filter, request ended",
+            "[error] 1#1: *2 zlibng: panic in the header filter, request ended",
+        )
+        with self.assertRaises(AssertionError) as failed:
+            self.nginx.stop()
+        self.assertIn("header filter", str(failed.exception))
+        self.assertNotIn("body filter", str(failed.exception))
+
+    def test_marker_is_no_expected_line(self):
+        for text in ("", "[alert]", "panic", "exited on signal"):
+            with self.subTest(text), self.assertRaisesRegex(ValueError, "does not name one line"):
+                self.nginx.expect_log(text)
+
+    def test_failed_test_shows_its_own_failure_too(self):
+        """unittest has no exception on its way in a cleanup: it reports both."""
+        nginx, write = self.nginx, self.write
+
+        class Failing(unittest.TestCase):
+            def runTest(self):
+                self.addCleanup(nginx.stop)
+                write("[alert] 1#1: something")
+                self.fail("its own failure")
+
+        result = unittest.TestResult()
+        Failing().run(result)
+        self.assertEqual(result.errors, [])
+        own, stop = [text for _, text in result.failures]
+        self.assertIn("its own failure", own)
+        self.assertIn("[alert] 1#1: something", stop)
+
+    def test_exception_on_its_way_stays(self):
+        self.write("[alert] 1#1: something")
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stderr(stderr),
+            self.assertRaisesRegex(KeyboardInterrupt, "first"),
+        ):
+            try:
+                raise KeyboardInterrupt("first")
+            finally:
+                self.nginx.stop()
+        self.assertIn("[alert] 1#1: something", stderr.getvalue())
+        self.assertFalse(self.nginx.work.exists())
 
 
 class Framing(unittest.TestCase):

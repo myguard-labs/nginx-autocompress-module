@@ -33,6 +33,14 @@ def encoded(request):
     request.wfile.write(body)
 
 
+def encoded_other(request):
+    """Like `encoded`, with a type that is not in gzip_types."""
+    body = gzip.compress(LINES)
+    headers = {"Content-Encoding": "gzip", "Content-Length": str(len(body))}
+    request.start(headers={**headers, "Content-Type": "application/octet-stream"})
+    request.wfile.write(body)
+
+
 def accel(request):
     request.start(headers={"X-Accel-Redirect": "/page.html", "Content-Length": "0"})
 
@@ -70,6 +78,16 @@ class Case(unittest.TestCase):
         self.assertEqual(head.count(b"\r\ncontent-encoding:"), 1, head)
         self.assertEqual(response.headers["content-encoding"], encoding)
 
+    def plain(self, response, body, varies):
+        """Not compressed, with one `Vary: Accept-Encoding` header or none."""
+        self.assertEqual(response.status, 200)
+        self.assertNotIn("content-encoding", response.headers)
+        self.assertEqual(response.body, body)
+        # response.headers keeps only the last one.
+        head = response.raw.partition(b"\r\n\r\n")[0].lower()
+        lines = re.findall(rb"\r\nvary: *([^\r]*)", head)
+        self.assertEqual(lines, [b"accept-encoding"] if varies else [], head)
+
 
 class StockGzip(Case):
     """The same configuration with and without the module."""
@@ -104,7 +122,14 @@ class GzipStatic(Case):
     def setUpClass(cls):
         packed = gzip.compress(PART)
         root = web_root(
-            {"page.html": LINES, "packed.html": LINES, "packed.html.gz": packed},
+            {
+                "page.html": LINES,
+                "packed.html": LINES,
+                "packed.html.gz": packed,
+                # Not a type of gzip_types.
+                "packed.bin": LINES,
+                "packed.bin.gz": packed,
+            },
             cls.addClassCleanup,
         )
         cls.packed = packed
@@ -112,6 +137,7 @@ class GzipStatic(Case):
             gzip on;
             location / {{ gzip_static on; }}
             location = /proxied.html {{ gzip_static on; gzip_proxied no_etag; alias {root}/page.html; }}
+            location /off/ {{ gzip off; gzip_static on; alias {root}/; }}
         """
         cls.module = start(cls, http, root)
 
@@ -119,6 +145,17 @@ class GzipStatic(Case):
         response = fetch(self.module.port, "/packed.html", GZIP)
         self.once(response, "gzip")
         self.assertEqual(response.body, self.packed)
+
+    def test_client_without_gzip_is_told_that_it_depends(self):
+        """gzip_static looks for the .gz file for this client too, for any type."""
+        for name in ("packed.html", "packed.bin"):
+            with self.subTest(name):
+                self.plain(fetch(self.module.port, f"/{name}"), LINES, varies=True)
+
+    def test_no_vary_without_gzip(self):
+        for name in ("packed.html", "packed.bin"):
+            with self.subTest(name):
+                self.plain(fetch(self.module.port, f"/off/{name}"), LINES, varies=False)
 
     def test_without_packed_file_compressed_once(self):
         response = fetch(self.module.port, "/page.html", GZIP)
@@ -306,7 +343,7 @@ class GunzipAndLog(Case):
     @classmethod
     def setUpClass(cls):
         cls.root = web_root({"page.html": LINES}, cls.addClassCleanup)
-        upstream = Upstream({"encoded": encoded})
+        upstream = Upstream({"encoded": encoded, "other": encoded_other})
         cls.addClassCleanup(upstream.stop)
         http = f"""
             gzip on;
@@ -316,10 +353,9 @@ class GunzipAndLog(Case):
         cls.module = start(cls, http, cls.root)
 
     def test_gunzip_for_a_client_without_gzip(self):
-        response = fetch(self.module.port, "/up/encoded")
-        self.assertEqual(response.status, 200)
-        self.assertNotIn("content-encoding", response.headers)
-        self.assertEqual(response.body, LINES)
+        for path in ("/up/encoded", "/up/other"):
+            with self.subTest(path):
+                self.plain(fetch(self.module.port, path), LINES, varies=True)
 
     def test_gzipped_access_log(self):
         response = fetch(self.module.port, "/page.html?logged", GZIP)

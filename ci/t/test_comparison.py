@@ -4,6 +4,7 @@ No times are measured: only sizes, counts, what nginx asks of malloc, and the an
 """
 
 import base64
+import gzip
 import hashlib
 import os
 import random
@@ -57,11 +58,33 @@ def checked(request):
     request.wfile.write(SMALL)
 
 
+def packed(request):
+    body = gzip.compress(SMALL)
+    headers = {"Content-Encoding": "gzip", "Content-Length": str(len(body))}
+    request.start(headers={**headers, "Content-Type": "application/octet-stream"})
+    request.wfile.write(body)
+
+
+def chunk_sizes(wire):
+    """The sizes of the chunks of a chunked body: one for each output buffer, if there
+    is only one buffer."""
+    sizes, position = [], 0
+    while True:
+        line_end = wire.index(b"\r\n", position)
+        size = int(wire[position:line_end], 16)
+        if size == 0:
+            return sizes
+        sizes.append(size)
+        position = line_end + 2 + size + 2
+
+
 def setUpModule():
     global root, upstream, malloc_trace
     pages = {"page.html": PAGE, "page.txt": PAGE, "small.html": SMALL, "far.html": FAR}
+    # A type that is not in gzip_types, with a .gz file next to it.
+    pages |= {"static.bin": SMALL, "static.bin.gz": gzip.compress(SMALL)}
     root = web_root(pages, unittest.addModuleCleanup)
-    upstream = Upstream({"held": held, "checked": checked})
+    upstream = Upstream({"held": held, "checked": checked, "packed": packed})
     unittest.addModuleCleanup(upstream.stop)
     malloc_trace = root / "malloc_trace.so"
     source = Path(__file__).with_name("malloc_trace.c")
@@ -212,6 +235,26 @@ class Stock(Case):
                 response = fetch(self.nginx.port, path, GZIP)
                 self.assertEqual(response.headers.get("vary"), expected)
 
+    def test_vary_of_gunzip_only_with_gzip_vary(self):
+        proxy = f"proxy_pass http://127.0.0.1:{upstream.port}/; gunzip on;"
+        self.start(f"""
+            location /unpack/ {{ {proxy} }}
+            location /vary/ {{ {proxy} gzip_vary on; }}
+        """)
+        for path, expected in (("/unpack/packed", None), ("/vary/packed", "Accept-Encoding")):
+            with self.subTest(path):
+                response = fetch(self.nginx.port, path)
+                self.assertTrue(response.body == SMALL)
+                self.assertEqual(response.headers.get("vary"), expected)
+
+    def test_buffers_are_as_set(self):
+        self.start("gzip_buffers 1 512;")
+        response = fetch(self.nginx.port, "/page.html", GZIP)
+        self.assertTrue(gunzip(response.body) == PAGE)
+        sizes = chunk_sizes(response.wire)
+        self.assertGreater(len(sizes), 1)
+        self.assertEqual(max(sizes), 512)
+
     def test_checksums_become_wrong(self):
         """They stay as they were, but are not those of the bytes that are sent."""
         self.start()
@@ -245,6 +288,26 @@ class Stock(Case):
         """nginx waits for more of the body before it takes a compressor."""
         self.while_held("/up/held/60000", 1)
         self.while_held("/up/held/60000", 0, "postpone_gzipping 100k;")
+
+
+class Static(Case):
+    """gzip_static in the column "nginx". The servers of build-comparison.sh do not have
+    it, so this does not run on the patched one."""
+
+    def test_vary_only_with_gzip_vary(self):
+        """gzip_static chooses by client for any type."""
+        self.start(f"""
+            location /static/ {{ alias {root}/; gzip_static on; }}
+            location /vary/ {{ alias {root}/; gzip_static on; gzip_vary on; }}
+        """)
+        for path, expected in (
+            ("/static/static.bin", None),
+            ("/vary/static.bin", "Accept-Encoding"),
+        ):
+            with self.subTest(path):
+                response = fetch(self.nginx.port, path)
+                self.assertTrue(response.body == SMALL)
+                self.assertEqual(response.headers.get("vary"), expected)
 
 
 class Module(Case):

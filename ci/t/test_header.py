@@ -11,11 +11,15 @@ from harness import GZIP, NGINX_BIN, Nginx, Upstream, fetch, gunzip, web_root
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
 
+# What the server says about itself. Its file name does not tell: Valgrind starts every
+# server through a script called nginx.
+VERSION = subprocess.run([NGINX_BIN, "-V"], capture_output=True, check=True).stderr
+
+# Its own gzip compresses 207 too.
+ANGIE = VERSION.startswith(b"Angie version")
+
 # Mainline is built with it, see ci/tools/build-nginx.sh.
-DEGRADATION = (
-    b"--with-http_degradation_module"
-    in subprocess.run([NGINX_BIN, "-V"], capture_output=True, check=True).stderr
-)
+DEGRADATION = b"--with-http_degradation_module" in VERSION
 
 
 def encoded(request):
@@ -50,6 +54,18 @@ def named(request):
     for name, value in CASES[request.argument]:
         request.send_header(name, value)
     request.send_header("Content-Type", "text/html")
+    request.send_header("Content-Length", str(len(PAGE)))
+    request.send_header("ETag", '"v1"')
+    request.end_headers()
+    request.wfile.write(PAGE)
+
+
+def multi_status(request):
+    """A 207 in XML, with the header lines of the case that the path names."""
+    request.send_response(207)
+    for name, value in CASES.get(request.argument, []):
+        request.send_header(name, value)
+    request.send_header("Content-Type", "text/xml")
     request.send_header("Content-Length", str(len(PAGE)))
     request.send_header("ETag", '"v1"')
     request.end_headers()
@@ -114,7 +130,13 @@ def setUpModule():
     pages |= {f"{size}.html": PAGE[:size] for size in (19, 20)}
     root = web_root(pages, unittest.addModuleCleanup)
     upstream = Upstream(
-        {"encoded": encoded, "partial": partial, "chunked": chunked, "named": named}
+        {
+            "encoded": encoded,
+            "partial": partial,
+            "chunked": chunked,
+            "named": named,
+            "multi": multi_status,
+        }
     )
     unittest.addModuleCleanup(upstream.stop)
 
@@ -136,6 +158,7 @@ def setUpModule():
         location = /500 {{ return 500; }}
         location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
         location /up_off/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; gzip off; }}
+        location /dav/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; gzip_types text/xml; }}
         location /hidden/ {{
             proxy_pass http://127.0.0.1:{upstream.port}/;
             proxy_hide_header Cache-Control;
@@ -342,12 +365,41 @@ class Unchanged(unittest.TestCase):
                 part = self.unchanged(*paths, {**GZIP, "Range": "bytes=5-9"})
                 self.assertEqual((part.status, part.body), (206, PAGE[5:10]))
 
+    def test_multi_status(self):
+        """On Angie, this fails if the module leaves 207 to Angie's own gzip."""
+        for name in ("alone", "content-digest"):
+            with self.subTest(name):
+                path = f"multi/{name}"
+                response = self.unchanged(f"/dav/{path}", f"/up_off/{path}")
+                self.assertEqual((response.status, response.body), (207, PAGE))
+
     def test_nginx_compresses_these(self):
         """The difference with nginx's own gzip that the README describes."""
         for path in ("/up/named/alone", "/up/named/content-digest", "/no_transform/page.html"):
             with self.subTest(path):
                 response = fetch(plain.port, path, GZIP)
                 self.assertEqual(response.headers["content-encoding"], "gzip")
+
+
+class MultiStatus(unittest.TestCase):
+    def test_as_the_server_without_the_module(self):
+        """Angie compresses a 207, and nginx does not.
+
+        The answer of Angie's own gzip is the same, so only the log shows who
+        compressed it. The test fails on Angie without our compressor, and on nginx
+        if the module takes 207 there too.
+        """
+        start = len(module.module_log())
+        response = fetch(module.port, "/dav/multi/", GZIP)
+        reference = fetch(plain.port, "/dav/multi/", GZIP)
+        self.assertEqual(response.status, 207)
+        self.assertEqual(response.headers.get("content-encoding"), "gzip" if ANGIE else None)
+        without_date = [{**r.headers, "date": ""} for r in (response, reference)]
+        self.assertEqual(*without_date)
+        unpack = gunzip if ANGIE else bytes
+        self.assertEqual(unpack(response.body), PAGE)
+        self.assertEqual(unpack(reference.body), PAGE)
+        self.assertEqual("compressor" in "\n".join(module.module_log(start)), ANGIE)
 
 
 class Vary(unittest.TestCase):

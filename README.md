@@ -27,7 +27,9 @@ to gzip with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x.
 ## Out of scope
 
 Decompression (`gunzip`) and compressed access logs keep using nginx's own code.
-`gzip_static` is not affected: it sends ready-made `.gz` files and compresses nothing.
+`gzip_static` sends its ready-made `.gz` files as before, and nothing compresses them
+again. Where `gzip` is on, the module still changes the `Vary` header of its responses:
+see [Vary](#vary-and-gzip_ratio).
 
 ### Linking nginx to zlib-ng
 
@@ -62,11 +64,12 @@ compressor. The rest of nginx's gzip code stays as it is.
 | Idle compressors per worker | none | none | up to 16, about 5.4 MiB, fewer after a peak |
 | Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | none until data comes |
 | An allocation fails | the request ends | the request ends | the request ends, very rarely the worker |
-| `Vary: Accept-Encoding` on what gzip may compress | with `gzip_vary on` | with `gzip_vary on` | always |
+| `Vary: Accept-Encoding` on what `gzip`, `gunzip` or `gzip_static` choose by client | with `gzip_vary on` | with `gzip_vary on` | always where `gzip` is on |
 | `Cache-Control: no-transform` | compressed | compressed | left alone |
 | `Content-Digest`, `Repr-Digest`, `Digest` | compressed, checksum wrong | compressed, checksum wrong | left alone |
 | `Content-MD5` | compressed, checksum wrong | compressed, checksum wrong | left alone |
 | `gzip_disable degradation`, if nginx is built with it | works | works | works |
+| `gzip_buffers` | as set | as set | at least 1k each; the first can be smaller |
 | `gzip_no_buffer` | damages larger responses | damages larger responses | works |
 | `gzip_window` | works | works, saves no memory | works |
 | `gzip_hash` | works | no effect at level 1 | no effect |
@@ -112,6 +115,9 @@ with `load_module` in the main context of `nginx.conf`:
 ```nginx
 load_module /path/to/libngx_http_zlibng_filter_module.so;
 ```
+
+After you replace the file with a new version, restart nginx or do a binary upgrade.
+A reload keeps the old code, as with every dynamic module.
 
 The module loads only into the nginx version it was built for. Both must be
 configured with `--with-compat`, as the pinned test nginx is, or with the same
@@ -203,6 +209,12 @@ Where the client decides whether a response is compressed, nginx sends
 `Vary: Accept-Encoding`, also with a response that this client gets uncompressed.
 A cache needs that to give each client a body it can read.
 
+nginx sends this header only with `gzip_vary on`. The module acts as if it were on
+wherever `gzip` is on. This also counts for `gunzip` and `gzip_static`: their responses
+get `Vary` for every type, also for types outside `gzip_types`. `gzip_static on` then
+also looks for the `.gz` file for a client without gzip, because such a file means that
+the response depends on the client. With `gzip off`, `gzip_vary` works as in nginx.
+
 The variable `$gzip_ratio` has the ratio that this module reached, for the access
 log. It is `-` if the response was not compressed.
 
@@ -211,7 +223,7 @@ log. It is `-` if the response was not compressed.
 A response is compressed only if all of these hold, as with nginx's own gzip:
 
 - `gzip` is on for the location.
-- The status is 200, 403 or 404.
+- The status is 200, 403 or 404. On Angie it can also be 207.
 - The response has no `Content-Encoding` yet.
 - Its length is unknown or at least `gzip_min_length`.
 - Its type is in `gzip_types`.

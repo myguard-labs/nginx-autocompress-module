@@ -35,6 +35,14 @@ Changes with nginx-filter-zlibng2-module
 
     *) Feature: the module builds for Angie.
 
+    *) Feature: on Angie, a 207 (Multi-Status) response is compressed by this
+       module, as other responses are. One with "no-transform" or a checksum
+       header is no longer compressed.
+
+    *) Bugfix: with Angie's ACME client, "gzip_types *" at http level could
+       leave an HTTP challenge without an answer, so that no certificate was
+       issued.
+
     *) CI: a pull request builds and tests on nginx mainline, stable, the oldest
        supported version and Angie. Valgrind, ASan and fuzzing moved to the monthly
        CI Deep, which now has every test. A release needs a green one on its commit.

@@ -138,14 +138,26 @@ unsafe fn setting<T>(
 
 /// nginx merges module by module, and the gzip module comes before this one, so
 /// its values are final here.
-unsafe fn merge(cf: *mut ngx_conf_t, prev: &mut LocConf, conf: &mut LocConf) -> Option<()> {
-    // SAFETY: cf is live and in the child's block. All configurations come from
-    // nginx, which uses none of them now, and the types are those of the handlers.
+///
+/// Angie merges two kinds of blocks of its own with themselves, `prev` and `conf` being
+/// the same: the client block that it adds for ACME or Docker, and the one that answers
+/// ACME challenges. No directive of the user gets into them, so they stay off, which is
+/// what the zeroed memory says. For the second one `cf` is still in the http block, with
+/// settings that are never merged and must not be read.
+unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> Option<()> {
+    // SAFETY: cf is live and in the child's block, or see above. All configurations
+    // come from nginx, which uses none of them now, and the types are those of the
+    // handlers. The two references are made only for two different configurations.
     // ngx_http_merge_types() gets the key lists as the gzip module left them, and
     // the matching hashes.
     unsafe {
         let gzip = current_conf(cf, &raw const ngx_http_gzip_filter_module);
-        conf.gzip = gzip;
+        // A location in the block that Angie adds is merged with it, and reads this.
+        (*conf).gzip = gzip;
+        if ptr::eq(prev, conf) {
+            return Some(());
+        }
+        let (prev, conf) = (&mut *prev, &mut *conf);
         conf.enable = setting(cf, gzip, "gzip", ngx_conf_set_flag_slot)?;
         conf.small_level = setting(cf, gzip, "gzip_comp_level", ngx_conf_set_num_slot)?;
         conf.level = conf.small_level.max(MIN_LEVEL);
@@ -180,10 +192,10 @@ unsafe extern "C" fn merge_loc_conf(
     parent: *mut c_void,
     child: *mut c_void,
 ) -> *mut c_char {
-    // SAFETY: nginx passes a live configuration and two different ones of this
-    // module, from create_loc_conf. The parent was merged before the child, or
-    // is that of the http block and went through init_main_conf().
-    match unsafe { merge(cf, &mut *parent.cast(), &mut *child.cast()) } {
+    // SAFETY: nginx passes a live configuration and two of this module, from
+    // create_loc_conf; Angie can pass the same one twice. Another parent was merged
+    // before the child, or is that of the http block and went through init_main_conf().
+    match unsafe { merge(cf, parent.cast(), child.cast()) } {
         Some(()) => ptr::null_mut(),
         None => NGX_CONF_ERROR,
     }
