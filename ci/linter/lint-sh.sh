@@ -5,7 +5,7 @@
 # Usage: ci/linter/lint-sh.sh [files...]   Env: LINT_MODE=staged|all
 
 # shellcheck source=ci/linter/lib.sh
-. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
+. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh" || exit 2
 
 # .githooks/* is bash without a suffix.
 select_files '\.(sh|bash)$|^\.githooks/' "$@"

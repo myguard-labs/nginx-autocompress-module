@@ -7,7 +7,7 @@
 # Usage: ci/linter/lint-spelling.sh [files...]   Env: LINT_MODE=staged|all
 
 # shellcheck source=ci/linter/lib.sh
-. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
+. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh" || exit 2
 
 select_files '.' "$@"
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-spelling: no files to check"; exit 0; }

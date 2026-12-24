@@ -9,7 +9,7 @@
 
 set -uo pipefail
 
-ROOT="$(git rev-parse --show-toplevel)"
+ROOT="$(git rev-parse --show-toplevel)" || exit 2
 cd "$ROOT" || exit 2
 
 rc=0
@@ -854,6 +854,15 @@ planted_ 0 ci/run.sh '# see %s/run.sh.' "a file that exists"
 planted_ 1 ci/run.sh '# see %s/gone.sh' "a missing file in a comment" "ci/run.sh:2: no file"
 planted_ 1 .github/workflows/x.yml '      - run: ./%s/tools/gone.py' "a missing file in a workflow" \
     ".github/workflows/x.yml:1: no file"
+
+# Outside a git checkout no linter can start: that is exit 2, never "clean".
+nogit="$badroot/nogit"
+mkdir -p "$nogit/ci"
+cp -r ci/linter "$nogit/ci/"
+for s in ci/linter/run-all.sh ci/linter/lint-*.sh; do
+    case_ 2 "outside a git checkout: $s exits 2" env -u GIT_DIR -u GIT_WORK_TREE \
+        "GIT_CEILING_DIRECTORIES=$badroot" bash -c 'cd "$0" && "$1"' "$nogit" "$s"
+done
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

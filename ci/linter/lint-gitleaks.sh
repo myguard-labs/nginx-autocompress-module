@@ -5,7 +5,7 @@
 # Usage: ci/linter/lint-gitleaks.sh
 
 # shellcheck source=ci/linter/lib.sh
-. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
+. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh" || exit 2
 
 need gitleaks "ci/linter/install-linters.sh"
 cd "$(repo_root)"
