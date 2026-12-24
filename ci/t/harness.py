@@ -122,14 +122,29 @@ http {{
         # A master that ended, or never gets a worker: the caller tries another port.
         while not self._exited() and time.monotonic() <= deadline:
             try:
-                socket.create_connection(("127.0.0.1", self.port), 1).close()
-                # The port answers before the worker exists.
-                if self.worker():
+                if self._probe(deadline) and self.worker():
                     return True
             except OSError:
                 pass
             time.sleep(0.02)
         self._kill()
+        return False
+
+    def _probe(self, deadline):
+        """Opens a connection, sends nothing, and waits until nginx has closed it.
+
+        The port answers before the worker exists. A server that is stopped with the
+        connection still open leaves its memory behind, which Valgrind reports as lost.
+        """
+        with socket.create_connection(("127.0.0.1", self.port), 1) as sock:
+            sock.shutdown(socket.SHUT_WR)
+            # Short, so that a master that ended or the deadline is seen.
+            sock.settimeout(0.1)
+            while not self._exited() and time.monotonic() <= deadline:
+                try:
+                    return sock.recv(1) == b""
+                except TimeoutError:
+                    pass
         return False
 
     def _exited(self):
