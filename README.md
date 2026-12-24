@@ -64,11 +64,12 @@ compressor. The rest of nginx's gzip code stays as it is.
 | Idle compressors per worker | none | none | up to 16, about 5.4 MiB, fewer after a peak |
 | Stream without data yet, `proxy_buffering off` | has a compressor | has a compressor | none until data comes |
 | An allocation fails | the request ends | the request ends | the request ends, very rarely the worker |
-| `Vary: Accept-Encoding` on what gzip may compress | with `gzip_vary on` | with `gzip_vary on` | always |
+| `Vary: Accept-Encoding` on what `gzip`, `gunzip` or `gzip_static` choose by client | with `gzip_vary on` | with `gzip_vary on` | always where `gzip` is on |
 | `Cache-Control: no-transform` | compressed | compressed | left alone |
 | `Content-Digest`, `Repr-Digest`, `Digest` | compressed, checksum wrong | compressed, checksum wrong | left alone |
 | `Content-MD5` | compressed, checksum wrong | compressed, checksum wrong | left alone |
 | `gzip_disable degradation`, if nginx is built with it | works | works | works |
+| `gzip_buffers` | as set | as set | at least 1k each; the first can be smaller |
 | `gzip_no_buffer` | damages larger responses | damages larger responses | works |
 | `gzip_window` | works | works, saves no memory | works |
 | `gzip_hash` | works | no effect at level 1 | no effect |
