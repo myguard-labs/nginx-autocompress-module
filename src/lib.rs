@@ -32,7 +32,7 @@ const _: () = assert!(
 /// configuration. zlib-ng's level 1 would make the output 21 to 28% larger, so it
 /// is only for bodies of at most `filter::SMALL_BODY` bytes: they usually fit in one
 /// packet all the same.
-const MIN_LEVEL: ngx_int_t = 2;
+const MIN_LEVEL: u32 = 2;
 const MIN_BUFFER_SIZE: usize = 1024;
 
 unsafe extern "C" {
@@ -46,12 +46,12 @@ struct LocConf {
     gzip: *mut c_void,
     enable: ngx_flag_t,
     /// At least `MIN_LEVEL`.
-    level: ngx_int_t,
+    level: u32,
     /// The level for a small body: what the configuration says.
-    small_level: ngx_int_t,
+    small_level: u32,
     /// `gzip_window`, for which the gzip module stores the power of two: 9 to 15.
-    window: usize,
-    min_length: isize,
+    window: u8,
+    min_length: i64,
     no_buffer: ngx_flag_t,
     buffers: ngx_bufs_t,
     types: ngx_hash_t,
@@ -159,10 +159,14 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
         }
         let (prev, conf) = (&mut *prev, &mut *conf);
         conf.enable = setting(cf, gzip, "gzip", ngx_conf_set_flag_slot)?;
-        conf.small_level = setting(cf, gzip, "gzip_comp_level", ngx_conf_set_num_slot)?;
+        // nginx has checked that the level is 1 to 9 and the window 9 to 15, so both fit.
+        let level: ngx_int_t = setting(cf, gzip, "gzip_comp_level", ngx_conf_set_num_slot)?;
+        conf.small_level = level.try_into().ok()?;
         conf.level = conf.small_level.max(MIN_LEVEL);
-        conf.window = setting(cf, gzip, "gzip_window", ngx_conf_set_size_slot)?;
-        conf.min_length = setting(cf, gzip, "gzip_min_length", ngx_conf_set_size_slot)?;
+        let window: usize = setting(cf, gzip, "gzip_window", ngx_conf_set_size_slot)?;
+        conf.window = window.try_into().ok()?;
+        let min_length: isize = setting(cf, gzip, "gzip_min_length", ngx_conf_set_size_slot)?;
+        conf.min_length = min_length as i64;
         conf.no_buffer = setting(cf, gzip, "gzip_no_buffer", ngx_conf_set_flag_slot)?;
         conf.buffers = setting(cf, gzip, "gzip_buffers", ngx_conf_set_bufs_slot)?;
         conf.buffers.size = conf.buffers.size.max(MIN_BUFFER_SIZE);

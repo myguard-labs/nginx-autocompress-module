@@ -23,12 +23,12 @@ use flate2::{CompressError, FlushCompress, Status};
 use nginx_sys::{
     NGX_AGAIN, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
     NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_LOG_EMERG, NGX_OK,
-    ngx_alloc_chain_link, ngx_buf_t, ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains,
-    ngx_create_temp_buf, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
-    ngx_http_request_t, ngx_http_test_content_type, ngx_http_top_body_filter,
-    ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_int_t, ngx_list_push, ngx_log_t,
-    ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_sprintf, ngx_table_elt_t,
-    ngx_uint_t,
+    ngx_alloc_chain_link, ngx_buf_t, ngx_bufs_t, ngx_chain_add_copy, ngx_chain_t,
+    ngx_chain_update_chains, ngx_create_temp_buf, ngx_http_output_body_filter_pt,
+    ngx_http_output_header_filter_pt, ngx_http_request_t, ngx_http_test_content_type,
+    ngx_http_top_body_filter, ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_int_t,
+    ngx_list_push, ngx_log_t, ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t,
+    ngx_sprintf, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::{ngx_log_error, ngx_string};
 
@@ -56,6 +56,11 @@ const MAX_INPUT: usize = 1 << 30;
 
 /// The request cannot go on; nginx gets `NGX_ERROR`.
 struct Failed;
+
+/// A pointer from nginx, which gives null if there is no memory.
+fn allocated<T>(p: *mut T) -> Result<NonNull<T>, Failed> {
+    NonNull::new(p).ok_or(Failed)
+}
 
 /// The next filters in nginx's chains, written only while nginx configures itself.
 static mut NEXT_HEADER: ngx_http_output_header_filter_pt = None;
@@ -111,19 +116,16 @@ unsafe fn contained(
     place: &str,
     filter: impl FnOnce() -> Result<ngx_int_t, Failed>,
 ) -> ngx_int_t {
-    match catch_unwind(AssertUnwindSafe(filter)) {
-        Ok(Ok(rc)) => return rc,
-        Ok(Err(Failed)) => {}
-        Err(_) => {
-            // SAFETY: r is live, see the module comment.
-            unsafe {
-                log_line!(
-                    NGX_LOG_ALERT,
-                    (*(*r).connection).log,
-                    "zlibng: panic in the {place}, request ended"
-                );
-            }
-        }
+    if let Ok(result) = catch_unwind(AssertUnwindSafe(filter)) {
+        return result.unwrap_or(ERROR);
+    }
+    // SAFETY: r is live, see the module comment.
+    unsafe {
+        log_line!(
+            NGX_LOG_ALERT,
+            (*(*r).connection).log,
+            "zlibng: panic in the {place}, request ended"
+        );
     }
     ERROR
 }
@@ -156,7 +158,9 @@ unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
                 if fixed(r) {
                     return pass_unchanged(r);
                 }
-                if accepted(r) {
+                // From here on the answer depends on the client, so nginx sends Vary,
+                // even if this client gets the plain body.
+                if zlibng_accepted(r) != 0 {
                     start(r)?;
                 }
             }
@@ -186,8 +190,7 @@ unsafe fn compressible(r: *mut ngx_http_request_t) -> bool {
             NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
         ) || zlibng_angie_status((*out).status) != 0)
             && (encoding.is_null() || (*encoding).value.len == 0)
-            && ((*out).content_length_n == -1
-                || (*out).content_length_n >= (*conf).min_length as i64)
+            && ((*out).content_length_n == -1 || (*out).content_length_n >= (*conf).min_length)
             && !ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()
             && zlibng_header_only(r) == 0
     }
@@ -262,17 +265,22 @@ fn no_transform(value: &[u8]) -> bool {
         .any(|name| name.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
 }
 
+/// The header for a content coding. nginx does not send a header with hash 0.
+fn content_encoding(hash: ngx_uint_t, coding: ngx_str_t) -> ngx_table_elt_t {
+    ngx_table_elt_t {
+        hash,
+        key: ngx_string!("Content-Encoding"),
+        value: coding,
+        lowcase_key: ptr::null_mut(),
+        next: ptr::null_mut(),
+    }
+}
+
 /// Sends the headers on so that stock gzip, which comes later, leaves the response
 /// alone too. It would send Vary even without compressing, but no client gets another
 /// body. It skips a response with a content coding, so it sees one, which is not sent.
 unsafe fn pass_unchanged(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed> {
-    let mut identity = ngx_table_elt_t {
-        hash: 0,
-        key: ngx_string!("Content-Encoding"),
-        value: ngx_string!("identity"),
-        lowcase_key: ptr::null_mut(),
-        next: ptr::null_mut(),
-    };
+    let mut identity = content_encoding(0, ngx_string!("identity"));
     // SAFETY: r is live, and the pointer to identity is gone before this returns.
     unsafe {
         let encoding = &raw mut (*r).headers_out.content_encoding;
@@ -281,14 +289,6 @@ unsafe fn pass_unchanged(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed
         encoding.write(before);
         rc
     }
-}
-
-/// Whether this client gets gzip: stock gzip's rules again.
-unsafe fn accepted(r: *mut ngx_http_request_t) -> bool {
-    // SAFETY: r is live, see the module comment.
-    // From here on the answer depends on the client, so nginx sends Vary,
-    // even if this client gets the plain body.
-    unsafe { zlibng_accepted(r) != 0 }
 }
 
 /// Sets up the compression and marks the response as gzip.
@@ -301,18 +301,9 @@ unsafe fn start(r: *mut ngx_http_request_t) -> Result<(), Failed> {
         }
 
         let out = &raw mut (*r).headers_out;
-        let header: *mut ngx_table_elt_t = ngx_list_push(&raw mut (*out).headers).cast();
-        if header.is_null() {
-            return Err(Failed);
-        }
-        header.write(ngx_table_elt_t {
-            hash: 1,
-            key: ngx_string!("Content-Encoding"),
-            value: ngx_string!("gzip"),
-            lowcase_key: ptr::null_mut(),
-            next: ptr::null_mut(),
-        });
-        (*out).content_encoding = header;
+        let header = allocated(ngx_list_push(&raw mut (*out).headers))?.cast();
+        header.write(content_encoding(1, ngx_string!("gzip")));
+        (*out).content_encoding = header.as_ptr();
 
         zlibng_mark_gzip(r);
     }
@@ -332,15 +323,11 @@ pub unsafe extern "C" fn gzip_ratio(
     // and a dot fit in data.
     unsafe {
         let shared = shared(r);
-        let (plain, packed) = if shared.is_null() {
-            (0, 0)
-        } else {
-            (*shared).sizes
-        };
-        if packed == 0 {
+        if shared.is_null() || (*shared).sizes.1 == 0 {
             (*v).set_not_found(1);
             return OK;
         }
+        let (plain, packed) = (*shared).sizes;
         let data: *mut u8 = ngx_pnalloc((*r).pool, 2 * 20 + 1).cast();
         if data.is_null() {
             return ERROR;
@@ -396,7 +383,7 @@ struct Ctx {
     busy: *mut ngx_chain_t,
     free: *mut ngx_chain_t,
     /// Output buffers allocated so far.
-    bufs: usize,
+    bufs: ngx_int_t,
     /// The size of the next one; 0 is for `first_size()` to decide.
     buf_size: usize,
     /// All output buffers are busy.
@@ -494,13 +481,21 @@ fn most_output(level: u32, length: i64) -> i64 {
     length.saturating_add(growth.max(MARGIN))
 }
 
-/// `ngx_free_chain()`, which is a macro: the link goes back to the pool.
-unsafe fn free_chain(pool: *mut ngx_pool_t, link: *mut ngx_chain_t) {
-    // SAFETY: the caller owns the link, which came from this pool.
+/// Takes the first buffer off a chain that is not empty. Its link goes back to the pool,
+/// as with `ngx_free_chain()`, which is a macro.
+unsafe fn pop(pool: *mut ngx_pool_t, chain: &mut *mut ngx_chain_t) -> *mut ngx_buf_t {
+    // SAFETY: the caller owns the chain, whose links came from this pool.
     unsafe {
-        (*link).next = (*pool).chain;
+        let link = *chain;
+        *chain = replace(&mut (*link).next, (*pool).chain);
         (*pool).chain = link;
+        (*link).buf
     }
+}
+
+/// The unread bytes in a buffer. Both pointers are null in one that only marks the end.
+fn unread(b: &ngx_buf_t) -> usize {
+    b.last.addr() - b.pos.addr()
 }
 
 /// An empty buffer that only passes on a flush. The filters after this one can hold
@@ -508,10 +503,8 @@ unsafe fn free_chain(pool: *mut ngx_pool_t, link: *mut ngx_chain_t) {
 unsafe fn flush_buf(r: *mut ngx_http_request_t) -> Result<*mut ngx_buf_t, Failed> {
     // SAFETY: r is live, and zeroed memory is a valid buffer without data.
     unsafe {
-        let b: *mut ngx_buf_t = ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()).cast();
-        if b.is_null() {
-            return Err(Failed);
-        }
+        let b = allocated(ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()))?;
+        let b: *mut ngx_buf_t = b.cast().as_ptr();
         (*b).set_flush(1);
         Ok(b)
     }
@@ -523,17 +516,14 @@ impl Ctx {
         // SAFETY: r is live. The cleanup data has room for a Shared, at nginx's
         // word alignment, which is enough: see the assertion above.
         unsafe {
-            let entry = ngx_pool_cleanup_add((*r).pool, size_of::<Shared>());
-            if entry.is_null() {
-                return Err(Failed);
-            }
+            let entry = allocated(ngx_pool_cleanup_add((*r).pool, size_of::<Shared>()))?.as_ptr();
             let conf = loc_conf(r);
             let length = (*r).headers_out.content_length_n;
             let level = if (0..=SMALL_BODY).contains(&length) {
                 (*conf).small_level
             } else {
                 (*conf).level
-            } as u32;
+            };
             // Most responses are small, so the first buffer is no larger than this
             // one should need. If it is too small, the rest takes another buffer
             // or, if there is only one, another round.
@@ -545,8 +535,8 @@ impl Ctx {
             let ctx = Self {
                 compressor: None,
                 level,
-                small_level: (*conf).small_level as u32,
-                window: (*conf).window as u8,
+                small_level: (*conf).small_level,
+                window: (*conf).window,
                 done: false,
                 log: (*(*r).pool).log,
                 input: ptr::null_mut(),
@@ -677,21 +667,17 @@ impl Ctx {
     /// False if there is nothing to do.
     unsafe fn load(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
         while self.in_buf.is_none() && self.flush == FlushCompress::None && !self.redo {
-            let link = self.input;
-            if link.is_null() {
+            if self.input.is_null() {
                 return Ok(false);
             }
             // SAFETY: r is live. The link was made by ngx_chain_add_copy() for this
             // context; its buffer is valid until it is consumed.
             unsafe {
-                let b = (*link).buf;
-                self.input = (*link).next;
-                free_chain((*r).pool, link);
-
+                let b = pop((*r).pool, &mut self.input);
                 if (*b).last_buf() != 0 {
                     self.flush = FlushCompress::Finish;
                 } else if (*b).flush() != 0 {
-                    if self.compressor.is_none() && (*b).pos == (*b).last {
+                    if self.compressor.is_none() && unread(&*b) == 0 {
                         // Nothing is compressed yet: only the header must go out.
                         // A body that comes in pieces keeps its level.
                         self.small_level = self.level;
@@ -700,7 +686,7 @@ impl Ctx {
                     }
                     self.flush = FlushCompress::Sync;
                 }
-                if (*b).pos != (*b).last {
+                if unread(&*b) != 0 {
                     self.in_buf = NonNull::new(b);
                 }
             }
@@ -717,16 +703,14 @@ impl Ctx {
         // SAFETY: r is live. in_buf is live, and the buffers in the input are null or live:
         // they are all from this call of the filter, and nothing writes to them here.
         unsafe {
-            // Both pointers are null in a buffer that only marks the end.
-            let length = |b: &ngx_buf_t| b.last.addr() - b.pos.addr();
-            let buffers = (*loc_conf(r)).buffers;
+            let ngx_bufs_t { num, size } = (*loc_conf(r)).buffers;
 
-            let mut waiting = self.in_buf.map_or(0, |b| length(b.as_ref()));
+            let mut waiting = self.in_buf.map_or(0, |b| unread(b.as_ref()));
             let mut ended = self.flush == FlushCompress::Finish;
             let mut link = self.input;
-            while !link.is_null() && waiting <= buffers.size {
+            while !link.is_null() && waiting <= size {
                 if let Some(b) = (*link).buf.as_ref() {
-                    waiting += length(b);
+                    waiting += unread(b);
                     ended |= b.last_buf() != 0;
                 }
                 link = (*link).next;
@@ -737,18 +721,20 @@ impl Ctx {
             // body. A single buffer is used for all of that, so it must not be small.
             // SSI can add large files, so if a filter rewrites the body, only a last
             // buffer proves that it is small.
-            let several = buffers.num > 1;
-            if waiting <= buffers.size && (ended || (several && zlibng_upstream_ended(r) != 0)) {
+            let several = num > 1;
+            let limit = if waiting <= size && (ended || (several && zlibng_upstream_ended(r) != 0))
+            {
                 let length = waiting as i64;
                 if length <= SMALL_BODY && (ended || zlibng_rewritten(r) == 0) {
                     self.level = self.small_level;
                 }
-                buffers.size.min(most_output(self.level, length) as usize)
+                most_output(self.level, length) as usize
             } else if several {
-                buffers.size.min(FIRST_SIZE)
+                FIRST_SIZE
             } else {
-                buffers.size
-            }
+                size
+            };
+            limit.min(size)
         }
     }
 
@@ -764,30 +750,27 @@ impl Ctx {
                 return Ok(self.out_buf);
             }
             if !self.free.is_null() {
-                let link = self.free;
-                self.free = (*link).next;
-                let b = NonNull::new((*link).buf).ok_or(Failed)?;
-                free_chain((*r).pool, link);
+                let b = allocated(pop((*r).pool, &mut self.free))?;
                 (*b.as_ptr()).set_flush(0);
                 self.out_buf = Some(b);
                 return Ok(Some(b));
             }
             let buffers = (*loc_conf(r)).buffers;
-            if self.bufs >= buffers.num as usize {
+            if self.bufs >= buffers.num {
                 self.nomem = true;
                 return Ok(None);
             }
             if self.buf_size == 0 {
                 self.buf_size = self.first_size(r);
             }
-            let b = NonNull::new(ngx_create_temp_buf((*r).pool, self.buf_size)).ok_or(Failed)?;
+            let b = allocated(ngx_create_temp_buf((*r).pool, self.buf_size))?;
             (*b.as_ptr()).tag = (&raw mut ngx_http_zlibng_filter_module).cast();
             (*b.as_ptr()).set_recycled(1);
             self.out_buf = Some(b);
             self.bufs += 1;
             log_line!(
                 NGX_LOG_DEBUG,
-                (*(*r).connection).log,
+                self.log,
                 "zlibng: output buffer {}, {} bytes",
                 self.bufs,
                 self.buf_size
@@ -809,10 +792,7 @@ impl Ctx {
         // the compressor reports how much it wrote.
         unsafe {
             let left = match self.in_buf.map(NonNull::as_ptr) {
-                Some(from) => slice::from_raw_parts(
-                    (*from).pos,
-                    (*from).last.offset_from((*from).pos) as usize,
-                ),
+                Some(from) => slice::from_raw_parts((*from).pos, unread(&*from)),
                 None => &[],
             };
             let (input, flush) = match left.get(..MAX_INPUT) {
@@ -871,7 +851,7 @@ impl Ctx {
                 self.done = true;
                 self.sizes.write(sizes);
                 self.release();
-                if (*b).pos == (*b).last {
+                if unread(&*b) == 0 {
                     (*b).set_temporary(0);
                 }
                 (*b).set_last_buf(1);
@@ -884,7 +864,7 @@ impl Ctx {
             if status.is_err() || (more && !progress) {
                 log_line!(
                     NGX_LOG_ALERT,
-                    (*(*r).connection).log,
+                    self.log,
                     "zlibng: compression failed: {status:?}"
                 );
                 return Err(Failed);
@@ -895,7 +875,7 @@ impl Ctx {
                 self.queue(r, b)?;
             } else if !more && flush == FlushCompress::Sync {
                 self.flush = FlushCompress::None;
-                if (*b).pos == (*b).last {
+                if unread(&*b) == 0 {
                     self.queue(r, flush_buf(r)?)?;
                 } else {
                     (*b).set_flush(1);
@@ -910,7 +890,7 @@ impl Ctx {
                 && self.input.is_null()
                 && self.in_buf.is_none()
                 && self.out_buf.is_some()
-                && (*b).pos != (*b).last
+                && unread(&*b) != 0
             {
                 self.queue(r, b)?;
                 return Ok(true);
@@ -927,10 +907,7 @@ impl Ctx {
     ) -> Result<(), Failed> {
         // SAFETY: r is live; out_last is the last link of out if that has any.
         unsafe {
-            let link = ngx_alloc_chain_link((*r).pool);
-            if link.is_null() {
-                return Err(Failed);
-            }
+            let link = allocated(ngx_alloc_chain_link((*r).pool))?.as_ptr();
             (*link).buf = b;
             (*link).next = ptr::null_mut();
             if self.out.is_null() {
