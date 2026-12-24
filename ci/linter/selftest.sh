@@ -1,24 +1,11 @@
 #!/usr/bin/env bash
-# ci/linter/selftest.sh -- negative controls for the lint gate itself.
-#
-# The gate is the thing that decides whether everything else is allowed to
-# land, so "the gate ran and said clean" has to be distinguishable from "the
-# gate ran nothing and said clean". That distinction is not observable from a
-# green lint job: a selector typo used to make run-all.sh print
-# "== all linters clean ==" and exit 0 having executed zero checkers.
-#
-# Every case here asserts the FAILING direction -- a check that only ever
-# asserts the passing direction cannot detect its own disarming.
+# Shows that the lint gate and the scripts of ci/ can fail: "clean" must differ from
+# "ran nothing". Every check asserts the failing direction.
 #
 # Usage:  ci/linter/selftest.sh
 # Exit:   0 all controls held, 1 one or more did not.
 #
-# Runs in under a minute and needs jq and gpg. No linter needs to be installed
-# (LINT_ONLY values are either bogus or rejected before dispatch; lint-nginx.sh is
-# plain grep).
-#
-# Extend: add a case() line. Keep each case asserting a specific exit status,
-# and prefer a case where the OLD, broken behaviour would have passed.
+# Needs jq and gpg, no linter.
 
 set -uo pipefail
 
@@ -41,21 +28,16 @@ case_() {
     fi
 }
 
-# The regression itself: an unmatched selector must be "could not run" (2),
-# not "clean" (0).
+# An unmatched selector is "could not run" (2), not "clean" (0).
 case_ 2 "unknown LINT_ONLY exits 2" \
     env LINT_ONLY=nosuchchecker ci/linter/run-all.sh
 
-# ...including when only SOME of the listed names are bogus in a way that
-# leaves nothing selected.
+# Also when every one of several names is unknown.
 case_ 2 "LINT_ONLY of only-bogus names exits 2" \
     env LINT_ONLY="c-lang shellscript" ci/linter/run-all.sh
 
-# The error names the offending value and the known checkers, or nobody can
-# act on it.
-# Captured first, not piped into grep: `set -o pipefail` would otherwise hand
-# the pipeline run-all.sh's exit 2 and the assertion would read as failed no
-# matter what the message said.
+# The message names the value and the known checkers. Captured first: with pipefail a
+# pipe into grep would give the exit 2 of run-all.sh.
 msg="$(env LINT_ONLY=nosuchchecker ci/linter/run-all.sh 2>&1)"
 if printf '%s\n' "$msg" | grep -q 'matched no checker; known: .*sh'; then
     echo "ok   unmatched-selector message names value and known checkers"
@@ -64,222 +46,19 @@ else
     rc=1
 fi
 
-# Positive control: the selector still selects. --list is used rather than a
-# real run so this stays independent of which linters are installed.
+# --list needs no linter.
 case_ 0 "--list works" ci/linter/run-all.sh --list
 
-# ----------------------------------------------------------------------------
-# workflow_policy.py -- the red path of each policy check.
-#
-# Every fixture below encodes a bypass that VALID YAML used to walk straight
-# through while the checks parsed workflows by regex. Each was verified in both
-# directions when it was written: red on the current parser, green on the
-# regex one. They are committed rather than planted in .github/workflows/ at
-# runtime so no cleanup failure can leave a probe workflow in the live tree.
-#
-# Extend: add a fixture directory with its own .github/workflows/ and a README
-# stating which bypass it encodes, then a policy_ line here.
+# The checks of workflow_policy.py, on short workflows that are wrong or right.
+case_ 0 "workflow_policy.py: its own tests" python3 ci/linter/test_workflow_policy.py
 
-policy_() {  # policy_ <expected-exit> <fixture> <subcommand>
-    local want="$1" fixture="$2" cmd="$3"
-    case_ "$want" "policy $cmd: $fixture" \
-        env "WORKFLOW_POLICY_ROOT=ci/linter/fixtures/policy/$fixture" \
-        python3 ci/linter/workflow_policy.py "$cmd"
-}
-
-# policy_msg_ <fixture> <subcommand> <grep-ere> -- red, and red for the STATED
-# reason.
-#
-# Exit status alone cannot tell a finding from a crash: an uncaught
-# AttributeError also exits 1, so a fixture asserting only `1` stays green when
-# the branch it covers is replaced by a traceback. That is not hypothetical --
-# deleting the `isinstance(spec, dict)` guard in check_secrets() made
-# secrets-untyped die on `None.get()` and every exit-1 control still passed.
-# Use this wherever the guard under test is what stops a crash.
-#
-# Captured first, not piped: pipefail would hand the pipeline the checker's
-# exit 1 and the assertion would read as failed whatever the message said.
-policy_msg_() {
-    local fixture="$1" cmd="$2" want_re="$3" out got
-    out="$(env "WORKFLOW_POLICY_ROOT=ci/linter/fixtures/policy/$fixture" \
-        python3 ci/linter/workflow_policy.py "$cmd" 2>&1)"; got=$?
-    if [ "$got" -eq 1 ] && printf '%s\n' "$out" | grep -qE "$want_re"; then
-        echo "ok   policy $cmd: $fixture (finding, not a crash)"
-    else
-        echo "FAIL policy $cmd: $fixture: expected exit 1 matching /$want_re/, got $got" >&2
-        printf '%s\n' "$out" | sed 's/^/       | /' >&2
-        rc=1
-    fi
-}
-
-# THE control that makes the rest mean anything: a fixture tree that is simply
-# a valid workflow must be GREEN on all three. Without it, a red on any bypass
-# fixture could be the fixture shape rather than the bypass.
-policy_ 0 clean runners
-policy_ 0 clean docs
-# Deliberately NO `policy_ 0 clean cadence`: the clean fixture has no
-# workflow_call member, so that line would assert green over an empty set --
-# vacuous, and indistinguishable from the check being broken. The green control
-# for cadence is member-with-push-ok below, which has a member to clear.
-
-# A `.yaml` workflow was invisible to every check: unchecked runner, unchecked
-# ports, undocumented gate.
-policy_ 1 bypass-yaml-extension runners
-policy_ 1 bypass-yaml-extension docs
-
-# The README badges: one missing, one for a workflow that is gone. The green one
-# has a workflow that only others call, which needs no badge.
-policy_msg_ docs-no-badge docs 'nightly\.yml has runs of its own but no badge'
-policy_msg_ docs-stale-badge docs 'workflow gone\.yml, which does not exist'
-policy_ 0 docs-call-only-ok docs
-
-# `on: [pull_request]` / `on: pull_request` are the same trigger as the mapping
-# form; both used to skip the runner-trust check, as did an inline
-# pull_request_target.
-policy_ 1 bypass-inline-events runners
-
-# A workflow_call member carrying its own `push:` runs twice per change and BOTH
-# runs are green, so nothing else in the toolchain notices. Every member here is
-# correct today, but only a per-file comment says so, and a comment does not
-# survive the next workflow copied in. These run as a PAIR: the -ok fixture is
-# the same file with `schedule:` (the intended shape), and without it the red
-# above is equally consistent with "any second trigger is flagged".
-policy_ 1 member-with-push cadence
-policy_ 0 member-with-push-ok cadence
-
-# The three ways a secret goes missing between a caller and a member, none of
-# which fails anything at the time it is introduced. `inherit` is green and
-# merely over-broad; an untyped declaration starts the call with an empty
-# string; GitHub refuses a call that passes an undeclared secret, though both
-# halves read as correct in isolation. These run as a GROUP with secrets-typed-ok:
-# this repo declares no secrets, so without a green fixture that DOES, the
-# three reds would be equally consistent with "any mention of a secret is
-# flagged" -- and the live check would be asserting green over an empty set.
-policy_ 1 secrets-inherit secrets
-# The same defect one repository over. The caller loop filtered to local
-# members BEFORE judging `inherit`, so a call to
-# `owner/repo/.github/workflows/x.yml@ref` was skipped -- the case where
-# `inherit` is WORST, since the secret set crosses a repository boundary to a
-# moving ref. Distinct from secrets-inherit: reordering that filter back below
-# the inherit branch leaves the local fixture red and only this one green.
-policy_ 1 secrets-inherit-external secrets
-# The third case that filter used to swallow: an external call whose `secrets:`
-# is neither a mapping nor `inherit`. `inherit` was hoisted above the filter,
-# but the SHAPE check stayed below it, so `secrets: false` on an external member
-# reported clean over a caller GitHub refuses to start. Exit 2, not 1 -- an
-# uninterpretable `secrets:` means the check did not run over that call, so
-# policy_msg_ (which hardcodes exit 1) cannot assert this one. Moving the shape
-# check back below `if not local` turns this fixture green while every other
-# secrets fixture stays exactly as it is.
-policy_ 2 secrets-malformed-external secrets
-# Message-asserted: a null spec is exactly the input that crashes `.get()` if
-# the isinstance guard is removed, and a traceback also exits 1.
-policy_msg_ secrets-untyped secrets 'declares secret .* untyped'
-# secrets-optional is NOT redundant with secrets-untyped. Disarming the
-# `required is not True` test left secrets-untyped red anyway -- it trips the
-# missing-key branch -- so the value test had no control of its own. A mutant
-# that survives is a branch nothing is gating.
-policy_ 1 secrets-optional secrets
-# ...and secrets-no-required-key is not redundant with EITHER. `NAME:` with
-# nothing under it parses to null, and null `is not True`, so the value branch
-# covers secrets-untyped even when the missing-key branch is deleted. Only a
-# spec that is a real mapping without the key separates the two.
-policy_ 1 secrets-no-required-key secrets
-policy_ 1 secrets-undeclared secrets
-# The mirror of secrets-undeclared, and the direction the check missed when
-# first written: member requires it, caller wires nothing.
-policy_ 1 secrets-required-not-wired secrets
-# The same with `$/`, GitHub's newer way to call a workflow of the same repository.
-policy_ 1 secrets-required-not-wired-self secrets
-policy_ 0 secrets-typed-ok secrets
-
-# A member without a secrets: block in the scalar and list spellings of `on:`,
-# and a member that reads a secret it never declares.
-policy_msg_ secrets-undeclared-short-on secrets 'job `scalar` passes secret'
-policy_msg_ secrets-undeclared-short-on secrets 'job `list` passes secret'
-policy_ 0 secrets-short-on-ok secrets
-policy_msg_ secrets-used-undeclared secrets 'reads secret `API_TOKEN` without declaring'
-policy_msg_ secrets-used-undeclared secrets 'reads secret `OTHER_KEY` without declaring'
-policy_ 0 secrets-used-declared-ok secrets
-
-# The order of verifier and binder, next to comments and commands that only name
-# one of them.
-policy_msg_ ports-order-commented-verifier ports 'at step 3, after step 2'
-for job in word nested expansion lines comment hidden pattern; do
-    policy_msg_ ports-order-odd-binder ports "test\.yml:$job runs .*has already bound"
-done
-policy_msg_ ports-order-odd-binder ports 'test\.yml:same binds the band earlier'
-policy_ 0 ports-order-nonbinding-ok ports
-
-# A mistyped pool label in a schedule-only workflow. The trust half of the
-# runners check does not apply to a workflow no fork can reach, and skipping it
-# used to skip the LABEL membership test with it -- while actionlint, the only
-# other thing that reads runner labels, stays silent on the `fromJSON(...)`
-# selectors this repo uses everywhere. Six selectors in bump.yml and ci-deep.yml
-# had no label checking at all. These two run as a PAIR: the -ok fixture is the
-# same file spelled correctly, and without it the red below is equally
-# consistent with "every non-PR-reachable workflow is now flagged".
-policy_ 1 schedule-only-runner-labels runners
-
-# The -ok fixture is checked through a TEMPORARY COPY whose selector is
-# regenerated from workflow_policy.py, rather than against the tracked file's
-# hardcoded selector. A hosted-only adopter, which step 13 tells to turn
-# SELF_HOSTED_ALLOWED off, otherwise sees this
-# POSITIVE control fail against a selector the fixture still spells the
-# skeleton's way: correct behaviour, confusing symptom, and it cost the
-# nginx-cache-turbo-module adoption a debugging detour on 2026-08-10.
-#
-# A COPY, not the tracked file: a selftest that rewrites a tracked fixture
-# leaves the tree dirty on every run, and a test which mutates the repo it is
-# testing is a worse problem than the stale fixture it fixes.
-ok_src="ci/linter/fixtures/policy/schedule-only-runner-labels-ok"
-approved="$(python3 ci/linter/fixture-selector.py)"
-sel_rc=$?
-if [ "$sel_rc" -eq 3 ]; then
-    # Hosted-only repo: SELF_HOSTED_ALLOWED is off, so there is no approved
-    # self-hosted selector for a positive control to assert. Say so rather
-    # than silently skipping -- a control that vanishes is the failure mode
-    # this whole file exists to catch.
-    echo "skip policy runners: schedule-only-runner-labels-ok (SELF_HOSTED_ALLOWED off: hosted-only)"
-elif [ "$sel_rc" -eq 0 ] && [ -n "$approved" ] && [ -d "$ok_src" ] \
-    && ok_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lint-okfix.XXXXXX")" \
-    && cp -r "$ok_src/." "$ok_tmp/" \
-    && python3 ci/linter/fixture-selector.py --write \
-        "$ok_tmp/.github/workflows/nightly.yml"; then
-    case_ 0 "policy runners: schedule-only-runner-labels-ok (selector from workflow_policy)" \
-        env "WORKFLOW_POLICY_ROOT=$ok_tmp" \
-        python3 ci/linter/workflow_policy.py runners
-    rm -rf "$ok_tmp"
-else
-    echo "FAIL policy runners: schedule-only-runner-labels-ok could not be set up" >&2
-    rc=1
-fi
-
-# WIRING CONTROLS. These assert that a checker is reachable at all, which is a
-# weaker claim than "it goes red on a defect" -- the red-direction probes need
-# real tools and live in each checker's header instead, so this file keeps its
-# no-linter-required property. They exist because both failures below were
-# silent: a checker nobody dispatches and a hook nobody runs look exactly like a
-# clean tree.
-#
-# core.hooksPath REPLACES .git/hooks/, so `pre-commit install` writes a file git
-# never reads. Measured 2026-08-02: trailing whitespace and a missing final
-# newline committed clean past the hooks whose only job is those two things.
-# .githooks/pre-commit therefore has to invoke pre-commit itself.
+# Wiring: a checker that nothing starts looks like a clean tree. core.hooksPath
+# replaces .git/hooks/, so the hook has to start pre-commit itself.
 case_ 0 "the commit hook invokes the pre-commit-config hooks" \
     grep -q '^ *pre-commit run' .githooks/pre-commit
 
-# run-all.sh dispatches by glob, so a checker that is not executable, or is
-# named outside the lint-*.sh pattern, is silently not run.
-# Every glob-discovered checker is named in the LINT_ONLY of lint.yml or
-# security-scanners.yml, and both name no other.
-#
-# run-all.sh picks checkers up by glob, but CI narrows the run to an explicit
-# allowlist, and nothing connected the two: a checker added to ci/linter/ ran
-# locally and in the pre-commit hook while being silently absent from every PR.
-# That is not a hypothetical -- ci-cadence shipped in 2026-08-06 and had never
-# run remotely when this control was written. A gate that runs everywhere except
-# the merge path is the one place it is load-bearing.
+# run-all.sh finds checkers by glob, but the workflows name them in LINT_ONLY: a new
+# one must not be missing there.
 missing=""
 only="$(sed -n 's/^ *LINT_ONLY: *//p' .github/workflows/lint.yml .github/workflows/security-scanners.yml)"
 for s in ci/linter/lint-*.sh; do
@@ -300,16 +79,8 @@ fi
 case_ 0 "lint-spelling is dispatched by run-all.sh" \
     bash -c 'ci/linter/run-all.sh --list | grep -q lint-spelling.sh'
 
-# Unparsable YAML is "could not run" (2), never "clean" -- GitHub may still
-# read a file this parser rejects, so a verdict over the rest of the tree would
-# be unsupported. Fixture is generated: a committed broken-YAML file would trip
-# yamllint on the real tree.
 badroot="$(mktemp -d)"
 trap 'rm -rf "$badroot"' EXIT INT TERM
-mkdir -p "$badroot/.github/workflows"
-printf 'on: [pull_request\njobs: {\n' > "$badroot/.github/workflows/broken.yml"
-case_ 2 "policy runners: unparsable YAML is exit 2, not clean" \
-    env "WORKFLOW_POLICY_ROOT=$badroot" python3 ci/linter/workflow_policy.py runners
 
 # A file list that cannot be made is "could not run" (2) too, not "no files" (0).
 mkdir "$badroot/bin"
@@ -588,7 +359,7 @@ case_ 1 "install-linters: a python3 that cannot import yaml is a failure" \
     "STUB_BIN=$inst/pipx-bin" "STUB_DEST=$inst/pipx-bin" "STUB_PIN=$(pin_ ruff)" \
     ci/linter/install-linters.sh
 
-# A path given as ./x selects the same checks as x. Each stub marks, by its exit
+# A path given as ./x selects the same files as x. Each stub marks, by its exit
 # status, that the checker got as far as the tool.
 dot="$badroot/dot"
 mkdir "$dot"
@@ -598,10 +369,9 @@ printf '#!/bin/sh\nexit 7\n' > "$dot/python3"
 chmod +x "$dot/"*
 case_ 1 "lint-yaml: ./ on a workflow still runs actionlint" \
     env "PATH=$dot:$PATH" ci/linter/lint-yaml.sh ./.github/workflows/ci.yml
-for n in ci-cadence ci-runners ci-secrets; do
-    case_ 7 "lint-$n: ./ on a workflow still runs the check" \
-        env "PATH=$dot:$PATH" "ci/linter/lint-$n.sh" ./.github/workflows/ci.yml
-done
+# The rules compare files, so they run whichever files are given.
+case_ 7 "lint-workflows: a README alone still runs the checks" \
+    env "PATH=$dot:$PATH" ci/linter/lint-workflows.sh README.md
 
 # A name with a space, a non-ASCII letter or a newline is one file in every mode.
 # Each file has trailing whitespace, so lint-nginx.sh must report exactly it.
@@ -691,11 +461,9 @@ export -f required_
 case_ 1 "required checks: a renamed job is noticed" \
     says_ "only in ci.yml: Security Scanners / Renamed" bash -c 'required_ "$1"' _ "$renamed"
 
-# bump-pr.sh, in a repository of its own with a stub for GitHub. The stub logs its
-# arguments, makes the commit from what it is sent, and refuses auto-merge as GitHub
-# does. It can not show that GitHub waits for a check that is red, still running or
-# missing: that is GitHub's part. The script's part is to see that the check is
-# required, and never to merge by itself.
+# bump-pr.sh, in a repository of its own with a stub for GitHub, which makes the commit
+# from what it is sent and refuses auto-merge as GitHub does. That GitHub waits for a
+# required check is its part; the script's is to see that each one is required.
 pr="$badroot/pr"
 mkdir -p "$pr/ci/tools" "$pr/bin"
 cp ci/tools/bump-pr.sh ci/tools/required-checks.json "$pr/ci/tools/"
@@ -813,11 +581,6 @@ case_ 1 "bump-pr: nothing changed, no call to GitHub" grep -q . "$pr/log"
 # ----------------------------------------------------------------------------
 # CI Deep, the badges, the runs that CI Deep starts, and the scan for secrets.
 
-policy_msg_ docs-call-only-badge docs 'badge for member\.yml, which only others call'
-policy_msg_ docs-badge-in-code docs 'ci\.yml has runs of its own but no badge'
-policy_msg_ docs-badge-in-fence docs 'ci\.yml has runs of its own but no badge'
-policy_msg_ docs-badge-in-comment docs 'ci\.yml has runs of its own but no badge'
-
 # deep_ <exit> <output text> <description> <command that breaks a copy of the tree>
 deep_() {
     local tree="$badroot/deep"
@@ -830,7 +593,7 @@ deep_() {
     case_ "$1" "ci-deep: $3" says_ "$2" env "WORKFLOW_POLICY_ROOT=$tree" \
         python3 ci/linter/workflow_policy.py deep
 }
-deep_ 0 "lint-ci-deep: CI Deep has" "the tree as it is" true
+deep_ 0 "ci-deep: CI Deep has" "the tree as it is" true
 deep_ 1 "stage new of ci/run.sh is not in CI Deep" "a stage that CI Deep does not run" \
     "printf 'stage_new() {\n    true\n}\n' >> ci/run.sh"
 deep_ 1 "job extra of ci.yml is not started by CI Deep" "a job of ci.yml that CI Deep lacks" \
@@ -1051,6 +814,38 @@ rel_ 0 "attempt 2: every part passed" "the jobs of the latest attempt are read" 
 rel_ 2 "runs of CI Deep cannot be read" "a list that cannot be read" "" success STUB_LIST_RC=1
 rel_ 2 "cannot be read" "jobs that cannot be read" "$green" success STUB_JOBS_RC=1
 case_ 2 "release-check: a short commit is refused" ci/tools/release-check.sh 1111111
+
+# A file under ci/ that ci/, .github/ or .githooks/ names has to exist: a comment or a
+# workflow that names a file that went misleads. Exit 2 when no path is named at all.
+# paths_ <tree>
+paths_() (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    cd "$1" || exit 2
+    hits="$(git grep -InoP '(?<![\w-])ci/[\w./-]*\.[A-Za-z]\w*' -- ci .github .githooks)" || exit 2
+    bad=0
+    while IFS=: read -r file line path; do
+        [ -e "$path" ] || { echo "$file:$line: no file $path"; bad=1; }
+    done <<< "$hits"
+    exit "$bad"
+)
+case_ 0 "paths: every file under ci/ that is named exists" paths_ .
+# planted_ <exit> <file> <line with %s for the folder> <description>
+# The folder is filled in here, so that this file does not name the missing path.
+planted_() {
+    local tree="$badroot/paths"
+    rm -rf "$tree"
+    mkdir -p "$tree/ci" "$tree/.github/workflows"
+    "${clean_env[@]}" git -C "$tree" init -q
+    printf '# ci/run.sh\n' > "$tree/ci/run.sh"
+    # shellcheck disable=SC2059
+    printf "$3\n" ci >> "$tree/$2"
+    "${clean_env[@]}" git -C "$tree" add -A
+    case_ "$1" "paths: $4" says_ "${5:-}" env -u GIT_DIR bash -c "$(declare -f paths_); paths_ \"\$0\"" "$tree"
+}
+planted_ 0 ci/run.sh '# see %s/run.sh.' "a file that exists"
+planted_ 1 ci/run.sh '# see %s/gone.sh' "a missing file in a comment" "ci/run.sh:2: no file"
+planted_ 1 .github/workflows/x.yml '      - run: ./%s/tools/gone.py' "a missing file in a workflow" \
+    ".github/workflows/x.yml:1: no file"
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

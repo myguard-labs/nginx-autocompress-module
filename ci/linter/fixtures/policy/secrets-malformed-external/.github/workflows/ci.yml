@@ -1,7 +1,0 @@
-name: CI
-on:
-  pull_request:
-jobs:
-  release:
-    uses: myguard-labs/nginx-skeleton-module/.github/workflows/lint.yml@master
-    secrets: false

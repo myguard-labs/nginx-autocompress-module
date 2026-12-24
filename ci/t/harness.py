@@ -77,11 +77,11 @@ def wait_for(condition, what, seconds=10):
 class Nginx:
     """One nginx with a single worker on a free loopback port.
 
-    The module has no directives, so the same configuration works without it;
+    add_cleanup takes its stop(); without one, the caller stops it. The module has no directives, so the same configuration works without it;
     nginx's own gzip then does the work.
     """
 
-    def __init__(self, http, root, module=True, listen="", outer=""):
+    def __init__(self, http, root, add_cleanup=None, module=True, listen="", outer=""):
         self.work = Path(tempfile.mkdtemp(prefix="zlibng-test-"))
         self.log = self.work / "error.log"
         self.process = None
@@ -90,6 +90,8 @@ class Nginx:
         for _ in range(5):
             self.port = free_port()
             if self._start(http, root, module, listen, outer):
+                if add_cleanup:
+                    add_cleanup(self.stop)
                 return
         raise RuntimeError(f"nginx did not start:\n{self.log_text()}")
 
@@ -245,7 +247,7 @@ class Upstream(ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, routes):
+    def __init__(self, routes, add_cleanup):
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
@@ -262,6 +264,21 @@ class Upstream(ThreadingHTTPServer):
                     self.send_header(name, value)
                 self.end_headers()
 
+            def reply(self, body, headers=(), status=200):
+                """A whole reply with its length. The length comes after the other
+                headers, or where they have "Content-Length": None."""
+                headers = dict(headers)
+                headers["Content-Length"] = str(len(body))
+                self.start(status, headers)
+                self.wfile.write(body)
+
+            def chunks(self, pieces):
+                """A whole chunked reply, each piece in a chunk of its own."""
+                self.start_chunked()
+                for piece in pieces:
+                    self.chunk(piece)
+                self.chunk(b"")
+
             def start_chunked(self):
                 self.start(headers={"Transfer-Encoding": "chunked"})
 
@@ -274,10 +291,30 @@ class Upstream(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.port = self.server_address[1]
         threading.Thread(target=self.serve_forever, daemon=True).start()
+        add_cleanup(self.stop)
 
     def stop(self):
         self.shutdown()
         self.server_close()
+
+
+class Flushes:
+    """A route that sends a piece only after the client has decoded the one before,
+    which the client says with decoded.release()."""
+
+    def __init__(self, noise, patience):
+        self.pieces = [noise[:size] for size in (1, 5000, 8192, 1, 60000, 100)]
+        self.patience = patience
+        self.decoded = threading.Semaphore(0)
+
+    def __call__(self, request):
+        request.start_chunked()
+        for piece in self.pieces:
+            request.chunk(piece)
+            if not self.decoded.acquire(timeout=self.patience):
+                request.close_connection = True
+                return
+        request.chunk(b"")
 
 
 class Response:

@@ -33,4 +33,4 @@ jobs:
       - run: ci/linter/run-all.sh
         env:
           # One line: selftest.sh reads it.
-          LINT_ONLY: nginx python sh yaml spelling ci-runners ci-cadence ci-deep ci-secrets docs-drift gitleaks
+          LINT_ONLY: nginx python sh yaml spelling workflows gitleaks

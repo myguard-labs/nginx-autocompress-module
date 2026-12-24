@@ -20,19 +20,11 @@ LINT_ONLY="sh python" ci/linter/run-all.sh
 | `sh` | shell scripts | shellcheck from warning | Lint |
 | `yaml` | `*.yml` | yamllint, actionlint, zizmor (pedantic) | Lint |
 | `spelling` | all text | codespell | Lint |
-| `ci-runners` | workflows | only GitHub's runners or the `POOL` variable, no `pull_request_target` | Lint |
-| `ci-cadence` | workflows | only `ci.yml` starts on a pull request | Lint |
-| `ci-deep` | workflows, `ci/run.sh`, `ci/tools/env.sh` | CI Deep has every stage, every job of `ci.yml` and every server | Lint |
-| `ci-secrets` | workflows | secrets are passed by name | Lint |
-| `docs-drift` | workflows, README | a badge for every workflow with runs of its own and none for one without, no link to a missing one | Lint |
+| `workflows` | workflows, README, `ci/run.sh`, `ci/tools/env.sh` | `workflow_policy.py`: only GitHub's runners or the `POOL` variable, no `pull_request_target`; only `ci.yml` starts on a pull request; CI Deep has every stage, every job of `ci.yml` and every server; a called workflow gets no secret; a badge for every workflow with runs of its own and none for one without, no link to a missing one | Lint |
 | `gitleaks` | what is staged | gitleaks, pinned in `install-linters.sh` | Lint |
 
 Clippy needs a built nginx, so it is a stage of `ci/run.sh` instead.
 
-`selftest.sh` shows that the checks can fail: it runs the workflow checks on the wrong
-workflows in `fixtures/`, and compares the list of checkers with what CI runs.
-
-The scripts come from
-[nginx-skeleton-module](https://github.com/myguard-labs/nginx-skeleton-module).
-`rust` and `deps` are new here. Not taken over: `perl`, `ci-ports` (the tests use free
-ports) and the two that check the skeleton itself.
+`selftest.sh` shows that the checks can fail: it runs the tests of the workflow checks
+(`test_workflow_policy.py`) and compares the list of checkers with what CI runs. It also
+fails when a file under `ci/` that `ci/`, `.github/` or `.githooks/` names does not exist.

@@ -37,8 +37,7 @@ def half(request):
 
 class Server(unittest.TestCase):
     def setUp(self):
-        upstream = Upstream({"half": half})
-        self.addCleanup(upstream.stop)
+        upstream = Upstream({"half": half}, self.addCleanup)
         pages = {f"{size}.html": DATA[:size] for size in SIZES} | {"noise.html": NOISE}
         root = web_root(pages, self.addCleanup)
         levels = "".join(
@@ -46,8 +45,9 @@ class Server(unittest.TestCase):
             for level in LEVELS
         )
         origin = f"proxy_pass http://127.0.0.1:{upstream.port}/; proxy_buffering off;"
-        self.nginx = Nginx(f"gzip on;\n{levels} location /up/ {{ {origin} }}", root)
-        self.addCleanup(self.nginx.stop)
+        self.nginx = Nginx(
+            f"gzip on;\n{levels} location /up/ {{ {origin} }}", root, self.addCleanup
+        )
 
     def get(self, level, size):
         response = fetch(self.nginx.port, f"/level{level}/{size}.html", GZIP)

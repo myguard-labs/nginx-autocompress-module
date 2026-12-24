@@ -83,9 +83,9 @@ class Cache(unittest.TestCase):
                 "header_first": header_first,
                 "held": held,
                 "cut_off": cut_off,
-            }
+            },
+            self.addCleanup,
         )
-        self.addCleanup(upstream.stop)
         self.nginx = Nginx(
             f"""
             gzip on;
@@ -112,8 +112,8 @@ class Cache(unittest.TestCase):
             }}
             """,
             root,
+            self.addCleanup,
         )
-        self.addCleanup(self.nginx.stop)
         self.seen = 0
 
     def events(self):

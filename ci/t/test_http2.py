@@ -5,11 +5,10 @@ import re
 import socket
 import struct
 import subprocess
-import threading
 import unittest
 import zlib
 
-from harness import Nginx, Upstream, gunzip, wait_for, web_root
+from harness import Flushes, Nginx, Upstream, gunzip, wait_for, web_root
 
 # Frame types and flags, RFC 9113 section 6.
 DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6, 7, 8
@@ -23,11 +22,10 @@ WINDOW = 65535  # the protocol's default
 PATIENCE = 120
 
 NOISE = random.Random(3).randbytes(1 << 20)
-FLUSHES = [NOISE[:size] for size in (1, 5000, 8192, 1, 60000, 100)]
 # Each is its own page, and much more than the buffers of its location hold.
 STREAMS = {f"/few/{n}.html": random.Random(10 + n).randbytes(60_000) for n in range(6)}
 
-decoded = threading.Semaphore(0)
+flushes = Flushes(NOISE, PATIENCE)
 
 
 def literal(index, value):
@@ -129,17 +127,6 @@ class H2:
         return gunzip(state["body"])
 
 
-def flushes(request):
-    """Sends a piece only after the client has decoded the one before."""
-    request.start_chunked()
-    for piece in FLUSHES:
-        request.chunk(piece)
-        if not decoded.acquire(timeout=PATIENCE):
-            request.close_connection = True
-            return
-    request.chunk(b"")
-
-
 def setUpModule():
     global nginx, rate_log, upstream
     pages = {"noise.html": NOISE, "small.html": b"small page " * 100}
@@ -147,8 +134,7 @@ def setUpModule():
     (root / "few").mkdir()
     for path, body in STREAMS.items():
         (root / path[1:]).write_bytes(body)
-    upstream = Upstream({"flushes": flushes})
-    unittest.addModuleCleanup(upstream.stop)
+    upstream = Upstream({"flushes": flushes}, unittest.addModuleCleanup)
     rate_log = root / "rate.log"
     nginx = Nginx(
         f"""
@@ -164,6 +150,7 @@ def setUpModule():
         location /flushes {{ proxy_pass http://127.0.0.1:{upstream.port}; proxy_buffering off; }}
         """,
         root,
+        unittest.addModuleCleanup,
         # 100m only without a ratio, after the header went out: in the body filter.
         # Both rates are too high to slow a test down.
         outer="""
@@ -171,7 +158,6 @@ def setUpModule():
         log_format rate "$rate";
         """,
     )
-    unittest.addModuleCleanup(nginx.stop)
 
 
 class Http2(unittest.TestCase):
@@ -225,7 +211,7 @@ class Http2(unittest.TestCase):
         client = self.connect()
         stream = client.request("/flushes")
         decoder = zlib.decompressobj(31)
-        for number, piece in enumerate(FLUSHES):
+        for number, piece in enumerate(flushes.pieces):
             plain = b""
             while len(plain) < len(piece):
                 _, data = client.next_data()
@@ -233,9 +219,9 @@ class Http2(unittest.TestCase):
                 plain += decoder.decompress(data)
                 self.assertFalse(client.streams[stream]["done"], f"ended at piece {number}")
             self.assertTrue(plain == piece, f"piece {number} differs")
-            decoded.release()
+            flushes.decoded.release()
         client.finish(stream)
-        self.assertTrue(client.body(stream) == b"".join(FLUSHES))
+        self.assertTrue(client.body(stream) == b"".join(flushes.pieces))
 
     def test_small_window(self):
         """The filter fills its buffers, waits for the window, and goes on."""

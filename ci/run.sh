@@ -111,8 +111,7 @@ run_parts() {
 }
 
 stage_test() {
-    ./ci/tools/build-zstd.sh
-    ./ci/tools/build-brotli.sh
+    ./ci/tools/build-filter.sh zstd brotli
     # The parts share the downloaded tarballs, so these are fetched before them.
     local tmp
     tmp="$(mktemp -d)"
@@ -154,15 +153,13 @@ request_tests() {
 
 stage_valgrind() {
     ./ci/tools/build-nginx.sh valgrind
-    ./ci/tools/build-zstd.sh
-    ./ci/tools/build-brotli.sh
+    ./ci/tools/build-filter.sh zstd brotli
     NGINX_BIN="$NGINX_DIR-valgrind/objs/${NGINX_BIN##*/}" python3 ci/tools/memcheck.py valgrind
 }
 
 stage_asan() {
     ./ci/tools/build-nginx.sh plain asan
-    ./ci/tools/build-zstd.sh
-    ./ci/tools/build-brotli.sh
+    ./ci/tools/build-filter.sh zstd brotli
     NGINX_BUILD_DIR="$NGINX_DIR-asan/objs" CARGO_TARGET_DIR="$ROOT/target/asan" \
         CC=clang CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g" \
         RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 \
@@ -211,8 +208,7 @@ stage_coverage() {
     # The build scripts wrote profiles too.
     rm -rf "$dir/profiles"
     local MODULE_SO="$dir/release/${MODULE_SO##*/}"
-    ./ci/tools/build-zstd.sh
-    ./ci/tools/build-brotli.sh
+    ./ci/tools/build-filter.sh zstd brotli
     request_tests
     "$tools/llvm-profdata" merge -sparse "$dir"/profiles/*.profraw -o "$dir/all.profdata"
     "$tools/llvm-cov" report "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT"/src/*.rs |

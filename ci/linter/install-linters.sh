@@ -1,29 +1,14 @@
 #!/usr/bin/env bash
-# ci/linter/install-linters.sh -- install every linter ci/linter/ needs.
-#
-# Order of preference, per tool: apt-get (distro-managed, no PEP 668 fight)
-# -> pipx/pip (Python tools apt does not carry) -> upstream binary (actionlint,
-# gitleaks)
-# -> ci/tools/install-tools.sh (rustfmt, cargo-deny). Nothing here is a silent
-# skip: a tool that fails to install prints why and the script exits non-zero,
-# so a half-installed toolchain cannot masquerade as a working gate.
+# Install every linter that ci/linter/ needs: apt-get, then pipx, then a release
+# binary, then ci/tools/install-tools.sh. A tool that cannot be installed is an error.
 #
 # Usage:
 #   ci/linter/install-linters.sh            install what is missing
 #   ci/linter/install-linters.sh --check    report only, install nothing
 #   ci/linter/install-linters.sh --force    reinstall even if present
 #
-# Needs sudo for the apt-get step. The pipx step installs into pipx's bin
-# directory, usually ~/.local/bin. In a GitHub job (GITHUB_PATH set) the
-# script puts that directory first on PATH, also for the later steps.
-# Elsewhere, put it on PATH yourself.
-#
-# Side effects: apt-get install, pipx install, rustup, one curl of the
-# actionlint release tarball into /usr/local/bin, and in a GitHub job one
-# line in $GITHUB_PATH.
-#
-# Extend: add a line to the APT/PIPX lists. Anything needing a bespoke
-# install gets its own function at the bottom, next to install_actionlint.
+# Needs sudo for apt-get. pipx installs into its bin directory, usually
+# ~/.local/bin; in a GitHub job the script puts that first on PATH.
 
 set -uo pipefail
 
@@ -31,7 +16,7 @@ CHECK=0 FORCE=0
 case "${1:-}" in
     --check) CHECK=1 ;;
     --force) FORCE=1 ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     "") ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
 esac
@@ -46,41 +31,20 @@ APT_TOOLS=(
     "flawfinder:flawfinder"      # C, risky-API scan
     "yamllint:yamllint"          # YAML
 )
-# Python IMPORTS, not executables, so `command -v` cannot see them and they
-# need their own list -- checked with `python3 -c "import <mod>"`.
-#
-# PyYAML is a hard requirement of ci/linter/workflow_policy.py, which refuses
-# to run without it rather than falling back to a regex scan. Every policy
-# check it makes was bypassable by valid YAML while it parsed workflows by
-# regex, so "degrade quietly to the old behaviour" is the one option that is
-# worse than failing the job.
+# Python imports, checked with python3 -c "import <mod>". workflow_policy.py refuses
+# to run without PyYAML.
 PY_MODULES=(
     "yaml:python3-yaml"          # ci/linter/workflow_policy.py
 )
-# Not in Debian/Ubuntu at the versions this repo targets -> Python packaging.
-# pipx, not pip: PEP 668 marks the system interpreter externally-managed, so a
-# bare `pip3 install` fails on Debian 12+ and `--break-system-packages` is a
-# worse answer than an isolated venv per tool.
+# pipx, not pip: the system Python is externally managed (PEP 668).
+# A pin keeps local lint and CI the same. zizmor and codespell are not pinned: new
+# rules and words are the point. .githooks/pre-commit needs pre-commit.
 PIPX_TOOLS=(
-    "ruff:ruff==0.17.8"                # Python lint + format check, pinned:
-                                      # an unpinned ruff changes findings under
-                                      # you and local stops matching CI, same
-                                      # reasoning as the semgrep pin below.
-    "zizmor:zizmor"                   # GitHub Actions security audit. Not
-                                      # pinned: its rule set is the point, and a
-                                      # frozen security scanner stops finding
-                                      # what it was added for. A new rule going
-                                      # red is a finding to triage, not drift.
-    "semgrep:semgrep==1.190.0"        # C, pinned to the CI version on purpose:
-                                      # an unpinned semgrep changes findings
-                                      # under you and local stops matching CI.
-    "codespell:codespell"             # ci/linter/lint-spelling.sh. Unpinned: the
-                                      # dictionary is the point, and a new entry
-                                      # going red is one typo to fix, not drift.
-    "pre-commit:pre-commit"           # .githooks/pre-commit runs the
-                                      # .pre-commit-config.yaml hooks too, and
-                                      # treats its absence as exit 2 rather than
-                                      # skipping the secret and C SAST gates.
+    "ruff:ruff==0.17.8"
+    "zizmor:zizmor"
+    "semgrep:semgrep==1.190.0"
+    "codespell:codespell"
+    "pre-commit:pre-commit"
 )
 have() { command -v "$1" >/dev/null 2>&1; }
 step() { printf '\n== %s\n' "$*"; }
@@ -146,9 +110,8 @@ done
 
 step "pipx"
 have pipx || $SUDO apt-get install -y --no-install-recommends pipx || rc=1
-# A self-hosted runner can have older copies on PATH and lack pipx's bin
-# directory there. This comes before the loop, so the loop tests the PATH that
-# the linters get.
+# A self-hosted runner can have older copies on PATH without pipx's bin directory.
+# This comes before the loop, so the loop tests the PATH that the linters get.
 if [ -n "${GITHUB_PATH:-}" ]; then
     if bin="$(pipx environment --value PIPX_BIN_DIR)" && [ -n "$bin" ]; then
         export PATH="$bin:$PATH"
@@ -158,15 +121,8 @@ if [ -n "${GITHUB_PATH:-}" ]; then
         rc=1
     fi
 fi
-# A pinned spec (tool==version) must end up at THAT version, so presence of the
-# binary is not enough to skip the install: `have semgrep` is true for any
-# version, including the one the pin was just bumped away from. Compare the
-# installed version against the pin and reinstall when it differs.
-#
-# --force is required on the reinstall path. A bare `pipx install` against an
-# existing venv prints "already seems to be installed", keeps the old version
-# and exits 0 -- so the previous `pipx install || pipx install --force` fallback
-# could never fire, and the pin silently never moved.
+# A pinned tool must be at that version, not only present. --force, because a plain
+# pipx install keeps an existing older version and exits 0.
 for e in "${PIPX_TOOLS[@]}"; do
     tool="${e%%:*}"; spec="${e#*:}"
     want="" ; case "$spec" in *==*) want="${spec##*==}" ;; esac
@@ -174,18 +130,14 @@ for e in "${PIPX_TOOLS[@]}"; do
     if [ "$FORCE" -eq 1 ] || ! have "$tool"; then
         need=1
     elif [ -n "$want" ]; then
-        # Unpinned tools (zizmor) have no target version to compare against and
-        # are intentionally left at whatever is installed.
         got="$("$tool" --version 2>/dev/null | head -1)"
-        # --version output varies (bare "1.2.3" vs "tool 1.2.3"); match the
-        # version as a whole word rather than assuming a format.
+        # The output of --version varies: match the version as a whole word.
         case " $got " in *" $want "*) ;; *) need=1 ;; esac
     fi
     if [ "$need" -eq 1 ]; then
         echo "installing: $spec"
         pipx install --force "$spec" || rc=1
-        # pipx installs into its own directory. An older copy earlier on PATH
-        # still wins, so check which version runs now.
+        # An older copy earlier on PATH still wins.
         if [ -n "$want" ]; then
             hash -r
             got="$("$tool" --version 2>/dev/null | head -1)"
@@ -199,66 +151,37 @@ for e in "${PIPX_TOOLS[@]}"; do
     fi
 done
 
-install_actionlint() {
-    # No apt package on the target releases and no pip/cpan equivalent: a Go
-    # binary from the upstream release, pinned by version AND sha256.
-    #
-    # The digest is COMPARED, not printed. Printing `sha256sum` and moving on
-    # reads as a verification step but installs whatever arrived -- worse than
-    # no check, because it stops anyone from adding a real one. Version and
-    # digest sit on adjacent lines for the same reason .github/versions.env
-    # does it: a version must not be able to move while its digest stays behind.
-    # From the upstream release's actionlint_<ver>_checksums.txt.
-    local ver="1.7.12"
-    local sha="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
-    local tmp
-    tmp="$(mktemp -d)"
-    curl -fsSL -o "$tmp/al.tgz" \
-        "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz" || return 1
-    if ! printf '%s  %s\n' "$sha" "$tmp/al.tgz" | sha256sum -c - >/dev/null 2>&1; then
-        echo "actionlint ${ver}: sha256 mismatch" >&2
-        echo "  expected: $sha" >&2
-        echo "  got:      $(sha256sum < "$tmp/al.tgz" | cut -d' ' -f1)" >&2
-        rm -rf "$tmp"
-        return 1
+# install_release <name> <version> <sha256> <url>: the program <name> from a release's
+# tarball, into /usr/local/bin. Nothing is unpacked before the checksum matches.
+install_release() {
+    local name="$1" ver="$2" sha="$3" url="$4" tmp status=1
+    step "$name"
+    if [ "$FORCE" -ne 1 ] && have "$name"; then
+        echo "present: $(command -v "$name")"
+        return
     fi
-    tar -xzf "$tmp/al.tgz" -C "$tmp" actionlint || return 1
-    $SUDO install -m0755 "$tmp/actionlint" /usr/local/bin/actionlint || return 1
-    rm -rf "$tmp"
+    tmp="$(mktemp -d)" || { echo "$name install failed" >&2; rc=1; return; }
+    if curl -fsSL --retry 3 --max-time 300 -o "$tmp/release.tgz" "$url"; then
+        if ! printf '%s  %s\n' "$sha" "$tmp/release.tgz" | sha256sum -c - >/dev/null 2>&1; then
+            echo "$name $ver: sha256 mismatch" >&2
+            echo "  expected: $sha" >&2
+            echo "  got:      $(sha256sum < "$tmp/release.tgz" | cut -d' ' -f1)" >&2
+        elif tar -xzf "$tmp/release.tgz" -C "$tmp" "$name" &&
+            $SUDO install -m0755 "$tmp/$name" "/usr/local/bin/$name"; then
+            status=0
+        fi
+    fi
+    rm -rf "${tmp:?}"
+    [ "$status" -eq 0 ] || { echo "$name install failed" >&2; rc=1; }
 }
 
-step "actionlint"
-if [ "$FORCE" -eq 1 ] || ! have actionlint; then
-    install_actionlint || { echo "actionlint install failed" >&2; rc=1; }
-else
-    echo "present: $(command -v actionlint)"
-fi
-
-install_gitleaks() {
-    # A release binary like actionlint: pinned by version AND sha256, from the
-    # release's gitleaks_<ver>_checksums.txt.
-    local ver="8.30.1"
-    local sha="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
-    local tmp
-    tmp="$(mktemp -d)"
-    curl -fsSL --retry 3 --max-time 300 -o "$tmp/gl.tgz" \
-        "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" || return 1
-    if ! printf '%s  %s\n' "$sha" "$tmp/gl.tgz" | sha256sum -c - >/dev/null 2>&1; then
-        echo "gitleaks ${ver}: sha256 mismatch" >&2
-        rm -rf "$tmp"
-        return 1
-    fi
-    tar -xzf "$tmp/gl.tgz" -C "$tmp" gitleaks || return 1
-    $SUDO install -m0755 "$tmp/gitleaks" /usr/local/bin/gitleaks || return 1
-    rm -rf "$tmp"
-}
-
-step "gitleaks"
-if [ "$FORCE" -eq 1 ] || ! have gitleaks; then
-    install_gitleaks || { echo "gitleaks install failed" >&2; rc=1; }
-else
-    echo "present: $(command -v gitleaks)"
-fi
+# Each version and sha256 is from the release's <name>_<version>_checksums.txt.
+ver=1.7.12 sha=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+install_release actionlint "$ver" "$sha" \
+    "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz"
+ver=8.30.1 sha=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+install_release gitleaks "$ver" "$sha" \
+    "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz"
 
 step "Rust tools"
 if [ "$FORCE" -eq 1 ] || ! have rustfmt || ! have cargo-deny; then

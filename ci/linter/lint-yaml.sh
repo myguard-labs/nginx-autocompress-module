@@ -1,41 +1,13 @@
 #!/usr/bin/env bash
-# ci/linter/lint-yaml.sh -- yamllint over every *.yml/*.yaml, plus actionlint
-# over .github/workflows/*.
+# yamllint over every YAML file (warnings do not fail it), and actionlint and zizmor
+# over the workflows. actionlint reads syntax, zizmor the attack surface: pedantic,
+# because the default persona passes here, and offline, as a hook has no token.
+# An inapplicable finding gets a # zizmor: ignore[rule] at its line, with the reason.
 #
-# Workflows are code that fails silently: a bad `if:` expression, an unknown
-# context or a shell error inside a `run:` block does not stop the run, it
-# makes the job pass while checking nothing. actionlint is the only checker
-# here that reads them as GitHub Actions rather than as YAML.
-#
-#   -ignore 'reusable workflow call "\$/...'
-#       GitHub reads `uses: $/...` as this repository since July 2026, and zizmor
-#       wants it instead of `./`. actionlint 1.7.12 does not know it yet.
-#   SHELLCHECK_OPTS=-Swarning
-#       actionlint's embedded shellcheck otherwise reports at info while
-#       lint-sh.sh gates at warning -- same finding, two verdicts.
-#
-# No --strict on yamllint, on purpose: warnings (long inline `run:` lines) stay
-# visible without failing the gate, errors still block. The rule set lives in
-# .yamllint at the repo root so editors and this script agree.
-#
-# actionlint and zizmor are not alternatives: actionlint reads a workflow as
-# SYNTAX (bad if:, unknown context, shell error in run:), zizmor reads it as an
-# ATTACK SURFACE (template injection, dangerous triggers, leaked credentials,
-# unpinned actions, over-broad permissions). This repo targets self-hosted
-# runners, where a workflow-level mistake is arbitrary code execution on the
-# build host -- so the security pass is not optional here.
-#
-# --persona=pedantic, not the default: the default already passes on this tree,
-# so gating on it would never go red. Pedantic is what caught the matrix
-# interpolations in ci-deep.yml and the undocumented CodeQL permissions. Findings
-# that are genuinely inapplicable get a `# zizmor: ignore[rule]` at the line,
-# with the reason -- never a blanket rule disable in zizmor.yml.
-#
-# --offline: no API calls from a commit hook. The online audits need a token and
-# only add repo-settings context, which belongs in a periodic review, not here.
+# The -ignore below: GitHub reads uses: $/... as this repository and zizmor wants it,
+# actionlint 1.7.12 does not know it. SHELLCHECK_OPTS: the level of lint-sh.sh.
 #
 # Usage: ci/linter/lint-yaml.sh [files...]   Env: LINT_MODE=staged|all
-# Extend: yamllint rules live in .yamllint at the repo root.
 
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"

@@ -14,14 +14,24 @@ import zlib
 from pathlib import Path
 
 import harness
-from harness import GZIP, Nginx, Upstream, connect, fetch, gunzip, read_all, wait_for, web_root
+from harness import (
+    GZIP,
+    Flushes,
+    Nginx,
+    Upstream,
+    connect,
+    fetch,
+    gunzip,
+    read_all,
+    wait_for,
+    web_root,
+)
 
 MIB = 1 << 20
 SIZES = (0, 1, 8191, 8192, 8193, MIB, 50 * MIB)
 # Hex digits shrink to about half, so every buffer on the way gets filled.
 DATA = random.Random(1).randbytes(25 * MIB).hex().encode()
 NOISE = random.Random(2).randbytes(20 * MIB)
-FLUSHES = [NOISE[:size] for size in (1, 5000, 8192, 1, 60000, 100)]
 # Noise grows by 5 bytes per block of the compressor; the end shrinks a little.
 BLOCKS = 11 * 16383
 GROWING = NOISE[:BLOCKS] + b"a" * 20
@@ -69,50 +79,34 @@ def small_first(size):
 # Bodies that fit in a buffer of each of those sizes, and one byte more.
 WHOLE = sorted({1000} | {size + more for _, size in BUFFERS.values() for more in (0, 1)})
 
-decoded = threading.Semaphore(0)
+flushes = Flushes(NOISE, 5)
 go_on = threading.Semaphore(0)
 
 
 def chunked(data, size):
     def answer(request):
-        request.start_chunked()
-        for position in range(0, len(data), size):
-            request.chunk(data[position : position + size])
-        request.chunk(b"")
+        request.chunks(data[n : n + size] for n in range(0, len(data), size))
 
     return answer
 
 
-def flushes(request):
-    """Sends a piece only after the client has decoded the one before."""
-    request.start_chunked()
-    for piece in FLUSHES:
-        request.chunk(piece)
-        if not decoded.acquire(timeout=5):
-            request.close_connection = True
-            return
-    request.chunk(b"")
-
-
 def pieces(request):
-    request.start_chunked()
-    for piece in PIECES:
-        request.chunk(piece)
-    request.chunk(b"")
+    request.chunks(PIECES)
+
+
+def paused(parts):
+    for part in parts:
+        yield part
+        time.sleep(0.1)  # so that nginx reads the pieces one by one
 
 
 def partial(request):
-    request.start_chunked()
-    for piece in PARTIAL:
-        request.chunk(piece)
-        time.sleep(0.1)  # so that nginx reads the pieces one by one
-    request.chunk(b"")
+    request.chunks(paused(PARTIAL))
 
 
 def known(request):
     name, size = request.argument.split("/")
-    request.start(headers={"Content-Length": size})
-    request.wfile.write(BODIES[name][: int(size)])
+    request.reply(BODIES[name][: int(size)])
 
 
 def unknown(request):
@@ -228,9 +222,9 @@ def setUpModule():
             "broken": broken,
             "partial": partial,
             "stalls": stalls,
-        }
+        },
+        unittest.addModuleCleanup,
     )
-    unittest.addModuleCleanup(upstream.stop)
     origin = f"http://127.0.0.1:{upstream.port}"
     proxy = f"proxy_pass {origin}/;"
     buffers = "".join(
@@ -259,8 +253,8 @@ def setUpModule():
         location /sub/ {{ {proxy} proxy_buffering off; sub_filter NEEDLE thread; }}
         """,
         root,
+        unittest.addModuleCleanup,
     )
-    unittest.addModuleCleanup(nginx.stop)
 
 
 class RoundTrip(unittest.TestCase):
@@ -436,8 +430,8 @@ class SmallBody(unittest.TestCase):
             }}
             """,
             root,
+            self.addCleanup,
         )
-        self.addCleanup(self.nginx.stop)
 
     def fetch(self, path, plain, server=None):
         """Returns the compressed body and the levels it was compressed at."""
@@ -541,9 +535,9 @@ class Flush(unittest.TestCase):
             location / {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
             """,
             "/",
+            self.addCleanup,
             listen="sndbuf=4k",
         )
-        self.addCleanup(small_socket.stop)
         self.check_flushes(small_socket.port, "/flushes", receive_buffer=4096)
 
     def check_flushes(self, port, path, **options):
@@ -555,7 +549,7 @@ class Flush(unittest.TestCase):
                 self.assertTrue(part, "the header ended before its blank line")
                 head += part
             decoder = zlib.decompressobj(31)
-            for number, piece in enumerate(FLUSHES):
+            for number, piece in enumerate(flushes.pieces):
                 plain = b""
                 while len(plain) < len(piece):
                     part = sock.recv(65536)
@@ -563,7 +557,7 @@ class Flush(unittest.TestCase):
                     plain += decoder.decompress(part)
                 self.assertEqual(plain, piece)
                 self.assertFalse(decoder.eof)
-                decoded.release()
+                flushes.decoded.release()
             self.assertEqual(decoder.decompress(read_all(sock)), b"")
             self.assertTrue(decoder.eof)
 
@@ -606,8 +600,8 @@ class NoBuffer(unittest.TestCase):
             }}
             """,
             "/",
+            self.addCleanup,
         )
-        self.addCleanup(self.nginx.stop)
 
     def early(self, path, wait):
         """What a client can unpack while the upstream waits, then checks the rest."""
@@ -737,8 +731,7 @@ class PoolMemory(unittest.TestCase):
     def test_long_response(self):
         pages = {"short.html": bytes(self.SHORT), "long.html": bytes(self.LONG)}
         root = web_root(pages, self.addCleanup)
-        server = Nginx(f"gzip on; output_buffers 1 {self.READ};", root)
-        self.addCleanup(server.stop)
+        server = Nginx(f"gzip on; output_buffers 1 {self.READ};", root, self.addCleanup)
         peaks = []
         for name, plain in pages.items():
             sock = connect(server.port, f"/{name}", GZIP)
@@ -761,8 +754,9 @@ class Tls(unittest.TestCase):
 
     def setUp(self):
         self.go_on = threading.Event()
-        self.origin = Upstream({"small": chunked(b"small", 5), "invalid": self.invalid})
-        self.addCleanup(self.origin.stop)
+        self.origin = Upstream(
+            {"small": chunked(b"small", 5), "invalid": self.invalid}, self.addCleanup
+        )
         page = b'<!--# include virtual="/small" -->' + self.BULK
         root = web_root({"page.html": page}, self.addCleanup)
         key, certificate = root / "key.pem", root / "certificate.pem"
@@ -785,9 +779,9 @@ class Tls(unittest.TestCase):
             location = /invalid {{ {proxy} }}
             """,
             root,
+            self.addCleanup,
             listen="ssl",
         )
-        self.addCleanup(self.nginx.stop)
 
     def invalid(self, request):
         """Breaks off with an error once the compressor holds the first piece."""

@@ -54,15 +54,12 @@ def held(request):
 
 
 def checked(request):
-    request.start(headers={**CHECKSUMS, "Content-Length": str(len(SMALL))})
-    request.wfile.write(SMALL)
+    request.reply(SMALL, CHECKSUMS)
 
 
 def packed(request):
-    body = gzip.compress(SMALL)
-    headers = {"Content-Encoding": "gzip", "Content-Length": str(len(body))}
-    request.start(headers={**headers, "Content-Type": "application/octet-stream"})
-    request.wfile.write(body)
+    headers = {"Content-Encoding": "gzip", "Content-Type": "application/octet-stream"}
+    request.reply(gzip.compress(SMALL), headers)
 
 
 def chunk_sizes(wire):
@@ -84,8 +81,9 @@ def setUpModule():
     # A type that is not in gzip_types, with a .gz file next to it.
     pages |= {"static.bin": SMALL, "static.bin.gz": gzip.compress(SMALL)}
     root = web_root(pages, unittest.addModuleCleanup)
-    upstream = Upstream({"held": held, "checked": checked, "packed": packed})
-    unittest.addModuleCleanup(upstream.stop)
+    upstream = Upstream(
+        {"held": held, "checked": checked, "packed": packed}, unittest.addModuleCleanup
+    )
     malloc_trace = root / "malloc_trace.so"
     source = Path(__file__).with_name("malloc_trace.c")
     compiler = shlex.split(os.environ.get("CC", "cc"))
@@ -117,8 +115,7 @@ class Case(unittest.TestCase):
         """
         variables = {"LD_PRELOAD": str(malloc_trace), "MALLOC_TRACE": str(self.trace)}
         with mock.patch.dict(os.environ, variables):
-            self.nginx = Nginx(http, root, module=self.module, outer=outer)
-        self.addCleanup(self.nginx.stop)
+            self.nginx = Nginx(http, root, self.addCleanup, module=self.module, outer=outer)
         # An answer: the worker has allocated what it needs for itself.
         fetch(self.nginx.port, "/page.html")
         self.trace.write_text("")

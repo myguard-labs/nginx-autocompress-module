@@ -12,14 +12,14 @@ import harness
 from harness import GZIP, Nginx, Upstream, fetch, gunzip, wait_for, web_root
 
 BOTH = {"Accept-Encoding": "gzip, zstd"}
-# Built by ci/tools/build-zstd.sh.
+# Built by ci/tools/build-filter.sh zstd.
 ZSTD_SO = os.environ.get("ZSTD_SO") or str(
     Path(__file__).resolve().parents[2] / ".build/zstd/ngx_http_zstd_filter_module.so"
 )
 LINES = b"".join(b"<p>line %d</p>\n" % n for n in range(4000))
 SSI = b'<!--# echo var="arg_word" -->\n<!--# include virtual="/part.html" -->\n' + LINES
 PART = b"<b>included</b>\n"
-# Built by ci/tools/build-brotli.sh.
+# Built by ci/tools/build-filter.sh brotli.
 BROTLI_SO = os.environ.get("BROTLI_SO") or str(
     Path(__file__).resolve().parents[2] / ".build/brotli/ngx_http_brotli_filter_module.so"
 )
@@ -27,22 +27,17 @@ MANY = 1 << 20
 
 
 def encoded(request):
-    body = gzip.compress(LINES)
-    headers = {"Content-Encoding": "gzip", "Content-Length": str(len(body))}
-    request.start(headers=headers)
-    request.wfile.write(body)
+    request.reply(gzip.compress(LINES), {"Content-Encoding": "gzip"})
 
 
 def encoded_other(request):
     """Like `encoded`, with a type that is not in gzip_types."""
-    body = gzip.compress(LINES)
-    headers = {"Content-Encoding": "gzip", "Content-Length": str(len(body))}
-    request.start(headers={**headers, "Content-Type": "application/octet-stream"})
-    request.wfile.write(body)
+    headers = {"Content-Encoding": "gzip", "Content-Type": "application/octet-stream"}
+    request.reply(gzip.compress(LINES), headers)
 
 
 def accel(request):
-    request.start(headers={"X-Accel-Redirect": "/page.html", "Content-Length": "0"})
+    request.reply(b"", {"X-Accel-Redirect": "/page.html"})
 
 
 def unzstd(data):
@@ -62,12 +57,6 @@ def load_order(*modules):
         yield
     finally:
         harness.MODULE_SO = previous
-
-
-def start(test, http, root, **options):
-    server = Nginx(http, root, **options)
-    test.addClassCleanup(server.stop)
-    return server
 
 
 class Case(unittest.TestCase):
@@ -96,8 +85,8 @@ class StockGzip(Case):
     def setUpClass(cls):
         root = web_root({"page.html": LINES}, cls.addClassCleanup)
         http = f"gzip on; location /off/ {{ alias {root}/; gzip off; }}"
-        cls.module = start(cls, http, root)
-        cls.plain = start(cls, http, root, module=False)
+        cls.module = Nginx(http, root, cls.addClassCleanup)
+        cls.plain = Nginx(http, root, cls.addClassCleanup, module=False)
 
     def test_compressed_exactly_once_by_this_module(self):
         response = fetch(self.module.port, "/page.html", GZIP)
@@ -139,7 +128,7 @@ class GzipStatic(Case):
             location = /proxied.html {{ gzip_static on; gzip_proxied no_etag; alias {root}/page.html; }}
             location /off/ {{ gzip off; gzip_static on; alias {root}/; }}
         """
-        cls.module = start(cls, http, root)
+        cls.module = Nginx(http, root, cls.addClassCleanup)
 
     def test_packed_file_is_served_as_it_is(self):
         response = fetch(self.module.port, "/packed.html", GZIP)
@@ -175,14 +164,13 @@ class Redirects(Case):
     @classmethod
     def setUpClass(cls):
         root = web_root({"page.html": LINES}, cls.addClassCleanup)
-        upstream = Upstream({"accel": accel})
-        cls.addClassCleanup(upstream.stop)
+        upstream = Upstream({"accel": accel}, cls.addClassCleanup)
         http = f"""
             gzip on;
             error_page 404 /page.html;
             location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
         """
-        cls.module = start(cls, http, root)
+        cls.module = Nginx(http, root, cls.addClassCleanup)
 
     def compressed_once(self, path, status):
         start = len(self.module.module_log())
@@ -221,7 +209,7 @@ class TextFilters(Case):
         """
         # charset_map belongs in the http block, outside the server block.
         table = "charset_map koi8-r utf-8 { C1 D0B0; C2 D0B1; }"
-        cls.module = start(cls, http, root, outer=table)
+        cls.module = Nginx(http, root, cls.addClassCleanup, outer=table)
 
     def check(self, path, expected):
         response = fetch(self.module.port, path, GZIP)
@@ -252,7 +240,9 @@ class Zstd(Case):
         cls.servers = {}
         for name, modules in (("zstd first", (ZSTD_SO, ours)), ("zstd last", (ours, ZSTD_SO))):
             with load_order(*modules):
-                cls.servers[name] = start(cls, http, root, outer="gzip on; gzip_comp_level 3;")
+                cls.servers[name] = Nginx(
+                    http, root, cls.addClassCleanup, outer="gzip on; gzip_comp_level 3;"
+                )
 
     def test_order_both_accepted(self):
         for name, server in self.servers.items():
@@ -283,7 +273,7 @@ class Brotli(Case):
         cls.servers = {}
         for name, modules in orders:
             with load_order(*modules):
-                cls.servers[name] = start(cls, "brotli on;", root, outer="gzip on;")
+                cls.servers[name] = Nginx("brotli on;", root, cls.addClassCleanup, outer="gzip on;")
 
     def test_compressed_once_by_the_client_s_choice(self):
         for name, server in self.servers.items():
@@ -311,9 +301,9 @@ class Ratio(Case):
         http = f"gzip on; gzip_min_length 0; access_log {cls.log} ratio;"
         table = "log_format ratio '$args $gzip_ratio';"
         cls.servers = {
-            "module": start(cls, http, root, outer=table),
+            "module": Nginx(http, root, cls.addClassCleanup, outer=table),
             # Shows that the test expects what nginx itself writes.
-            "nginx": start(cls, http, root, outer=table, module=False),
+            "nginx": Nginx(http, root, cls.addClassCleanup, outer=table, module=False),
         }
 
     def test_ratio(self):
@@ -343,14 +333,13 @@ class GunzipAndLog(Case):
     @classmethod
     def setUpClass(cls):
         cls.root = web_root({"page.html": LINES}, cls.addClassCleanup)
-        upstream = Upstream({"encoded": encoded, "other": encoded_other})
-        cls.addClassCleanup(upstream.stop)
+        upstream = Upstream({"encoded": encoded, "other": encoded_other}, cls.addClassCleanup)
         http = f"""
             gzip on;
             access_log {cls.root}/access.gz combined gzip flush=50ms;
             location /up/ {{ gunzip on; proxy_pass http://127.0.0.1:{upstream.port}/; }}
         """
-        cls.module = start(cls, http, cls.root)
+        cls.module = Nginx(http, cls.root, cls.addClassCleanup)
 
     def test_gunzip_for_a_client_without_gzip(self):
         for path in ("/up/encoded", "/up/other"):

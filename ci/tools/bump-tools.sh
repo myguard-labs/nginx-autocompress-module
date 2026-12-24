@@ -7,22 +7,9 @@
 #
 #   ci/tools/bump-tools.sh [--dry-run]
 #
-# WHY THIS IS NOT A ONE-LINE sed
-#
-# The semgrep pin appears in two files that must agree: the installer that CI and
-# developers share (ci/linter/install-linters.sh) and the error message that tells
-# you how to install it (ci/linter/lint-c.sh). They are pinned to the same version
-# ON PURPOSE -- the whole point of the pin is that local lint predicts remote CI.
-# Bumping one and missing another does not fail loudly; it just means local and
-# CI quietly disagree about what "clean" means, which is the exact failure the
-# pin exists to prevent. So this rewrites every occurrence repo-wide and
-# asserts afterwards that one version is left.
-#
-# Deliberately NOT bumped here:
-#   zizmor   -- unpinned by design (install-linters.sh explains: a frozen
-#               security scanner stops finding what it was added for).
-#   codespell -- same, the dictionary is the point.
-# Adding a pin for either is a policy change, not a bump.
+# The semgrep pin is in more than one file, and they must agree, or local lint and CI
+# differ without a sign. So every copy is rewritten, and one version must be left.
+# zizmor and codespell are not pinned, see ci/linter/install-linters.sh.
 #
 # Requires: curl, python3. Network: pypi.org.
 
@@ -47,14 +34,11 @@ TOOLS=(
 
 # Every pin of $1 under .github and ci that is not version $2.
 #
-# ci/tools/bump-{tools,actions,versions}.sh are excluded because they are ABOUT
-# pins: any version literal in them is prose in a comment, not a pin to keep in
-# step.
+# The bump scripts are left out: a version there is prose, not a pin.
 stray_pins() {
     grep -rhoE "$1==[0-9]+(\.[0-9]+)*" \
         --include='*.yml' --include='*.yaml' --include='*.sh' \
         --exclude='bump-tools.sh' --exclude='bump-actions.sh' \
-        --exclude='bump-versions.sh' \
         .github ci 2>/dev/null | sort -u | grep -vxF "$1==$2" || true
 }
 
