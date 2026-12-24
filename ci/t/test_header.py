@@ -6,20 +6,20 @@ import os
 import re
 import subprocess
 import unittest
-from pathlib import Path
 
 from harness import GZIP, NGINX_BIN, Nginx, Upstream, fetch, gunzip, web_root
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
 
+# What the server says about itself. Its file name does not tell: Valgrind starts every
+# server through a script called nginx.
+VERSION = subprocess.run([NGINX_BIN, "-V"], capture_output=True, check=True).stderr
+
 # Its own gzip compresses 207 too.
-ANGIE = Path(NGINX_BIN).name == "angie"
+ANGIE = VERSION.startswith(b"Angie version")
 
 # Mainline is built with it, see ci/tools/build-nginx.sh.
-DEGRADATION = (
-    b"--with-http_degradation_module"
-    in subprocess.run([NGINX_BIN, "-V"], capture_output=True, check=True).stderr
-)
+DEGRADATION = b"--with-http_degradation_module" in VERSION
 
 
 def encoded(request):
