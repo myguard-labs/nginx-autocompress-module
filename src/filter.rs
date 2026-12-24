@@ -15,7 +15,8 @@
 
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, replace, size_of};
-use core::{fmt, ptr, slice};
+use core::ptr::{self, NonNull};
+use core::{fmt, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use flate2::{CompressError, FlushCompress, Status};
@@ -372,15 +373,15 @@ struct Ctx {
     log: *mut ngx_log_t,
     /// Buffers from nginx that the compressor has not seen yet.
     input: *mut ngx_chain_t,
-    /// The buffer being compressed. Null as soon as all of it is consumed,
+    /// The buffer being compressed. None as soon as all of it is consumed,
     /// because its owner may then reuse it.
-    in_buf: *mut ngx_buf_t,
+    in_buf: Option<NonNull<ngx_buf_t>>,
     /// What `in_buf` asked for, until the compressor has done it.
     flush: FlushCompress,
     /// The compressor filled the last output buffer and may have more.
     redo: bool,
-    /// The output buffer being filled, or null.
-    out_buf: *mut ngx_buf_t,
+    /// The output buffer being filled.
+    out_buf: Option<NonNull<ngx_buf_t>>,
     /// Output buffers to send, being sent, and ready for reuse.
     out: *mut ngx_chain_t,
     out_last: *mut ngx_chain_t,
@@ -540,10 +541,10 @@ impl Ctx {
                 done: false,
                 log: (*(*r).pool).log,
                 input: ptr::null_mut(),
-                in_buf: ptr::null_mut(),
+                in_buf: None,
                 flush: FlushCompress::None,
                 redo: false,
-                out_buf: ptr::null_mut(),
+                out_buf: None,
                 out: ptr::null_mut(),
                 out_last: ptr::null_mut(),
                 busy: ptr::null_mut(),
@@ -620,7 +621,12 @@ impl Ctx {
             }
 
             loop {
-                while self.load(r)? && self.make_room(r)? && !self.compress(r)? {}
+                while self.load(r)? {
+                    let Some(b) = self.make_room(r)? else { break };
+                    if self.compress(r, b)? {
+                        break;
+                    }
+                }
 
                 if self.out.is_null() && !push {
                     return Ok(if self.busy.is_null() { OK } else { AGAIN });
@@ -654,7 +660,7 @@ impl Ctx {
     /// Takes the next input buffer if the compressor is done with the last one.
     /// False if there is nothing to do.
     unsafe fn load(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
-        while self.in_buf.is_null() && self.flush == FlushCompress::None && !self.redo {
+        while self.in_buf.is_none() && self.flush == FlushCompress::None && !self.redo {
             let link = self.input;
             if link.is_null() {
                 return Ok(false);
@@ -679,7 +685,7 @@ impl Ctx {
                     self.flush = FlushCompress::Sync;
                 }
                 if (*b).pos != (*b).last {
-                    self.in_buf = b;
+                    self.in_buf = NonNull::new(b);
                 }
             }
         }
@@ -692,14 +698,14 @@ impl Ctx {
     /// from the request pool, but calls malloc() for one of 4 KiB. This also chooses the
     /// level of a small body that is all here, and the level stays.
     unsafe fn first_size(&mut self, r: *mut ngx_http_request_t) -> usize {
-        // SAFETY: r is live. in_buf and the buffers in the input are null or live: they
-        // are all from this call of the filter, and nothing writes to them here.
+        // SAFETY: r is live. in_buf is live, and the buffers in the input are null or live:
+        // they are all from this call of the filter, and nothing writes to them here.
         unsafe {
             // Both pointers are null in a buffer that only marks the end.
             let length = |b: &ngx_buf_t| b.last.addr() - b.pos.addr();
             let buffers = (*loc_conf(r)).buffers;
 
-            let mut waiting = self.in_buf.as_ref().map_or(0, length);
+            let mut waiting = self.in_buf.map_or(0, |b| length(b.as_ref()));
             let mut ended = self.flush == FlushCompress::Finish;
             let mut link = self.input;
             while !link.is_null() && waiting <= buffers.size {
@@ -730,37 +736,38 @@ impl Ctx {
         }
     }
 
-    /// Makes sure there is an output buffer with room. False if all are busy.
-    unsafe fn make_room(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
+    /// The output buffer to fill; it has room. None if all are busy.
+    unsafe fn make_room(
+        &mut self,
+        r: *mut ngx_http_request_t,
+    ) -> Result<Option<NonNull<ngx_buf_t>>, Failed> {
         // SAFETY: r is live. Buffers in the free list are ours and fully sent;
         // ngx_chain_update_chains() has emptied them.
         unsafe {
-            if !self.out_buf.is_null() {
-                return Ok(true);
+            if self.out_buf.is_some() {
+                return Ok(self.out_buf);
             }
             if !self.free.is_null() {
                 let link = self.free;
                 self.free = (*link).next;
-                self.out_buf = (*link).buf;
+                let b = NonNull::new((*link).buf).ok_or(Failed)?;
                 free_chain((*r).pool, link);
-                (*self.out_buf).set_flush(0);
-                return Ok(true);
+                (*b.as_ptr()).set_flush(0);
+                self.out_buf = Some(b);
+                return Ok(Some(b));
             }
             let buffers = (*loc_conf(r)).buffers;
             if self.bufs >= buffers.num as usize {
                 self.nomem = true;
-                return Ok(false);
+                return Ok(None);
             }
             if self.buf_size == 0 {
                 self.buf_size = self.first_size(r);
             }
-            let b = ngx_create_temp_buf((*r).pool, self.buf_size);
-            if b.is_null() {
-                return Err(Failed);
-            }
-            (*b).tag = (&raw mut ngx_http_zlibng_filter_module).cast();
-            (*b).set_recycled(1);
-            self.out_buf = b;
+            let b = NonNull::new(ngx_create_temp_buf((*r).pool, self.buf_size)).ok_or(Failed)?;
+            (*b.as_ptr()).tag = (&raw mut ngx_http_zlibng_filter_module).cast();
+            (*b.as_ptr()).set_recycled(1);
+            self.out_buf = Some(b);
             self.bufs += 1;
             log_line!(
                 NGX_LOG_DEBUG,
@@ -770,27 +777,33 @@ impl Ctx {
                 self.buf_size
             );
             self.buf_size = buffers.size;
+            Ok(Some(b))
         }
-        Ok(true)
     }
 
-    /// Runs the compressor once. True if the output should be sent now.
-    unsafe fn compress(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
-        // SAFETY: in_buf is null or has unread bytes from pos to last, which
-        // nobody changes before they are consumed. out_buf is ours alone, with
-        // room from last to end; the compressor reports how much it wrote.
+    /// Runs the compressor once; `b` is the buffer from `make_room()`. True if the
+    /// output should be sent now.
+    unsafe fn compress(
+        &mut self,
+        r: *mut ngx_http_request_t,
+        b: NonNull<ngx_buf_t>,
+    ) -> Result<bool, Failed> {
+        // SAFETY: in_buf has unread bytes from pos to last, which nobody changes
+        // before they are consumed. b is ours alone, with room from last to end;
+        // the compressor reports how much it wrote.
         unsafe {
-            let left = if self.in_buf.is_null() {
-                &[][..]
-            } else {
-                let b = self.in_buf;
-                slice::from_raw_parts((*b).pos, (*b).last.offset_from((*b).pos) as usize)
+            let left = match self.in_buf.map(NonNull::as_ptr) {
+                Some(from) => slice::from_raw_parts(
+                    (*from).pos,
+                    (*from).last.offset_from((*from).pos) as usize,
+                ),
+                None => &[],
             };
             let (input, flush) = match left.get(..MAX_INPUT) {
                 Some(first) => (first, FlushCompress::None),
                 None => (left, self.flush),
             };
-            let b = self.out_buf;
+            let b = b.as_ptr();
             let room = slice::from_raw_parts_mut(
                 (*b).last.cast::<MaybeUninit<u8>>(),
                 (*b).end.offset_from((*b).last) as usize,
@@ -812,10 +825,10 @@ impl Ctx {
             self.compressor = Some(compressor);
 
             (*b).last = (*b).last.add(produced);
-            if consumed != 0 {
-                (*self.in_buf).pos = (*self.in_buf).pos.add(consumed);
+            if let Some(from) = self.in_buf.map(NonNull::as_ptr) {
+                (*from).pos = (*from).pos.add(consumed);
                 if consumed == left.len() {
-                    self.in_buf = ptr::null_mut();
+                    self.in_buf = None;
                 }
             }
             self.handle(r, b, flush, status, sizes, consumed + produced != 0)
@@ -851,7 +864,7 @@ impl Ctx {
             }
 
             // More calls are needed, but not if they change nothing.
-            let more = !self.in_buf.is_null() || flush == FlushCompress::Finish;
+            let more = self.in_buf.is_some() || flush == FlushCompress::Finish;
             if status.is_err() || (more && !progress) {
                 log_line!(
                     NGX_LOG_ALERT,
@@ -898,8 +911,8 @@ impl Ctx {
                 (*self.out_last).next = link;
             }
             self.out_last = link;
-            if b == self.out_buf {
-                self.out_buf = ptr::null_mut();
+            if self.out_buf.is_some_and(|out| out.as_ptr() == b) {
+                self.out_buf = None;
             }
             if (*b).flush() != 0 || (*b).last_buf() != 0 {
                 let c = (*r).connection;
