@@ -81,9 +81,8 @@ The bump takes a new nginx or Angie only with a good PGP signature by a key in
 compare the new key with the project's site, then add it to that project's file.
 
 The versions and checksums of what CI downloads are in `.github/versions.env`. Two
-kinds are elsewhere: `ci/tools/build-zstd.sh` and `ci/tools/build-brotli.sh` name the
-commits that they fetch, and `ci/linter/install-linters.sh` has the version and
-checksum of actionlint and gitleaks.
+kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches, and
+`ci/linter/install-linters.sh` has the version and checksum of actionlint and gitleaks.
 
 ## Release
 

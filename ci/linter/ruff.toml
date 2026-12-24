@@ -1,4 +1,0 @@
-# These files come from nginx-skeleton-module, which has the default width. Keeping
-# them as they are there makes its changes easy to take over.
-extend = "../../ruff.toml"
-line-length = 88

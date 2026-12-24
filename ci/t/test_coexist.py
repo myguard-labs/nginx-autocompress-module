@@ -12,14 +12,14 @@ import harness
 from harness import GZIP, Nginx, Upstream, fetch, gunzip, wait_for, web_root
 
 BOTH = {"Accept-Encoding": "gzip, zstd"}
-# Built by ci/tools/build-zstd.sh.
+# Built by ci/tools/build-filter.sh zstd.
 ZSTD_SO = os.environ.get("ZSTD_SO") or str(
     Path(__file__).resolve().parents[2] / ".build/zstd/ngx_http_zstd_filter_module.so"
 )
 LINES = b"".join(b"<p>line %d</p>\n" % n for n in range(4000))
 SSI = b'<!--# echo var="arg_word" -->\n<!--# include virtual="/part.html" -->\n' + LINES
 PART = b"<b>included</b>\n"
-# Built by ci/tools/build-brotli.sh.
+# Built by ci/tools/build-filter.sh brotli.
 BROTLI_SO = os.environ.get("BROTLI_SO") or str(
     Path(__file__).resolve().parents[2] / ".build/brotli/ngx_http_brotli_filter_module.so"
 )

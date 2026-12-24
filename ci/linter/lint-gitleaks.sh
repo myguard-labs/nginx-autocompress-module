@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# ci/linter/lint-gitleaks.sh -- no secrets in what is staged.
-#
-# The staged content (the index) is written aside and scanned there, so that the
-# commit hook sees what will be committed, not what is on disk. A scan of the
-# checkout would read .build/ and target/ too. The whole tree every time,
-# whatever files are given.
+# No secrets in what is staged: the index is written aside and scanned, always whole,
+# whatever files are given. The checkout would include .build/ and target/.
 #
 # Usage: ci/linter/lint-gitleaks.sh
 

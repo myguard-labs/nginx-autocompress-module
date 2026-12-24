@@ -1,23 +1,10 @@
 #!/usr/bin/env bash
-# ci/linter/lint-c.sh -- C static analysis for src/*.[ch].
+# flawfinder (from level 4; below that it is noise), cppcheck and Semgrep (from
+# WARNING) over src/*.[ch]. security-scanners.yml runs this same script. No
+# clang-tidy: it needs a configured nginx, and the C file is one-line wrappers.
 #
-# security-scanners.yml runs this same script:
-#   flawfinder  gate at >=4   (below 4 is risky-API grep noise; gating on it
-#                              trains everyone to --no-verify)
-#   semgrep     gate at >=WARNING with p/c + p/security-audit
-#   cppcheck    warning, performance, portability
-#
-# NOT here, deliberately:
-#   clang-tidy -- needs ngx_auto_config.h, i.e. a configured nginx tree. A
-#                 local hook cannot assume one, and a check that skips itself
-#                 when the tree is missing is a vacuous gate. The C file is
-#                 a list of one-line wrappers, so nothing runs it.
-#
-# Usage: ci/linter/lint-c.sh [files...]     (no args => LINT_MODE, default all)
-# Env:   LINT_MODE=staged|all
-#        LINT_SKIP_SEMGREP=1   explicit, loud opt-out for slow machines
-#
-# Extend: add a scanner as one more block below.
+# Usage: ci/linter/lint-c.sh [files...]
+# Env:   LINT_MODE=staged|all   LINT_SKIP_SEMGREP=1
 
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
@@ -34,9 +21,7 @@ flawfinder --minlevel=4 --error-level=4 --quiet "${FILES[@]}" || rc=1
 
 need cppcheck "apt-get install cppcheck"
 say "cppcheck (error,warning)"
-# --error-exitcode=1 makes any reported id fail. missingInclude/unusedFunction
-# are suppressed: this is a module compiled INTO nginx, so its headers and its
-# ngx_http_* callbacks are never resolvable or called from this tree alone.
+# The headers and callbacks of nginx cannot be resolved from this tree alone.
 # NGX_HTTP_GZIP is what nginx's configure sets; without it request.c stops.
 cppcheck --quiet --error-exitcode=1 \
     --enable=warning,performance,portability \
@@ -52,21 +37,10 @@ if [ -n "${LINT_SKIP_SEMGREP:-}" ]; then
 else
     need semgrep "pipx install semgrep==1.190.0"
     say "semgrep (gate >=WARNING)"
-    # --quiet is deliberately absent: it hides semgrep-core's own crash text
-    # (io_uring/RLIMIT_MEMLOCK) and turns a diagnosable failure into a bare
-    # exit 2 that reads like a real finding.
-    #
-    # --jobs=1 is a correctness flag, not a speed flag. semgrep-core defaults to
-    # one OCaml domain per core (32 here), each of which opens its own io_uring
-    # ring against the 8 MB RLIMIT_MEMLOCK this host shares with the self-hosted
-    # CI runners. Under runner load it exhausts and semgrep-core dies with
-    # `Unix_error: Cannot allocate memory io_uring_queue_init` -> exit 2, which
-    # this script reports as a finding. Observed 3/3 crashed on a 3-file scan
-    # while runners were busy, 0/3 on an idle box: a load-dependent false RED.
-    # src/ is three files, so the parallelism was buying nothing to begin with.
-    #
-    # --metrics=off: no scan-summary POST to semgrep.dev. Measured 2.76s -> 1.27s
-    # on this tree, i.e. more than half the wall clock was that upload.
+    # No --quiet: it hides semgrep-core's own crash text.
+    # --jobs=1: one io_uring ring per core exhausts RLIMIT_MEMLOCK while CI runners
+    # work on the same host, and the crash then reads like a finding.
+    # --metrics=off: no upload of a scan summary.
     semgrep scan --config p/c --config p/security-audit \
         --severity=WARNING --severity=ERROR --error \
         --jobs=1 --metrics=off "${FILES[@]}" || rc=1
