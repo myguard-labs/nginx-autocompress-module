@@ -15,6 +15,8 @@ build() {
     # "gzip_disable degradation" needs its module. Only mainline has it, so that stable,
     # oldest and Angie test the module with an nginx that does not.
     [ "$NGINX" != mainline ] || args+=(--with-http_degradation_module)
+    # For ci/t/test_acme.py.
+    [ "$NGINX" != angie ] || args+=(--with-http_acme_module)
     for arg in "${@:3}"; do
         [[ $arg != --with-cc=* ]] || cc="${arg#--with-cc=}"
     done

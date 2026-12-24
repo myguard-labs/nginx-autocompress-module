@@ -71,6 +71,17 @@ else
     fail "the gzip directives of nginx are accepted"
 fi
 
+# Angie adds a block of its own for this, and merges it with itself. The message says
+# that it did; without it this would test nothing.
+if [ "$NGINX" = angie ]; then
+    if http_t 'docker_endpoint http://127.0.0.1:1;' &&
+        grep -q 'creating implicit client block' "$work/out"; then
+        pass "a block that Angie merges with itself is accepted"
+    else
+        fail "a block that Angie merges with itself is accepted"
+    fi
+fi
+
 # refused <name> <directive in the message> <perl expression for the nginx binary>
 refused() {
     perl -pe "$3" "$NGINX_BIN" >"$work/nginx"
