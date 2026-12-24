@@ -213,10 +213,13 @@ unsafe fn fixed(r: *mut ngx_http_request_t) -> bool {
 fn fixes(name: &[u8], value: &[u8]) -> bool {
     // Most names have another length, so few are compared.
     match name.len() {
-        // RFC 9530, and RFC 3230 for the old one. All three are taken after the
-        // content coding, so gzip makes each of them wrong.
+        // RFC 9530, RFC 3230 for the old one, and Content-MD5 from RFC 2616,
+        // section 14.15. All are taken after the content coding, so gzip makes
+        // each of them wrong.
         6 => name.eq_ignore_ascii_case(b"Digest"),
-        11 => name.eq_ignore_ascii_case(b"Repr-Digest"),
+        11 => {
+            name.eq_ignore_ascii_case(b"Repr-Digest") || name.eq_ignore_ascii_case(b"Content-MD5")
+        }
         14 => name.eq_ignore_ascii_case(b"Content-Digest"),
         13 => {
             name.eq_ignore_ascii_case(b"Cache-Control")

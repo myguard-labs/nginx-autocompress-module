@@ -31,6 +31,7 @@ LOCAL = {
     "no_transform_second": ["Cache-Control public", "Cache-Control no-transform"],
     "content_digest": ["Content-Digest 'sha-256=:AA==:'"],
     "repr_digest": ["Repr-Digest 'sha-256=:AA==:'"],
+    "content_md5": ["Content-MD5 'AAAAAAAAAAAAAAAAAAAAAA=='"],
     "digest": ["Digest 'sha-256=AA=='"],
 }
 
@@ -69,6 +70,12 @@ FIXED = {
     "content-digest": [("Content-Digest", f"sha-256=:{SHA256}:")],
     "content-digest-any-case": [("CONTENT-digest", f"sha-256=:{SHA256}:")],
     "repr-digest": [("Repr-Digest", f"sha-256=:{SHA256}:")],
+    "content-md5": [
+        (
+            "Content-MD5",
+            base64.b64encode(hashlib.md5(PAGE, usedforsecurity=False).digest()).decode(),
+        )
+    ],
     "digest": [("Digest", f"sha-256={SHA256}")],
 }
 
