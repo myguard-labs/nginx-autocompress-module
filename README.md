@@ -27,7 +27,9 @@ to gzip with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x.
 ## Out of scope
 
 Decompression (`gunzip`) and compressed access logs keep using nginx's own code.
-`gzip_static` is not affected: it sends ready-made `.gz` files and compresses nothing.
+`gzip_static` sends its ready-made `.gz` files as before, and nothing compresses them
+again. Where `gzip` is on, the module still changes the `Vary` header of its responses:
+see [Vary](#vary-and-gzip_ratio).
 
 ### Linking nginx to zlib-ng
 
@@ -203,6 +205,12 @@ Where the client decides whether a response is compressed, nginx sends
 `Vary: Accept-Encoding`, also with a response that this client gets uncompressed.
 A cache needs that to give each client a body it can read.
 
+nginx sends this header only with `gzip_vary on`. The module acts as if it were on
+wherever `gzip` is on. This also counts for `gunzip` and `gzip_static`: their responses
+get `Vary` for every type, also for types outside `gzip_types`. `gzip_static on` then
+also looks for the `.gz` file for a client without gzip, because such a file means that
+the response depends on the client. With `gzip off`, `gzip_vary` works as in nginx.
+
 The variable `$gzip_ratio` has the ratio that this module reached, for the access
 log. It is `-` if the response was not compressed.
 
@@ -211,7 +219,7 @@ log. It is `-` if the response was not compressed.
 A response is compressed only if all of these hold, as with nginx's own gzip:
 
 - `gzip` is on for the location.
-- The status is 200, 403 or 404.
+- The status is 200, 403 or 404. On Angie it can also be 207.
 - The response has no `Content-Encoding` yet.
 - Its length is unknown or at least `gzip_min_length`.
 - Its type is in `gzip_types`.
