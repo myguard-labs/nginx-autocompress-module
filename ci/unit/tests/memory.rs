@@ -20,9 +20,9 @@ fn private_memory() -> usize {
     kib.parse::<usize>().unwrap() * 1024
 }
 
-/// Fails if a compressor with the largest window takes more than `NEW_SIZE`, for example after an update of
-/// zlib-ng, or at least 8 KiB less. What malloc had free before makes the result up to
-/// 2 KiB too low, so a change of a few KiB can go unseen.
+/// Fails if a compressor with the largest window takes more than `NEW_SIZE`, for example
+/// after an update of zlib-ng, or at least 8 KiB less. What malloc had free before makes
+/// the result up to 2 KiB too low, so a change of a few KiB can go unseen.
 #[test]
 fn a_new_compressor_takes_new_size() {
     const COUNT: usize = 99;

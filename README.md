@@ -26,8 +26,10 @@ to gzip with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x.
 
 ## Out of scope
 
-Decompression (`gunzip`), compressed access logs and `gzip_static` keep using
-nginx's own code.
+Decompression (`gunzip`) and compressed access logs keep using nginx's own code.
+`gzip_static` is not affected: it sends ready-made `.gz` files and compresses nothing.
+
+### Linking nginx to zlib-ng
 
 `gunzip` and compressed logs can use zlib-ng too, without a patch, if nginx itself is
 linked to it. Build zlib-ng as a static library with `-DZLIB_COMPAT=ON` and
@@ -53,7 +55,7 @@ compressor. The rest of nginx's gzip code stays as it is.
 | --- | --- | --- | --- |
 | Library for gzip responses | zlib | zlib-ng | zlib-ng |
 | Installation | none, gzip is built in | build zlib-ng, patch and build nginx | build and load a module |
-| `gunzip` and compressed logs | zlib | zlib-ng | zlib |
+| `gunzip` and compressed logs | zlib | zlib-ng | zlib \*\* |
 | Default level, 1 | zlib's level 1 | zlib-ng's level 1: 20 to 33% larger output | zlib-ng's level 2; level 1 up to 1 KiB |
 | Compressor | new for each response | new for each response | reused, if one is idle |
 | Memory per compressor | about 264 KiB, less for a short response of known length | about 422 KiB | about 340 KiB |
@@ -69,6 +71,9 @@ compressor. The rest of nginx's gzip code stays as it is.
 | `gzip_window` | works | works, saves no memory | works |
 | `gzip_hash` | works | no effect at level 1 | no effect |
 | `postpone_gzipping` | works | works | no effect |
+
+\*\* Or zlib-ng, if nginx itself is linked to it: see
+[Linking nginx to zlib-ng](#linking-nginx-to-zlib-ng).
 
 This comes from the source code and from test requests, with nginx 1.31.11 and the patch for
 nginx 1.30.0. Speed and size were measured against nginx without the patch only: see
@@ -172,9 +177,9 @@ The [nginx documentation][gzip] describes them all. What to know here:
   one of unknown length that nginx passes on all at once. For other responses of
   unknown length it is then at most 8k.
 - `gzip_window`: `32k` by default. A smaller one saves memory for each response that is
-  being compressed: about 56 KiB with `4k`, 64 KiB with `1k`. In return larger pages take
-  more bytes and more CPU time: 100 KiB of HTML gets 9% larger with `4k` and 21% with
-  `1k`, other text up to 52%.
+  being compressed: about 56 KiB with `4k` and 64 KiB with `1k` for a small page, 120 and
+  140 KiB from 128 KiB on. In return larger pages take more bytes and more CPU time:
+  100 KiB of HTML gets 9% larger with `4k` and 21% with `1k`, other text up to 52%.
 - `gzip_no_buffer`: `off` by default. `on` passes on what is compressed each time
   the input is used up, not only when a buffer is full.
 - `gzip_proxied`: `off` by default. nginx then compresses nothing for requests with
