@@ -1,3 +1,6 @@
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::Command;
 use std::{env, fs};
 
 fn main() {
@@ -15,11 +18,96 @@ fn main() {
         "this module needs nginx with http_gzip: configure nginx without --without-http_gzip_module"
     );
 
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .file("src/request.c")
         .includes(include)
-        .flags(defines())
-        .compile("zlibng_request");
+        .flags(defines());
+    build.compile("zlibng_request");
+    // A module may have undefined symbols, so the linker accepts one without src/request.c
+    // or zlib-ng, which nginx then cannot load.
+    for symbol in ["zlibng_header_only", "zng_deflateInit2"] {
+        println!("cargo::rustc-link-arg-cdylib={}", require(symbol));
+    }
+
+    let compiler = build.get_compiler();
+    if !has_lto(compiler.args()) {
+        return;
+    }
+    let fat = compiler.args().iter().any(|a| a == "-ffat-lto-objects");
+    if compiler.is_like_gnu() {
+        // rustc cannot read an archive with LTO data only: the module would lack zlib-ng.
+        assert!(
+            fat,
+            "CFLAGS has -flto without -ffat-lto-objects: add that option and run \"cargo clean\""
+        );
+        // Only GNU ld with GCC's plugin uses GCC's LTO data; lld takes the ordinary code.
+        // Without that linker, or when it belongs to another GCC, take that code too.
+        let mut options = ["-fuse-ld=bfd", "-fno-lto"].into_iter();
+        if let Some(option) = options.find(|option| link(&[option]).is_ok()) {
+            println!("cargo::rustc-link-arg-cdylib={option}");
+        }
+    } else if compiler.is_like_clang() {
+        if env::var("CARGO_ENCODED_RUSTFLAGS").is_ok_and(|f| f.contains("linker-plugin-lto")) {
+            // lld would take the ordinary code.
+            assert!(
+                !fat,
+                "RUSTFLAGS=-Clinker-plugin-lto needs CC=clang CFLAGS=-flto, see the README"
+            );
+        }
+        if let Err(error) = link(&[]) {
+            panic!(
+                "this Rust cannot link what clang makes with -flto. Take Rust 1.94 or later \
+                 from rustup and a clang that is not newer than the LLVM in \"rustc -vV\". Or \
+                 build without it: set CFLAGS= to nothing and leave -Clinker-plugin-lto out of \
+                 RUSTFLAGS. Then run \"cargo clean\".\n{error}"
+            );
+        }
+    }
+}
+
+/// The option that makes the link fail without this symbol: it defines another name for
+/// it, which GNU ld and lld both refuse then. The module does not export that name.
+fn require(symbol: &str) -> String {
+    format!("-Wl,--defsym=required_{symbol}={symbol}")
+}
+
+/// True when the compiler's options turn link-time optimisation on; the last one counts.
+pub fn has_lto<S: AsRef<OsStr>>(options: &[S]) -> bool {
+    options
+        .iter()
+        .filter_map(|option| option.as_ref().to_str())
+        .rfind(|option| *option == "-fno-lto" || *option == "-flto" || option.starts_with("-flto="))
+        .is_some_and(|option| option != "-fno-lto")
+}
+
+/// Lets rustc link the object of src/request.c with these options, as it will link the
+/// module. The error is what rustc printed.
+fn link(options: &[&str]) -> Result<(), String> {
+    let var = |name| env::var(name).expect("cargo sets it");
+    let out = PathBuf::from(var("OUT_DIR"));
+    let source = out.join("linker-test.rs");
+    fs::write(&source, "").expect("OUT_DIR is writable");
+    let mut rustc = Command::new(var("RUSTC"));
+    if let Ok(linker) = env::var("RUSTC_LINKER") {
+        rustc.arg(format!("-Clinker={linker}"));
+    }
+    let archive = out.join("libzlibng_request.a");
+    let output = rustc
+        .args(var("CARGO_ENCODED_RUSTFLAGS").split_terminator('\x1f'))
+        .args(["--crate-type=cdylib", "--target", &var("TARGET")])
+        .args(options.iter().map(|option| format!("-Clink-arg={option}")))
+        .arg("-Clink-arg=-Wl,--whole-archive")
+        .arg(format!("-Clink-arg={}", archive.display()))
+        .args(["-Clink-arg=-Wl,--no-whole-archive", "-o"])
+        .arg(out.join("linker-test.so"))
+        .arg(source)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 /// nginx's own -D and -U options, so that src/request.c sees the structures as nginx

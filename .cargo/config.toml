@@ -1,0 +1,4 @@
+# Link-time optimisation by GCC over zlib-ng and src/request.c; build.rs picks a linker
+# that can do it. A CFLAGS from outside, also an empty one, replaces this.
+[env]
+CFLAGS = "-flto -ffat-lto-objects"

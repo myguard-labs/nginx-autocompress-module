@@ -5,7 +5,7 @@
 #                             need nightly Rust
 #   ci/run.sh <stage>...      only these, in this order; the first is usually build
 #
-# Stages: build, clippy, unit, test, valgrind, asan, fuzz, comparison, coverage.
+# Stages: build, clippy, unit, test, valgrind, asan, fuzz, comparison, coverage, clang.
 # NGINX=stable or NGINX=oldest takes another nginx than the mainline one, NGINX=angie
 # takes Angie. comparison builds the servers that it needs itself.
 #
@@ -237,6 +237,19 @@ stage_coverage() {
     "$tools/llvm-cov" show "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT"/src/*.rs \
         >"$dir/lines.txt"
 }
+
+# The README's build with clang, and the request tests that see the compressor most.
+# In a subshell, because of the exports.
+stage_clang() (
+    ./ci/tools/build-nginx.sh
+    export CC=clang CFLAGS=-flto RUSTFLAGS=-Clinker-plugin-lto CARGO_TARGET_DIR="$ROOT/target/clang"
+    MODULE_SO="$CARGO_TARGET_DIR/$TARGET/release/${MODULE_SO##*/}"
+    cargo build --locked --release --target "$TARGET"
+    ./ci/tools/check-symbols.sh "$MODULE_SO"
+    for name in body header config; do
+        python3 "ci/t/test_$name.py"
+    done
+)
 
 if [ "$#" -eq 0 ]; then
     set -- build clippy unit test valgrind

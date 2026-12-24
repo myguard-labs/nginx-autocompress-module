@@ -47,7 +47,8 @@ Valgrind, ASan and fuzzing are not part of a pull request. CI Deep (`ci-deep.yml
 runs monthly and has every test: it starts Lint, CodeQL, Build&Test, Security
 Scanners, Valgrind and ASan (all servers), Fuzzing (an hour) and at the end CI, each
 as a run of its own. It also compares with nginx that has the zlib-ng patch
-(`ci/run.sh comparison`), and makes a coverage report.
+(`ci/run.sh comparison`), makes a coverage report, and builds and tests the README's
+build with clang (`ci/run.sh clang`).
 
 To run the long tests by hand, locally or on GitHub:
 
@@ -104,6 +105,8 @@ decided apart from it.
 
 ```text
 src/                    the module
+.cargo/config.toml      CFLAGS of a plain build, for link-time optimisation
+build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py
 ci/unit/                unit tests of src/cache.rs, which needs no nginx
