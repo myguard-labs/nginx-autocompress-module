@@ -5,8 +5,9 @@
 #                             need nightly Rust
 #   ci/run.sh <stage>...      only these, in this order; the first is usually build
 #
-# Stages: build, clippy, unit, test, valgrind, asan, fuzz, coverage. NGINX=stable or
-# NGINX=oldest takes another nginx than the mainline one, NGINX=angie takes Angie.
+# Stages: build, clippy, unit, test, valgrind, asan, fuzz, comparison, coverage.
+# NGINX=stable or NGINX=oldest takes another nginx than the mainline one, NGINX=angie
+# takes Angie. comparison builds the servers that it needs itself.
 #
 # The test stage runs its parts side by side; CHECK_JOBS sets how many at once, 1 is
 # one after the other. CARGO_BUILD_JOBS (default 8) bounds the compile jobs.
@@ -20,7 +21,7 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist header config harness http2 proxy_cache)
+REQUEST_TESTS=(memory body cache coexist comparison header config harness http2 proxy_cache)
 # Memory for one part of the test stage, a module build being the largest.
 PART_MIB=768
 
@@ -190,6 +191,15 @@ stage_fuzz() {
         "$program" -max_total_time="$seconds" -max_len=512 -timeout=10 -print_final_stats=1 \
             -artifact_prefix="$ROOT/.build/crashes/" .build/corpus ci/fuzz/regressions
     fi
+}
+
+# The README's comparison table: nginx with the zlib-ng patch, and gzip_disable
+# degradation.
+stage_comparison() {
+    ./ci/tools/build-comparison.sh
+    local servers="$ROOT/.build/comparison"
+    NGINX_BIN="$servers/stock/objs/nginx" python3 ci/t/test_comparison_patch.py Degradation
+    NGINX_BIN="$servers/patched/objs/nginx" python3 ci/t/test_comparison_patch.py
 }
 
 # A report, not a check: which lines of src/*.rs the request tests execute.

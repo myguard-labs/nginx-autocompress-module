@@ -45,7 +45,8 @@ A pull request starts `.github/workflows/ci.yml`, which calls these:
 Valgrind, ASan and fuzzing are not part of a pull request. CI Deep (`ci-deep.yml`)
 runs monthly and has every test: it starts Lint, CodeQL, Build&Test, Security
 Scanners, Valgrind and ASan (all servers), Fuzzing (an hour) and at the end CI, each
-as a run of its own, and makes a coverage report.
+as a run of its own. It also compares with nginx that has the zlib-ng patch
+(`ci/run.sh comparison`), and makes a coverage report.
 
 To run the long tests by hand, locally or on GitHub:
 
