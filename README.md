@@ -64,8 +64,8 @@ compressor. The rest of nginx's gzip code stays as it is.
 | `Cache-Control: no-transform` | compressed | compressed | left alone |
 | `Content-Digest`, `Repr-Digest`, `Digest` | compressed, checksum wrong | compressed, checksum wrong | left alone |
 | `Content-MD5` | compressed, checksum wrong | compressed, checksum wrong | left alone |
-| `gzip_disable degradation`, if nginx is built with it | works | works | no effect yet \* |
-| `gzip_no_buffer` | damages larger responses | damages larger responses | no effect yet \* |
+| `gzip_disable degradation`, if nginx is built with it | works | works | works |
+| `gzip_no_buffer` | damages larger responses | damages larger responses | works |
 | `gzip_window` | works | works, saves no memory | no effect yet \* |
 | `gzip_hash` | works | no effect at level 1 | no effect |
 | `postpone_gzipping` | works | works | no effect |
