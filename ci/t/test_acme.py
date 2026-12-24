@@ -26,8 +26,8 @@ def base64url(data):
 class AcmeServer(Upstream):
     """Just enough of RFC 8555 to make Angie wait for a challenge; it checks nothing."""
 
-    def __init__(self):
-        super().__init__({"acme": self.answer})
+    def __init__(self, add_cleanup):
+        super().__init__({"acme": self.answer}, add_cleanup)
         self.RequestHandlerClass.do_POST = self.RequestHandlerClass.do_GET
         self.url = f"http://127.0.0.1:{self.port}/acme"
         self.key_authorization = None
@@ -84,13 +84,13 @@ class Acme(unittest.TestCase):
         the block that answers: they are not merged there, and "not set" counts as on."""
         for settings in ("gzip_types *;", "gzip on; gzip_types *; gzip_buffers 32 4k;"):
             with self.subTest(settings):
-                server = AcmeServer()
-                self.addCleanup(server.stop)
+                server = AcmeServer(self.addCleanup)
                 port = free_port()
                 root = web_root({}, self.addCleanup)
                 angie = Nginx(
                     "server_name test.invalid; acme test;",
                     root,
+                    self.addCleanup,
                     outer=f"""
                     {settings}
                     acme_client_path {root}/acme;
@@ -98,7 +98,6 @@ class Acme(unittest.TestCase):
                     acme_client test {server.url}/directory;
                     """,
                 )
-                self.addCleanup(angie.stop)
                 self.assertTrue(server.ready.wait(30), "Angie did not get to the challenge")
                 response = fetch(port, f"/.well-known/acme-challenge/{TOKEN}", GZIP)
                 self.assertEqual(response.status, 200)

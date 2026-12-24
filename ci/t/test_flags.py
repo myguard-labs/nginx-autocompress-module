@@ -14,8 +14,9 @@ class Flags(unittest.TestCase):
     def setUpClass(cls):
         pages = {"page.html": PAGE, "part.txt": LINES, "plain.html": LINES}
         root = web_root(pages, cls.addClassCleanup)
-        cls.server = Nginx("gzip on; gzip_min_length 0; ssi on; sendfile on;", root)
-        cls.addClassCleanup(cls.server.stop)
+        cls.server = Nginx(
+            "gzip on; gzip_min_length 0; ssi on; sendfile on;", root, cls.addClassCleanup
+        )
 
     def check(self, path, expected):
         response = fetch(self.server.port, path, GZIP)

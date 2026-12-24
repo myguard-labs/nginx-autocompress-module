@@ -23,19 +23,15 @@ DEGRADATION = b"--with-http_degradation_module" in VERSION
 
 
 def encoded(request):
-    request.start(headers={"Content-Encoding": "br", "Content-Length": str(len(PAGE))})
-    request.wfile.write(PAGE)
+    request.reply(PAGE, {"Content-Encoding": "br"})
 
 
 def partial(request):
-    request.start(206, {"Content-Length": str(len(PAGE)), "Content-Range": "bytes 0-1/2"})
-    request.wfile.write(PAGE)
+    request.reply(PAGE, {"Content-Length": None, "Content-Range": "bytes 0-1/2"}, 206)
 
 
 def chunked(request):
-    request.start_chunked()
-    request.chunk(PAGE)
-    request.chunk(b"")
+    request.chunks([PAGE])
 
 
 LOCAL = {
@@ -136,9 +132,9 @@ def setUpModule():
             "chunked": chunked,
             "named": named,
             "multi": multi_status,
-        }
+        },
+        unittest.addModuleCleanup,
     )
-    unittest.addModuleCleanup(upstream.stop)
 
     alias = f"alias {root}/;"
     http = f"""
@@ -177,11 +173,11 @@ def setUpModule():
     degradation = "degradation sbrk=1;" if DEGRADATION else ""
     if DEGRADATION:
         http += f"location /degraded/ {{ {alias} gzip_disable degradation; }}"
-    module = Nginx(http, root, outer=degradation)
-    unittest.addModuleCleanup(module.stop)
+    module = Nginx(http, root, unittest.addModuleCleanup, outer=degradation)
     # The module sends Vary by itself.
-    plain = Nginx(http, root, module=False, outer=f"gzip_vary on; {degradation}")
-    unittest.addModuleCleanup(plain.stop)
+    plain = Nginx(
+        http, root, unittest.addModuleCleanup, module=False, outer=f"gzip_vary on; {degradation}"
+    )
 
 
 class Accepted(unittest.TestCase):

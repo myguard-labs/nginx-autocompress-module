@@ -27,8 +27,9 @@ class Config(unittest.TestCase):
             f"location /ref{n}/ {{ alias {self.root}/; gzip on; gzip_comp_level {n}; }}\n"
             for n in range(1, 10)
         )
-        self.nginx = Nginx(refs + server, self.root, outer=f"output_buffers 1 1m; {outer}")
-        self.addCleanup(self.nginx.stop)
+        self.nginx = Nginx(
+            refs + server, self.root, self.addCleanup, outer=f"output_buffers 1 1m; {outer}"
+        )
         self.refs = {n: self.packed(f"/ref{n}/page.html") for n in (2, 3, 5, 9)}
         # The levels must be tellable apart, or the tests below prove nothing.
         self.assertEqual(len(set(self.refs.values())), len(self.refs))

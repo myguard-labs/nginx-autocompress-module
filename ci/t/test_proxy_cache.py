@@ -12,18 +12,14 @@ asked: list[str] = []
 
 def page(request):
     asked.append(request.path)
-    request.start(
-        headers={"ETag": '"v1"', "Content-Length": str(len(PAGE)), "Cache-Control": "max-age=600"}
-    )
-    request.wfile.write(PAGE)
+    request.reply(PAGE, {"ETag": '"v1"', "Content-Length": None, "Cache-Control": "max-age=600"})
 
 
 class ProxyCache(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = web_root({}, cls.addClassCleanup)
-        upstream = Upstream({"page": page})
-        cls.addClassCleanup(upstream.stop)
+        upstream = Upstream({"page": page}, cls.addClassCleanup)
         cls.nginx = Nginx(
             f"""
             gzip on;
@@ -34,9 +30,9 @@ class ProxyCache(unittest.TestCase):
             }}
             """,
             root,
+            cls.addClassCleanup,
             outer=f"proxy_cache_path {root}/cache keys_zone=pages:1m;",
         )
-        cls.addClassCleanup(cls.nginx.stop)
 
     def check(self, path, gzipped, cache):
         response = fetch(self.nginx.port, path, GZIP if gzipped else {})
