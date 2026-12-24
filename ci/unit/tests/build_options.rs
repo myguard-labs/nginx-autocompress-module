@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Unit tests of the nginx options that build.rs passes to src/request.c.
+//! Unit tests of the nginx options that build.rs passes to src/request.c, and of how it
+//! sees link-time optimisation in the C compiler's options.
 //!
 //! They run the code of build.rs itself, so a change there reaches them.
 
@@ -13,7 +14,7 @@ mod build_script {
     include!("../../../build.rs");
 }
 
-use build_script::parse_defines;
+use build_script::{has_lto, parse_defines};
 
 #[test]
 fn accepts_options_as_nginx_gives_them() {
@@ -64,4 +65,23 @@ fn refuses_quoted_value_with_space() {
 #[should_panic(expected = "cannot pass nginx's option")]
 fn refuses_unquoted_value_with_space() {
     parse_defines("-DA=a b");
+}
+
+#[test]
+fn sees_lto_in_the_options_of_the_compiler() {
+    assert!(has_lto(&["-O3", "-flto", "-fPIC"]));
+    assert!(has_lto(&["-flto=auto", "-ffat-lto-objects"]));
+    assert!(has_lto(&["-fno-lto", "-flto=4"]));
+}
+
+#[test]
+fn sees_no_lto_without_the_option_or_when_a_later_one_ends_it() {
+    assert!(!has_lto::<&str>(&[]));
+    // Options that only look like it.
+    assert!(!has_lto(&[
+        "-O2",
+        "-ffat-lto-objects",
+        "-flto-partition=none"
+    ]));
+    assert!(!has_lto(&["-flto=auto", "-fno-lto"]));
 }

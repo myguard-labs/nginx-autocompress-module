@@ -1,3 +1,6 @@
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::Command;
 use std::{env, fs};
 
 fn main() {
@@ -15,11 +18,59 @@ fn main() {
         "this module needs nginx with http_gzip: configure nginx without --without-http_gzip_module"
     );
 
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .file("src/request.c")
         .includes(include)
-        .flags(defines())
-        .compile("zlibng_request");
+        .flags(defines());
+    build.compile("zlibng_request");
+    // A module may have undefined symbols, so the linker accepts one without src/request.c
+    // or zlib-ng, which nginx then cannot load.
+    for symbol in ["zlibng_header_only", "zng_deflateInit2"] {
+        println!("cargo::rustc-link-arg-cdylib={}", require(symbol));
+    }
+
+    let compiler = build.get_compiler();
+    if compiler.is_like_gnu() && has_lto(compiler.args()) {
+        // rustc cannot read an archive with LTO data only: the module would lack zlib-ng.
+        assert!(
+            compiler.args().iter().any(|a| a == "-ffat-lto-objects"),
+            "CFLAGS has -flto without -ffat-lto-objects: add that option and run \"cargo clean\""
+        );
+        // Only GNU ld with GCC's plugin uses GCC's LTO data; lld takes the ordinary code.
+        // Without that linker, or when it belongs to another GCC, take that code too.
+        let option = ["-fuse-ld=bfd", "-fno-lto"].into_iter().find(|o| links(o));
+        if let Some(option) = option {
+            println!("cargo::rustc-link-arg-cdylib={option}");
+        }
+    }
+}
+
+/// The option that makes the link fail without this symbol: it defines another name for
+/// it, which GNU ld and lld both refuse then. The module does not export that name.
+fn require(symbol: &str) -> String {
+    format!("-Wl,--defsym=required_{symbol}={symbol}")
+}
+
+/// True when the compiler's options turn link-time optimisation on; the last one counts.
+pub fn has_lto<S: AsRef<OsStr>>(options: &[S]) -> bool {
+    options
+        .iter()
+        .filter_map(|option| option.as_ref().to_str())
+        .rfind(|option| *option == "-fno-lto" || *option == "-flto" || option.starts_with("-flto="))
+        .is_some_and(|option| option != "-fno-lto")
+}
+
+/// Tries to link the object of src/request.c with this option, as rustc will.
+fn links(option: &str) -> bool {
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    Command::new(env::var_os("RUSTC_LINKER").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", option, "-Wl,--whole-archive"])
+        .arg(out.join("libzlibng_request.a"))
+        .args(["-Wl,--no-whole-archive", "-o"])
+        .arg(out.join("linker-test.so"))
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 /// nginx's own -D and -U options, so that src/request.c sees the structures as nginx

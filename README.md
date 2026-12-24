@@ -115,6 +115,15 @@ directive, if its own gzip module has changed in a way that this module does not
 When you replace the file with a newer one, restart nginx or do a binary upgrade. A reload is not
 enough: it keeps the old code, as with every dynamic module.
 
+### Compiler options
+
+If you set `CFLAGS`, as the build tools of distributions do, add `-flto=auto -ffat-lto-objects` to it.
+Your `CFLAGS` replace the ones of this project, and without these two options the module still works but
+takes up to 4% more CPU time. Cargo does not compile zlib-ng again when only `CC` or `CFLAGS` change.
+So run `cargo clean` after you change one of them, and before you build in a `target` directory from before
+this project set `CFLAGS` itself. If the link step fails with an older clang as C compiler, as it does with
+clang 14, set `CFLAGS=` to nothing.
+
 ## Configure
 
 There is nothing new to configure. Wherever `gzip` is on, this module does the compressing and

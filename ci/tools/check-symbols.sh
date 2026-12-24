@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The module may export only ngx_* symbols, must not import any deflate or
 # inflate function, and must carry native zlib-ng (zng_*), not the compat names.
+# Built with the compiler and the CFLAGS of the project, it must have LTO over zlib-ng.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
@@ -28,6 +29,11 @@ grep -qx 'zng_deflateInit2' <<<"$all" || fail "native zlib-ng is not linked in" 
 # zlib's public names only: zlib-ng also has internal deflate_* and inflate_*.
 compat="$(grep -E '^(deflate|inflate)(Init2?_?|End|Reset)?$' <<<"$all" || true)"
 [ -z "$compat" ] || fail "zlib-compatible names linked in (zlib-ng-compat?)" "$compat"
+
+# A C file that was compiled by itself leaves its name in the symbol table; LTO does not.
+if [ -z "${CC+set}${CFLAGS+set}" ] && readelf -sW "$so" | grep ' FILE .* deflate\.c$' >/dev/null; then
+    fail "no link-time optimisation over zlib-ng" "deflate.c was compiled by itself; run \"cargo clean\" if it is from an older build"
+fi
 
 [ "$status" -eq 0 ] && echo "symbol check: ok"
 exit "$status"

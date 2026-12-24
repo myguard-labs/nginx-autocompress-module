@@ -104,6 +104,8 @@ decided apart from it.
 
 ```text
 src/                    the module
+.cargo/config.toml      CFLAGS of a plain build, for link-time optimisation
+build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py
 ci/unit/                unit tests of src/cache.rs, which needs no nginx

@@ -30,6 +30,9 @@ Changes with nginx-filter-zlibng2-module
 
     *) Change: "Vary: Accept-Encoding" is sent without "gzip_vary on".
 
+    *) Change: a build with GCC optimises zlib-ng across its files: up to 4% less
+       CPU time. CFLAGS of your own replace that, see the README.
+
     *) Bugfix: the build now stops for every nginx without http_gzip; with
        --with-compat it built a module that nginx could not load.
 
