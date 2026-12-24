@@ -8,6 +8,10 @@ Changes with nginx-autocompress-module
 The changes below were made as nginx-filter-zlibng2-module. Numbers of pull requests
 in the Git history up to a04f6602 are those of that repository.
 
+    *) Feature: the "gzip_breach_guard" directive: a request with a cookie or a
+       password that another site may have caused gets the response
+       uncompressed. It is off by default.
+
     *) Change: the module uses nginx's "gzip" directives; the "zlibng"
        directives are gone.
 
