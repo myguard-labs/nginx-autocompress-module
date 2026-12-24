@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 import unittest
 
 from harness import GZIP, NGINX_BIN, Nginx, Upstream, fetch, free_port, web_root
@@ -31,6 +32,7 @@ class AcmeServer(Upstream):
         self.url = f"http://127.0.0.1:{self.port}/acme"
         self.key_authorization = None
         self.ready = threading.Event()
+        self.give_up = False
 
     def answer(self, request):
         body = request.rfile.read(int(request.headers.get("Content-Length", 0)))
@@ -52,7 +54,7 @@ class AcmeServer(Upstream):
                     "challenges": [challenge],
                 },
             ),
-            "try": (200, challenge),
+            "try": (200, {**challenge, "status": "invalid"} if self.give_up else challenge),
         }[step]
         if step == "newAccount":
             # The only request with the public key. Its hash is in the key authorization.
@@ -101,6 +103,13 @@ class Acme(unittest.TestCase):
                 response = fetch(port, f"/.well-known/acme-challenge/{TOKEN}", GZIP)
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.body.decode(), server.key_authorization)
+                # Angie frees what it holds for the order when it gives up. A worker that
+                # stops before that leaves it behind, and Valgrind reports it as lost.
+                server.give_up = True
+                deadline = time.monotonic() + 30
+                while "will retry to obtain certificate" not in angie.log_text():
+                    self.assertLess(time.monotonic(), deadline, "Angie did not give up")
+                    time.sleep(0.02)
 
 
 if __name__ == "__main__":
