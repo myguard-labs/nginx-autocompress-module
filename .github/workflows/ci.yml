@@ -4,9 +4,9 @@ name: CI
 # request needs. CI Deep starts a run of it too. There is no push trigger: the
 # merge commit has the tested tree only if master did not move after the run.
 #
-# Jobs run side by side. At most four self-hosted runners at once (the security
-# scan and three servers), of six; Lint and CodeQL use GitHub's. Valgrind, ASan and
-# fuzzing are only in CI Deep.
+# Jobs run side by side. At most four self-hosted runners at once (the four
+# servers), of six; the security scan, Lint and CodeQL use GitHub's. Valgrind, ASan
+# and fuzzing are only in CI Deep.
 
 on:
   pull_request:
