@@ -1,14 +1,15 @@
 name: Fuzzing
 
-# First every input that failed before, then new ones: a minute by hand, an hour
-# from CI Deep. ci/run.sh has the list of the programs.
+# First every input that failed before, then new ones, for each program: a minute by
+# hand, an hour from CI Deep. ci/run.sh has the list of the programs, which run one after
+# another: with three compressors and ten minutes for the parser, over three hours.
 # ci-deep.yml starts a run of this, or a person does. No pull request does.
 
 on:
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: How long to fuzz
+        description: How long to fuzz with each program
         type: number
         default: 60
 
