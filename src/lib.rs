@@ -11,6 +11,7 @@ mod accept;
 mod cache;
 mod codec;
 mod filter;
+mod static_files;
 
 use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
@@ -631,12 +632,18 @@ pub static mut ngx_http_autocompress_filter_module: ngx_module_t = ngx_module_t 
 // because it exports an empty order table.
 
 #[unsafe(no_mangle)]
-pub static mut ngx_modules: [*const ngx_module_t; 2] =
-    [&raw const ngx_http_autocompress_filter_module, ptr::null()];
+pub static mut ngx_modules: [*const ngx_module_t; 3] = [
+    &raw const ngx_http_autocompress_filter_module,
+    &raw const static_files::ngx_http_autocompress_static_module,
+    ptr::null(),
+];
 
 #[unsafe(no_mangle)]
-pub static mut ngx_module_names: [*const c_char; 2] =
-    [c"ngx_http_autocompress_filter_module".as_ptr(), ptr::null()];
+pub static mut ngx_module_names: [*const c_char; 3] = [
+    c"ngx_http_autocompress_filter_module".as_ptr(),
+    c"ngx_http_autocompress_static_module".as_ptr(),
+    ptr::null(),
+];
 
 /// Filters later in this list run before this one on a response: zstd and
 /// brotli win, and SSI, sub_filter, charset and friends see plain text.

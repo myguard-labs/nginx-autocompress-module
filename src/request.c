@@ -100,3 +100,35 @@ ngx_uint_t autocompress_upstream_ended(ngx_http_request_t *r) {
     return p && (p->upstream_done || p->upstream_eof) && !p->upstream_error
            && !p->writing && !(p->out && p->in) && !(copy && copy->in) && !r->postponed;
 }
+
+/* What the location says about opening files, in an "of" that is all zeros. */
+void autocompress_open_rules(ngx_http_core_loc_conf_t *clcf, ngx_open_file_info_t *of) {
+    of->read_ahead = clcf->read_ahead;
+    of->directio = clcf->directio;
+    of->valid = clcf->open_file_cache_valid;
+    of->min_uses = clcf->open_file_cache_min_uses;
+    of->errors = clcf->open_file_cache_errors;
+    of->events = clcf->open_file_cache_events;
+}
+
+/* What an open file is: 1 for a directory, 2 for a regular file, 4 if it is read directly. */
+ngx_uint_t autocompress_file_kind(ngx_open_file_info_t *of) {
+    return of->is_dir | of->is_file << 1 | of->is_directio << 2;
+}
+
+/* The response is a file as it is: a client can ask for a part of it. */
+void autocompress_mark_file(ngx_http_request_t *r) {
+    r->root_tested = !r->error_page;
+    r->allow_ranges = 1;
+}
+
+/* The whole file as the body of the response. */
+void autocompress_file_body(ngx_http_request_t *r, ngx_open_file_info_t *of, ngx_buf_t *b) {
+    b->file_last = of->size;
+    b->in_file = of->size != 0;
+    b->last_buf = r == r->main;
+    b->last_in_chain = 1;
+    b->sync = !b->last_buf && !b->in_file;
+    b->file->fd = of->fd;
+    b->file->directio = of->is_directio;
+}
