@@ -15,8 +15,10 @@ use libfuzzer_sys::fuzz_target;
 use plan::Plan;
 
 #[path = "../../../src/cache.rs"]
+#[expect(dead_code, reason = "the unit tests have the budget")]
 mod cache;
 #[path = "../../../src/codec/mod.rs"]
+#[expect(dead_code, reason = "only gzip is used here")]
 mod codec;
 mod plan;
 
@@ -40,7 +42,7 @@ fn response(plan: &mut Plan) {
         } else {
             Wrapper::Zlib
         },
-        level: u32::from(byte % 9 + 1),
+        level: i32::from(byte % 9 + 1),
         window: 15 - byte / 9 % 7,
     };
     let (mut compressor, _) = cache::take(kind).expect("no memory");
@@ -59,7 +61,7 @@ fn response(plan: &mut Plan) {
             break true;
         }
     };
-    cache::put(compressor, ended);
+    cache::put(compressor, ended, 64 << 20);
 }
 
 /// Unpacks exactly one complete body with the window of its compressor. In small pieces:

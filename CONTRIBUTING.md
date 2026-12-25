@@ -108,12 +108,18 @@ kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetche
 ## Compressors
 
 `src/codec/mod.rs` has the rules that every compressor keeps, and `ci/unit/src/contract.rs`
-the tests for them. The module has gzip, from zlib-ng. There are two more, but no directive
-offers them yet, so they are cargo features that are off. The unit tests, the fuzzers and
-Clippy turn them on:
+the tests for them. The module has gzip and deflate from zlib-ng, and two more that are cargo
+features, both on by default:
 
 - `zstd`: libzstd through the crate `zstd-safe`, both with a BSD licence.
 - `brotli`: Google's encoder through the crate `brotlic`, both with the MIT licence.
+
+`licenses/` has the licence texts of the three C libraries. When a new version of one changes
+its text, copy it again.
+
+The request tests of the header, the protocol, the body, HTTP/2 and the time slice run for each
+coding. `CODING=zstd`, `br` or `deflate` in front of such a test chooses one; without it the test
+is about `gzip on`. `ci/t/codings.py` has the decoders.
 
 ## Release
 
@@ -132,13 +138,18 @@ decided apart from it.
 
 ## Where things are
 
+How it works, and why it is made this way, is in [docs/README.md](docs/README.md).
+
 ```text
 src/                    the module
+docs/                   the technical description
+licenses/               the licences of the libraries in the module
 .cargo/config.toml      CFLAGS of a plain build, for link-time optimisation, and the
                         defines that the compressors need in every build
 build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
-ci/t/                   request tests: a real nginx, real sockets; bench.py
+ci/t/                   request tests: a real nginx, real sockets; bench.py; compare-modes.py,
+                        which compares configurations under the same traffic (--help)
 ci/unit/                unit tests of what needs no nginx: src/cache.rs, src/codec/,
                         src/accept.rs, src/choose.rs, src/load.rs
 ci/fuzz/                fuzzers of src/cache.rs with src/codec/, and of src/accept.rs;
@@ -154,6 +165,9 @@ ci/linter/              the linters, see its README
 
 - A new test must fail when the code it covers is broken. Try that, and say in the
   test what makes it fail.
+- A change of behaviour, a directive, a file or a part of CI comes with its change of
+  `docs/README.md` in the same pull request. `ci/linter/lint-docs.sh` finds what that page does
+  not name; whether its reasons still hold is for you to check.
 - An input that a fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file, one
   for `accept`, `brotli` or `zstd` into the directory of that name there. Text is a `.txt` file.
 - The cost table in `src/choose.rs` is made from `ci/tools/codec-costs.csv`. After a new

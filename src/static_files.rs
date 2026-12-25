@@ -1,0 +1,629 @@
+// Copyright (C) Igor Sysoev
+// Copyright (C) Nginx, Inc.
+// Copyright (C) 2026 Thijs Eilander
+// SPDX-License-Identifier: BSD-2-Clause
+//
+// open() and send() are ported from ngx_http_gzip_static_module.c.
+
+//! `brotli_static` and `zstd_static`: files that were compressed before, next to the
+//! original. A second nginx module in the same shared object.
+//!
+//! nginx's own `gzip_static` belongs to the choice too. It knows only gzip, and once it has
+//! its turn it does not look at the other two. nginx asks the content handlers in reverse
+//! order of their modules, and `gzip_static` can only be built in, never loaded. So this one
+//! always comes first, and sends the `.gz` file itself if the client likes that best.
+//! Without this module's directives in a location, `gzip_static` does its work there alone.
+//!
+//! Safety, for every function here that takes a request: nginx calls the handler on the
+//! worker's only thread with a live request, so the request and everything nginx hangs off
+//! it (connection, pool, configuration) is valid for the whole call.
+
+mod zstd_frame;
+
+use core::cmp::Reverse;
+use core::ffi::{CStr, c_char, c_void};
+use core::mem::{ManuallyDrop, MaybeUninit, offset_of, size_of, zeroed};
+use core::{fmt, ptr, slice};
+use std::fs::File;
+use std::io;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileExt;
+
+use nginx_sys::{
+    NGX_CONF_TAKE1, NGX_CONF_UNSET_UINT, NGX_DECLINED, NGX_EACCES, NGX_ELOOP, NGX_EMLINK,
+    NGX_ENAMETOOLONG, NGX_ENOENT, NGX_ENOTDIR, NGX_ERROR, NGX_HTTP_GET, NGX_HTTP_HEAD,
+    NGX_HTTP_INTERNAL_SERVER_ERROR, NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MODULE, NGX_HTTP_NOT_FOUND,
+    NGX_HTTP_OK, NGX_LOG_CRIT, NGX_LOG_ERR, NGX_OK, ngx_array_push, ngx_buf_t, ngx_chain_t,
+    ngx_command_t, ngx_conf_enum_t, ngx_conf_set_enum_slot, ngx_conf_t, ngx_err_t, ngx_file_t,
+    ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
+    ngx_http_discard_request_body, ngx_http_gzip_ok, ngx_http_handler_pt, ngx_http_map_uri_to_path,
+    ngx_http_module_t, ngx_http_output_filter, ngx_http_phases_NGX_HTTP_CONTENT_PHASE,
+    ngx_http_request_t, ngx_http_send_header, ngx_http_set_content_type,
+    ngx_http_set_disable_symlinks, ngx_http_set_etag, ngx_int_t, ngx_list_push, ngx_module_t,
+    ngx_open_cached_file, ngx_open_file_info_t, ngx_pcalloc, ngx_pmemalign, ngx_str_t,
+    ngx_table_elt_t, ngx_uint_t,
+};
+use ngx::log::{LOG_BUFFER_SIZE, write_fmt};
+use ngx::ngx_string;
+
+use crate::filter::client_weights;
+use crate::{BLOCKS, Handler, current_conf, directive};
+use zstd_frame::{HEADER, Problem};
+
+const OK: ngx_int_t = NGX_OK as ngx_int_t;
+const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
+const DECLINED: ngx_int_t = NGX_DECLINED as ngx_int_t;
+
+// The values of the three directives, the same as in nginx's gzip_static.
+const OFF: ngx_uint_t = 0;
+const ON: ngx_uint_t = 1;
+const ALWAYS: ngx_uint_t = 2;
+
+/// What autocompress_file_kind() in src/request.c returns, bit by bit.
+const DIRECTORY: ngx_uint_t = 1;
+const REGULAR: ngx_uint_t = 2;
+const DIRECTIO: ngx_uint_t = 4;
+
+/// For a file that is read directly, whole blocks at places that are a multiple of this. No
+/// disk has larger ones.
+const BLOCK: usize = 4096;
+
+// src/request.c
+unsafe extern "C" {
+    fn autocompress_vary(r: *mut ngx_http_request_t);
+    fn autocompress_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_open_rules(
+        core: *mut ngx_http_core_loc_conf_t,
+        info: *mut ngx_open_file_info_t,
+    );
+    fn autocompress_file_kind(info: *mut ngx_open_file_info_t) -> ngx_uint_t;
+    fn autocompress_mark_file(r: *mut ngx_http_request_t);
+    fn autocompress_file_body(
+        r: *mut ngx_http_request_t,
+        info: *mut ngx_open_file_info_t,
+        b: *mut ngx_buf_t,
+    );
+}
+
+/// Whether some location of this configuration has one of the directives on. Without one
+/// there is no handler, and no request does any work for this module.
+struct MainConf {
+    used: bool,
+}
+
+/// What the directives say in a location. `NGX_CONF_UNSET_UINT` before the merge.
+struct LocConf {
+    zstd: ngx_uint_t,
+    brotli: ngx_uint_t,
+    /// nginx's own directive. Only set if one of the other two is on.
+    gzip: ngx_uint_t,
+    /// Whether two clients can get another answer.
+    varies: bool,
+}
+
+static mut VALUES: [ngx_conf_enum_t; 4] = [
+    value(ngx_string!("off"), OFF),
+    value(ngx_string!("on"), ON),
+    value(ngx_string!("always"), ALWAYS),
+    value(ngx_str_t::empty(), 0),
+];
+
+const fn value(name: ngx_str_t, value: ngx_uint_t) -> ngx_conf_enum_t {
+    ngx_conf_enum_t { name, value }
+}
+
+static mut COMMANDS: [ngx_command_t; 3] = [
+    ngx_command_t {
+        post: (&raw mut VALUES).cast(),
+        ..directive(
+            ngx_string!("brotli_static"),
+            BLOCKS | NGX_CONF_TAKE1,
+            ngx_conf_set_enum_slot,
+            offset_of!(LocConf, brotli),
+        )
+    },
+    ngx_command_t {
+        post: (&raw mut VALUES).cast(),
+        ..directive(
+            ngx_string!("zstd_static"),
+            BLOCKS | NGX_CONF_TAKE1,
+            ngx_conf_set_enum_slot,
+            offset_of!(LocConf, zstd),
+        )
+    },
+    ngx_command_t::empty(),
+];
+
+static CTX: ngx_http_module_t = ngx_http_module_t {
+    preconfiguration: None,
+    postconfiguration: Some(postconfiguration),
+    create_main_conf: Some(create_main_conf),
+    init_main_conf: None,
+    create_srv_conf: None,
+    merge_srv_conf: None,
+    create_loc_conf: Some(create_loc_conf),
+    merge_loc_conf: Some(merge_loc_conf),
+};
+
+#[unsafe(no_mangle)]
+pub static mut ngx_http_autocompress_static_module: ngx_module_t = ngx_module_t {
+    ctx: ptr::addr_of!(CTX).cast_mut().cast(),
+    commands: (&raw mut COMMANDS).cast(),
+    type_: NGX_HTTP_MODULE as _,
+    ..ngx_module_t::default()
+};
+
+unsafe extern "C" fn create_main_conf(cf: *mut ngx_conf_t) -> *mut c_void {
+    // SAFETY: nginx passes a live configuration with a valid pool. Zeroed memory is a valid
+    // MainConf, and null makes nginx stop.
+    unsafe { ngx_pcalloc((*cf).pool, size_of::<MainConf>()) }
+}
+
+unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
+    // SAFETY: as in create_main_conf(), for a LocConf.
+    unsafe {
+        let conf: *mut LocConf = ngx_pcalloc((*cf).pool, size_of::<LocConf>()).cast();
+        if let Some(conf) = conf.as_mut() {
+            conf.zstd = NGX_CONF_UNSET_UINT;
+            conf.brotli = NGX_CONF_UNSET_UINT;
+        }
+        conf.cast()
+    }
+}
+
+/// The configuration of a module for the whole http block.
+///
+/// # Safety
+/// `cf` must be live and inside the http block, `module` an http module, and `T` what it has.
+unsafe fn main_conf<T>(cf: *mut ngx_conf_t, module: *const ngx_module_t) -> *mut T {
+    // SAFETY: see above; every block has the main configurations in its context.
+    unsafe {
+        let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
+        (*(*ctx).main_conf.add((*module).ctx_index)).cast()
+    }
+}
+
+/// nginx merges module by module, and those that are built in come before this one, so the
+/// values of `gzip_static` are final here.
+unsafe extern "C" fn merge_loc_conf(
+    cf: *mut ngx_conf_t,
+    parent: *mut c_void,
+    child: *mut c_void,
+) -> *mut c_char {
+    let inherited = |own, parent| match (own, parent) {
+        (NGX_CONF_UNSET_UINT, NGX_CONF_UNSET_UINT) => OFF,
+        (NGX_CONF_UNSET_UINT, parent) => parent,
+        (own, _) => own,
+    };
+    // SAFETY: nginx passes a live configuration and two from create_loc_conf(). Angie can
+    // pass the same one twice, so there is only ever one reference.
+    unsafe {
+        let parent: *mut LocConf = parent.cast();
+        let (zstd, brotli) = ((*parent).zstd, (*parent).brotli);
+        let conf = &mut *child.cast::<LocConf>();
+        conf.zstd = inherited(conf.zstd, zstd);
+        conf.brotli = inherited(conf.brotli, brotli);
+        if (conf.zstd, conf.brotli) == (OFF, OFF) {
+            return ptr::null_mut();
+        }
+        conf.gzip = gzip_static(cf);
+        let values = [conf.zstd, conf.brotli, conf.gzip];
+        conf.varies =
+            values.contains(&ON) || values.iter().filter(|value| **value != OFF).count() > 1;
+        if conf.varies {
+            // nginx sends Vary only if gzip_vary is on, and the core module's own merge is
+            // done.
+            let core = current_conf(cf, &raw const ngx_http_core_module);
+            (*core.cast::<ngx_http_core_loc_conf_t>()).gzip_vary = 1;
+        }
+        let main: *mut MainConf = main_conf(cf, &raw const ngx_http_autocompress_static_module);
+        (*main).used = true;
+    }
+    ptr::null_mut()
+}
+
+/// The value of `gzip_static` in the block that nginx is merging, `OFF` if nginx is built
+/// without that module. The table of its directives tells where the value is.
+///
+/// # Safety
+/// `cf` must be live and inside the http block, and the gzip_static module merged.
+unsafe fn gzip_static(cf: *mut ngx_conf_t) -> ngx_uint_t {
+    // SAFETY: see above. The list of modules ends with a null pointer and that of directives
+    // with an empty name. The handler of the directive writes an ngx_uint_t at this offset.
+    unsafe {
+        let mut modules = (*(*cf).cycle).modules;
+        while let Some(module) = (*modules).as_ref() {
+            modules = modules.add(1);
+            if CStr::from_ptr(module.name) != c"ngx_http_gzip_static_module" {
+                continue;
+            }
+            let mut command = module.commands;
+            while (*command).name.len != 0 {
+                if (*command).name.as_bytes() == b"gzip_static"
+                    && (*command).conf == NGX_HTTP_LOC_CONF_OFFSET
+                    && (*command)
+                        .set
+                        .is_some_and(|set| ptr::fn_addr_eq(set, ngx_conf_set_enum_slot as Handler))
+                {
+                    let conf = current_conf(cf, module);
+                    return conf.byte_add((*command).offset).cast::<ngx_uint_t>().read();
+                }
+                command = command.add(1);
+            }
+        }
+    }
+    OFF
+}
+
+/// All blocks are merged now.
+unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
+    // SAFETY: this is the postconfiguration callback, with a live configuration; the core
+    // module made the list of handlers before.
+    unsafe {
+        let main: *mut MainConf = main_conf(cf, &raw const ngx_http_autocompress_static_module);
+        if !(*main).used {
+            return OK;
+        }
+        let core: *mut ngx_http_core_main_conf_t = main_conf(cf, &raw const ngx_http_core_module);
+        let phase = &raw mut (*core).phases[ngx_http_phases_NGX_HTTP_CONTENT_PHASE as usize];
+        let place: *mut ngx_http_handler_pt = ngx_array_push(&raw mut (*phase).handlers).cast();
+        if place.is_null() {
+            return ERROR;
+        }
+        place.write(Some(handler));
+    }
+    OK
+}
+
+/// What a handler returns if it has to stop: an HTTP status or an nginx code.
+struct Stop(ngx_int_t);
+
+const NO_MEMORY: Stop = Stop(NGX_HTTP_INTERNAL_SERVER_ERROR as ngx_int_t);
+
+/// The codings of the files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coding {
+    Zstd,
+    Brotli,
+    Gzip,
+}
+
+impl Coding {
+    /// The name in HTTP.
+    const fn name(self) -> ngx_str_t {
+        match self {
+            Self::Zstd => ngx_string!("zstd"),
+            Self::Brotli => ngx_string!("br"),
+            Self::Gzip => ngx_string!("gzip"),
+        }
+    }
+
+    /// What comes after the name of the original. `LONGEST_SUFFIX` at most.
+    const fn suffix(self) -> &'static CStr {
+        match self {
+            Self::Zstd => c".zst",
+            Self::Brotli => c".br",
+            Self::Gzip => c".gz",
+        }
+    }
+}
+
+const LONGEST_SUFFIX: usize = 4;
+
+unsafe extern "C" fn handler(r: *mut ngx_http_request_t) -> ngx_int_t {
+    // SAFETY: r is live, see the module comment, and create_loc_conf() made this module's
+    // entry. Nothing here can panic.
+    unsafe {
+        let conf: *mut LocConf = (*(*r)
+            .loc_conf
+            .add(ngx_http_autocompress_static_module.ctx_index))
+        .cast();
+        if ((*conf).zstd, (*conf).brotli) == (OFF, OFF) {
+            return DECLINED;
+        }
+        answer(r, &*conf).unwrap_or_else(|Stop(rc)| rc)
+    }
+}
+
+/// Sends the file that suits the client best, or returns `NGX_DECLINED`: then nginx goes on
+/// with the plain file, which a filter can still compress. What needs the plain file for
+/// another reason has to be decided at the top of this function.
+unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t, Stop> {
+    // SAFETY: r is live, see the module comment. The path has room for each of the suffixes.
+    unsafe {
+        if (*r).method & (NGX_HTTP_GET | NGX_HTTP_HEAD) as ngx_uint_t == 0
+            || (*r).uri.as_bytes().ends_with(b"/")
+        {
+            return Ok(DECLINED);
+        }
+
+        let mut path = ngx_str_t::empty();
+        let mut root = 0;
+        let end = ngx_http_map_uri_to_path(r, &mut path, &mut root, LONGEST_SUFFIX);
+        if end.is_null() {
+            return Err(NO_MEMORY);
+        }
+        let original = end.offset_from(path.data) as usize;
+
+        for (coding, rank) in ranked(r, conf).into_iter().flatten() {
+            let suffix = coding.suffix().to_bytes_with_nul();
+            ptr::copy_nonoverlapping(suffix.as_ptr(), end, suffix.len());
+            path.len = original + suffix.len() - 1;
+            let mut info = match open(r, coding, &mut path) {
+                Ok(Some(info)) => info,
+                Err(stop) if rank != Rank::No => return Err(stop),
+                Ok(None) | Err(_) => continue,
+            };
+            // Now it is sure that the answer depends on the client.
+            if conf.varies {
+                autocompress_vary(r);
+            }
+            if rank == Rank::No {
+                break;
+            }
+            return send(r, coding, path, &mut info);
+        }
+    }
+    Ok(DECLINED)
+}
+
+/// How much a client likes a coding, the worst first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// It gets another file. If this one is there, the answer depends on the client.
+    No,
+    /// The client does not take it, or would rather have no coding, but the site says
+    /// `always`. With its weight: the file that the client can read goes first.
+    Anyway(u16),
+    /// With this weight.
+    Weight(u16),
+}
+
+/// The codings that the site has on, the client's favourite first. When it likes them
+/// equally: zstd, Brotli, gzip.
+unsafe fn ranked(r: *mut ngx_http_request_t, conf: &LocConf) -> [Option<(Coding, Rank)>; 3] {
+    // SAFETY: r is live, see the module comment.
+    unsafe {
+        let main = ptr::eq(r, (*r).main);
+        let client = client_weights((*r).headers_in.accept_encoding);
+        let mut files = [
+            (Coding::Zstd, conf.zstd, client.zstd),
+            (Coding::Brotli, conf.brotli, client.br),
+            (Coding::Gzip, conf.gzip, client.gzip),
+        ]
+        .map(|(coding, value, weight)| {
+            // Only a main response has headers, so a part of a page can have no coding.
+            if value == OFF || (value == ON && !main) {
+                return None;
+            }
+            let takes = weight > 0
+                && weight >= client.identity
+                // gzip_static has these rules; the two others never had them.
+                && (value == ALWAYS || coding != Coding::Gzip || ngx_http_gzip_ok(r) == OK);
+            let rank = match value {
+                _ if takes => Rank::Weight(weight),
+                ALWAYS => Rank::Anyway(weight),
+                _ => Rank::No,
+            };
+            Some((coding, rank))
+        });
+        files.sort_by_key(|file| Reverse(file.map(|(_, rank)| rank)));
+        files
+    }
+}
+
+/// Writes a line to the error log of the request. `ngx_log_error!` takes no error number, and
+/// its buffer of 2 KiB would be in the stack frame of every request.
+#[cold]
+#[inline(never)]
+unsafe fn log_error(
+    r: *mut ngx_http_request_t,
+    level: ngx_uint_t,
+    error: ngx_err_t,
+    text: fmt::Arguments<'_>,
+) {
+    // SAFETY: r is live, see the module comment.
+    unsafe {
+        let log = (*(*r).connection).log;
+        if (*log).log_level >= level {
+            let mut buffer = [const { MaybeUninit::uninit() }; LOG_BUFFER_SIZE];
+            ngx::log::log_error(level, log, error, write_fmt(&mut buffer, text));
+        }
+    }
+}
+
+/// Opens a file as the location says, through nginx's cache of open files. `None` if it is not
+/// there or cannot be used.
+unsafe fn open(
+    r: *mut ngx_http_request_t,
+    coding: Coding,
+    path: &mut ngx_str_t,
+) -> Result<Option<ngx_open_file_info_t>, Stop> {
+    // SAFETY: r is live, see the module comment, and path ends with a 0. nginx closes the
+    // file with the request, or when its cache drops it. Zeroed memory is a valid
+    // ngx_open_file_info_t: numbers and a pointer.
+    unsafe {
+        let core: *mut ngx_http_core_loc_conf_t =
+            (*(*r).loc_conf.add(ngx_http_core_module.ctx_index)).cast();
+        let mut info: ngx_open_file_info_t = zeroed();
+        autocompress_open_rules(core, &mut info);
+        if ngx_http_set_disable_symlinks(r, core, path, &mut info) != OK {
+            return Err(NO_MEMORY);
+        }
+        if ngx_open_cached_file((*core).open_file_cache, path, &mut info, (*r).pool) != OK {
+            let level = match info.err {
+                0 => return Err(NO_MEMORY),
+                NGX_ENOENT | NGX_ENOTDIR | NGX_ENAMETOOLONG => return Ok(None),
+                NGX_EACCES | NGX_EMLINK | NGX_ELOOP => NGX_LOG_ERR,
+                _ => NGX_LOG_CRIT,
+            };
+            let failed = CStr::from_ptr(info.failed).to_string_lossy();
+            log_error(
+                r,
+                level as ngx_uint_t,
+                info.err,
+                format_args!("{failed} \"{path}\" failed"),
+            );
+            return Ok(None);
+        }
+
+        let kind = autocompress_file_kind(&mut info);
+        if kind & DIRECTORY != 0 {
+            return Ok(None);
+        }
+        if kind & REGULAR == 0 {
+            log_error(
+                r,
+                NGX_LOG_CRIT as ngx_uint_t,
+                0,
+                format_args!("\"{path}\" is not a regular file"),
+            );
+            return Err(Stop(NGX_HTTP_NOT_FOUND as ngx_int_t));
+        }
+        if coding == Coding::Zstd && !unpacks(r, path, &info, kind & DIRECTIO != 0)? {
+            return Ok(None);
+        }
+        Ok(Some(info))
+    }
+}
+
+/// Whether a browser can unpack this `.zst` file. If not, the error log says why.
+unsafe fn unpacks(
+    r: *mut ngx_http_request_t,
+    path: &ngx_str_t,
+    info: &ngx_open_file_info_t,
+    directio: bool,
+) -> Result<bool, Stop> {
+    // SAFETY: r is live, see the module comment, and the file is open for as long. It is not
+    // this function's to close. The blocks are in the request's pool and filled with zeros.
+    unsafe {
+        let file = ManuallyDrop::new(File::from_raw_fd(info.fd));
+        let mut blocks: &mut [u8] = &mut [];
+        if directio {
+            let memory: *mut u8 = ngx_pmemalign((*r).pool, 2 * BLOCK, BLOCK).cast();
+            if memory.is_null() {
+                return Err(NO_MEMORY);
+            }
+            memory.write_bytes(0, 2 * BLOCK);
+            blocks = slice::from_raw_parts_mut(memory, 2 * BLOCK);
+        }
+        let result = zstd_frame::check(|place, header| {
+            if !directio {
+                return read_at(&file, header, place);
+            }
+            let skip = place % BLOCK as u64;
+            let end = read_at(&file, blocks, place - skip)?;
+            let there = blocks.get(skip as usize..end).unwrap_or_default();
+            let there = &there[..there.len().min(HEADER)];
+            header[..there.len()].copy_from_slice(there);
+            Ok(there.len())
+        });
+        let error = NGX_LOG_ERR as ngx_uint_t;
+        match result {
+            Ok(()) => return Ok(true),
+            Err(Problem::Read(reason)) => log_error(
+                r,
+                NGX_LOG_CRIT as ngx_uint_t,
+                reason.raw_os_error().unwrap_or(0),
+                format_args!("pread() \"{path}\" failed"),
+            ),
+            Err(Problem::NotZstd) => log_error(
+                r,
+                error,
+                0,
+                format_args!("autocompress: \"{path}\" does not start with a complete zstd frame"),
+            ),
+            Err(Problem::Window(window)) => log_error(
+                r,
+                error,
+                0,
+                format_args!(
+                    "autocompress: \"{path}\" needs a window of {window} bytes, but browsers \
+                     take at most 8 MB: compress it with a window log of 23 or less"
+                ),
+            ),
+            Err(Problem::Dictionary(dictionary)) => log_error(
+                r,
+                error,
+                0,
+                format_args!(
+                    "autocompress: \"{path}\" needs dictionary {dictionary}, which browsers do \
+                     not have: compress it without one"
+                ),
+            ),
+        }
+        Ok(false)
+    }
+}
+
+/// Reads without moving the place in the file: other requests can be sending the same one.
+fn read_at(file: &File, buffer: &mut [u8], place: u64) -> io::Result<usize> {
+    loop {
+        match file.read_at(buffer, place) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// Sends the file as it is.
+unsafe fn send(
+    r: *mut ngx_http_request_t,
+    coding: Coding,
+    path: ngx_str_t,
+    info: &mut ngx_open_file_info_t,
+) -> Result<ngx_int_t, Stop> {
+    // SAFETY: r is live, see the module comment. The header and the body are in its pool, and
+    // zeroed memory is a valid buffer and a valid file.
+    unsafe {
+        autocompress_mark_file(r);
+        let rc = ngx_http_discard_request_body(r);
+        if rc != OK {
+            return Err(Stop(rc));
+        }
+        let log = (*(*r).connection).log;
+        (*log).action = c"sending response to client".as_ptr().cast_mut();
+
+        let headers = &raw mut (*r).headers_out;
+        (*headers).status = NGX_HTTP_OK as ngx_uint_t;
+        (*headers).content_length_n = info.size;
+        (*headers).last_modified_time = info.mtime;
+        // The type is that of the name in the request, without the suffix.
+        if ngx_http_set_etag(r) != OK || ngx_http_set_content_type(r) != OK {
+            return Err(NO_MEMORY);
+        }
+        let header: *mut ngx_table_elt_t = ngx_list_push(&raw mut (*headers).headers).cast();
+        if header.is_null() {
+            return Err(NO_MEMORY);
+        }
+        header.write(ngx_table_elt_t {
+            hash: 1,
+            key: ngx_string!("Content-Encoding"),
+            value: coding.name(),
+            lowcase_key: ptr::null_mut(),
+            next: ptr::null_mut(),
+        });
+        (*headers).content_encoding = header;
+
+        // Before the headers go out, because after them there can be no error page.
+        let b: *mut ngx_buf_t = ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()).cast();
+        let file: *mut ngx_file_t = ngx_pcalloc((*r).pool, size_of::<ngx_file_t>()).cast();
+        if b.is_null() || file.is_null() {
+            return Err(NO_MEMORY);
+        }
+        (*file).name = path;
+        (*file).log = log;
+        (*b).file = file;
+        autocompress_file_body(r, info, b);
+
+        let rc = ngx_http_send_header(r);
+        if rc == ERROR || rc > OK || autocompress_header_only(r) != 0 {
+            return Ok(rc);
+        }
+        let mut body = ngx_chain_t {
+            buf: b,
+            next: ptr::null_mut(),
+        };
+        Ok(ngx_http_output_filter(r, &mut body))
+    }
+}

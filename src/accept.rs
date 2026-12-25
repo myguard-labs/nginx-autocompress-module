@@ -7,7 +7,8 @@
 //! This does not decide what the client gets. It knows nothing of nginx, so the unit tests
 //! and the fuzzer can use it. It takes one pass over the header and allocates nothing.
 //!
-//! Only `autocompress on` uses it; for `gzip on` nginx's own rule counts.
+//! Only `autocompress on` and the ready-made files use it; for `gzip on` nginx's own rule
+//! counts.
 
 /// The weight of a coding without `q=`, and the highest there is.
 pub const HIGHEST: u16 = 1000;

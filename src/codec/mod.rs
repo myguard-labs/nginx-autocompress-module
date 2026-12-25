@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! The compressors behind one interface, so that the body filter does not know which one
-//! it runs. The module has one, for gzip and deflate. The others are cargo features, which
-//! stay off until the filter offers them.
+//! it runs. gzip and deflate have the same one. zstd and Brotli are cargo features, on by
+//! default.
 //!
 //! The rules between a caller and `Encoder::step()`:
 //!
@@ -63,11 +63,7 @@ const NO_MEMORY: CodecError = CodecError("no memory for a compressor");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
     Gzip,
-    #[cfg(feature = "zstd")]
-    #[allow(dead_code, reason = "the filter does not offer it yet")]
     Zstd,
-    #[cfg(feature = "brotli")]
-    #[allow(dead_code, reason = "the filter does not offer it yet")]
     Brotli,
 }
 
@@ -78,8 +74,6 @@ pub enum Wrapper {
     /// That of RFC 1950, which HTTP calls deflate.
     Zlib,
     /// Nothing: the format of the compressor is that of the body.
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[allow(dead_code, reason = "the filter does not offer it yet")]
     None,
 }
 
@@ -89,11 +83,55 @@ pub enum Wrapper {
 pub struct Kind {
     pub codec: Codec,
     pub wrapper: Wrapper,
-    pub level: u32,
+    /// For gzip from 1 to 9, for zstd from -7 to 19, for Brotli from 0 to 11.
+    pub level: i32,
     /// The window is 2 to the power of this many bytes: for gzip from 9 to 15, for zstd
     /// from 10 to 23, for Brotli from 10 to 24. A client that keeps no more than that could
     /// not unpack what a larger window makes. Brotli has at least 18 at levels 0 and 1.
     pub window: u8,
+}
+
+/// The most input for one call of a compressor. It decides how long a step can take, and
+/// between two steps the filter can let other connections go first. And Brotli takes memory for
+/// all that it is given: at level 1 eleven times as much, up to 128 KiB of input, and at levels
+/// 5 and 6 twice as large tables from 1 MiB, which make the output less than 1% smaller.
+const MAX_INPUT: usize = 64 * 1024;
+
+impl Kind {
+    /// The memory that a new compressor takes for a body of this length, or of any length:
+    /// `Encoder::size()` after the first step, or somewhat more.
+    #[cfg_attr(
+        not(any(feature = "brotli", feature = "zstd")),
+        expect(unused_variables)
+    )]
+    pub fn most_memory(self, length: Option<u64>) -> usize {
+        let body = length.map_or(usize::MAX, |n| n.try_into().unwrap_or(usize::MAX));
+        match self.codec {
+            Codec::Gzip => gzip::size(self.window),
+            #[cfg(feature = "zstd")]
+            Codec::Zstd => zstd::most_memory(self.level, self.window, body),
+            #[cfg(feature = "brotli")]
+            Codec::Brotli => brotli::most_memory(self.level, self.window, body),
+            #[cfg(not(all(feature = "brotli", feature = "zstd")))]
+            _ => 0,
+        }
+    }
+
+    /// The room that a body of this length should need at most.
+    pub fn most_output(self, length: usize) -> usize {
+        /// For the header and trailer of a body: 18 bytes in gzip, less in the others.
+        const MARGIN: usize = 64;
+        let growth = match (self.codec, self.level) {
+            // zlib-ng's level 1 does not store what it cannot shrink: a byte takes up to 9
+            // bits. The rest is gzip's frame and a second block, if the end comes later.
+            (Codec::Gzip, 1) => (length / 8 + 22).max(MARGIN),
+            // What cannot shrink is stored in blocks, which are smaller with a small window:
+            // zlib-ng adds up to 1 byte in 455 then. zstd has 3 bytes for every block, which
+            // is at least 1 KiB; Brotli has less.
+            _ => length / 256 + MARGIN,
+        };
+        length.saturating_add(growth)
+    }
 }
 
 /// A compressor. An enum and not a trait object: the compiler sees the whole call.
@@ -117,16 +155,11 @@ impl Encoder {
                 .map(Self::Gzip)
                 .map_err(|_| NO_MEMORY),
             #[cfg(feature = "zstd")]
-            (Codec::Zstd, Wrapper::None) => {
-                let level = i32::try_from(kind.level).unwrap_or(i32::MAX);
-                Zstd::new(level, kind.window).map(Self::Zstd)
-            }
+            (Codec::Zstd, Wrapper::None) => Zstd::new(kind.level, kind.window).map(Self::Zstd),
             #[cfg(feature = "brotli")]
             (Codec::Brotli, Wrapper::None) => {
-                let level = u8::try_from(kind.level).unwrap_or(u8::MAX);
-                Brotli::new(level, kind.window).map(Self::Brotli)
+                Brotli::new(kind.level, kind.window).map(Self::Brotli)
             }
-            #[cfg(any(feature = "brotli", feature = "zstd"))]
             _ => Err(CodecError("no such kind of compressor")),
         }
     }
@@ -134,10 +167,12 @@ impl Encoder {
     /// Announces how long the body is, in bytes: before its first step, and only if that is
     /// certain. It makes the body smaller, or the compressor.
     ///
-    /// If it is wrong, a step can fail, but no complete body has wrong data. A body that
+    /// If it is wrong, a step can fail, but no complete body has wrong data. A short body that
     /// comes whole in one `Op::End` needs no announcement.
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[allow(dead_code, reason = "the filter does not call it yet")]
+    #[cfg_attr(
+        not(any(feature = "brotli", feature = "zstd")),
+        expect(unused_variables)
+    )]
     pub fn set_length(&mut self, length: u64) -> Result<(), CodecError> {
         match self {
             Self::Gzip(_) => Ok(()),

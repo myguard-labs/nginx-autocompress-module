@@ -100,3 +100,65 @@ ngx_uint_t autocompress_upstream_ended(ngx_http_request_t *r) {
     return p && (p->upstream_done || p->upstream_eof) && !p->upstream_error
            && !p->writing && !(p->out && p->in) && !(copy && copy->in) && !r->postponed;
 }
+
+/* What the location says about opening files, in an "of" that is all zeros. */
+void autocompress_open_rules(ngx_http_core_loc_conf_t *clcf, ngx_open_file_info_t *of) {
+    of->read_ahead = clcf->read_ahead;
+    of->directio = clcf->directio;
+    of->valid = clcf->open_file_cache_valid;
+    of->min_uses = clcf->open_file_cache_min_uses;
+    of->errors = clcf->open_file_cache_errors;
+    of->events = clcf->open_file_cache_events;
+}
+
+/* What an open file is: 1 for a directory, 2 for a regular file, 4 if it is read directly. */
+ngx_uint_t autocompress_file_kind(ngx_open_file_info_t *of) {
+    return of->is_dir | of->is_file << 1 | of->is_directio << 2;
+}
+
+/* The response is a file as it is: a client can ask for a part of it. */
+void autocompress_mark_file(ngx_http_request_t *r) {
+    r->root_tested = !r->error_page;
+    r->allow_ranges = 1;
+}
+
+/* The whole file as the body of the response. */
+void autocompress_file_body(ngx_http_request_t *r, ngx_open_file_info_t *of, ngx_buf_t *b) {
+    b->file_last = of->size;
+    b->in_file = of->size != 0;
+    b->last_buf = r == r->main;
+    b->last_in_chain = 1;
+    b->sync = !b->last_buf && !b->in_file;
+    b->file->fd = of->fd;
+    b->file->directio = of->is_directio;
+}
+
+/*
+ * Lets the other connections of the worker go first. The response goes on in the next round
+ * of the event loop, with the write event of its connection, which nginx's own write filter
+ * uses in the same way. nginx deletes the event when it closes the connection. That event also
+ * marks a socket as ready that is full, and the next write finds out: without it, a response
+ * to a slow client would keep its compressor until the client has read enough. If limit_rate
+ * holds the response back, there is a timer for the event already.
+ *
+ * Returns 0 if the response must go on now. nginx's event pipe calls the filters on such an
+ * event only if there is more to pass on, or if the filters hold enough. If the upstream
+ * waits, the rest would wait with it, and "gzip_no_buffer" says that it must not.
+ */
+ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer) {
+    ngx_connection_t *c = r->connection;
+    ngx_http_request_t *active = c->data;
+    ngx_event_pipe_t *p = active->upstream ? active->upstream->pipe : NULL;
+    if (no_buffer && p && !p->downstream_done) {
+        return 0;
+    }
+    if (!c->write->delayed) {
+        ngx_post_event(c->write, &ngx_posted_next_events);
+    }
+    /* A flush before the rest has cleared it. */
+    c->buffered |= NGX_HTTP_GZIP_BUFFERED;
+    return 1;
+}
+
+/* Whether that event is still to come. */
+ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->write->posted; }

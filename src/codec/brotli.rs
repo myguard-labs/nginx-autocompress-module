@@ -8,24 +8,20 @@ use core::hint::black_box;
 use brotlic::encode::BrotliOperation;
 use brotlic::{BrotliEncoder, BrotliEncoderOptions, Quality, WindowSize};
 
-use super::{CodecError, NO_MEMORY, Op, Step};
-
-/// The most input for one call. The encoder takes memory for all that it is given: at level
-/// 1 eleven times as much, up to 128 KiB of input, and at levels 5 and 6 twice as large
-/// tables from 1 MiB, which make the output less than 1% smaller.
-const MAX_INPUT: usize = 64 * 1024;
+use super::{CodecError, MAX_INPUT, NO_MEMORY, Op, Step};
 
 pub struct Brotli {
     encoder: BrotliEncoder,
-    level: u8,
+    level: i32,
     window: u8,
     /// The announced length, or the largest number.
     length: u64,
 }
 
 impl Brotli {
-    pub fn new(level: u8, window: u8) -> Result<Self, CodecError> {
-        let (Ok(quality), Ok(window_size)) = (Quality::new(level), WindowSize::new(window)) else {
+    pub fn new(level: i32, window: u8) -> Result<Self, CodecError> {
+        let quality = Quality::new(level.try_into().unwrap_or(u8::MAX));
+        let (Ok(quality), Ok(window_size)) = (quality, WindowSize::new(window)) else {
             return Err(CodecError("brotli: no such level or window"));
         };
         check_memory()?;
@@ -49,53 +45,9 @@ impl Brotli {
 
     /// The most that it takes for a body of the announced length, or of any length. The
     /// encoder does not tell what it has, and it takes more as the body goes on.
-    ///
-    /// These are measured numbers, a little above the body that took the most: random hex
-    /// digits. A usual page takes about two thirds. ci/unit/tests/allocation.rs compares.
     pub fn size(&self) -> usize {
-        const KIB: usize = 1024;
-        let window = 1 << self.window;
         let body = usize::try_from(self.length).unwrap_or(usize::MAX);
-        if self.level < 2 {
-            // No copy of the window, only a buffer for each piece.
-            let piece = body.min(window).min(MAX_INPUT);
-            return match self.level {
-                0 => 150 * KIB + 2 * piece,
-                _ => 50 * KIB + 11 * piece,
-            };
-        }
-        // Large tables only pay off in a large window.
-        let large = window > 64 * KIB;
-        let tables = match self.level {
-            2 | 3 => 390,
-            5 if large => 1400,
-            6 if large => 2680,
-            7 if large => 8350,
-            8 if large => 16_540,
-            9 if large => 32_990,
-            4..=8 => 600,
-            9 => 1370,
-            _ => 790,
-        };
-        // What it needs for each byte that it holds back, and besides for the first ones.
-        let each = if self.level < 4 { 2 } else { 7 };
-        let (first, up_to) = match self.level {
-            2 | 3 => (6, 64 * KIB),
-            4..=8 => (10, 64 * KIB),
-            9 => (10, 256 * KIB),
-            10 => (25, 256 * KIB),
-            _ => (105, 256 * KIB),
-        };
-        let (block, tree) = match self.level {
-            2 | 3 => (16 * KIB, 0),
-            4..=9 => (64 * KIB, 0),
-            _ if body <= 256 * KIB => (64 * KIB, 8 * body.min(window)),
-            _ => (64 * KIB, 8 * window),
-        };
-        let kept = 2 * window.max(block);
-        let ahead = window.clamp(64 * KIB, 256 * KIB);
-        let held = body.min(kept).min(1 << 24);
-        tables * KIB + kept + ahead + each * held + first * held.min(up_to) + tree
+        most_memory(self.level, self.window, body)
     }
 
     pub fn step(&mut self, input: &[u8], out: &mut [u8], op: Op) -> Result<Step, CodecError> {
@@ -132,6 +84,55 @@ impl Brotli {
             .compress(&[], &mut [], BrotliOperation::Process);
         nothing.map(drop).map_err(|_| FAILED)
     }
+}
+
+/// `Brotli::size()` for a body of this length.
+///
+/// These are measured numbers, a little above the body that took the most: random hex
+/// digits. A usual page takes about two thirds. ci/unit/tests/allocation.rs compares.
+pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
+    const KIB: usize = 1024;
+    let window = 1 << window;
+    if level < 2 {
+        // No copy of the window, only a buffer for each piece.
+        let piece = body.min(window).min(MAX_INPUT);
+        return match level {
+            0 => 150 * KIB + 2 * piece,
+            _ => 50 * KIB + 11 * piece,
+        };
+    }
+    // Large tables only pay off in a large window.
+    let large = window > 64 * KIB;
+    let tables = match level {
+        2 | 3 => 390,
+        5 if large => 1400,
+        6 if large => 2680,
+        7 if large => 8350,
+        8 if large => 16_540,
+        9 if large => 32_990,
+        4..=8 => 600,
+        9 => 1370,
+        _ => 790,
+    };
+    // What it needs for each byte that it holds back, and besides for the first ones.
+    let each = if level < 4 { 2 } else { 7 };
+    let (first, up_to) = match level {
+        2 | 3 => (6, 64 * KIB),
+        4..=8 => (10, 64 * KIB),
+        9 => (10, 256 * KIB),
+        10 => (25, 256 * KIB),
+        _ => (105, 256 * KIB),
+    };
+    let (block, tree) = match level {
+        2 | 3 => (16 * KIB, 0),
+        4..=9 => (64 * KIB, 0),
+        _ if body <= 256 * KIB => (64 * KIB, 8 * body.min(window)),
+        _ => (64 * KIB, 8 * window),
+    };
+    let kept = 2 * window.max(block);
+    let ahead = window.clamp(64 * KIB, 256 * KIB);
+    let held = body.min(kept).min(1 << 24);
+    tables * KIB + kept + ahead + each * held + first * held.min(up_to) + tree
 }
 
 const FAILED: CodecError = CodecError("brotli: no memory, or a wrong call");

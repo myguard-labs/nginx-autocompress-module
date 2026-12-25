@@ -47,14 +47,26 @@ CHECKED = {
             "proxy_cache",
             "protocol",
             "acme",
+            "slice",
         )
     },
-    "autocompress": [["Rules", "Accept", "Deflate", "Directives", "Variables"]],
+    "autocompress": [
+        ["Rules", "Accept", "Offer", "Memory", "Deflate", "Directives", "Variables"],
+    ],
+    "static": [["Choice", "LikeGzipStatic", "ZstdFiles", "Together"]],
     "memory": [["Lifecycle"]],
 }
+# The groups that also run for other codings, see ci/t/codings.py. The long classes of body
+# are left out: they are about nginx's buffers, which do not depend on the coding.
+CODED = {
+    "body": [["Flush", "NoBuffer", "Tls"]],
+    "slice": [[]],
+    "http2": [[]],
+}
+CODINGS = ("zstd", "br")
 # Left out on purpose: FlatMemory measures the process, and Refused runs "nginx -t", which
 # never frees the memory of a configuration.
-UNCHECKED = {"memory": {"FlatMemory"}, "autocompress": {"Refused"}}
+UNCHECKED = {"memory": {"FlatMemory"}, "autocompress": {"Refused"}, "static": {"Refused"}}
 # The most that one group needs, with room to spare.
 GROUP_MIB = 768
 # Both tools manage the address space themselves, so the limit that makes the
@@ -181,7 +193,7 @@ def failures(tool, logs):
     return [r for r in reports if not clean.search(r.read_text(errors="replace"))], len(reports)
 
 
-def run_group(tool, nginx, logs, name, classes):
+def run_group(tool, nginx, logs, name, classes, coding):
     """One group of tests, with its output in a file. Returns the exit status."""
     logs.mkdir()
     start, environment = {"valgrind": valgrind, "asan": asan}[tool](nginx, logs)
@@ -191,7 +203,13 @@ def run_group(tool, nginx, logs, name, classes):
     with (logs / "output").open("wb") as output:
         status = subprocess.run(
             [sys.executable, __file__, "--run", slowdown, *test],
-            env={**os.environ, **environment, "NGINX_BIN": str(start), "PYTHONUNBUFFERED": "1"},
+            env={
+                **os.environ,
+                **environment,
+                "NGINX_BIN": str(start),
+                "PYTHONUNBUFFERED": "1",
+                "CODING": coding,
+            },
             stdout=output,
             stderr=subprocess.STDOUT,
             check=False,
@@ -221,7 +239,13 @@ def main(tool, *names):
     names = names or CHECKED
     if wrong := [message for message in map(left_out, names) if message]:
         sys.exit("\n".join(wrong))
-    groups = [(name, classes) for name in names for classes in CHECKED[name]]
+    groups = [(name, classes, "gzip") for name in names for classes in CHECKED[name]]
+    groups += [
+        (name, classes, coding)
+        for name in names
+        for classes in CODED.get(name, [])
+        for coding in CODINGS
+    ]
     work = Path(tempfile.mkdtemp(prefix=f"autocompress-{tool}-"))
     number = jobs(GROUP_MIB)
     print(f"== {len(groups)} groups, {number} at a time", flush=True)
@@ -231,10 +255,12 @@ def main(tool, *names):
         while waiting or running:
             # Only what can start at once, so that a Ctrl-C leaves none in the pool.
             while waiting and len(running) < number:
-                name, classes = waiting.pop(0)
+                name, classes, coding = waiting.pop(0)
                 label = f"{name} ({' '.join(classes)})" if classes else name
-                logs = work / "-".join([name, *classes])
-                future = pool.submit(run_group, tool, nginx, logs, name, classes)
+                if coding != "gzip":
+                    label = f"{coding}: {label}"
+                logs = work / "-".join([coding, name, *classes])
+                future = pool.submit(run_group, tool, nginx, logs, name, classes, coding)
                 running[future] = label, logs
             for future in wait(running, return_when=FIRST_COMPLETED).done:
                 label, logs = running.pop(future)

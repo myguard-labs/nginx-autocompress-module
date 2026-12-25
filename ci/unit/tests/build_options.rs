@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! Unit tests of the nginx options that build.rs passes to src/request.c, and of how it
-//! sees link-time optimisation in the C compiler's options.
+//! sees link-time optimisation and the defines of the compressors in the C compiler's options.
 //!
 //! They run the code of build.rs itself, so a change there reaches them.
 
@@ -14,7 +14,7 @@ mod build_script {
     include!("../../../build.rs");
 }
 
-use build_script::{has_lto, parse_defines};
+use build_script::{defines_have, has_lto, parse_defines};
 
 #[test]
 fn accepts_options_as_nginx_gives_them() {
@@ -84,4 +84,36 @@ fn sees_no_lto_without_the_option_or_when_a_later_one_ends_it() {
         "-flto-partition=none"
     ]));
     assert!(!has_lto(&["-flto=auto", "-fno-lto"]));
+}
+
+#[test]
+fn sees_a_define_in_the_options_of_the_compiler() {
+    assert!(defines_have(&["-O3", "-DA", "-DB=0", "-fPIC"], "A"));
+    assert!(defines_have(&["-DA", "-DB=0"], "B=0"));
+    assert!(defines_have(&["-UB", "-DB=1", "-DB=0"], "B=0"));
+    // For the compiler these are the same.
+    assert!(defines_have(&["-DA=1"], "A"));
+    assert!(defines_have(&["-DA"], "A=1"));
+    // The name as an argument of its own.
+    assert!(defines_have(&["-D", "B=0", "-fPIC"], "B=0"));
+    assert!(defines_have(&["-UA", "-D", "A"], "A"));
+}
+
+#[test]
+fn sees_no_define_without_the_option_or_when_a_later_one_changes_it() {
+    assert!(!defines_have::<&str>(&[], "A"));
+    // Options that only look like it.
+    // One at a time, or a later one would hide a wrong match of an earlier one.
+    for option in ["-DAB", "-DA=0", "-DA=", "-fA", "A", "-D", ""] {
+        assert!(!defines_have(&[option], "A"), "{option:?}");
+    }
+    // Nor does a look-alike take a define away.
+    for option in ["-DAB", "-DAB=0", "-UAB", "-fA", "A", ""] {
+        assert!(defines_have(&["-DA", option], "A"), "{option:?}");
+    }
+    assert!(!defines_have(&["-DB", "-DB=1"], "B=0"));
+    assert!(!defines_have(&["-DB=0", "-DB=1"], "B=0"));
+    assert!(!defines_have(&["-DA", "-UA"], "A"));
+    assert!(!defines_have(&["-DA", "-U", "A"], "A"));
+    assert!(!defines_have(&["-DB=0", "-D", "B=1"], "B=0"));
 }

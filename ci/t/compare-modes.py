@@ -1,0 +1,474 @@
+"""The same traffic against several configurations of one nginx, to see whether an
+automatic choice of coding and level is worth it against the best fixed setting.
+
+Each FILE has the directives of one server block; its name without ".conf" names it in
+the tables. --auto names the file of the automatic mode, which gets the verdict.
+
+A quiet server gets --rate requests a second from one client. A full server gets
+requests from --clients connections, each sending the next as soon as it has its
+answer. Each has one worker on a core of its own, which the clients do not use. Every
+measurement has a new nginx, and each round takes all of them in random order.
+
+The verdict is about two figures, each against the best fixed setting for it:
+
+  quiet   median time to last byte over a link of --link Mbit/s: what was measured over
+          loopback, plus the time that the bytes of the response take on that link
+  full    requests per second
+
+The automatic mode holds if it is worse in neither by more than 5%. Both are the median
+over the rounds of the ratio within one round. There is no conclusion if the rounds
+spread more (their quartiles) than that median is away from the 5% line, or if the
+clients did not keep the worker of the full server busy.
+
+Exit status: 0 holds, or nothing to judge; 1 does not hold; 2 no conclusion;
+3 an error, such as a wrong response.
+"""
+
+import argparse
+import json
+import multiprocessing
+import os
+import random
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import zlib
+from pathlib import Path
+
+from bench import html_page, load, pick_cpus
+from harness import MAX_RESPONSE, Nginx, gunzip, wait_for
+
+KIB = 1024
+MARGIN = 1.05
+# The share of the time that the worker of the full server has to want its CPU. Less, and
+# the clients were the limit.
+BUSY = 0.9
+QUIET, FULL = "quiet", "full"
+
+# Size and type of a response, and how often each is asked for.
+SIZES = {1 * KIB: 25, 4 * KIB: 30, 16 * KIB: 25, 64 * KIB: 15, 256 * KIB: 5}
+TYPES = {"html": 30, "json": 25, "js": 15, "css": 10, "svg": 5, "txt": 5, "png": 10}
+# Accept-Encoding of the clients; None sends none.
+ACCEPTS = {
+    "gzip, deflate, br, zstd": 70,
+    "gzip, deflate": 15,
+    "gzip": 5,
+    "deflate": 3,
+    "gzip;q=0.5, br": 3,
+    None: 4,
+}
+REQUESTS = 500
+
+# In every server block, before the file's own directives.
+COMMON = """
+types {
+    text/html html; text/css css; text/plain txt; image/svg+xml svg; image/png png;
+    application/javascript js; application/json json;
+}
+gzip_types text/css text/plain application/javascript application/json image/svg+xml;
+keepalive_requests 1000000000;
+keepalive_timeout 1h;
+"""
+
+WORDS = """account address amount archive article author balance basket branch button
+    cache client column comment content cookie country currency customer delivery detail
+    device domain editor element entry error event filter folder footer header history
+    image index invoice item label language layout level link list location message
+    method module network notice number offer option order owner package page parent
+    password payment price product profile project query record region report request
+    response result role search section server session setting shipping source status
+    stock summary table target template text theme title token total type update upload
+    user value version view visitor widget window""".split()
+
+
+def made(kind, size, rng):
+    """A body of this type and size, in words that repeat as those of a site do."""
+    if kind == "png":
+        return rng.randbytes(size)
+    if kind == "html":
+        return html_page(size + rng.randrange(size))[-size:]
+    pick = rng.choice
+    number = rng.randrange
+    lines = {
+        "json": lambda: (
+            json.dumps(
+                {
+                    "id": number(10**7),
+                    pick(WORDS): " ".join(rng.choices(WORDS, k=number(2, 9))),
+                    pick(WORDS): number(10**5) / 100,
+                    pick(WORDS): pick([True, False, None]),
+                }
+            )
+            + ","
+        ),
+        "js": lambda: (
+            f"function {pick(WORDS)}{pick(WORDS).title()}({pick(WORDS)}) {{\n"
+            f"  const {pick(WORDS)} = document.querySelector('.{pick(WORDS)}-{number(99)}');\n"
+            f"  if (!{pick(WORDS)}) return {number(1000)};\n"
+            f"  return {pick(WORDS)}.{pick(WORDS)}.map((x) => x * {number(100)});\n}}"
+        ),
+        "css": lambda: (
+            f".{pick(WORDS)}-{pick(WORDS)} > .{pick(WORDS)} {{\n"
+            f"  margin: {number(32)}px {number(32)}px;\n  color: #{number(1 << 24):06x};\n}}"
+        ),
+        "svg": lambda: (
+            f'<path id="{pick(WORDS)}{number(999)}" fill="#{number(1 << 24):06x}" '
+            f'd="M{number(512)} {number(512)}C{number(512)} {number(512)} '
+            f'{number(512)}.{number(100)} {number(512)} {number(512)} {number(512)}z"/>'
+        ),
+        "txt": lambda: " ".join(rng.choices(WORDS, k=number(5, 20))).capitalize() + ".",
+    }[kind]
+    parts, length = [], 0
+    while length < size:
+        parts.append(lines())
+        length += len(parts[-1]) + 1
+    return "".join(f"{part}\n" for part in parts)[:size].encode()
+
+
+def corpus(root):
+    """Writes the files and returns what is asked for, in order: path and Accept-Encoding."""
+    rng = random.Random(0)
+    for kind in TYPES:
+        for size in SIZES:
+            (root / f"{size}.{kind}").write_bytes(made(kind, size, rng))
+
+    def draw(weights):
+        return rng.choices(list(weights), list(weights.values()), k=REQUESTS)
+
+    paths = [f"/{size}.{kind}" for size, kind in zip(draw(SIZES), draw(TYPES), strict=True)]
+    return list(zip(paths, draw(ACCEPTS), strict=True))
+
+
+class Connection:
+    """A keep-alive connection that reads each response to its last byte."""
+
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), 30)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.stream = self.sock.makefile("rb", 1 << 18)
+
+    def exactly(self, length):
+        if not 0 <= length <= MAX_RESPONSE:
+            raise AssertionError(f"a response of {length} bytes")
+        data = self.stream.read(length)
+        if len(data) != length:
+            raise AssertionError(f"truncated response: {len(data)} of {length} bytes")
+        return data
+
+    def get(self, path, accept):
+        """The coding, the body and the number of bytes of the whole response."""
+        header = f"Accept-Encoding: {accept}\r\n" if accept else ""
+        self.sock.sendall(f"GET {path} HTTP/1.1\r\nHost: test\r\n{header}\r\n".encode())
+        status = self.stream.readline(KIB)
+        if not status.startswith(b"HTTP/1.1 200 "):
+            raise AssertionError(f"{path}: {status!r}")
+        wire, headers = len(status), {}
+        while (line := self.stream.readline(8 * KIB)) != b"\r\n":
+            if not line.endswith(b"\r\n"):
+                raise AssertionError(f"{path}: no complete response head")
+            wire += len(line)
+            name, _, value = line.decode("latin-1").partition(":")
+            headers[name.lower()] = value.strip()
+        wire += 2
+        if headers.get("transfer-encoding") == "chunked":
+            parts, total = [], 0
+            while True:
+                line = self.stream.readline(KIB)
+                length = int(line, 16)
+                chunk = self.exactly(length + 2)
+                if not chunk.endswith(b"\r\n"):
+                    raise AssertionError(f"{path}: a chunk is not followed by CRLF")
+                wire += len(line) + len(chunk)
+                if not length:
+                    break
+                parts.append(chunk[:-2])
+                total += length
+                if total > MAX_RESPONSE:
+                    raise AssertionError(f"{path}: the response is too large")
+            body = b"".join(parts)
+        else:
+            body = self.exactly(int(headers["content-length"]))
+            wire += len(body)
+        return headers.get("content-encoding"), body, wire
+
+
+def client(port, requests, first, begin, counted, end, interval):
+    """One client process: requests from `begin` to `end`, one each `interval` seconds or
+    as fast as they come. Returns what was sent and answered between `counted` and `end`,
+    and the first body of each kind of response."""
+    connection = Connection(port)
+    results, bodies = [], {}
+    number, due = first, begin
+    time.sleep(max(0.0, begin - time.monotonic()))
+    while True:
+        if interval:
+            time.sleep(max(0.0, due - time.monotonic()))
+            due += interval
+        start = time.monotonic()
+        if start >= end:
+            return results, bodies
+        path, accept = requests[number % len(requests)]
+        number += 1
+        coding, body, wire = connection.get(path, accept)
+        done = time.monotonic()
+        bodies.setdefault((path, accept, coding), body)
+        if start >= counted and done <= end:
+            results.append((done - start, wire))
+
+
+def external(*command):
+    """A decoder that is a program, which reads the body and writes it unpacked."""
+    if not shutil.which(command[0]):
+        return None
+    return lambda data: subprocess.run(command, input=data, capture_output=True, check=True).stdout
+
+
+def inflate(data):
+    decoder = zlib.decompressobj(15)
+    plain = decoder.decompress(data, MAX_RESPONSE)
+    if not decoder.eof or decoder.unused_data:
+        raise AssertionError("not exactly one complete zlib stream")
+    return plain
+
+
+def decoders():
+    """How a body is unpacked, by its Content-Encoding. zstd and Brotli need a module of
+    Python or their program."""
+    unpack = {None: bytes, "gzip": gunzip, "deflate": inflate}
+    try:
+        from compression import zstd
+
+        unpack["zstd"] = zstd.decompress
+    except ImportError:
+        unpack["zstd"] = external("zstd", "-dcq")
+    try:
+        import brotli
+
+        unpack["br"] = brotli.decompress
+    except ImportError:
+        unpack["br"] = external("brotli", "-dc")
+    return unpack
+
+
+def check(bodies, root, unpack, checked):
+    """Unpacks each kind of response once: that of each file, Accept-Encoding and coding."""
+    for (path, accept, coding), body in bodies.items():
+        if (path, accept, coding) in checked:
+            continue
+        offered = [part.partition(";")[0].strip() for part in (accept or "").split(",")]
+        if coding and coding not in offered:
+            raise AssertionError(f"{path}: {coding} for a client that takes {accept}")
+        if not unpack.get(coding):
+            raise AssertionError(f"{path}: cannot check {coding}, there is no decoder here")
+        if unpack[coding](body) != (root / path[1:]).read_bytes():
+            raise AssertionError(f"{path}: wrong body from {coding}")
+        checked.add((path, accept, coding))
+
+
+def start_nginx(root, directives):
+    nginx = Nginx(COMMON + directives, root)
+    try:
+        # The harness logs at debug level, which would be measured too.
+        config = nginx.work / "nginx.conf"
+        config.write_text(config.read_text().replace(" debug;", " error;"))
+        old = nginx.worker()
+        nginx.process.send_signal(signal.SIGHUP)
+        wait_for(lambda: nginx.workers() not in ([], [old]) and len(nginx.workers()) == 1, "reload")
+    except BaseException:
+        nginx.stop()
+        raise
+    return nginx
+
+
+def worker_times(pid):
+    """The nanoseconds that the worker ran, and waited for a CPU."""
+    ran, waited, _ = Path(f"/proc/{pid}/schedstat").read_text().split()
+    return int(ran), int(waited)
+
+
+def measure(pool, root, directives, requests, scenario, options, number):
+    """One measurement of one configuration."""
+    nginx = start_nginx(root, directives)
+    try:
+        worker = nginx.worker()
+        os.sched_setaffinity(worker, {options.worker_cpu})
+        clients = 1 if scenario == QUIET else options.clients
+        interval = 1 / options.rate if scenario == QUIET else 0
+        begin = time.monotonic() + 0.1
+        counted = begin + options.warm
+        end = counted + options.seconds
+        # The same requests for every configuration of a round.
+        firsts = [
+            (number * REQUESTS // options.rounds + n * REQUESTS // clients) % REQUESTS
+            for n in range(clients)
+        ]
+        running = pool.starmap_async(
+            client,
+            [(nginx.port, requests, first, begin, counted, end, interval) for first in firsts],
+            chunksize=1,
+        )
+        time.sleep(max(0.0, counted - time.monotonic()))
+        before = worker_times(worker)
+        time.sleep(max(0.0, end - time.monotonic()))
+        after = worker_times(worker)
+        done = running.get(60)
+        status = Path(f"/proc/{worker}/status").read_text()
+        peak = int(status.split("VmHWM:")[1].split()[0])
+    finally:
+        nginx.stop()
+    results = [result for part, _ in done for result in part]
+    if not results:
+        raise AssertionError("no response in the time that counts; give more --seconds")
+    link = [ttlb + wire * 8 / (options.link * 1e6) for ttlb, wire in results]
+    ran, waited = (now - old for old, now in zip(before, after, strict=True))
+    bodies = {kind: body for _, part in done for kind, body in part.items()}
+    return {
+        "rps": len(results) / options.seconds,
+        "ttlb": [ttlb for ttlb, _ in results],
+        "link": statistics.median(link),
+        "bytes": statistics.fmean(wire for _, wire in results),
+        "cpu": ran / len(results) / 1000,
+        "busy": (ran + waited) / 1e9 / options.seconds,
+        "peak": peak,
+    }, bodies
+
+
+def median(rows, key):
+    return statistics.median(row[key] for row in rows)
+
+
+def table(results, scenario):
+    print(f"\n{scenario} server, medians of the rounds; TTLB over the responses of all rounds")
+    print(
+        "configuration     requests/s  TTLB ms: median      99%  over link"
+        "  bytes/response  CPU us/response  busy  peak RSS KiB"
+    )
+    for name, scenarios in results.items():
+        rows = scenarios[scenario]
+        ttlb = sorted(t for row in rows for t in row["ttlb"])
+        print(
+            f"{name:<17} {median(rows, 'rps'):10.0f} {statistics.median(ttlb) * 1000:16.3f}"
+            f" {ttlb[len(ttlb) * 99 // 100] * 1000:8.3f} {median(rows, 'link') * 1000:10.3f}"
+            f" {median(rows, 'bytes'):15.0f} {median(rows, 'cpu'):16.0f}"
+            f" {median(rows, 'busy'):5.0%} {median(rows, 'peak'):13.0f}"
+        )
+
+
+def judge(results, auto):
+    """Prints the verdict and returns the exit status."""
+    fixed = [name for name in results if name != auto]
+    print(f"\nverdict on {auto}: worse than the best fixed setting by at most {MARGIN - 1:.0%}?")
+    verdicts = []
+    for scenario, key, what, higher in (
+        (QUIET, "link", "time over the link", False),
+        (FULL, "rps", "requests per second", True),
+    ):
+        sign = -1 if higher else 1
+        best = min(fixed, key=lambda name: sign * median(results[name][scenario], key))
+        pairs = zip(results[auto][scenario], results[best][scenario], strict=True)
+        # Above 1 is worse.
+        ratios = [(b[key] / a[key]) if higher else (a[key] / b[key]) for a, b in pairs]
+        low, middle, high = statistics.quantiles(ratios, n=4, method="inclusive")
+        busy = min(median(results[name][scenario], "busy") for name in (auto, best))
+        if scenario == FULL and busy < BUSY:
+            verdict = f"no conclusion, the worker was only {busy:.0%} busy: more --clients"
+            verdicts.append(2)
+        elif high - low > abs(middle - MARGIN):
+            verdict = "no conclusion, the rounds differ too much: more --rounds or --seconds"
+            verdicts.append(2)
+        elif middle <= MARGIN:
+            verdict = "holds"
+            verdicts.append(0)
+        else:
+            verdict = "does not hold"
+            verdicts.append(1)
+        print(
+            f"  {scenario:<5} {what}: {abs(middle - 1):.1%} {'worse' if middle > 1 else 'better'}"
+            f" than {best}, quartiles of worse by {low - 1:+.1%} to {high - 1:+.1%}: {verdict}"
+        )
+    return 1 if 1 in verdicts else max(verdicts)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Not 2, which is "no conclusion".
+        self.print_usage(sys.stderr)
+        self.exit(3, f"{self.prog}: error: {message}\n")
+
+
+def main():
+    parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("files", nargs="*", type=Path, metavar="FILE", help="a fixed setting")
+    parser.add_argument("--auto", type=Path, metavar="FILE", help="the automatic mode")
+    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--seconds", type=float, default=0.8, help="each measurement counts")
+    parser.add_argument("--warm", type=float, default=1.0, help="seconds before that")
+    parser.add_argument("--rate", type=float, default=100, help="requests/s, quiet server")
+    parser.add_argument("--clients", type=int, default=6, help="connections, full server")
+    parser.add_argument("--link", type=float, default=50, help="Mbit/s of each client")
+    options = parser.parse_args()
+    files = options.files + ([options.auto] if options.auto else [])
+    names = [file.stem for file in files]
+    if not files or len(set(names)) != len(names):
+        parser.error("give one or more files, each with a name of its own")
+    if options.auto and not options.files:
+        parser.error("--auto needs fixed settings to compare with")
+    if options.rounds < 2 or options.clients < 1:
+        parser.error("--rounds must be 2 or more, --clients 1 or more")
+    if min(options.seconds, options.rate, options.link) <= 0 or options.warm < 0:
+        parser.error("--seconds, --rate and --link must be more than 0, --warm not less")
+    directives = {file.stem: file.read_text() for file in files}
+
+    options.worker_cpu, _ = pick_cpus()
+    siblings = Path(
+        f"/sys/devices/system/cpu/cpu{options.worker_cpu}/topology/thread_siblings_list"
+    ).read_text()
+    # Such as "0,16" or "0-1".
+    ends = [[int(cpu) for cpu in part.split("-")] for part in siblings.split(",")]
+    own = {cpu for part in ends for cpu in range(part[0], part[-1] + 1)}
+    os.sched_setaffinity(0, os.sched_getaffinity(0) - own)
+    print(
+        f"{options.rounds} rounds of {options.seconds} s after {options.warm} s, worker on"
+        f" CPU {options.worker_cpu}, link {options.link} Mbit/s, load {load()}"
+    )
+
+    unpack = decoders()
+    rng = random.Random()
+    runs = [(name, scenario) for name in directives for scenario in (QUIET, FULL)]
+    results = {name: {QUIET: [], FULL: []} for name in directives}
+    checked = {name: set() for name in directives}
+    with tempfile.TemporaryDirectory(prefix="autocompress-compare-") as directory:
+        root = Path(directory)
+        root.chmod(0o755)
+        requests = corpus(root)
+        with multiprocessing.get_context("fork").Pool(options.clients) as pool:
+            for number in range(options.rounds):
+                for name, scenario in rng.sample(runs, len(runs)):
+                    row, bodies = measure(
+                        pool, root, directives[name], requests, scenario, options, number
+                    )
+                    check(bodies, root, unpack, checked[name])
+                    results[name][scenario].append(row)
+
+    for scenario in (QUIET, FULL):
+        table(results, scenario)
+    print(f"\nload at the end: {load()}")
+    for name, kinds in checked.items():
+        codings = sorted({coding or "none" for _, _, coding in kinds})
+        print(f"checked {len(kinds)} kinds of response of {name}: {', '.join(codings)}")
+    return judge(results, options.auto.stem) if options.auto else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        # Not 1, which is the verdict "does not hold".
+        traceback.print_exc()
+        sys.exit(3)

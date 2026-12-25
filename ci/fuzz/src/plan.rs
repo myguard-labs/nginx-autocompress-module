@@ -29,8 +29,9 @@ impl Plan<'_> {
         let step = self.byte();
         let bytes = usize::from(step >> 3).min(self.0.len());
         let bytes = self.0.split_off(..bytes).unwrap_or(&[]);
-        // A repeated piece compresses, and makes more input than the plan has bytes.
-        let input = bytes.repeat(1 << (self.byte() % 12));
+        // A repeated piece compresses, and makes more input than the plan has bytes. The
+        // longest is more than the 64 KiB that one step reads.
+        let input = bytes.repeat(1 << (self.byte() % 13));
         let op = match step & 7 {
             0 => Op::End,
             1 | 2 => Op::Flush,

@@ -5,14 +5,14 @@
 
 use brotlic::{BrotliDecoder, decode::DecoderInfo};
 
-use crate::cache::{self, Compressor, idle, put};
+use crate::cache::{self, Compressor, idle};
 use crate::codec::{Codec, Encoder, Kind, Op, Wrapper};
 use crate::contract::{AMPLE, check};
-use crate::{noise, step, text};
+use crate::{noise, put, step, text};
 
-const LEVELS: core::ops::RangeInclusive<u32> = 0..=11;
+const LEVELS: core::ops::RangeInclusive<i32> = 0..=11;
 
-fn kind(level: u32, window: u8) -> Kind {
+fn kind(level: i32, window: u8) -> Kind {
     Kind {
         codec: Codec::Brotli,
         wrapper: Wrapper::None,
@@ -21,7 +21,7 @@ fn kind(level: u32, window: u8) -> Kind {
     }
 }
 
-fn encoder(level: u32, window: u8) -> Encoder {
+fn encoder(level: i32, window: u8) -> Encoder {
     Encoder::new(kind(level, window)).expect("no compressor")
 }
 
@@ -100,7 +100,15 @@ fn the_output_has_the_window_and_the_level() {
 
 #[test]
 fn other_levels_and_windows_are_refused() {
-    for (level, window) in [(12, 19), (u32::MAX, 19), (5, 9), (5, 25), (256, 19)] {
+    for (level, window) in [
+        (12, 19),
+        (-1, 19),
+        (i32::MIN, 19),
+        (i32::MAX, 19),
+        (5, 9),
+        (5, 25),
+        (256, 19),
+    ] {
         let result = Encoder::new(kind(level, window));
         assert!(result.is_err(), "level {level}, window {window}");
     }

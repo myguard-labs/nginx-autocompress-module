@@ -403,6 +403,50 @@ named_ 1 "$old.c  <- old name" "$old.c" "x" "a file name"
 case_ 0 "lint-spelling: the tree has no other use of the old name" \
     env -u LINT_MODE "PATH=$named/bin:$PATH" ci/linter/lint-spelling.sh
 
+# lint-docs.sh, on a copy of the tree.
+docs="$badroot/docs"
+mkdir "$docs"
+git ls-files -z | xargs -0 cp --parents -t "$docs"
+git -C "$docs" init -q
+git -C "$docs" add .
+# docs_ <exit> <output text> <file> <perl expression for that file> <description>
+docs_() {
+    cp "$docs/$3" "$badroot/docs.orig"
+    perl -0pi -e "$4" "$docs/$3"
+    case_ "$1" "lint-docs: $5" says_ "$2" bash -c 'cd "$0" && exec ci/linter/lint-docs.sh' "$docs"
+    cp "$badroot/docs.orig" "$docs/$3"
+}
+page=docs/README.md
+docs_ 0 "lint-docs" "$page" '1' "the page names everything"
+docs_ 1 "the source file src/accept.rs" "$page" 's|`src/accept.rs`|accept|g' "a source file is missing"
+docs_ 1 "the directive gzip_breach_guard" "$page" 's|`gzip_breach_guard`|guard|g' \
+    "a directive is missing"
+docs_ 1 "the directive brand_new" src/lib.rs \
+    's|directive\(\n|directive(ngx_string!("brand_new"), 0);\ndirective(\n|' "a new directive"
+docs_ 1 "the stage of ci/run.sh brandnew" ci/run.sh 's|$|\nstage_brandnew() {\n|' "a new stage"
+docs_ 1 "the stage of ci/run.sh brand_new-2" ci/run.sh 's|$|\nstage_brand_new-2() {\n|' \
+    "a new stage with a digit, _ and -"
+docs_ 1 "names src/gone.rs, which is not there" "$page" 's|$|\n`src/gone.rs`|' "a path to nothing"
+docs_ 2 "names nothing" "$page" 's|`||g' "a page without names is no clean one"
+docs_ 0 "lint-docs" src/lib.rs 's|$|\n// directive(ngx_string!("old_one"), 0);|' \
+    "a directive in a comment"
+docs_ 0 "lint-docs" src/lib.rs 's|$|\n/* directive(\n ngx_string!("old_one"), 0); */|' \
+    "a directive in a block of comment"
+docs_ 1 "does not name the directive new_one" src/lib.rs \
+    's|$|\nconst A: \&str = "text/*"; directive(ngx_string!("new_one"), 0); /* */|' \
+    "a directive after a string that looks like a comment"
+# Each of these leaves a quote open for who does not know it.
+for literal in "'\"'" "'\\\\\"'" 'r"\\"' 'r#"a"b"#' 'br"\\"'; do
+    docs_ 0 "lint-docs" src/lib.rs "s|\$|\nx($literal); // directive(ngx_string!(\"old_one\"), 0);|" \
+        "a directive in a comment after $literal"
+done
+docs_ 1 "names src/gone.sh, which is not there" "$page" 's|$|\n`src/gone.sh --all`|' \
+    "a path to nothing, with an argument"
+mv "$docs/src/lib.rs" "$badroot/docs.lib"
+case_ 2 "lint-docs: a source file that cannot be read" says_ "cannot read the source files" \
+    bash -c 'cd "$0" && exec ci/linter/lint-docs.sh' "$docs"
+mv "$badroot/docs.lib" "$docs/src/lib.rs"
+
 # install-linters.sh with an older ruff first on PATH and pipx's bin directory
 # not on it. Every tool is a stub; sudo and apt-get only fail.
 inst="$badroot/inst"

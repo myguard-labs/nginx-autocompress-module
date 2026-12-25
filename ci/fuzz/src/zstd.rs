@@ -12,6 +12,7 @@ use plan::Plan;
 use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, get_error_name};
 
 #[path = "../../../src/cache.rs"]
+#[expect(dead_code, reason = "the unit tests have the budget")]
 mod cache;
 #[path = "../../../src/codec/mod.rs"]
 #[expect(dead_code, reason = "gzip is not used here")]
@@ -19,7 +20,7 @@ mod codec;
 mod plan;
 
 /// Not the highest ones, which take 80 MiB: a run would do little else than clear that.
-const LEVELS: [u32; 7] = [1, 2, 3, 5, 6, 9, 13];
+const LEVELS: [i32; 9] = [-5, 0, 1, 2, 3, 5, 6, 9, 13];
 const WINDOWS: [u8; 4] = [10, 14, 17, 19];
 
 fuzz_target!(|data: &[u8]| {
@@ -70,7 +71,7 @@ fn response(plan: &mut Plan) {
         }
         alone = false;
     };
-    cache::put(compressor, ended);
+    cache::put(compressor, ended, 64 << 20);
 }
 
 /// Unpacks exactly one complete frame, as a client with this window.

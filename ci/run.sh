@@ -24,7 +24,10 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress)
+REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress slice static)
+# Those that also run for the other codings, see ci/t/codings.py. deflate only has headers of
+# its own.
+CODED_TESTS=({zstd,br}:{body,slice,header,http2,protocol} deflate:{header,protocol})
 # Memory for one part of the test stage, a module build being the largest.
 PART_MIB=768
 
@@ -36,10 +39,13 @@ stage_build() {
 
 stage_clippy() {
     cargo clippy --locked --workspace --all-targets -- -D warnings
-    # The compressors that the module does not have yet are features.
-    cargo clippy --locked --all-features -- -D warnings
+    # zstd and Brotli are features: without one or both the module builds too.
+    local features
+    for features in "" brotli zstd; do
+        cargo clippy --locked --no-default-features --features "$features" -- -D warnings
+    done
     # The oldest Rust that Cargo.toml promises.
-    CARGO_TARGET_DIR="$ROOT/target/oldest" cargo "+$RUST_OLDEST" check --locked --all-features
+    CARGO_TARGET_DIR="$ROOT/target/oldest" cargo "+$RUST_OLDEST" check --locked
 }
 
 stage_unit() {
@@ -143,6 +149,9 @@ stage_test() {
             parts+=("python3 ci/t/test_$name.py")
         fi
     done
+    for name in "${CODED_TESTS[@]}"; do
+        parts+=("env CODING=${name%:*} python3 ci/t/test_${name#*:}.py")
+    done
     # After memory, which is the longest.
     parts=("${parts[0]}" "${beside[@]/#/stage_}" "${parts[@]:1}")
     beside=()
@@ -150,14 +159,14 @@ stage_test() {
     for variant in $variants; do
         parts+=("./ci/t/test-flags.sh $variant")
     done
-    parts+=(./ci/t/test-no-gzip.sh ./ci/t/test-config.sh "python3 ci/t/bench.py --rounds 0")
+    parts+=(./ci/t/test-no-gzip.sh ./ci/t/test-defines.sh ./ci/t/test-config.sh "python3 ci/t/bench.py --rounds 0")
 
     FAILED=()
     jobs="$(python3 ci/tools/memcheck.py --jobs "$PART_MIB")"
     echo "== ${#parts[@]} parts, $jobs at a time"
-    # At most eight parts compile (test-flags.sh, test-no-gzip.sh, the other modules,
-    # clippy and unit). Side by side each gets half the jobs: 4 times CARGO_BUILD_JOBS
-    # in all.
+    # At most nine parts compile (test-flags.sh, test-no-gzip.sh, test-defines.sh, the
+    # other modules, clippy and unit). Side by side each gets half the jobs, rounded up: nine
+    # times that in all, about 4.5 times CARGO_BUILD_JOBS.
     compile="$CARGO_BUILD_JOBS"
     [ "$jobs" -eq 1 ] || compile=$(((compile + 1) / 2))
     CARGO_BUILD_JOBS="$compile" run_parts "$jobs" "${parts[@]}"
@@ -171,6 +180,9 @@ request_tests() {
     local name
     for name in "${REQUEST_TESTS[@]}"; do
         python3 "ci/t/test_$name.py"
+    done
+    for name in "${CODED_TESTS[@]}"; do
+        CODING="${name%:*}" python3 "ci/t/test_${name#*:}.py"
     done
 }
 

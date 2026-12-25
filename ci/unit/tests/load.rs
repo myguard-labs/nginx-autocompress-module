@@ -18,6 +18,7 @@ mod load;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use choose::{STEPS, Settings, Table};
@@ -550,4 +551,83 @@ fn the_real_file_tells_work_from_rest() {
     std::thread::sleep(SECOND / 4);
     let Shares { running, .. } = meter.sample(Instant::now()).unwrap();
     assert!(running < 0.5, "{running}");
+}
+
+// Of the C library, which std links: which CPUs a thread may use, as a set of bits.
+unsafe extern "C" {
+    fn sched_getaffinity(thread: i32, size: usize, cpus: *mut [u64; 16]) -> i32;
+    fn sched_setaffinity(thread: i32, size: usize, cpus: *const [u64; 16]) -> i32;
+}
+
+/// The CPUs of the calling thread.
+fn cpus() -> [u64; 16] {
+    let mut set = [0; 16];
+    // SAFETY: the set is of the size that is passed, and 0 is the calling thread.
+    let done = unsafe { sched_getaffinity(0, size_of_val(&set), &mut set) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+    set
+}
+
+fn set_cpus(set: &[u64; 16]) {
+    // SAFETY: as in `cpus`.
+    let done = unsafe { sched_setaffinity(0, size_of_val(set), set) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Sets the flag when it is dropped, also by a panic.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Fails if the time spent waiting is lost. Two threads on one CPU: each wants it all the
+/// time and gets about half, as with a neighbour or a CPU limit. What runs alone would stay
+/// under the load that calls for a step.
+#[test]
+fn a_wait_for_the_cpu_is_part_of_the_load() {
+    let before = cpus();
+    let (word, bits) = (0..before.len())
+        .map(|word| (word, before[word]))
+        .find(|(_, bits)| *bits != 0)
+        .unwrap();
+    let mut one = [0; 16];
+    one[word] = 1 << bits.trailing_zeros();
+    set_cpus(&one);
+
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Also on a panic, or the scope would wait for the thread for ever.
+        let _stop = SetOnDrop(&over);
+        // It starts with the CPUs of this thread.
+        scope.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        });
+        let mut start = Instant::now();
+        let mut meter = Meter::new(Path::new(SCHEDSTAT), cpu_time, start);
+        let mut controller = Controller::new(Limits::default(), STEEP, start);
+        let mut seen = Vec::new();
+        // Without the file, nothing to see: the test of the real file checks that case.
+        let waited = !meter.sees_waiting()
+            || (0..20).any(|_| {
+                while start.elapsed() < SECOND / 4 {
+                    std::hint::spin_loop();
+                }
+                start = Instant::now();
+                let shares = meter.sample(start).unwrap();
+                seen.push(shares);
+                let step = controller.step(Sample {
+                    time: start,
+                    demand: shares.running + shares.waiting,
+                    own: 0.0,
+                });
+                shares.waiting >= 0.25 && step > 0
+            });
+        assert!(waited, "{seen:?}");
+    });
+    set_cpus(&before);
 }
