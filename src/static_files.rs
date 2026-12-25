@@ -372,8 +372,9 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
 enum Rank {
     /// It gets another file. If this one is there, the answer depends on the client.
     No,
-    /// The client does not take it, but the site says `always`.
-    Anyway,
+    /// The client does not take it, or would rather have no coding, but the site says
+    /// `always`. With its weight: the file that the client can read goes first.
+    Anyway(u16),
     /// With this weight.
     Weight(u16),
 }
@@ -401,7 +402,7 @@ unsafe fn ranked(r: *mut ngx_http_request_t, conf: &LocConf) -> [Option<(Coding,
                 && (value == ALWAYS || coding != Coding::Gzip || ngx_http_gzip_ok(r) == OK);
             let rank = match value {
                 _ if takes => Rank::Weight(weight),
-                ALWAYS => Rank::Anyway,
+                ALWAYS => Rank::Anyway(weight),
                 _ => Rank::No,
             };
             Some((coding, rank))

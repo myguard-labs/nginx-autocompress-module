@@ -12,7 +12,7 @@ import threading
 import unittest
 
 from codings import ACCEPT, CODING, ON, decoder, unpack
-from harness import Nginx, Upstream, connect, fetch, read_all, wait_for, web_root
+from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
 
 MIB = 1 << 20
 # Hex digits, which are hard work, and in one buffer: nginx gives the filter all of it at once.
@@ -129,38 +129,42 @@ class Slice(unittest.TestCase):
     def test_other_connections_get_their_turn(self):
         """Without the pause the filter would compress all of the large body in one go: nginx
         has it in one buffer, and there are enough output buffers."""
-        bodies = []
-
-        def read():
-            bodies.append(fetch(nginx.port, "/large.html", ACCEPT).body)
-
-        others = [socket.create_connection(("127.0.0.1", nginx.port), 30) for _ in range(10)]
-        for sock in others:
+        socks = [socket.create_connection(("127.0.0.1", nginx.port), 30) for _ in range(11)]
+        for sock in socks:
             self.addCleanup(sock.close)
+        large_sock, *others = socks
         # nginx has accepted them once it answers a later one.
         self.assertEqual(unpack(fetch(nginx.port, "/small.html", ACCEPT).body), SMALL)
         worker = nginx.worker()
+        headers = {"Host": "test", **ACCEPT, "Connection": "close"}
+        lines = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+
+        def stopped():
+            with open(f"/proc/{worker}/stat") as stat:
+                return stat.read().rpartition(")")[2].split()[0] == "T"
+
         start = len(nginx.module_log())
-        reader = threading.Thread(target=read)
-        reader.start()
-        self.addCleanup(reader.join)
-        wait_for(lambda: "compressor" in "\n".join(nginx.module_log(start)), "the start", 60)
-        # All requests are there when nginx goes on, however slow this process is.
+        # All requests are there when nginx goes on, the large one first, however slow this
+        # process is: nginx takes them up in this order.
         os.kill(worker, signal.SIGSTOP)
         try:
-            headers = {"Host": "test", **ACCEPT, "Connection": "close"}
-            lines = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+            wait_for(stopped, "the worker to stop", 60)
+            large_sock.sendall(f"GET /large.html HTTP/1.1\r\n{lines}\r\n".encode())
             for sock in others:
                 sock.sendall(f"GET /small.html HTTP/1.1\r\n{lines}\r\n".encode())
         finally:
             os.kill(worker, signal.SIGCONT)
+        bodies = []
+        reader = threading.Thread(target=lambda: bodies.append(read_all(large_sock)))
+        reader.start()
+        self.addCleanup(reader.join)
         for sock in others:
             head = read_all(sock).partition(b"\r\n\r\n")[0] + b"\r\n"
             self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head)
             self.assertIn(b"\r\nContent-Encoding: %b\r\n" % CODING.encode(), head)
         reader.join()
         self.assertTrue(bodies, "the large response failed, see the output above")
-        self.assertTrue(unpack(bodies[0]) == DATA)
+        self.assertTrue(unpack(Response(bodies[0]).body) == DATA)
         log = nginx.module_log(start)
         # Only the large response has buffers of this size, and only that is long enough to
         # pause. Without a pause they come one right after the other.

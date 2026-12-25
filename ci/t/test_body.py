@@ -31,7 +31,8 @@ SIZES = (0, 1, 8191, 8192, 8193, MIB, 50 * MIB)
 # Hex digits shrink to about half, so every buffer on the way gets filled.
 DATA = random.Random(1).randbytes(25 * MIB).hex().encode()
 NOISE = random.Random(2).randbytes(20 * MIB)
-# Noise grows by 5 bytes per block of the compressor; the end shrinks a little.
+# Noise grows by 5 bytes per block of the compressor, by more than MARGIN in all; the end
+# shrinks a little.
 BLOCKS = 11 * 16383
 GROWING = NOISE[:BLOCKS] + b"a" * 20
 # A short start, then far more from another file.
@@ -62,7 +63,7 @@ STALL, HOLDS = (64 << 10, "64k") if CODING == "gzip" else (200 << 10, "256k")
 # gzip_buffers by location: the default, the smallest, and two others.
 BUFFERS = {"up": (32, 4096), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
 FIRST = 8192  # the most for the first buffer if nginx cannot know the length
-MARGIN = 64  # what the first buffer has more than a length that nginx knows
+MARGIN = 64  # what the first buffer has more than a length that nginx knows, and 1/256
 
 
 def unknown_first(name):
@@ -78,9 +79,9 @@ def small_first(size):
 
 def first_buffer(size):
     """The same for a body of any size."""
-    if CODING != "gzip":
-        return size + size // 256 + MARGIN
-    return small_first(size) if size <= SMALL else size + MARGIN
+    if CODING == "gzip" and size <= SMALL:
+        return small_first(size)
+    return size + size // 256 + MARGIN
 
 
 # Bodies that fit in a buffer of each of those sizes, and one byte more.
@@ -387,14 +388,14 @@ class Buffers(unittest.TestCase):
             self.assertEqual(min(spare), 0)
 
     @only_gzip
-    def test_known_body_that_outgrows_its_first_buffer(self):
+    def test_known_body_that_does_not_shrink(self):
+        """It takes more than MARGIN, and the first buffer has room for all of it."""
         for name in ("up/wide", "one/wide"):
-            over = set()
-            for size in range(BLOCKS, len(GROWING) + 1):
-                packed, buffers = self.exchange(name, "known", "growing", size)
-                self.assertEqual(buffers[0], size + MARGIN)
-                over.add(packed - buffers[0])
-            self.assertLessEqual({-1, 0, 1}, over)
+            for size in (BLOCKS, BLOCKS + 1):
+                with self.subTest(name, size=size):
+                    packed, buffers = self.exchange(name, "known", "growing", size)
+                    self.assertGreater(packed, size + MARGIN)
+                    self.assertEqual(buffers, [first_buffer(size)])
 
 
 @only_gzip
@@ -494,7 +495,7 @@ class SmallBody(unittest.TestCase):
                 self.assertEqual(levels, [2])
                 # The upstream had ended: the buffer fits what was there.
                 held = len(plain) - len(b"NEED")
-                self.assertEqual(self.nginx.output_buffers(start), [held + MARGIN])
+                self.assertEqual(self.nginx.output_buffers(start), [held + held // 256 + MARGIN])
 
     def test_body_that_nginx_passes_on_in_parts(self):
         """The upstream has ended, but the first part is not all of the body."""

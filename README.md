@@ -369,7 +369,8 @@ With `on`, a request for `file` is answered with `file.br` or `file.zst` if that
 accepts it. The weights in `Accept-Encoding` decide; at equal weight the order is zstd, Brotli, gzip. `.gz`
 files take part where nginx's `gzip_static` is on, which needs an nginx that was built with it. If a file is
 missing the next one counts, and in the end the plain file. `always` sends the file to every client that does not
-get another one it accepts.
+get another one it accepts, even one that the client does not take; of two such files the client gets the one
+that it weighs higher.
 
 `Vary: Accept-Encoding` is sent when the answer depends on the client; `gzip_vary` is not needed.
 `gzip_http_version`, `gzip_proxied` and `gzip_disable` count only for `.gz` files.
@@ -518,6 +519,8 @@ A response that does not fit any more goes out plain, with `memory` in `$autocom
 one warning a minute in the error log. The default of `64m` is enough for about 30 large zstd responses at
 the same moment, but only for 6 large Brotli ones. A response counts from its header until its last byte is
 compressed, so slow clients count for longer. Responses of `gzip on` count too, but are never refused.
+At zstd levels 15 and 19 a response of unknown length counts for 65.5 and 82 MiB, more than the default, so
+it is always sent plain, with `memory` as the reason, unless `autocompress_memory` is raised.
 
 Each worker keeps up to 16 idle compressors ready for the next responses, in at most a quarter of
 `autocompress_memory`. With gzip alone that is about 5.4 MiB. A Brotli compressor cannot be used again.

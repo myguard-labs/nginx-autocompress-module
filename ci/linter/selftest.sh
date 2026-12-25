@@ -428,6 +428,14 @@ docs_ 1 "the stage of ci/run.sh brand_new-2" ci/run.sh 's|$|\nstage_brand_new-2(
     "a new stage with a digit, _ and -"
 docs_ 1 "names src/gone.rs, which is not there" "$page" 's|$|\n`src/gone.rs`|' "a path to nothing"
 docs_ 2 "names nothing" "$page" 's|`||g' "a page without names is no clean one"
+docs_ 0 "lint-docs" src/lib.rs 's|$|\n// directive(ngx_string!("old_one"), 0);|' \
+    "a directive in a comment"
+docs_ 1 "names src/gone.sh, which is not there" "$page" 's|$|\n`src/gone.sh --all`|' \
+    "a path to nothing, with an argument"
+mv "$docs/src/lib.rs" "$badroot/docs.lib"
+case_ 2 "lint-docs: a source file that cannot be read" says_ "cannot read the source files" \
+    bash -c 'cd "$0" && exec ci/linter/lint-docs.sh' "$docs"
+mv "$badroot/docs.lib" "$docs/src/lib.rs"
 
 # install-linters.sh with an older ruff first on PATH and pipx's bin directory
 # not on it. Every tool is a stub; sudo and apt-get only fail.

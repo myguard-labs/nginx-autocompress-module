@@ -414,13 +414,16 @@ class Memory(Case):
         head = fetch(self.nginx.port, "/on/large.html", self.ZSTD, method="HEAD")
         self.assertEqual(head.headers["content-encoding"], "zstd")
 
+        start = len(self.nginx.module_log())
         self.assertTrue(unpack(Response(read_all(sock)).body, "zstd") == self.LARGE)
         self.assertEqual(self.get("/on/large.html", self.ZSTD, body=self.LARGE), "zstd")
-        self.given_back()
+        self.given_back(start)
 
     def test_client_that_leaves_gives_it_back(self):
-        self.hold("/on/large.html", self.ZSTD).close()
-        self.given_back()
+        sock = self.hold("/on/large.html", self.ZSTD)
+        start = len(self.nginx.module_log())
+        sock.close()
+        self.given_back(start)
         self.assertEqual(self.get("/on/large.html", self.ZSTD, body=self.LARGE), "zstd")
 
     def test_gzip_on_counts_but_is_never_refused(self):
@@ -429,19 +432,20 @@ class Memory(Case):
         self.assertIsNone(self.get("/on/page.html", GZIP))
         self.assertEqual(self.facts("/on/page.html")["reason"], "memory")
         self.assertEqual(self.get("/gzip/page.html", GZIP), "gzip")
+        start = len(self.nginx.module_log())
         for sock in held:
             sock.close()
-        self.given_back()
+        self.given_back(start)
         self.assertEqual(self.get("/on/page.html", GZIP), "gzip")
 
-    def given_back(self):
-        wait_for(
-            lambda: (
-                re.findall(r"other responses take (\d+)", "\n".join(self.nginx.module_log()))[-1:]
-                == ["0"]
-            ),
-            "the memory",
-        )
+    def given_back(self, start):
+        """Waits for a release since then that leaves nothing counted."""
+
+        def left():
+            log = "\n".join(self.nginx.module_log(start))
+            return re.findall(r"other responses take (\d+)", log)[-1:]
+
+        wait_for(lambda: left() == ["0"], "the memory")
 
 
 class Deflate(Case):

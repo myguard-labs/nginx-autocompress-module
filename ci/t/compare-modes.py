@@ -205,6 +205,7 @@ def client(port, requests, first, begin, counted, end, interval):
     connection = Connection(port)
     results, bodies = [], {}
     number, due = first, begin
+    time.sleep(max(0.0, begin - time.monotonic()))
     while True:
         if interval:
             time.sleep(max(0.0, due - time.monotonic()))
@@ -343,7 +344,7 @@ def median(rows, key):
 
 
 def table(results, scenario):
-    print(f"\n{scenario} server, medians of the rounds")
+    print(f"\n{scenario} server, medians of the rounds; TTLB over the responses of all rounds")
     print(
         "configuration     requests/s  TTLB ms: median      99%  over link"
         "  bytes/response  CPU us/response  busy  peak RSS KiB"
@@ -394,10 +395,15 @@ def judge(results, auto):
     return 1 if 1 in verdicts else max(verdicts)
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Not 2, which is "no conclusion".
+        self.print_usage(sys.stderr)
+        self.exit(3, f"{self.prog}: error: {message}\n")
+
+
 def main():
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
+    parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", type=Path, metavar="FILE", help="a fixed setting")
     parser.add_argument("--auto", type=Path, metavar="FILE", help="the automatic mode")
     parser.add_argument("--rounds", type=int, default=5)

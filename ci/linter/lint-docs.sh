@@ -35,8 +35,14 @@ base() { grep -E "$1" <<<"$tracked" | sed 's|.*/||' || true; }
 
 mapfile -t names <<<"$source_files"
 required "source file" "${names[@]}"
-mapfile -t names < <(grep '\.rs$' <<<"$source_files" | tr '\n' '\0' |
-    xargs -0 perl -0ne 'print "$1\n" while /\bdirective\(\s*ngx_string!\("(\w+)"\)/g')
+# Commented out code is not there. perl only warns about a file that it cannot open.
+directives="$(grep '\.rs$' <<<"$source_files" | tr '\n' '\0' | xargs -0 perl -0ne '
+    BEGIN { $SIG{__WARN__} = sub { die @_ } }
+    s{//[^\n]*}{}g;
+    print "$1\n" while /\bdirective\(\s*ngx_string!\("(\w+)"\)/g')" ||
+    die "cannot read the source files"
+mapfile -t names <<<"$directives"
+[ -n "$directives" ] || names=()
 required directive "${names[@]}"
 mapfile -t names < <(sed -n 's/^stage_\([A-Za-z0-9_-]*\)() .*/\1/p' ci/run.sh)
 required "stage of ci/run.sh" "${names[@]}"
@@ -50,6 +56,7 @@ required script "${names[@]}"
 # Every name that looks like a path from the root of the repository.
 while IFS= read -r name; do
     [ -e "$name" ] || { echo "$page names $name, which is not there"; rc=1; }
-done < <(grep -E '^(src|ci|docs|licenses|\.github|\.cargo|\.githooks)/[^ ]*$' <<<"$named" || true)
+# The first word of a name is the path, what follows are arguments.
+done < <(grep -E '^(src|ci|docs|licenses|\.github|\.cargo|\.githooks)/' <<<"$named" | sed 's/ .*//' || true)
 
 exit "$rc"

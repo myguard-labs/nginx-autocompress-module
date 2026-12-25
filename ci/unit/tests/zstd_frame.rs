@@ -101,20 +101,20 @@ fn a_dictionary() {
             Ok(file.len())
         });
         match result {
-            Ok(()) => 0,
-            Err(Problem::Dictionary(number)) => number,
+            Ok(()) => None,
+            Err(Problem::Dictionary(number)) => Some(number),
             Err(problem) => panic!("{problem:?}"),
         }
     };
     for (kind, bytes, expected) in [
-        (1_u8, &[7][..], 7),
-        (2, &[1, 2], 0x0201),
-        (3, &[1, 2, 3, 4], 0x0403_0201),
-        (1, &[0], 0),
-        (2, &[0; 2], 0),
-        (3, &[0; 4], 0),
+        (1_u8, &[7][..], Some(7)),
+        (2, &[1, 2], Some(0x0201)),
+        (3, &[1, 2, 3, 4], Some(0x0403_0201)),
+        (1, &[0], None),
+        (2, &[0; 2], None),
+        (3, &[0; 4], None),
         // Any byte that is not 0 counts.
-        (3, &[0, 0, 0, 1], 1 << 24),
+        (3, &[0, 0, 0, 1], Some(1 << 24)),
     ] {
         // The window byte, or the length of one segment, is around it.
         assert_eq!(number(&header(kind, &[&[8], bytes].concat())), expected);

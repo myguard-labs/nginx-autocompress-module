@@ -316,7 +316,8 @@ configuration.
 ### Memory
 
 With the default levels and windows a compressor takes from 0.1 to 10 MiB, and far more with higher levels
-and larger windows, for as long as the response takes. Many slow clients at once would add up, so there are two rules, both in `src/cache.rs`.
+and larger windows, for as long as the response takes. Many slow clients at once would add up, so there are
+two rules, both in `src/cache.rs`.
 
 **A budget per worker** (`autocompress_memory`, 64 MiB). A response reserves its share before the client is
 promised a coding. After that there is no way back, because the header is gone. If the share does not fit, the
@@ -422,9 +423,10 @@ The directives of the module itself are:
 | `gzip_breach_guard` | See [Security](#security) |
 | `brotli_static`, `zstd_static` | The names of the older modules, so that a site can switch without a change, see [Ready-made files](#ready-made-files) |
 
-A location is in one of three modes. `Off` does nothing. `Gzip` follows nginx's rules to the letter, as a
-replacement for its gzip. `On` follows the rules of this module. `off` in a deeper block wins over `on` around
-it, as everywhere in nginx.
+A location is in one of three modes. `Off` does nothing. `Gzip` decides as nginx's gzip does, as a
+replacement for it, but for the [HTTP rules](#http-rules) below, such as `Vary` without `gzip_vary on`.
+`On` follows the rules of this module. `off` in a deeper block wins over `on` around it, as everywhere in
+nginx.
 
 Wrong values stop the start, with the file and the line. Each value is checked against its range before it is
 converted, so no number can wrap around on its way to a C library.

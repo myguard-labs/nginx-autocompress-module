@@ -165,6 +165,9 @@ class Choice(Case):
             "br;q=0.1": ["br", "zst"],
             "zstd": ["zst", "br"],
             "br, zstd": ["zst", "br"],
+            # A client that would rather have no coding can still read the file it takes.
+            "identity, br;q=0.5, zstd;q=0": ["br", "zst"],
+            "identity, br;q=0.5, zstd;q=0.2": ["br", "zst"],
         }.items():
             self.each_set("always-two", value, order, both)
         self.each_set("floor-zst", "br", ["br", "zst"], both)

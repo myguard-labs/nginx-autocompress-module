@@ -83,10 +83,14 @@ static ngx_uint_t posts(ngx_uint_t ready, ngx_uint_t delayed, int *faults) {
 static int check_pause(void) {
     int faults = 0;
     /* Also for a client that cannot take more now. */
-    faults += posts(1, 0, &faults) != 1;
-    faults += posts(0, 0, &faults) != 1;
+    /* A statement each for the call, which counts faults too. */
+    int posted = posts(1, 0, &faults);
+    faults += posted != 1;
+    posted = posts(0, 0, &faults);
+    faults += posted != 1;
     /* limit_rate has a timer. */
-    faults += posts(1, 1, &faults) != 0;
+    posted = posts(1, 1, &faults);
+    faults += posted != 0;
 
     /* With "gzip_no_buffer", not as long as nginx's event pipe passes the body on. */
     static ngx_event_pipe_t pipe;

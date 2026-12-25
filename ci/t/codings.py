@@ -1,7 +1,7 @@
 """Decoders for every coding, and which one a run of the tests is about.
 
-CODING=deflate, zstd or br runs header, protocol, body and http2 with "autocompress on"
-and only that coding. Without it they are about "gzip on".
+With CODING=deflate, zstd or br the tests run with "autocompress on" and only that coding,
+see CODED_TESTS in ci/run.sh for which of them run so. Without it they are about "gzip on".
 
 zstd and Brotli are unpacked by the shared libraries of the system, through ctypes: Python
 has zstd since 3.14 only, and Brotli not at all.

@@ -468,30 +468,38 @@ fn a_body_fits_in_the_room_that_is_foreseen() {
                 ..brotli
             })
         }));
-    let noise = noise(70_000);
-    for kind in kinds {
-        for length in [0, 1, 100, 1000, 1024, 5000, 16_384, 32_768, 65_536, 70_000] {
-            let mut encoder = codec::Encoder::new(kind).expect("no compressor");
-            let mut out = vec![0; kind.most_output(length)];
-            let (mut read, mut written, mut done) = (0, 0, false);
-            // A step takes 64 KiB at most.
-            for _ in 0..2 {
-                let step = encoder
-                    .step(&noise[read..length], &mut out[written..], Op::End)
-                    .expect("compression failed");
-                read += step.read;
-                written += step.written;
-                done = step.done;
-                if done {
-                    break;
-                }
+    // What a compressor adds grows with the body, most with a small window.
+    let large = [9, 12, 15]
+        .into_iter()
+        .flat_map(|window| {
+            (2..=9).flat_map(move |level| [gzip_kind(level, window), zlib_kind(level, window)])
+        })
+        .flat_map(|kind| [150_000, 1 << 20].map(|length| (kind, length)));
+    let small = kinds.flat_map(|kind| {
+        [0, 1, 100, 1000, 1024, 5000, 16_384, 32_768, 65_536, 70_000].map(|length| (kind, length))
+    });
+    let noise = noise(1 << 20);
+    for (kind, length) in small.chain(large) {
+        let mut encoder = codec::Encoder::new(kind).expect("no compressor");
+        let mut out = vec![0; kind.most_output(length)];
+        let (mut read, mut written, mut done) = (0, 0, false);
+        // A step takes 64 KiB at most.
+        for _ in 0..length.div_ceil(65_536).max(2) {
+            let step = encoder
+                .step(&noise[read..length], &mut out[written..], Op::End)
+                .expect("compression failed");
+            read += step.read;
+            written += step.written;
+            done = step.done;
+            if done {
+                break;
             }
-            assert!(
-                done,
-                "{kind:?}: {length} bytes need more than {}",
-                out.len()
-            );
         }
+        assert!(
+            done,
+            "{kind:?}: {length} bytes need more than {}",
+            out.len()
+        );
     }
 }
 

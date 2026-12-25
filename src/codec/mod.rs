@@ -119,16 +119,15 @@ impl Kind {
 
     /// The room that a body of this length should need at most.
     pub fn most_output(self, length: usize) -> usize {
-        /// What gzip can add to a body that it cannot shrink: 18 bytes of header and
-        /// trailer, and 5 for every 16 KB. deflate has 6 bytes for those 18. A small window
-        /// can add more, by a few bytes. zstd's header and its last block take less.
+        /// For the header and trailer of a body: 18 bytes in gzip, less in the others.
         const MARGIN: usize = 64;
         let growth = match (self.codec, self.level) {
             // zlib-ng's level 1 does not store what it cannot shrink: a byte takes up to 9
             // bits. The rest is gzip's frame and a second block, if the end comes later.
             (Codec::Gzip, 1) => (length / 8 + 22).max(MARGIN),
-            (Codec::Gzip, _) => MARGIN,
-            // zstd has 3 bytes for every block, which is at least 1 KiB; Brotli has less.
+            // What cannot shrink is stored in blocks, which are smaller with a small window:
+            // zlib-ng adds up to 1 byte in 455 then. zstd has 3 bytes for every block, which
+            // is at least 1 KiB; Brotli has less.
             _ => length / 256 + MARGIN,
         };
         length.saturating_add(growth)
