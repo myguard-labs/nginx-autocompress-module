@@ -14,12 +14,11 @@
 //! are valid as long as the request.
 
 use core::ffi::c_void;
-use core::mem::{MaybeUninit, replace, size_of};
+use core::mem::{replace, size_of};
 use core::ptr::{self, NonNull};
 use core::{fmt, slice};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use flate2::{CompressError, FlushCompress, Status};
 use nginx_sys::{
     NGX_AGAIN, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
     NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_LOG_EMERG, NGX_OK,
@@ -34,6 +33,7 @@ use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
 
 use crate::cache::{self, Compressor};
+use crate::codec::{Codec, CodecError, Kind, Op, Step, Wrapper};
 use crate::{LocConf, ngx_http_autocompress_filter_module};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
@@ -51,9 +51,6 @@ const SMALL_BODY: i64 = 1024;
 /// trailer, and 5 for every 16 KB. Level 1 can add more, see `most_output()`, and so can
 /// a small window, by a few bytes.
 const MARGIN: i64 = 64;
-
-/// The most input for one compressor call; zlib counts in 32 bits.
-const MAX_INPUT: usize = 1 << 30;
 
 /// The request cannot go on; nginx gets `NGX_ERROR`.
 struct Failed;
@@ -396,7 +393,7 @@ struct Ctx {
     level: u32,
     /// What `first_size()` makes of it if the whole body is here and small.
     small_level: u32,
-    /// The window of that compressor, as `cache::take()` wants it.
+    /// The window of that compressor, as `Kind` has it.
     window: u8,
     /// The last byte is compressed; whatever follows passes through.
     done: bool,
@@ -408,9 +405,9 @@ struct Ctx {
     /// because its owner may then reuse it.
     in_buf: Option<NonNull<ngx_buf_t>>,
     /// What `in_buf` asked for, until the compressor has done it.
-    flush: FlushCompress,
-    /// The compressor filled the last output buffer and may have more.
-    redo: bool,
+    op: Op,
+    /// The last step was not done, so the same `op` follows.
+    again: bool,
     /// The output buffer being filled.
     out_buf: Option<NonNull<ngx_buf_t>>,
     /// Output buffers to send, being sent, and ready for reuse.
@@ -429,6 +426,8 @@ struct Ctx {
     /// filter again: ngx_http_output_filter() sets c->error, ngx_http_write_filter()
     /// checks it.
     failed: bool,
+    /// What the compressor has read and written so far.
+    total: (u64, u64),
     /// The ones in `Shared`.
     sizes: *mut (u64, u64),
 }
@@ -577,8 +576,8 @@ impl Ctx {
                 log: (*(*r).pool).log,
                 input: ptr::null_mut(),
                 in_buf: None,
-                flush: FlushCompress::None,
-                redo: false,
+                op: Op::Run,
+                again: false,
                 out_buf: None,
                 out: ptr::null_mut(),
                 out_last: ptr::null_mut(),
@@ -588,6 +587,7 @@ impl Ctx {
                 buf_size: first as usize,
                 nomem: false,
                 failed: false,
+                total: (0, 0),
                 sizes: &raw mut (*shared).sizes,
             };
             shared.write(Shared { ctx, sizes: (0, 0) });
@@ -602,7 +602,12 @@ impl Ctx {
     #[inline(never)]
     fn acquire(&self) -> Result<Compressor, Failed> {
         let level = self.level;
-        let taken = cache::take(level, self.window);
+        let taken = cache::take(Kind {
+            codec: Codec::Gzip,
+            wrapper: Wrapper::Gzip,
+            level,
+            window: self.window,
+        });
         // SAFETY: the log is that of the request pool, which is live.
         unsafe {
             match &taken {
@@ -635,6 +640,12 @@ impl Ctx {
                     self.log,
                     "autocompress: compressor returned, {} idle",
                     cache::idle()
+                );
+                log_line!(
+                    NGX_LOG_DEBUG,
+                    self.log,
+                    "autocompress: idle compressors take {} bytes",
+                    cache::memory()
                 );
             }
         }
@@ -702,7 +713,7 @@ impl Ctx {
     /// Takes the next input buffer if the compressor is done with the last one.
     /// False if there is nothing to do.
     unsafe fn load(&mut self, r: *mut ngx_http_request_t) -> Result<bool, Failed> {
-        while self.in_buf.is_none() && self.flush == FlushCompress::None && !self.redo {
+        while self.in_buf.is_none() && self.op == Op::Run && !self.again {
             if self.input.is_null() {
                 return Ok(false);
             }
@@ -711,7 +722,7 @@ impl Ctx {
             unsafe {
                 let b = pop((*r).pool, &mut self.input);
                 if (*b).last_buf() != 0 {
-                    self.flush = FlushCompress::Finish;
+                    self.op = Op::End;
                 } else if (*b).flush() != 0 {
                     if self.compressor.is_none() && unread(&*b) == 0 {
                         // Nothing is compressed yet: only the header must go out.
@@ -720,7 +731,7 @@ impl Ctx {
                         self.queue(r, flush_buf(r)?)?;
                         continue;
                     }
-                    self.flush = FlushCompress::Sync;
+                    self.op = Op::Flush;
                 }
                 if unread(&*b) != 0 {
                     self.in_buf = NonNull::new(b);
@@ -742,7 +753,7 @@ impl Ctx {
             let ngx_bufs_t { num, size } = (*loc_conf(r)).buffers;
 
             let mut waiting = self.in_buf.map_or(0, |b| unread(b.as_ref()));
-            let mut ended = self.flush == FlushCompress::Finish;
+            let mut ended = self.op == Op::End;
             let mut link = self.input;
             while !link.is_null() && waiting <= size {
                 if let Some(b) = (*link).buf.as_ref() {
@@ -800,6 +811,8 @@ impl Ctx {
                 self.buf_size = self.first_size(r);
             }
             let b = allocated(ngx_create_temp_buf((*r).pool, self.buf_size))?;
+            // Once for each buffer, not each use, so that compressors need no unsafe code.
+            (*b.as_ptr()).last.write_bytes(0, self.buf_size);
             (*b.as_ptr()).tag = (&raw mut ngx_http_autocompress_filter_module).cast();
             (*b.as_ptr()).set_recycled(1);
             self.out_buf = Some(b);
@@ -824,22 +837,16 @@ impl Ctx {
         b: NonNull<ngx_buf_t>,
     ) -> Result<bool, Failed> {
         // SAFETY: in_buf has unread bytes from pos to last, which nobody changes
-        // before they are consumed. b is ours alone, with room from last to end;
-        // the compressor reports how much it wrote.
+        // before they are consumed. b is ours alone, with room from last to end that
+        // make_room() has initialised; the compressor reports how much it wrote.
         unsafe {
-            let left = match self.in_buf.map(NonNull::as_ptr) {
+            let input = match self.in_buf.map(NonNull::as_ptr) {
                 Some(from) => slice::from_raw_parts((*from).pos, unread(&*from)),
                 None => &[],
             };
-            let (input, flush) = match left.get(..MAX_INPUT) {
-                Some(first) => (first, FlushCompress::None),
-                None => (left, self.flush),
-            };
             let b = b.as_ptr();
-            let room = slice::from_raw_parts_mut(
-                (*b).last.cast::<MaybeUninit<u8>>(),
-                (*b).end.offset_from((*b).last) as usize,
-            );
+            let room =
+                slice::from_raw_parts_mut((*b).last, (*b).end.offset_from((*b).last) as usize);
 
             // Not taken in the header filter: an upstream can send its header long
             // before the body. Out of the context during the call, so that a panic
@@ -848,76 +855,83 @@ impl Ctx {
                 Some(compressor) => compressor,
                 None => self.acquire()?,
             };
-            let stream = &mut compressor.stream;
-            let (total_in, total_out) = (stream.total_in(), stream.total_out());
-            let status = stream.compress_uninit(input, room, flush);
-            let sizes = (stream.total_in(), stream.total_out());
-            let consumed = (sizes.0 - total_in) as usize;
-            let produced = (sizes.1 - total_out) as usize;
+            let result = compressor.encoder.step(input, room, self.op);
             self.compressor = Some(compressor);
+            let step = self.progress(result)?;
 
-            (*b).last = (*b).last.add(produced);
+            (*b).last = (*b).last.add(step.written);
             if let Some(from) = self.in_buf.map(NonNull::as_ptr) {
-                (*from).pos = (*from).pos.add(consumed);
-                if consumed == left.len() {
+                (*from).pos = (*from).pos.add(step.read);
+                if step.read == input.len() {
                     self.in_buf = None;
                 }
             }
-            self.handle(r, b, flush, status, sizes, consumed + produced != 0)
+            self.handle(r, b, step.done)
+        }
+    }
+
+    /// The step, if the compressor can go on after it: one that changed nothing would be
+    /// repeated for ever. Adds it to the totals.
+    fn progress(&mut self, result: Result<Step, CodecError>) -> Result<Step, Failed> {
+        match result {
+            Ok(step) if step.done || step.read + step.written != 0 => {
+                self.total.0 += step.read as u64;
+                self.total.1 += step.written as u64;
+                Ok(step)
+            }
+            _ => {
+                // SAFETY: the log is that of the request pool, which is live.
+                unsafe {
+                    log_line!(
+                        NGX_LOG_ALERT,
+                        self.log,
+                        "autocompress: compression failed: {result:?}"
+                    );
+                }
+                Err(Failed)
+            }
         }
     }
 
     /// Does what the result of a compressor call asks for: `b` is the output buffer
-    /// that the call wrote to, `flush` is what it had to do, `sizes` are the totals
-    /// after it, and `progress` is whether it read or wrote anything. True if the
-    /// output should be sent now.
+    /// that the call wrote to, and `done` is whether `op` is done. True if the output
+    /// should be sent now.
     unsafe fn handle(
         &mut self,
         r: *mut ngx_http_request_t,
         b: *mut ngx_buf_t,
-        flush: FlushCompress,
-        status: Result<Status, CompressError>,
-        sizes: (u64, u64),
-        progress: bool,
+        done: bool,
     ) -> Result<bool, Failed> {
         // SAFETY: r is live, and b is the output buffer that compress() took.
         // The sizes live as long as the request, and nothing has a reference to them.
         unsafe {
-            if matches!(status, Ok(Status::StreamEnd)) {
-                self.done = true;
-                self.sizes.write(sizes);
-                self.release();
-                if unread(&*b) == 0 {
-                    (*b).set_temporary(0);
-                }
-                (*b).set_last_buf(1);
-                self.queue(r, b)?;
-                return Ok(true);
-            }
-
-            // More calls are needed, but not if they change nothing.
-            let more = self.in_buf.is_some() || flush == FlushCompress::Finish;
-            if status.is_err() || (more && !progress) {
-                log_line!(
-                    NGX_LOG_ALERT,
-                    self.log,
-                    "autocompress: compression failed: {status:?}"
-                );
-                return Err(Failed);
-            }
-
-            self.redo = (*b).last == (*b).end;
-            if self.redo {
-                self.queue(r, b)?;
-            } else if !more && flush == FlushCompress::Sync {
-                self.flush = FlushCompress::None;
-                if unread(&*b) == 0 {
-                    self.queue(r, flush_buf(r)?)?;
-                } else {
-                    (*b).set_flush(1);
+            self.again = !done;
+            match self.op {
+                Op::End if done => {
+                    self.done = true;
+                    self.sizes.write(self.total);
+                    self.release();
+                    if unread(&*b) == 0 {
+                        (*b).set_temporary(0);
+                    }
+                    (*b).set_last_buf(1);
                     self.queue(r, b)?;
+                    return Ok(true);
                 }
-                return Ok(true);
+                Op::Flush if done => {
+                    self.op = Op::Run;
+                    if unread(&*b) == 0 {
+                        self.queue(r, flush_buf(r)?)?;
+                    } else {
+                        (*b).set_flush(1);
+                        self.queue(r, b)?;
+                    }
+                    return Ok(true);
+                }
+                _ => {}
+            }
+            if (*b).last == (*b).end {
+                self.queue(r, b)?;
             }
 
             // gzip_no_buffer: what there is goes out once the input is used up, not

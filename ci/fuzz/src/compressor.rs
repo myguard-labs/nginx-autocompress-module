@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Several responses in a row through the compressors of src/cache.rs, in the
+//! Several responses in a row through src/cache.rs and src/codec/, in the
 //! pieces, flushes and buffer sizes that the input asks for. Some are cut off.
 //! Whatever came before, a complete response must unpack to its own body.
 //!
@@ -9,13 +9,14 @@
 
 #![no_main]
 
-use core::mem::MaybeUninit;
-
-use flate2::{Decompress, FlushCompress, FlushDecompress, Status};
+use codec::{Codec, Kind, Op, Wrapper};
+use flate2::{Decompress, FlushDecompress, Status};
 use libfuzzer_sys::fuzz_target;
 
 #[path = "../../../src/cache.rs"]
 mod cache;
+#[path = "../../../src/codec/mod.rs"]
+mod codec;
 
 /// As in src/lib.rs.
 const MIN_BUFFER_SIZE: usize = 1024;
@@ -40,13 +41,19 @@ fuzz_target!(|data: &[u8]| {
     }
     cache::clear();
     assert_eq!(cache::idle(), 0, "clear() left a compressor");
+    assert_eq!(cache::memory(), 0, "clear() left memory");
 });
 
 fn response(plan: &mut Plan) {
     // One of the 9 levels, and one of the 7 windows that nginx allows.
-    let kind = plan.byte();
-    let (level, window) = (u32::from(kind % 9 + 1), 15 - kind / 9 % 7);
-    let (mut compressor, _) = cache::take(level, window).expect("no memory");
+    let byte = plan.byte();
+    let kind = Kind {
+        codec: Codec::Gzip,
+        wrapper: Wrapper::Gzip,
+        level: u32::from(byte % 9 + 1),
+        window: 15 - byte / 9 % 7,
+    };
+    let (mut compressor, _) = cache::take(kind).expect("no memory");
     let (mut plain, mut packed) = (Vec::new(), Vec::new());
     let ended = loop {
         let step = plan.byte();
@@ -54,60 +61,47 @@ fn response(plan: &mut Plan) {
         let piece = plan
             .bytes(usize::from(step >> 3))
             .repeat(1 << (plan.byte() % 12));
-        let flush = match step & 7 {
-            0 => FlushCompress::Finish,
-            1 | 2 => FlushCompress::Sync,
+        let op = match step & 7 {
+            0 => Op::End,
+            1 | 2 => Op::Flush,
             // The client is gone.
             3 => break false,
-            _ => FlushCompress::None,
+            _ => Op::Run,
         };
         plain.extend_from_slice(&piece);
         let room = usize::from(plan.byte()) * 17 + 1;
-        if feed(&mut compressor, &piece, flush, room, &mut packed) {
-            assert!(
-                gunzip(&packed, window) == plain,
-                "level {level}, window {window}"
-            );
+        feed(&mut compressor, &piece, op, room, &mut packed);
+        if op == Op::End {
+            assert!(gunzip(&packed, kind.window) == plain, "{kind:?}");
             break true;
         }
     };
     cache::put(compressor, ended);
 }
 
-/// Compresses one piece the way the body filter does: again while an output buffer
-/// gets full. The first one can have any room left, but a new one has at least 1 KiB:
-/// under 7 bytes each, a flush never ends. Returns whether the response is complete.
+/// Compresses one piece the way the body filter does: again until the operation is done,
+/// in a new output buffer when one is full. The first one can have any room left, but a
+/// new one has at least 1 KiB.
 fn feed(
     compressor: &mut cache::Compressor,
     mut input: &[u8],
-    flush: FlushCompress,
+    op: Op,
     mut room: usize,
     packed: &mut Vec<u8>,
-) -> bool {
-    let mut buffer = vec![MaybeUninit::uninit(); room.max(MIN_BUFFER_SIZE)];
+) {
+    let mut buffer = vec![0; room.max(MIN_BUFFER_SIZE)];
     loop {
-        let stream = &mut compressor.stream;
-        let before = (stream.total_in(), stream.total_out());
-        let status = stream.compress_uninit(input, &mut buffer[..room], flush);
-        let consumed = (stream.total_in() - before.0) as usize;
-        let produced = (stream.total_out() - before.1) as usize;
-        input = &input[consumed..];
-        // SAFETY: the compressor has written this many bytes.
-        packed.extend(
-            buffer[..produced]
-                .iter()
-                .map(|byte| unsafe { byte.assume_init() }),
-        );
-
-        let more = !input.is_empty() || flush == FlushCompress::Finish;
-        match status {
-            Ok(Status::StreamEnd) => return true,
-            Err(error) => panic!("compression failed: {error}"),
-            Ok(_) if more => assert!(consumed + produced != 0, "no progress"),
-            Ok(_) if produced < room => return false,
-            Ok(_) => {}
+        let result = compressor.encoder.step(input, &mut buffer[..room], op);
+        let step = result.expect("compression failed");
+        input = &input[step.read..];
+        packed.extend_from_slice(&buffer[..step.written]);
+        if step.done {
+            assert!(input.is_empty(), "done with input left");
+            return;
         }
-        if produced == room {
+        assert!(step.read + step.written != 0, "no progress");
+        room -= step.written;
+        if room == 0 {
             room = buffer.len();
         }
     }

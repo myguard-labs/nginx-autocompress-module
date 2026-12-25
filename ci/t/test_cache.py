@@ -23,6 +23,8 @@ from harness import (
 )
 
 MAX_IDLE = 16
+# What a compressor takes with a window of 32 KiB, and of 1 KiB.
+LARGE, SMALLER = 344 << 10, 220 << 10
 CLIENTS = MAX_IDLE + 2
 PIECES = 4
 PIECE = 20_000
@@ -91,6 +93,7 @@ class Cache(unittest.TestCase):
             gzip on;
             location /level3/ {{ alias {root}/; gzip_comp_level 3; }}
             location /level9/ {{ alias {root}/; gzip_comp_level 9; }}
+            location /window1k/ {{ alias {root}/; gzip_window 1k; }}
             location /pieces/ {{
                 alias {root}/;
                 output_buffers 1 256;
@@ -211,6 +214,15 @@ class Cache(unittest.TestCase):
         events = [m for m in self.events() if not m.startswith("returned")]
         self.assertEqual(
             events, [f"{how}, level {n}" for how in ("created", "reused") for n in (3, 9)]
+        )
+
+    def test_idle_memory_is_counted_in_bytes(self):
+        """By window: that is what the size of a compressor depends on."""
+        for path in ("/page.html", "/window1k/page.html", "/page.html"):
+            self.page(path)
+        self.assertEqual(
+            [m for m in self.nginx.module_log() if m.startswith("idle")],
+            [f"idle compressors take {n} bytes" for n in (LARGE, LARGE + SMALLER, LARGE + SMALLER)],
         )
 
     def test_no_compressor_before_the_body(self):

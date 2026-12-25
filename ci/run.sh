@@ -24,7 +24,7 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache acme)
+REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme)
 # Memory for one part of the test stage, a module build being the largest.
 PART_MIB=768
 
@@ -201,13 +201,23 @@ stage_fuzz() {
         -Cllvm-args=-asan-globals=false)
     RUSTFLAGS="${flags[*]}" CARGO_TARGET_DIR="$ROOT/target/fuzz" \
         cargo "+$RUST_NIGHTLY" build --locked --release -p autocompress-fuzz --target "$TARGET"
-    local program="$ROOT/target/fuzz/$TARGET/release/compressor" seconds="${FUZZ_SECONDS:-60}"
-    # A run on files executes each of them once.
-    "$program" ci/fuzz/regressions/*.bin
-    if [ "$seconds" -gt 0 ]; then
-        mkdir -p .build/corpus .build/crashes
-        "$program" -max_total_time="$seconds" -max_len=512 -timeout=10 -print_final_stats=1 \
-            -artifact_prefix="$ROOT/.build/crashes/" .build/corpus ci/fuzz/regressions
+    local seconds="${FUZZ_SECONDS:-60}"
+    fuzz_target compressor .build/corpus ci/fuzz/regressions "$seconds"
+    # A small parser, for which ten minutes is enough. The compressor also reads the files
+    # in its subdirectory, which does no harm.
+    [ "$seconds" -le 600 ] || seconds=600
+    fuzz_target accept .build/corpus-accept ci/fuzz/regressions/accept "$seconds"
+}
+
+# fuzz_target <program> <corpus> <inputs that failed before> <seconds>
+fuzz_target() {
+    local program="$ROOT/target/fuzz/$TARGET/release/$1"
+    # A run on files executes each of them once. *.* leaves a subdirectory out.
+    "$program" "$3"/*.*
+    if [ "$4" -gt 0 ]; then
+        mkdir -p "$2" .build/crashes
+        "$program" -max_total_time="$4" -max_len=512 -timeout=10 -print_final_stats=1 \
+            -artifact_prefix="$ROOT/.build/crashes/$1-" "$2" "$3"
     fi
 }
 
@@ -220,7 +230,7 @@ stage_comparison() {
     NGINX_BIN="$servers/patched/objs/nginx" python3 ci/t/test_comparison_patch.py
 }
 
-# A report, not a check: which lines of src/*.rs the request tests execute.
+# A report, not a check: which lines of src/ the request tests execute.
 stage_coverage() {
     local dir="$ROOT/target/coverage" tools
     tools="$(rustc --print target-libdir)/../bin"
@@ -232,9 +242,9 @@ stage_coverage() {
     ./ci/tools/build-filter.sh zstd brotli
     request_tests
     "$tools/llvm-profdata" merge -sparse "$dir"/profiles/*.profraw -o "$dir/all.profdata"
-    "$tools/llvm-cov" report "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT"/src/*.rs |
+    "$tools/llvm-cov" report "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT/src" |
         tee "$dir/report.txt"
-    "$tools/llvm-cov" show "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT"/src/*.rs \
+    "$tools/llvm-cov" show "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT/src" \
         >"$dir/lines.txt"
 }
 

@@ -109,8 +109,9 @@ src/                    the module
 build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py
-ci/unit/                unit tests of src/cache.rs, which needs no nginx
-ci/fuzz/                fuzzer of src/cache.rs; regressions/ has inputs that failed
+ci/unit/                unit tests of what needs no nginx: src/cache.rs, src/codec/,
+                        src/accept.rs
+ci/fuzz/                fuzzers of the same files; regressions/ has inputs that failed
 ci/tools/               builds nginx, installs tools, checks memory, bumps versions
 ci/linter/              the linters, see its README
 .github/versions.env    pinned versions and checksums
@@ -121,7 +122,8 @@ ci/linter/              the linters, see its README
 
 - A new test must fail when the code it covers is broken. Try that, and say in the
   test what makes it fail.
-- An input that the fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file.
+- An input that the fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file,
+  one for `accept` into `accept/` there, as `.txt` if it is text.
 - A new workflow with tests must be started by `ci-deep.yml`, and be called by
   `ci.yml` if a pull request is to run it. One with runs of its own needs a badge in
   the README.

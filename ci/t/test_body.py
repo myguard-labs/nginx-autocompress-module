@@ -586,11 +586,20 @@ class NoBuffer(unittest.TestCase):
 
     def setUp(self):
         origin = f"http://127.0.0.1:{upstream.port}"
+        page = DATA[:STALL] + b'<!--# include virtual="/off/" -->'
+        root = web_root({"page.html": page}, self.addCleanup)
         self.nginx = Nginx(
             f"""
             gzip on;
             gzip_http_version 1.0;
             gzip_buffers 1 64k;
+            location /many/ {{
+                alias {root}/;
+                ssi on;
+                output_buffers 1 128k;
+                gzip_no_buffer on;
+                gzip_buffers 64 1k;
+            }}
             location /on/ {{ proxy_pass {origin}/stalls/; gzip_no_buffer on; }}
             location /off/ {{ proxy_pass {origin}/stalls/; }}
             location /small/ {{
@@ -632,6 +641,22 @@ class NoBuffer(unittest.TestCase):
         plain = self.early("/on/", 10)
         self.assertTrue(plain)
         self.assertTrue(DATA.startswith(plain))
+
+    def test_output_larger_than_a_buffer_does_not_wait(self):
+        """Fails if the filter does not call the compressor again after a full buffer.
+        That has all of the input by then, so nothing else would make it go on."""
+        with connect(self.nginx.port, "/many/page.html", GZIP, version="1.0") as sock:
+            received = b""
+            try:
+                # 67 KiB of output can come before the end, 50 without those calls.
+                while len(received) < 60 << 10:
+                    part = sock.recv(65536)
+                    self.assertTrue(part, "the response ended early")
+                    received += part
+            finally:
+                go_on.release()
+            received += read_all(sock)
+        self.assertTrue(gunzip(received.partition(b"\r\n\r\n")[2]) == DATA[:STALL] * 2)
 
     def test_without_it_output_waits_for_a_full_buffer(self):
         self.assertEqual(self.early("/off/", 1), b"")

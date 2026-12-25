@@ -38,7 +38,16 @@ CHECKED = {
     ],
     **{
         name: [[]]
-        for name in ("header", "breach_guard", "cache", "coexist", "http2", "proxy_cache", "acme")
+        for name in (
+            "header",
+            "breach_guard",
+            "cache",
+            "coexist",
+            "http2",
+            "proxy_cache",
+            "protocol",
+            "acme",
+        )
     },
     "memory": [["Lifecycle"]],
 }
