@@ -46,6 +46,7 @@ fn without_an_entry_there_is_only_the_plain_body() {
         (&[", ,\t,"], nothing),
         (&[";q=1"], nothing),
         (&["compress, dcb, *x, gzipx, xgzip, x-br"], nothing),
+        (&["zstdx, xzstd, zstd-x, x-zstd, brr, gzip-x"], nothing),
     ]);
 }
 

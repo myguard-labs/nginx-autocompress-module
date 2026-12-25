@@ -138,8 +138,11 @@ decided apart from it.
 
 ## Where things are
 
+How it works, and why it is made this way, is in [docs/README.md](docs/README.md).
+
 ```text
 src/                    the module
+docs/                   the technical description
 licenses/               the licences of the libraries in the module
 .cargo/config.toml      CFLAGS of a plain build, for link-time optimisation, and the
                         defines that the compressors need in every build
@@ -162,6 +165,9 @@ ci/linter/              the linters, see its README
 
 - A new test must fail when the code it covers is broken. Try that, and say in the
   test what makes it fail.
+- A change of behaviour, a directive, a file or a part of CI comes with its change of
+  `docs/README.md` in the same pull request. `ci/linter/lint-docs.sh` finds what that page does
+  not name; whether its reasons still hold is for you to check.
 - An input that a fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file, one
   for `accept`, `brotli` or `zstd` into the directory of that name there. Text is a `.txt` file.
 - The cost table in `src/choose.rs` is made from `ci/tools/codec-costs.csv`. After a new

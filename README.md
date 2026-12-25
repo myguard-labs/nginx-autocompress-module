@@ -552,5 +552,5 @@ will give other numbers.
 ## License
 
 BSD-2-Clause. See [LICENSE](LICENSE). The module contains zlib-ng, zstd and Brotli, so if you pass on the
-built file, pass on their licences too: they are in [licenses](licenses). To work on the module, start with
-[CONTRIBUTING.md](CONTRIBUTING.md).
+built file, pass on their licences too: they are in [licenses](licenses). How the module works, and why it is made
+this way, is in [docs](docs/README.md). To work on it, start with [CONTRIBUTING.md](CONTRIBUTING.md).

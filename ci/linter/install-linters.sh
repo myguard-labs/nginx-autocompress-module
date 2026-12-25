@@ -56,7 +56,7 @@ tools_of() {
         c) echo cppcheck flawfinder semgrep ;;
         deps) echo cargo-deny ;;
         gitleaks) echo gitleaks ;;
-        nginx) ;;
+        docs | nginx) ;;
         python) echo ruff ;;
         rust) echo rustfmt semgrep ;;
         sh) echo shellcheck ;;
