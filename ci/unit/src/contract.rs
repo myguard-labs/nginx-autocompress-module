@@ -161,7 +161,7 @@ fn unpack_so_far(mut decoder: Decompress, packed: &[u8]) -> (Vec<u8>, bool) {
     (plain, status == Status::StreamEnd)
 }
 
-fn gzip(level: u32, window: u8) -> impl Codec {
+fn gzip(level: i32, window: u8) -> impl Codec {
     encoder(gzip_kind(level, window))
 }
 

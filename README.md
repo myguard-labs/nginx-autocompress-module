@@ -11,12 +11,12 @@ The first part of it works today:
 | | Status |
 | --- | --- |
 | gzip, with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x | works, and is what the rest of this page describes |
-| Zstandard (`zstd`) | not implemented yet |
-| Brotli (`br`) | not implemented yet |
+| Zstandard (`zstd`) | works, with [`autocompress on`](#autocompress) |
+| Brotli (`br`) | works, with [`autocompress on`](#autocompress) |
 | deflate, for the few clients that take no gzip | works, with [`autocompress on`](#autocompress) |
 | The automatic setting, which chooses by browser, traffic, CPU load and your preferences | not implemented yet |
 
-Until the other codings are here, this module does the work of nginx's own `gzip`, with about a
+Without `autocompress on` this module does the work of nginx's own `gzip`, with about a
 quarter less CPU time for pages of 16 KiB and up, and most of those pages also come out a little
 smaller. You do not have to patch nginx or learn new directives: load one file and the `gzip`
 settings you already have keep working. Take the file out again and you are back to plain nginx.
@@ -241,8 +241,9 @@ the module did not compress it with gzip. There are [more variables](#variables)
 ### autocompress
 
 With `autocompress on` the module follows its own directives. nginx's `gzip_*` directives are then the
-defaults, and `gzip on` is not needed. It pays off in four cases:
+defaults, and `gzip on` is not needed. It pays off in five cases:
 
+- You want Zstandard or Brotli for the browsers that take them, which is nearly all of them.
 - You want settings that nginx does not have: a longest length, or conditions of your own.
 - You want the client's `Accept-Encoding` header to be followed to the letter, weights included.
 - You want level 1 to be zlib-ng's real level 1.
@@ -262,14 +263,15 @@ http {
 | Directive | Default | Meaning |
 | --- | --- | --- |
 | `autocompress on \| off` | `off` | `off` leaves the location to `gzip on` or `gzip off`, as if the directive were not there |
-| `autocompress_codings coding ...` | `gzip deflate` | The codings on offer: `gzip`, `deflate` or both |
+| `autocompress_codings coding ...` | `zstd br gzip deflate` | The codings on offer, the preferred one first |
 | `autocompress_types type ...` | those of `gzip_types` | The types to compress, next to `text/html`; `*` is every type |
 | `autocompress_min_length length` | that of `gzip_min_length` | Shorter responses stay plain, if the length is known beforehand |
 | `autocompress_max_length length` | `0`, no limit | Longer responses stay plain, if the length is known beforehand |
 | `autocompress_gzip_level level` | that of `gzip_comp_level` | 1 to 9, for bodies of every size, with gzip and with deflate |
 | `autocompress_bypass string ...` | none | The response stays plain if one of the strings is not empty and not `0` |
+| `autocompress_memory size` | `64m` | The most [memory](#memory) for the compressors of one worker, at least `1m` |
 
-All of them go in `http`, `server` and `location`, and `autocompress` also in `if` in `location`. A block
+`autocompress_memory` goes in `http`. The others go in `http`, `server` and `location`, and `autocompress` also in `if` in `location`. A block
 takes over what it does not set itself from the block around it. nginx does not start with a coding that
 the module does not have, or with a wrong level.
 
@@ -282,8 +284,9 @@ What else counts with `autocompress on`:
 - `Vary: Accept-Encoding` is sent with every response that some client could get compressed, also with
   those that `autocompress_bypass` keeps plain.
 
-The coding with the highest weight in the client's `Accept-Encoding` header wins. Between gzip and deflate
-that is gzip, unless the client gives deflate more weight or takes no gzip, whatever the order in
+The coding with the highest weight in the client's `Accept-Encoding` header wins. If several share that
+weight, as with every browser, it is the first of them in `autocompress_codings`. Between gzip and deflate
+it is gzip, unless the client gives deflate more weight or takes no gzip, whatever the order in
 `autocompress_codings`. The two compress equally well, but old clients did not agree on what deflate is.
 This module sends what the standard says: the zlib format of
 [RFC 1950](https://www.rfc-editor.org/rfc/rfc1950). So `autocompress_codings deflate` without `gzip` leaves
@@ -294,7 +297,8 @@ says. That differs from `gzip on`, which uses nginx's own rule, in cases that br
 
 | `Accept-Encoding` | `gzip on` | `autocompress on` |
 | --- | --- | --- |
-| `*`, or `x-gzip`, or gzip only in a second header line | plain | gzip |
+| `x-gzip`, or gzip only in a second header line | plain | gzip |
+| `*` | plain | the first of `autocompress_codings` |
 | `deflate`, or `gzip;q=0.5, deflate` | plain, or gzip | deflate |
 | `gzip;q=0.5, identity`: the plain body is preferred | gzip | plain |
 | Not a valid list, such as `br gzip` | gzip | plain |
@@ -305,12 +309,12 @@ These work in your access log, with `gzip on` as well as with `autocompress on`:
 
 | Variable | Value |
 | --- | --- |
-| `$autocompress_coding` | `gzip` or `deflate` |
+| `$autocompress_coding` | `zstd`, `br`, `gzip` or `deflate` |
 | `$autocompress_level` | The level that the compressor ran at |
 | `$autocompress_ratio` | How many times smaller the body became, such as `3.25` |
 | `$autocompress_bytes_in`, `$autocompress_bytes_out` | The size of the body before and after |
 | `$autocompress_reason` | Why the body is plain, in one word |
-| `$autocompress_accept` | The codings that the client accepts, always in the order `zstd,br,gzip,deflate`, also those that this module does not have |
+| `$autocompress_accept` | The codings that the client accepts, always in the order `zstd,br,gzip,deflate`, also those that you do not offer |
 
 A variable without a value is `-` in the log. So `$autocompress_reason` is `-` for a compressed response, and
 the others are `-` for a plain one, except `$autocompress_accept`. The sizes and the ratio are there at the
@@ -328,6 +332,7 @@ you see one of them:
 | `client` | The client does not want it, or `gzip_http_version`, `gzip_proxied` or `gzip_disable` is against it |
 | `bypass` | `autocompress_bypass` |
 | `guard` | `gzip_breach_guard` |
+| `memory` | `autocompress_memory` is used up |
 
 ```nginx
 log_format compression '$status $autocompress_coding $autocompress_level '
@@ -373,7 +378,7 @@ The rules are nginx's own. A response is compressed if all of this is true, wher
 - It has no `Content-Encoding` yet.
 - Its length is unknown, or at least `gzip_min_length`.
 - Its type is in `gzip_types`.
-- The client accepts gzip, or deflate with `autocompress on`, and `gzip_proxied`, `gzip_http_version` and
+- The client accepts gzip, or with `autocompress on` one of `autocompress_codings`, and `gzip_proxied`, `gzip_http_version` and
   `gzip_disable` allow it.
 
 Apart from `gzip_breach_guard` (see [Secrets in compressed pages](#secrets-in-compressed-pages)) and the
@@ -390,7 +395,7 @@ gets the same body. Two things do not count: a header that nginx removes, for ex
 `proxy_hide_header`, and a checksum that comes in a trailer after the body.
 
 A `HEAD` request gets the same headers as a `GET`. If you also load the `zstd` or `brotli` filter
-module, those go first. That is the way to have these codings until this module has its own.
+module, those go first where they are on, and this module leaves what they compress alone.
 
 ### Secrets in compressed pages
 
@@ -398,7 +403,9 @@ A page that shows a secret, such as a session or CSRF token, next to text that a
 give the secret away through the size of the compressed page. This attack is called BREACH, and it works
 against every gzip, not only this one. The real repair is a token that is masked anew for each request.
 Turning compression off for such pages works too. That takes both `gzip off;` and `autocompress off;`:
-each of them alone leaves the other one on, also if that was set in a block around the location.
+neither turns the other one off, also not if that was turned on in a block around the location. An
+upstream can compress such a page as well. Turn that off there, or send it
+`proxy_set_header Accept-Encoding "";`.
 
 If you want to keep compression for them, `gzip_breach_guard` narrows the attack:
 
@@ -462,11 +469,28 @@ It differs from the directive:
 
 ## Memory
 
-While a response is being compressed, it needs about 340 KiB for the compressor. A slow client can add
-up to 128 KiB of output buffers to that, with the default `gzip_window` and `gzip_buffers`.
+While a response is being compressed, it needs memory for the compressor. A slow client can add up to
+128 KiB of output buffers to that, with the default `gzip_buffers`. This is what one compressor takes, for
+a page of which the length is known beforehand and for one of which it is not:
 
-Each worker keeps up to 16 idle compressors ready for the next responses, about 5.4 MiB in total. After
-a peak it lets go of the ones it no longer needs, one for every 1024 compressed responses. A worker
+| | 4 KiB | 64 KiB | 256 KiB and up, or unknown |
+| --- | --- | --- | --- |
+| gzip, deflate | 340 KiB | 340 KiB | 340 KiB |
+| zstd | 0.1 MiB | 0.8 MiB | 1.5 to 2 MiB |
+| Brotli | 0.8 MiB | 2 MiB | 4 to 10 MiB |
+
+For Brotli this is what the module counts, which is the most that such a page can need; many pages take
+about two thirds of it. zstd and Brotli look back 512 KiB at most, whatever the length of the page.
+
+With `autocompress on`, `autocompress_memory` is the limit for all compressors of a worker, in use or idle.
+A response that does not fit any more goes out plain, with `memory` in `$autocompress_reason` and at most
+one warning a minute in the error log. The default of `64m` is enough for about 30 large zstd responses at
+the same moment, but only for 6 large Brotli ones. A response counts from its header until its last byte is
+compressed, so slow clients count for longer. Responses of `gzip on` count too, but are never refused.
+
+Each worker keeps up to 16 idle compressors ready for the next responses, in at most a quarter of
+`autocompress_memory`. With gzip alone that is about 5.4 MiB. A Brotli compressor cannot be used again.
+After a peak it lets go of the ones it no longer needs, one for every 1024 compressed responses. A worker
 without traffic keeps what it has.
 
 If memory runs out, under a hard limit such as `ulimit -v` or `vm.overcommit_memory=2`, normally only
@@ -503,11 +527,30 @@ same size:
 Text that hardly repeats grows more: 1,000 random hex digits become 1,011 bytes instead of 546. With few
 response headers that still fits in one network packet.
 
+With `autocompress on` the same pages come out like this. gzip is there for comparison, and all three run
+at the level that they have without further settings: 2 for gzip, 3 for zstd and 4 for Brotli.
+
+| Page | Size: gzip | Size: zstd | Size: Brotli | CPU: gzip | CPU: zstd | CPU: Brotli |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 KiB | 1,751 B | 1,749 B | 1,699 B | 26 us | 22 us | 70 us |
+| 16 KiB | 6,072 B | 5,952 B | 5,823 B | 80 us | 57 us | 225 us |
+| 64 KiB | 22,559 B | 21,075 B | 20,882 B | 395 us | 229 us | 968 us |
+| 256 KiB | 87,365 B | 78,964 B | 78,297 B | 1,583 us | 996 us | 3,136 us |
+
+So zstd is smaller than gzip here and takes less time. Brotli saves another 1 to 3%, for three to four
+times the CPU time of zstd. These are the lowest of seven samples, because the machine was busy.
+
+A large body does not hold up the other connections of its worker. After about a millisecond of work the
+module lets them go first, and then goes on. With pages of 16 MiB under way, a small request over another
+connection waited 10 ms at most with zstd and with gzip, and 9 ms with Brotli. It was 148 ms with gzip
+before the module did this. A single step cannot be cut short, so very high levels take longer.
+
 All of this was measured with generated HTML over one keep-alive connection, with one worker on one core
 of an Intel i9-14900HX, using nginx 1.31.11, zlib 1.3.2 and zlib-ng 2.3.3. Your pages and your hardware
 will give other numbers.
 
 ## License
 
-BSD-2-Clause. See [LICENSE](LICENSE). To work on the module, start with
+BSD-2-Clause. See [LICENSE](LICENSE). The module contains zlib-ng, zstd and Brotli, so if you pass on the
+built file, pass on their licences too: they are in [licenses](licenses). To work on the module, start with
 [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -1,4 +1,5 @@
-"""Which responses are compressed, and what their headers say."""
+"""Which responses are compressed, and what their headers say. For gzip, and for the coding
+that CODING names."""
 
 import base64
 import hashlib
@@ -7,9 +8,13 @@ import re
 import subprocess
 import unittest
 
+from codings import ACCEPT, CODING, OFF, ON, unpack
 from harness import GZIP, NGINX_BIN, Nginx, Upstream, fetch, gunzip, web_root
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
+
+# Codings that are not the one of this run.
+OTHER, ALSO = [name for name in ("br", "zstd", "deflate") if name != CODING][:2]
 
 # What the server says about itself. Its file name does not tell: Valgrind starts every
 # server through a script called nginx.
@@ -23,7 +28,7 @@ DEGRADATION = b"--with-http_degradation_module" in VERSION
 
 
 def encoded(request):
-    request.reply(PAGE, {"Content-Encoding": "br"})
+    request.reply(PAGE, {"Content-Encoding": OTHER})
 
 
 def partial(request):
@@ -137,9 +142,10 @@ def setUpModule():
     )
 
     alias = f"alias {root}/;"
+    # ON and OFF are other directives for each of the two servers.
     http = f"""
-        gzip on;
-        location /off/ {{ {alias} gzip off; }}
+        ON
+        location /off/ {{ {alias} OFF }}
         location /text/ {{ {alias} gzip_types text/plain; }}
         location /any/ {{ {alias} gzip_types *; }}
         location /vary_on/ {{ {alias} gzip_vary on; }}
@@ -153,7 +159,7 @@ def setUpModule():
         location = /403 {{ return 403; }}
         location = /500 {{ return 500; }}
         location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
-        location /up_off/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; gzip off; }}
+        location /up_off/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; OFF }}
         location /dav/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; gzip_types text/xml; }}
         location /hidden/ {{
             proxy_pass http://127.0.0.1:{upstream.port}/;
@@ -167,32 +173,42 @@ def setUpModule():
         added = " ".join(f"add_header {line};" for line in lines)
         http += f"""
             location /{name}/ {{ {alias} {added} }}
-            location /{name}_off/ {{ {alias} {added} gzip off; }}
+            location /{name}_off/ {{ {alias} {added} OFF }}
         """
     # Any heap at all counts as degraded. Only /degraded/ looks at it.
     degradation = "degradation sbrk=1;" if DEGRADATION else ""
     if DEGRADATION:
         http += f"location /degraded/ {{ {alias} gzip_disable degradation; }}"
-    module = Nginx(http, root, unittest.addModuleCleanup, outer=degradation)
+    module = Nginx(
+        http.replace("ON\n", f"{ON}\n", 1).replace("OFF }", f"{OFF} }}"),
+        root,
+        unittest.addModuleCleanup,
+        outer=degradation,
+    )
     # The module sends Vary by itself.
     plain = Nginx(
-        http, root, unittest.addModuleCleanup, module=False, outer=f"gzip_vary on; {degradation}"
+        http.replace("ON\n", "gzip on;\n", 1).replace("OFF }", "gzip off; }"),
+        root,
+        unittest.addModuleCleanup,
+        module=False,
+        outer=f"gzip_vary on; {degradation}",
     )
 
 
 class Accepted(unittest.TestCase):
     def accepted(self, path, headers=(), status=200, **options):
         """The headers and the unpacked body are those of nginx's own gzip."""
-        headers = {**GZIP, **dict(headers)}
-        response = fetch(module.port, path, headers, **options)
-        reference = fetch(plain.port, path, headers, **options)
+        response = fetch(module.port, path, {**ACCEPT, **dict(headers)}, **options)
+        reference = fetch(plain.port, path, {**dict(headers), **GZIP}, **options)
+        self.assertEqual(reference.headers.get("content-encoding"), "gzip")
+        reference.headers["content-encoding"] = CODING
         self.assertEqual(response.status, status)
-        self.assertEqual(response.headers.get("content-encoding"), "gzip")
+        self.assertEqual(response.headers.get("content-encoding"), CODING)
         self.assertNotIn("content-length", response.headers)
         self.assertNotIn("accept-ranges", response.headers)
         without_date = [{**r.headers, "date": ""} for r in (response, reference)]
         self.assertEqual(*without_date)
-        self.assertEqual(gunzip(response.body), gunzip(reference.body))
+        self.assertEqual(unpack(response.body), gunzip(reference.body))
         return response
 
     def test_statuses(self):
@@ -211,14 +227,14 @@ class Accepted(unittest.TestCase):
         self.accepted("/up/chunked")
 
     def test_client_conditions(self):
-        self.accepted("/page.html", {"Accept-Encoding": "br, gzip;q=0.5"})
+        self.accepted("/page.html", {"Accept-Encoding": f"{OTHER}, {CODING};q=0.5"})
         self.accepted("/proxied/page.html", {"Via": "1.1 proxy"})
         self.accepted("/http10/page.html", version="1.0")
 
     def test_etag_is_weak_and_still_validates(self):
         etag = self.accepted("/page.html").headers["etag"]
         self.assertRegex(etag, r'^W/"')
-        again = fetch(module.port, "/page.html", {**GZIP, "If-None-Match": etag})
+        again = fetch(module.port, "/page.html", {**ACCEPT, "If-None-Match": etag})
         self.assertEqual((again.status, again.wire), (304, b""))
         self.assertNotIn("content-encoding", again.headers)
 
@@ -228,7 +244,7 @@ class Accepted(unittest.TestCase):
     def test_head_has_the_headers_of_get(self):
         get = self.accepted("/page.html")
         start = len(module.module_log())
-        head = fetch(module.port, "/page.html", GZIP, method="HEAD")
+        head = fetch(module.port, "/page.html", ACCEPT, method="HEAD")
         self.assertEqual(head.wire, b"")
         self.assertNotIn("compressor", "\n".join(module.module_log(start)))
         # nginx sends no Transfer-Encoding with HEAD.
@@ -259,14 +275,14 @@ class Accepted(unittest.TestCase):
 
 
 class Declined(unittest.TestCase):
-    def declined(self, path, headers=GZIP, **options):
+    def declined(self, path, headers=ACCEPT, **options):
         """The answer is byte for byte that of an nginx without the module."""
         response = fetch(module.port, path, headers, **options)
         reference = fetch(plain.port, path, headers, **options)
 
         without_date = [re.sub(rb"\r\nDate: [^\r]*", b"", r.raw) for r in (response, reference)]
         self.assertEqual(*without_date)
-        self.assertNotEqual(response.headers.get("content-encoding"), "gzip")
+        self.assertNotEqual(response.headers.get("content-encoding"), CODING)
         return response
 
     def test_off(self):
@@ -279,11 +295,11 @@ class Declined(unittest.TestCase):
 
     def test_not_modified(self):
         date = fetch(plain.port, "/page.html").headers["last-modified"]
-        response = self.declined("/page.html", {**GZIP, "If-Modified-Since": date})
+        response = self.declined("/page.html", {**ACCEPT, "If-Modified-Since": date})
         self.assertEqual(response.status, 304)
 
     def test_existing_encoding(self):
-        self.assertEqual(self.declined("/up/encoded").headers["content-encoding"], "br")
+        self.assertEqual(self.declined("/up/encoded").headers["content-encoding"], OTHER)
 
     def test_too_short(self):
         self.declined("/19.html")
@@ -292,10 +308,10 @@ class Declined(unittest.TestCase):
         self.declined("/page.txt")
         self.declined("/page.bin")
 
-    def test_client_does_not_accept_gzip(self):
+    def test_client_does_not_accept_it(self):
         self.declined("/page.html", {})
-        self.declined("/page.html", {"Accept-Encoding": "br"})
-        self.declined("/page.html", {"Accept-Encoding": "gzip;q=0"})
+        self.declined("/page.html", {"Accept-Encoding": f"{OTHER}, {ALSO}"})
+        self.declined("/page.html", {"Accept-Encoding": f"{CODING};q=0"})
 
     def test_range_without_gzip(self):
         response = self.declined("/page.html", {"Range": "bytes=5-9"})
@@ -303,8 +319,8 @@ class Declined(unittest.TestCase):
 
     def test_gzip_ok_conditions(self):
         self.declined("/page.html", version="1.0")
-        self.declined("/page.html", {**GZIP, "Via": "1.1 proxy"})
-        self.declined("/msie6/page.html", {**GZIP, "User-Agent": "Mozilla/4.0 (MSIE 5.5;)"})
+        self.declined("/page.html", {**ACCEPT, "Via": "1.1 proxy"})
+        self.declined("/msie6/page.html", {**ACCEPT, "User-Agent": "Mozilla/4.0 (MSIE 5.5;)"})
 
     def test_degradation_is_there_on_mainline(self):
         """Without this, test_degraded could be skipped everywhere."""
@@ -317,7 +333,8 @@ class Declined(unittest.TestCase):
         self.assertEqual(response.body, PAGE)
         self.assertEqual(response.headers["vary"], "Accept-Encoding")
         # The other locations do not look at it.
-        self.assertEqual(fetch(module.port, "/page.html", GZIP).headers["content-encoding"], "gzip")
+        response = fetch(module.port, "/page.html", ACCEPT)
+        self.assertEqual(response.headers["content-encoding"], CODING)
 
     def test_head_without_gzip(self):
         self.declined("/page.html", {}, method="HEAD")
@@ -326,7 +343,7 @@ class Declined(unittest.TestCase):
 class Unchanged(unittest.TestCase):
     """Responses that must reach the client as they are."""
 
-    def unchanged(self, path, off, headers=GZIP, **options):
+    def unchanged(self, path, off, headers=ACCEPT, **options):
         """The answer is byte for byte that of a location with gzip off."""
         response = fetch(module.port, path, headers, **options)
         reference = fetch(module.port, off, headers, **options)
@@ -340,7 +357,7 @@ class Unchanged(unittest.TestCase):
 
     def test_upstream(self):
         for name in FIXED:
-            for headers in (GZIP, {}):
+            for headers in (ACCEPT, {}):
                 with self.subTest(name=name, headers=headers):
                     path = f"named/{name}"
                     response = self.unchanged(f"/up/{path}", f"/up_off/{path}", headers)
@@ -358,7 +375,7 @@ class Unchanged(unittest.TestCase):
                 self.assertEqual(response.headers["content-length"], str(len(PAGE)))
                 self.assertEqual(response.body, PAGE)
                 self.assertEqual(self.unchanged(*paths, method="HEAD").wire, b"")
-                part = self.unchanged(*paths, {**GZIP, "Range": "bytes=5-9"})
+                part = self.unchanged(*paths, {**ACCEPT, "Range": "bytes=5-9"})
                 self.assertEqual((part.status, part.body), (206, PAGE[5:10]))
 
     def test_multi_status(self):
@@ -386,15 +403,16 @@ class MultiStatus(unittest.TestCase):
         if the module takes 207 there too.
         """
         start = len(module.module_log())
-        response = fetch(module.port, "/dav/multi/", GZIP)
+        response = fetch(module.port, "/dav/multi/", ACCEPT)
         reference = fetch(plain.port, "/dav/multi/", GZIP)
         self.assertEqual(response.status, 207)
-        self.assertEqual(response.headers.get("content-encoding"), "gzip" if ANGIE else None)
+        self.assertEqual(response.headers.get("content-encoding"), CODING if ANGIE else None)
+        if ANGIE:
+            reference.headers["content-encoding"] = CODING
         without_date = [{**r.headers, "date": ""} for r in (response, reference)]
         self.assertEqual(*without_date)
-        unpack = gunzip if ANGIE else bytes
-        self.assertEqual(unpack(response.body), PAGE)
-        self.assertEqual(unpack(reference.body), PAGE)
+        self.assertEqual(unpack(response.body, CODING if ANGIE else None), PAGE)
+        self.assertEqual(unpack(reference.body, "gzip" if ANGIE else None), PAGE)
         self.assertEqual("compressor" in "\n".join(module.module_log(start)), ANGIE)
 
 
@@ -402,15 +420,15 @@ class Vary(unittest.TestCase):
     def test_vary(self):
         """Caches must know that a response depends on the client, gzip_vary or not."""
         for path, headers, expected in (
-            ("/page.html", GZIP, 1),
+            ("/page.html", ACCEPT, 1),
             # Compressible, even though this client gets it plain.
             ("/page.html", {}, 1),
-            ("/vary_on/page.html", GZIP, 1),
+            ("/vary_on/page.html", ACCEPT, 1),
             ("/vary_on/page.html", {}, 1),
-            ("/vary_off/page.html", GZIP, 1),
-            ("/page.txt", GZIP, 0),
-            ("/19.html", GZIP, 0),
-            ("/off/page.html", GZIP, 0),
+            ("/vary_off/page.html", ACCEPT, 1),
+            ("/page.txt", ACCEPT, 0),
+            ("/19.html", ACCEPT, 0),
+            ("/off/page.html", ACCEPT, 0),
         ):
             with self.subTest(path=path, headers=headers):
                 head = fetch(module.port, path, headers).raw.partition(b"\r\n\r\n")[0].lower()

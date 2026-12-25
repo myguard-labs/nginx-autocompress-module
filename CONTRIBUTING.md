@@ -71,7 +71,8 @@ moves while it runs.
 
 Bump versions (`bump.yml`) runs weekly: it checks the dependencies against new
 security advisories, and opens a pull request with newer versions of nginx, Angie,
-actions and linters, which merges by itself when the required checks are green. When a
+actions and linters, which merges by itself when the required checks are green. Newer
+crates come in a second pull request, which never merges by itself. When a
 scheduled run of CI Deep, CodeQL or Bump versions fails, an issue is opened, or the
 open one gets a comment.
 
@@ -83,6 +84,23 @@ The bump takes a new nginx or Angie only with a good PGP signature by a key in
 `.github/scripts/release-keys/`. When a project signs with another key, the run fails:
 compare the new key with the project's site, then add it to that project's file.
 
+The pull request for crates changes `Cargo.lock` only, within the ranges of the
+`Cargo.toml` files (`ci/tools/bump-cargo.sh`); `nginx-sys` and `ngx` stay at their
+commit. Its text lists the crates that moved, and the newer releases that the ranges or
+the oldest supported Rust keep out, such as a new minor of `brotlic`; change a range by
+hand. A week without a pull request has that list in the log of the run only.
+
+zlib-ng, libzstd and Brotli come with these crates, so a person merges it, after a
+complete CI Deep run on its branch, with the fuzzers, ASan and Valgrind:
+
+```sh
+gh workflow run ci-deep.yml --ref bump/crates-<date>
+ci/tools/release-check.sh <head commit of the branch>    # exit 0: that run is there
+```
+
+While such a pull request is open, the weekly run opens no other and does not touch its
+branch; it adds a comment with what it found. Close it to get a new one.
+
 The versions and checksums of what CI downloads are in `.github/versions.env`. Two
 kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches, and
 `ci/linter/install-linters.sh` has the version and checksum of actionlint and gitleaks.
@@ -90,12 +108,18 @@ kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetche
 ## Compressors
 
 `src/codec/mod.rs` has the rules that every compressor keeps, and `ci/unit/src/contract.rs`
-the tests for them. The module has gzip, from zlib-ng. There are two more, but no directive
-offers them yet, so they are cargo features that are off. The unit tests, the fuzzers and
-Clippy turn them on:
+the tests for them. The module has gzip and deflate from zlib-ng, and two more that are cargo
+features, both on by default:
 
 - `zstd`: libzstd through the crate `zstd-safe`, both with a BSD licence.
 - `brotli`: Google's encoder through the crate `brotlic`, both with the MIT licence.
+
+`licenses/` has the licence texts of the three C libraries. When a new version of one changes
+its text, copy it again.
+
+The request tests of the header, the protocol, the body, HTTP/2 and the time slice run for each
+coding. `CODING=zstd`, `br` or `deflate` in front of such a test chooses one; without it the test
+is about `gzip on`. `ci/t/codings.py` has the decoders.
 
 ## Release
 
@@ -116,11 +140,13 @@ decided apart from it.
 
 ```text
 src/                    the module
+licenses/               the licences of the libraries in the module
 .cargo/config.toml      CFLAGS of a plain build, for link-time optimisation, and the
                         defines that the compressors need in every build
 build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
-ci/t/                   request tests: a real nginx, real sockets; bench.py
+ci/t/                   request tests: a real nginx, real sockets; bench.py; compare-modes.py,
+                        which compares configurations under the same traffic (--help)
 ci/unit/                unit tests of what needs no nginx: src/cache.rs, src/codec/,
                         src/accept.rs, src/choose.rs, src/load.rs
 ci/fuzz/                fuzzers of src/cache.rs with src/codec/, and of src/accept.rs;

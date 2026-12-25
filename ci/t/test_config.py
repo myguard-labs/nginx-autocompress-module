@@ -4,7 +4,18 @@ import random
 import re
 import unittest
 
-from harness import GZIP, Nginx, fetch, gunzip, unpacks_in_window, web_root
+from harness import (
+    GZIP,
+    Nginx,
+    Response,
+    connect,
+    fetch,
+    gunzip,
+    read_all,
+    unpacks_in_window,
+    wait_for,
+    web_root,
+)
 
 WORDS = ["alpha", "beta", "gamma", "delta", "<div>", "</div>", "=", "item"]
 PAGE = " ".join(random.Random(0).choices(WORDS, k=8000)).encode()
@@ -28,7 +39,11 @@ class Config(unittest.TestCase):
             for n in range(1, 10)
         )
         self.nginx = Nginx(
-            refs + server, self.root, self.addCleanup, outer=f"output_buffers 1 1m; {outer}"
+            refs + server,
+            self.root,
+            self.addCleanup,
+            listen="sndbuf=4k",
+            outer=f"output_buffers 1 1m; {outer}",
         )
         self.refs = {n: self.packed(f"/ref{n}/page.html") for n in (2, 3, 5, 9)}
         # The levels must be tellable apart, or the tests below prove nothing.
@@ -54,10 +69,13 @@ class Config(unittest.TestCase):
         for suffix in ("txt", "bin"):
             packed = self.packed(f"{location}/page.{suffix}")
             self.assertEqual(packed is not None, suffix in types, suffix)
-        # The whole file is in memory, so every buffer is filled before one is sent.
+        # More than the sockets take. The client reads nothing yet, so no buffer is used twice.
         start = len(self.nginx.module_log())
-        self.packed(f"{location}/noise.html")
         number, size = buffers
+        sock = connect(self.nginx.port, f"{location}/noise.html", GZIP, receive_buffer=4096)
+        self.addCleanup(sock.close)
+        wait_for(lambda: len(self.nginx.output_buffers(start)) >= number, "every buffer")
+        self.assertTrue(gunzip(Response(read_all(sock)).body) == NOISE)
         self.assertEqual(self.nginx.output_buffers(start), [size] * number)
 
     def test_defaults(self):

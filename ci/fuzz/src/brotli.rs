@@ -32,7 +32,7 @@ fn response(plan: &mut Plan) {
     let kind = Kind {
         codec: Codec::Brotli,
         wrapper: Wrapper::None,
-        level: u32::from(byte % 10),
+        level: i32::from(byte % 10),
         window: WINDOWS[usize::from(byte / 10) % WINDOWS.len()],
     };
     let mut encoder = Encoder::new(kind).expect("no compressor");

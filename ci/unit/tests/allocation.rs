@@ -129,7 +129,7 @@ fn noise(length: usize) -> Vec<u8> {
     (0..length).map(|_| byte()).collect()
 }
 
-fn zstd(level: u32, window: u8) -> Kind {
+fn zstd(level: i32, window: u8) -> Kind {
     Kind {
         codec: Codec::Zstd,
         wrapper: Wrapper::None,
@@ -138,7 +138,7 @@ fn zstd(level: u32, window: u8) -> Kind {
     }
 }
 
-fn brotli(level: u32, window: u8) -> Kind {
+fn brotli(level: i32, window: u8) -> Kind {
     Kind {
         codec: Codec::Brotli,
         ..zstd(level, window)
@@ -214,6 +214,36 @@ fn zstd_takes_its_size() {
         assert!(sizes[1] < sizes[3] || window == 10, "{sizes:?}");
         watch(|| drop(encoder));
         assert_eq!(SEEN.get().now, 0, "not all is given back");
+    }
+}
+
+/// Fails if `most_memory` is less than a new compressor has after its first step, for example
+/// after an update of libzstd, or more than about twice as much.
+#[test]
+fn zstd_takes_no_more_than_was_foreseen() {
+    let plain = text(300_000);
+    for (level, window) in (-7..=19).flat_map(|level| (10..=23).map(move |w| (level, w))) {
+        for length in [100, 4096, 20_000, 70_000, 200_000, 300_000] {
+            // Announced, or longer than what comes first.
+            for announced in [Some(length as u64), None] {
+                if announced.is_none() && length != 300_000 {
+                    continue;
+                }
+                let kind = zstd(level, window);
+                let mut encoder = Encoder::new(kind).expect("no compressor");
+                if let Some(length) = announced {
+                    encoder.set_length(length).unwrap();
+                }
+                let mut out = vec![0; length + 4096];
+                let first = &plain[..length.min(PIECE)];
+                encoder.step(first, &mut out, Op::Run).unwrap();
+                let (size, foreseen) = (encoder.size(), kind.most_memory(announced));
+                let case = format!("level {level}, window {window}, {announced:?}");
+                assert!(size <= foreseen, "{case}: {size} bytes, not {foreseen}");
+                let too_much = foreseen > 2 * size + 150 * 1024;
+                assert!(!too_much, "{case}: only {size} bytes, not {foreseen}");
+            }
+        }
     }
 }
 

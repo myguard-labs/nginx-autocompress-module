@@ -56,7 +56,8 @@ impl Meter {
         meter
     }
 
-    /// Whether the time spent waiting is known. If not, only this worker's own work counts.
+    /// Whether the time spent waiting is known. If not, only this worker's own work counts,
+    /// and a CPU limit is not seen: a worker that is held to half a CPU shows half a load.
     pub fn sees_waiting(&self) -> bool {
         self.schedstat.is_some()
     }

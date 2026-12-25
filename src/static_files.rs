@@ -23,7 +23,7 @@ mod zstd_frame;
 use core::cmp::Reverse;
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::{ManuallyDrop, MaybeUninit, offset_of, size_of, zeroed};
-use core::{fmt, iter, ptr, slice};
+use core::{fmt, ptr, slice};
 use std::fs::File;
 use std::io;
 use std::os::fd::FromRawFd;
@@ -46,7 +46,7 @@ use nginx_sys::{
 use ngx::log::{LOG_BUFFER_SIZE, write_fmt};
 use ngx::ngx_string;
 
-use crate::accept::{Weights, weights};
+use crate::filter::client_weights;
 use crate::{BLOCKS, Handler, current_conf, directive};
 use zstd_frame::{HEADER, Problem};
 
@@ -408,15 +408,6 @@ unsafe fn ranked(r: *mut ngx_http_request_t, conf: &LocConf) -> [Option<(Coding,
         });
         files.sort_by_key(|file| Reverse(file.map(|(_, rank)| rank)));
         files
-    }
-}
-
-/// What the client's Accept-Encoding lines say; `first` is null without one.
-unsafe fn client_weights(first: *const ngx_table_elt_t) -> Weights {
-    // SAFETY: nginx links the lines of one name, and they live as long as the request.
-    unsafe {
-        let lines = iter::successors(first.as_ref(), |line| line.next.as_ref());
-        weights(lines.map(|line| line.value.as_bytes()))
     }
 }
 

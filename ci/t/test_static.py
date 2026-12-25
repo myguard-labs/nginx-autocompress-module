@@ -466,15 +466,16 @@ class Together(Case):
     def test_compressors_leave_it_alone(self):
         """They do nothing for a ready-made file, and still do the page without one."""
         self.files({"page.html": PAGE, "page.html.br": PACKED["br"], "other.html": PAGE})
-        for compressor in ("gzip on;", "gzip on; autocompress on;"):
+        for compressor, best in (("gzip on;", "gz"), ("gzip on; autocompress on;", "br")):
             nginx = self.start(f"brotli_static on; {compressor}")
             self.check(fetch(nginx.port, "/page.html", accept("br, gzip")), "br", True)
             self.assertNotIn("compressor", "\n".join(nginx.module_log()))
-            for path, value in (("other", "br, gzip"), ("page", "gzip")):
+            for path, value, kind in (("other", "br, gzip", best), ("page", "gzip", "gz")):
+                name, unpack = KINDS[kind]
                 response = fetch(nginx.port, f"/{path}.html", accept(value))
-                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertEqual(response.headers["content-encoding"], name)
                 self.assertEqual(vary(response), [b"Accept-Encoding"])
-                self.assertTrue(gunzip(response.body) == PAGE)
+                self.assertTrue(unpack(response.body) == PAGE)
             self.assertIn("compressor", "\n".join(nginx.module_log()))
 
     def test_where_the_directives_count(self):
