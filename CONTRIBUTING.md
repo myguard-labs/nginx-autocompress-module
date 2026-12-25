@@ -90,12 +90,18 @@ kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetche
 ## Compressors
 
 `src/codec/mod.rs` has the rules that every compressor keeps, and `ci/unit/src/contract.rs`
-the tests for them. The module has gzip, from zlib-ng. There are two more, but no directive
-offers them yet, so they are cargo features that are off. The unit tests, the fuzzers and
-Clippy turn them on:
+the tests for them. The module has gzip and deflate from zlib-ng, and two more that are cargo
+features, both on by default:
 
 - `zstd`: libzstd through the crate `zstd-safe`, both with a BSD licence.
 - `brotli`: Google's encoder through the crate `brotlic`, both with the MIT licence.
+
+`licenses/` has the licence texts of the three C libraries. When a new version of one changes
+its text, copy it again.
+
+The request tests of the header, the protocol, the body, HTTP/2 and the time slice run for each
+coding. `CODING=zstd`, `br` or `deflate` in front of such a test chooses one; without it the test
+is about `gzip on`. `ci/t/codings.py` has the decoders.
 
 ## Release
 
@@ -116,6 +122,7 @@ decided apart from it.
 
 ```text
 src/                    the module
+licenses/               the licences of the libraries in the module
 .cargo/config.toml      CFLAGS of a plain build, for link-time optimisation, and the
                         defines that the compressors need in every build
 build.rs                compiles src/request.c, chooses the linker for that
