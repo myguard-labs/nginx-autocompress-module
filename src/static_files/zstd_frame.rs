@@ -5,6 +5,10 @@
 //! section 3.1). A build tool that does not know the length of what it compresses often
 //! writes a file that needs a window of up to 128 MiB, which every browser refuses.
 //!
+//! A file can hold several frames, one after the other. Only the first one with data is
+//! looked at: to find the next, every block of the file would have to be read for each
+//! request. The tools that write more frames give them all the same window.
+//!
 //! This knows nothing of nginx, so the unit tests can use it.
 
 use std::io;
@@ -68,15 +72,22 @@ fn frame(header: &[u8]) -> Option<Frame> {
     if magic != 0xfd2f_b528 || descriptor & 0x08 != 0 {
         return None;
     }
-    let window = if descriptor & 0x20 == 0 {
+    let one_segment = descriptor & 0x20 != 0;
+    // After the descriptor come the window, the number of the dictionary and the length.
+    let length_at = 5 + usize::from(!one_segment) + [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let length_size = match descriptor >> 6 {
+        0 => usize::from(one_segment),
+        flag => 1 << flag,
+    };
+    let length = number(header, length_at, length_size)?;
+    let window = if one_segment {
+        // The window is the length of the data. If that has 2 bytes it is 256 more, which is
+        // far from the limit.
+        length
+    } else {
         let byte = number(header, 5, 1)?;
         let base = 1 << (10 + (byte >> 3));
         base + base / 8 * (byte & 7)
-    } else {
-        // One segment: the window is the length of the data, in 1, 2, 4 or 8 bytes after the
-        // number of the dictionary. For 2 bytes it is 256 more, which is far from the limit.
-        let place = 5 + [0, 1, 2, 4][usize::from(descriptor & 3)];
-        number(header, place, 1 << (descriptor >> 6))?
     };
     Some(Frame::Data { window })
 }

@@ -20,8 +20,8 @@ over the rounds of the ratio within one round. There is no conclusion if the rou
 spread more (their quartiles) than that median is away from the 5% line, or if the
 clients did not keep the worker of the full server busy.
 
-Exit status: 0 holds, or nothing to judge; 1 does not hold; 2 no conclusion. A wrong
-response ends the run with an error.
+Exit status: 0 holds, or nothing to judge; 1 does not hold; 2 no conclusion;
+3 an error, such as a wrong response.
 """
 
 import argparse
@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import zlib
 from pathlib import Path
 
@@ -418,7 +419,9 @@ def main():
     siblings = Path(
         f"/sys/devices/system/cpu/cpu{options.worker_cpu}/topology/thread_siblings_list"
     ).read_text()
-    own = {int(cpu) for cpu in siblings.replace("-", ",").split(",")}
+    # Such as "0,16" or "0-1".
+    ends = [[int(cpu) for cpu in part.split("-")] for part in siblings.split(",")]
+    own = {cpu for part in ends for cpu in range(part[0], part[-1] + 1)}
     os.sched_setaffinity(0, os.sched_getaffinity(0) - own)
     print(
         f"{options.rounds} rounds of {options.seconds} s after {options.warm} s, worker on"
@@ -453,4 +456,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        # Not 1, which is the verdict "does not hold".
+        traceback.print_exc()
+        sys.exit(3)

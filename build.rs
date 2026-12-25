@@ -59,13 +59,13 @@ fn main() {
         );
         // Only GNU ld with GCC's plugin uses GCC's LTO data; lld takes the ordinary code.
         // Without that linker, or when it belongs to another GCC, take that code too.
-        let mut options = ["-fuse-ld=bfd", "-fno-lto"].into_iter();
-        if let Some(option) = options.find(|option| link(&[option]).is_ok()) {
-            println!("cargo::rustc-link-arg-cdylib={option}");
-            if option == "-fuse-ld=bfd" {
-                // Or GCC compiles one part after the other, and warns of that.
-                let jobs = env::var("NUM_JOBS").expect("cargo sets it");
-                println!("cargo::rustc-link-arg-cdylib=-flto={jobs}");
+        // Without a number of jobs GCC compiles one part after the other, and warns of that.
+        // clang as the linker knows no number there.
+        let jobs = format!("-flto={}", env::var("NUM_JOBS").expect("cargo sets it"));
+        let choices: [&[&str]; 3] = [&["-fuse-ld=bfd", &jobs], &["-fuse-ld=bfd"], &["-fno-lto"]];
+        if let Some(options) = choices.iter().find(|options| link(options).is_ok()) {
+            for option in *options {
+                println!("cargo::rustc-link-arg-cdylib={option}");
             }
         }
     } else if compiler.is_like_clang() {
@@ -106,15 +106,17 @@ const CODECS: [(&str, &str, &str, &str); 2] = [
 ];
 
 /// True when the compiler's options have this define, and none after it takes it away or
-/// gives it another value.
+/// gives it another value. `-DNAME` and `-DNAME=1` are the same.
 pub fn defines_have<S: AsRef<OsStr>>(options: &[S], define: &str) -> bool {
-    let name = |define: &str| define.split('=').next().map(str::to_owned);
+    fn parts(define: &str) -> (&str, &str) {
+        define.split_once('=').unwrap_or((define, "1"))
+    }
     options
         .iter()
         .filter_map(|option| option.as_ref().to_str())
         .filter_map(|option| Some((option.get(..2)?, option.get(2..)?)))
-        .rfind(|(kind, text)| matches!(*kind, "-D" | "-U") && name(text) == name(define))
-        .is_some_and(|(kind, text)| kind == "-D" && text == define)
+        .rfind(|(kind, text)| matches!(*kind, "-D" | "-U") && parts(text).0 == parts(define).0)
+        .is_some_and(|(kind, text)| kind == "-D" && parts(text) == parts(define))
 }
 
 /// The option that makes the link fail without this symbol: it defines another name for

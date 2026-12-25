@@ -91,13 +91,19 @@ fn sees_a_define_in_the_options_of_the_compiler() {
     assert!(defines_have(&["-O3", "-DA", "-DB=0", "-fPIC"], "A"));
     assert!(defines_have(&["-DA", "-DB=0"], "B=0"));
     assert!(defines_have(&["-UB", "-DB=1", "-DB=0"], "B=0"));
+    // For the compiler these are the same.
+    assert!(defines_have(&["-DA=1"], "A"));
+    assert!(defines_have(&["-DA"], "A=1"));
 }
 
 #[test]
 fn sees_no_define_without_the_option_or_when_a_later_one_changes_it() {
     assert!(!defines_have::<&str>(&[], "A"));
     // Options that only look like it.
-    assert!(!defines_have(&["-DAB", "-DA=1", "-fA", "A", "-D", ""], "A"));
+    assert!(!defines_have(
+        &["-DAB", "-DA=0", "-DA=", "-fA", "A", "-D", ""],
+        "A"
+    ));
     assert!(!defines_have(&["-DB", "-DB=1"], "B=0"));
     assert!(!defines_have(&["-DB=0", "-DB=1"], "B=0"));
     assert!(!defines_have(&["-DA", "-UA"], "A"));

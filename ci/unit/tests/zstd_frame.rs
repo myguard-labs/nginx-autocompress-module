@@ -101,6 +101,23 @@ fn not_zstd() {
     assert_eq!(verdict(&header(0x10 | 0x04, &[0])), Some(0));
 }
 
+/// Fails if a header with a window passes without the dictionary or the length that it
+/// announces.
+#[test]
+fn cut_off_after_the_window() {
+    for (dictionary, size) in [(0_u8, 0), (1, 1), (2, 2), (3, 4)] {
+        for (flag, bytes) in [(0_u8, 0), (1, 2), (2, 4), (3, 8)] {
+            let whole = header(flag << 6 | dictionary, &vec![0; 1 + size + bytes]);
+            assert_eq!(verdict(&whole), Some(0));
+            assert_eq!(
+                verdict(&whole[..whole.len() - 1]),
+                None,
+                "{flag}, {dictionary}"
+            );
+        }
+    }
+}
+
 /// Fails if such a frame counts as data, hides what comes after it, or is searched past
 /// without end.
 #[test]

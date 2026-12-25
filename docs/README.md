@@ -362,7 +362,8 @@ filter but a content handler, so it is a second nginx module. Both are in one sh
   conditional requests and the lines in the log. The tests compare whole answers with those of `gzip_static`.
   Unlike a body that is compressed on the fly, such a file is the same every time, so ranges are allowed.
 - **A `.zst` file that needs a window over 8 MiB is skipped**, with a line in the error log. Tools that compress from a
-  pipe with a large window make such files, and no browser unpacks them. The header of the file tells.
+  pipe with a large window make such files, and no browser unpacks them. The header of the file tells. If somebody joined several `.zst` files
+  into one, only the first is looked at: finding the others would take a read for every block, for each request.
 
 ### HTTP rules
 
@@ -661,7 +662,7 @@ them fails.
 | R5 | The highest weight in `Accept-Encoding` wins; weight 0 is a refusal | `src/accept.rs`, `src/filter.rs` | `ci/t/test_autocompress.py`, `ci/unit/tests/accept.rs` |
 | R6 | `Vary: Accept-Encoding` goes with every form of a response that has more than one | `src/filter.rs`, `src/lib.rs` | `ci/t/test_header.py`, `ci/t/test_proxy_cache.py` |
 | R7 | A body with a checksum or `no-transform` is not changed | `src/filter.rs` | `ci/t/test_header.py` |
-| R8 | No zstd window over 8 MiB reaches a client | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/t/test_static.py` |
+| R8 | No zstd window over 8 MiB reaches a client, but for the later parts of a joined `.zst` file | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/t/test_static.py` |
 | R9 | Memory is reserved before the client is promised a coding | `src/filter.rs`, `src/cache.rs` | `ci/t/test_autocompress.py` |
 | R10 | No library can end the worker, and a panic ends one request only | `build.rs`, `src/filter.rs` | `ci/tools/check-symbols.sh`, `ci/unit/tests/allocation.rs` |
 | R11 | With `gzip on` alone, nginx's rules decide who gets gzip | `src/request.c`, `src/filter.rs` | `ci/t/test_autocompress.py`, `ci/t/test_config.py` |

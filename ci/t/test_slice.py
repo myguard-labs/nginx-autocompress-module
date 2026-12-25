@@ -131,8 +131,10 @@ class Slice(unittest.TestCase):
         bodies = []
 
         def read():
-            bodies.append(fetch(nginx.port, "/large.html", ACCEPT).body)
-            done.set()
+            try:
+                bodies.append(fetch(nginx.port, "/large.html", ACCEPT).body)
+            finally:
+                done.set()
 
         start = len(nginx.module_log())
         reader = threading.Thread(target=read)
@@ -142,6 +144,7 @@ class Slice(unittest.TestCase):
         while not done.is_set():
             self.assertEqual(unpack(fetch(nginx.port, "/small.html", ACCEPT).body), SMALL)
         reader.join()
+        self.assertTrue(bodies, "the large response failed, see the output above")
         self.assertTrue(unpack(bodies[0]) == DATA)
         log = nginx.module_log(start)
         # Only the large response has buffers of this size, and only that is long enough to

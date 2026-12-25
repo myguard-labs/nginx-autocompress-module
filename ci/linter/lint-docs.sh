@@ -7,7 +7,7 @@
 
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh" || exit 2
-cd "$(repo_root)"
+cd "$(repo_root)" || exit 2
 
 echo "lint-docs"
 page=docs/README.md
