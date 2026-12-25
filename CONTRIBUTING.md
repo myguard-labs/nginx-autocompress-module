@@ -110,7 +110,7 @@ build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py
 ci/unit/                unit tests of what needs no nginx: src/cache.rs, src/codec/,
-                        src/accept.rs, src/choose.rs
+                        src/accept.rs, src/choose.rs, src/load.rs
 ci/fuzz/                fuzzers of the same files; regressions/ has inputs that failed
 ci/tools/               builds nginx, installs tools, checks memory, bumps versions,
                         makes the cost table
