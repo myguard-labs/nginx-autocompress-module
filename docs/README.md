@@ -426,7 +426,7 @@ The directives of the module itself are:
 | `brotli_static`, `zstd_static` | The names of the older modules, so that a site can switch without a change, see [Ready-made files](#ready-made-files) |
 
 A location is in one of three modes. `Off` does nothing. `Gzip` decides as nginx's gzip does, as a
-replacement for it, but for the [HTTP rules](#http-rules) below, such as `Vary` without `gzip_vary on`.
+replacement for it, but for the [HTTP rules](#http-rules) above, such as `Vary` without `gzip_vary on`.
 `On` follows the rules of this module. `off` in a deeper block wins over `on` around it, as everywhere in
 nginx.
 

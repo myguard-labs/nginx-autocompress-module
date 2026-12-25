@@ -430,6 +430,8 @@ docs_ 1 "names src/gone.rs, which is not there" "$page" 's|$|\n`src/gone.rs`|' "
 docs_ 2 "names nothing" "$page" 's|`||g' "a page without names is no clean one"
 docs_ 0 "lint-docs" src/lib.rs 's|$|\n// directive(ngx_string!("old_one"), 0);|' \
     "a directive in a comment"
+docs_ 0 "lint-docs" src/lib.rs 's|$|\n/* directive(\n ngx_string!("old_one"), 0); */|' \
+    "a directive in a block of comment"
 docs_ 1 "names src/gone.sh, which is not there" "$page" 's|$|\n`src/gone.sh --all`|' \
     "a path to nothing, with an argument"
 mv "$docs/src/lib.rs" "$badroot/docs.lib"

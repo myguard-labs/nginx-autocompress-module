@@ -38,7 +38,7 @@ required "source file" "${names[@]}"
 # Commented out code is not there. perl only warns about a file that it cannot open.
 directives="$(grep '\.rs$' <<<"$source_files" | tr '\n' '\0' | xargs -0 perl -0ne '
     BEGIN { $SIG{__WARN__} = sub { die @_ } }
-    s{//[^\n]*}{}g;
+    s{//[^\n]*|/\*.*?\*/}{}gs;
     print "$1\n" while /\bdirective\(\s*ngx_string!\("(\w+)"\)/g')" ||
     die "cannot read the source files"
 mapfile -t names <<<"$directives"
