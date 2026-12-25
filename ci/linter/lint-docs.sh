@@ -35,11 +35,12 @@ base() { grep -E "$1" <<<"$tracked" | sed 's|.*/||' || true; }
 
 mapfile -t names <<<"$source_files"
 required "source file" "${names[@]}"
-# Commented out code is not there, but "text/*" does not start a comment. In
-# Rust \x27"\x27 is a character. perl only warns about a file that it cannot open.
+# Commented out code is not there, but "text/*" does not start a comment.
+# \x27 is a single quote: a character in Rust can be a double one. perl only
+# warns about a file that it cannot open.
 directives="$(grep '\.rs$' <<<"$source_files" | tr '\n' '\0' | xargs -0 perl -0ne '
     BEGIN { $SIG{__WARN__} = sub { die @_ } }
-    s{(\x27"\x27|"(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/}{$1 // ""}gse;
+    s{(\x27\\?"\x27|\br(#*)".*?"\2|"(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/}{$1 // ""}gse;
     print "$1\n" while /\bdirective\(\s*ngx_string!\("(\w+)"\)/g')" ||
     die "cannot read the source files"
 mapfile -t names <<<"$directives"
