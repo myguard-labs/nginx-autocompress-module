@@ -40,9 +40,9 @@ little C.
 **This is still early development.** Try it on a test server before you trust it with a busy
 site.
 
-It started as a copy of
-[nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module), which stays
-a module for gzip only. Load one of the two, not both.
+It takes the place of
+[nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module), which it
+started from and which gets no more work. Load one of the two, not both.
 
 - [How it compares](#how-it-compares)
 - [Install](#install)
