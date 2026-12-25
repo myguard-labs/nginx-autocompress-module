@@ -398,7 +398,9 @@ A page that shows a secret, such as a session or CSRF token, next to text that a
 give the secret away through the size of the compressed page. This attack is called BREACH, and it works
 against every gzip, not only this one. The real repair is a token that is masked anew for each request.
 Turning compression off for such pages works too. That takes both `gzip off;` and `autocompress off;`:
-each of them alone leaves the other one on, also if that was set in a block around the location.
+neither turns the other one off, also not if that was turned on in a block around the location. An
+upstream can compress such a page as well. Turn that off there, or send it
+`proxy_set_header Accept-Encoding "";`.
 
 If you want to keep compression for them, `gzip_breach_guard` narrows the attack:
 
