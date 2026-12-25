@@ -50,6 +50,29 @@ pub struct Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodecError(pub &'static str);
 
+/// Which compressor makes the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    Gzip,
+}
+
+/// What goes around the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrapper {
+    Gzip,
+}
+
+/// All that is fixed when a compressor is made: one of another kind will not do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kind {
+    pub codec: Codec,
+    pub wrapper: Wrapper,
+    pub level: u32,
+    /// The window is 2 to the power of this many bytes, for gzip from 9 to 15. A client
+    /// that keeps no more than that could not unpack what a larger window makes.
+    pub window: u8,
+}
+
 /// A compressor. An enum and not a trait object: the compiler sees the whole call.
 pub enum Encoder {
     Gzip(Gzip),
@@ -57,8 +80,17 @@ pub enum Encoder {
 
 impl Encoder {
     /// A new compressor, at the start of a body. An error if there is no memory for it.
-    pub fn new(level: u32, window: u8) -> Result<Self, TryReserveError> {
-        Gzip::new(level, window).map(Self::Gzip)
+    pub fn new(kind: Kind) -> Result<Self, TryReserveError> {
+        match (kind.codec, kind.wrapper) {
+            (Codec::Gzip, Wrapper::Gzip) => Gzip::new(kind.level, kind.window).map(Self::Gzip),
+        }
+    }
+
+    /// The memory that it takes, in bytes.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Gzip(gzip) => gzip.size(),
+        }
     }
 
     /// Compresses `input` into `out`, as far as there is room.

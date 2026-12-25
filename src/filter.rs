@@ -33,7 +33,7 @@ use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
 
 use crate::cache::{self, Compressor};
-use crate::codec::{CodecError, Op, Step};
+use crate::codec::{Codec, CodecError, Kind, Op, Step, Wrapper};
 use crate::{LocConf, ngx_http_autocompress_filter_module};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
@@ -393,7 +393,7 @@ struct Ctx {
     level: u32,
     /// What `first_size()` makes of it if the whole body is here and small.
     small_level: u32,
-    /// The window of that compressor, as `cache::take()` wants it.
+    /// The window of that compressor, as `Kind` has it.
     window: u8,
     /// The last byte is compressed; whatever follows passes through.
     done: bool,
@@ -602,7 +602,12 @@ impl Ctx {
     #[inline(never)]
     fn acquire(&self) -> Result<Compressor, Failed> {
         let level = self.level;
-        let taken = cache::take(level, self.window);
+        let taken = cache::take(Kind {
+            codec: Codec::Gzip,
+            wrapper: Wrapper::Gzip,
+            level,
+            window: self.window,
+        });
         // SAFETY: the log is that of the request pool, which is live.
         unsafe {
             match &taken {
@@ -635,6 +640,12 @@ impl Ctx {
                     self.log,
                     "autocompress: compressor returned, {} idle",
                     cache::idle()
+                );
+                log_line!(
+                    NGX_LOG_DEBUG,
+                    self.log,
+                    "autocompress: idle compressors take {} bytes",
+                    cache::memory()
                 );
             }
         }

@@ -16,8 +16,8 @@ mod codec;
 
 mod contract;
 
-use cache::{Compressor, clear, idle, put};
-use codec::{Op, Step};
+use cache::{Compressor, clear, idle, memory, put};
+use codec::{Codec, Kind, Op, Step, Wrapper};
 use flate2::{Decompress, FlushDecompress, Status};
 
 fn take(level: u32) -> (Compressor, bool) {
@@ -25,7 +25,16 @@ fn take(level: u32) -> (Compressor, bool) {
 }
 
 fn take_window(level: u32, window: u8) -> (Compressor, bool) {
-    cache::take(level, window).expect("no memory")
+    cache::take(gzip_kind(level, window)).expect("no memory")
+}
+
+fn gzip_kind(level: u32, window: u8) -> Kind {
+    Kind {
+        codec: Codec::Gzip,
+        wrapper: Wrapper::Gzip,
+        level,
+        window,
+    }
 }
 
 /// The idle compressors are per thread, and so is each test: all start empty.
@@ -276,6 +285,27 @@ fn a_full_list_loses_only_one() {
     // The response that frees one, with a compressor that is not from the list.
     assert_eq!(at_once(&[3]), 1);
     assert_eq!(idle(), MAX_IDLE);
+}
+
+/// Fails if `memory` counts compressors instead of their bytes, or one that is in use.
+#[test]
+fn the_memory_of_idle_compressors_is_counted_in_bytes() {
+    assert_eq!(memory(), 0);
+    let (small, large) = (take_window(2, 9).0, take_window(2, 15).0);
+    let sizes = (small.encoder.size(), large.encoder.size());
+    assert_eq!(memory(), 0);
+    put(small, true);
+    assert_eq!(memory(), sizes.0);
+    put(large, true);
+    assert_eq!(memory(), sizes.0 + sizes.1);
+    let _small = take_window(2, 9);
+    assert_eq!(memory(), sizes.1);
+    // A full list: the large one makes room.
+    let all: Vec<_> = (0..MAX_IDLE).map(|_| take_window(3, 9).0).collect();
+    all.into_iter().for_each(|c| put(c, true));
+    assert_eq!(memory(), MAX_IDLE * sizes.0);
+    clear();
+    assert_eq!(memory(), 0);
 }
 
 const LEVELS: core::ops::RangeInclusive<u32> = 1..=9;

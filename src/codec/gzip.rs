@@ -10,11 +10,13 @@ use flate2::{Compress, Compression, FlushCompress, Status};
 
 use super::{CodecError, Op, Step};
 
-/// What a new compressor takes from malloc. It asks for 350,448 bytes in two blocks, at
-/// every level: 104 bytes for flate2 and the rest for zlib-ng. The other 1808 bytes are
-/// for what malloc adds. ci/unit/tests/memory.rs measures it. This is for the largest
-/// window; a smaller one takes less.
+/// What a new compressor with the largest window takes from malloc. It asks for 350,448
+/// bytes in two blocks, at every level: 104 bytes for flate2 and the rest for zlib-ng. The
+/// other 1808 bytes are for what malloc adds. ci/unit/tests/memory.rs measures it.
 pub const NEW_SIZE: usize = 344 * 1024;
+
+/// The largest window, as a power of two.
+const MAX_WINDOW: u8 = 15;
 
 /// The most input for one call of zlib-ng, which counts in 32 bits.
 const MAX_INPUT: usize = 1 << 30;
@@ -30,6 +32,7 @@ pub struct Gzip {
     /// The rest of a flush that found too little room.
     tail: Option<Tail>,
     level: u32,
+    window: u8,
 }
 
 struct Tail {
@@ -48,7 +51,15 @@ impl Gzip {
             stream: Compress::new_gzip(Compression::new(level), window),
             tail: None,
             level,
+            window,
         })
+    }
+
+    /// zlib-ng has 4 bytes for each one of the window: the window twice, and an index of
+    /// two bytes. All the rest is the same for every window. malloc gives whole pages.
+    pub fn size(&self) -> usize {
+        let less = 4 * ((1 << MAX_WINDOW) - (1 << self.window));
+        (NEW_SIZE - less).next_multiple_of(4096)
     }
 
     pub fn step(&mut self, input: &[u8], out: &mut [u8], op: Op) -> Result<Step, CodecError> {

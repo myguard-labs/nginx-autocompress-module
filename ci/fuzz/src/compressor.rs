@@ -9,7 +9,7 @@
 
 #![no_main]
 
-use codec::Op;
+use codec::{Codec, Kind, Op, Wrapper};
 use flate2::{Decompress, FlushDecompress, Status};
 use libfuzzer_sys::fuzz_target;
 
@@ -41,13 +41,19 @@ fuzz_target!(|data: &[u8]| {
     }
     cache::clear();
     assert_eq!(cache::idle(), 0, "clear() left a compressor");
+    assert_eq!(cache::memory(), 0, "clear() left memory");
 });
 
 fn response(plan: &mut Plan) {
     // One of the 9 levels, and one of the 7 windows that nginx allows.
-    let kind = plan.byte();
-    let (level, window) = (u32::from(kind % 9 + 1), 15 - kind / 9 % 7);
-    let (mut compressor, _) = cache::take(level, window).expect("no memory");
+    let byte = plan.byte();
+    let kind = Kind {
+        codec: Codec::Gzip,
+        wrapper: Wrapper::Gzip,
+        level: u32::from(byte % 9 + 1),
+        window: 15 - byte / 9 % 7,
+    };
+    let (mut compressor, _) = cache::take(kind).expect("no memory");
     let (mut plain, mut packed) = (Vec::new(), Vec::new());
     let ended = loop {
         let step = plan.byte();
@@ -66,10 +72,7 @@ fn response(plan: &mut Plan) {
         let room = usize::from(plan.byte()) * 17 + 1;
         feed(&mut compressor, &piece, op, room, &mut packed);
         if op == Op::End {
-            assert!(
-                gunzip(&packed, window) == plain,
-                "level {level}, window {window}"
-            );
+            assert!(gunzip(&packed, kind.window) == plain, "{kind:?}");
             break true;
         }
     };

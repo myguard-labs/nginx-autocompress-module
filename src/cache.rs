@@ -12,7 +12,7 @@ use core::cell::RefCell;
 use core::mem::ManuallyDrop;
 use std::collections::TryReserveError;
 
-use crate::codec::Encoder;
+use crate::codec::{Encoder, Kind};
 
 const MAX_IDLE: usize = 16;
 
@@ -23,8 +23,7 @@ const FREE_EVERY: u32 = 1024;
 
 pub struct Compressor {
     pub encoder: Encoder,
-    level: u32,
-    window: u8,
+    kind: Kind,
     /// `Idle::returned` when it came back.
     returned: u32,
 }
@@ -49,15 +48,10 @@ thread_local! {
 
 /// A compressor at the start of a body, and whether it was used before.
 /// An error if a new one is needed and there is no memory for it.
-///
-/// Its window is 2 to the power of `window` bytes, from 9 to 15. One with a larger window
-/// will not do: a client that keeps no more than that could not unpack the body.
-pub fn take(level: u32, window: u8) -> Result<(Compressor, bool), TryReserveError> {
+pub fn take(kind: Kind) -> Result<(Compressor, bool), TryReserveError> {
     let idle = IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
-        let same_kind = |slot: &&mut Option<Compressor>| {
-            matches!(slot, Some(c) if c.level == level && c.window == window)
-        };
+        let same_kind = |slot: &&mut Option<Compressor>| matches!(slot, Some(c) if c.kind == kind);
         idle.list.iter_mut().find(same_kind).and_then(Option::take)
     });
     match idle {
@@ -67,9 +61,8 @@ pub fn take(level: u32, window: u8) -> Result<(Compressor, bool), TryReserveErro
         }
         None => {
             let compressor = Compressor {
-                encoder: Encoder::new(level, window)?,
-                level,
-                window,
+                encoder: Encoder::new(kind)?,
+                kind,
                 returned: 0,
             };
             Ok((compressor, false))
@@ -111,6 +104,14 @@ fn free_unneeded(idle: &mut Idle) {
 /// How many are idle. Only for the debug line and the tests.
 pub fn idle() -> usize {
     IDLE.with(|idle| idle.borrow().list.iter().flatten().count())
+}
+
+/// The memory that they take, in bytes. Only for the debug line and the tests.
+pub fn memory() -> usize {
+    IDLE.with(|idle| {
+        let idle = idle.borrow();
+        idle.list.iter().flatten().map(|c| c.encoder.size()).sum()
+    })
 }
 
 /// Frees the idle compressors, when the worker ends.

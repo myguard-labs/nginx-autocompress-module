@@ -7,7 +7,7 @@
 use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::codec::{CodecError, Encoder, Op, Step};
-use crate::{LEVELS, WINDOWS, noise, text};
+use crate::{LEVELS, WINDOWS, gzip_kind, noise, text};
 
 /// More than an empty flush may write: a header and one empty block.
 const EMPTY_FLUSH: usize = 16;
@@ -146,7 +146,7 @@ fn gunzip_so_far(packed: &[u8]) -> (Vec<u8>, bool) {
 }
 
 fn gzip(level: u32, window: u8) -> impl Codec {
-    let mut encoder = Encoder::new(level, window).expect("no memory");
+    let mut encoder = Encoder::new(gzip_kind(level, window)).expect("no memory");
     move |input: &[u8], out: &mut [u8], op| encoder.step(input, out, op)
 }
 
@@ -164,7 +164,7 @@ fn gzip_keeps_the_rules() {
 #[test]
 fn a_reset_forgets_an_unfinished_flush() {
     let plain = &text()[..5000];
-    let mut encoder = Encoder::new(6, 15).expect("no memory");
+    let mut encoder = Encoder::new(gzip_kind(6, 15)).expect("no memory");
     let mut out = [0];
     let step = encoder.step(plain, &mut out, Op::Flush).unwrap();
     assert!(!step.done);
