@@ -40,9 +40,9 @@ little C.
 **This is still early development.** Try it on a test server before you trust it with a busy
 site.
 
-It started as a copy of
-[nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module), which stays
-a module for gzip only. Load one of the two, not both.
+It takes the place of
+[nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module), which it
+started from and which gets no more work. Load one of the two, not both.
 
 - [How it compares](#how-it-compares)
 - [Install](#install)
@@ -135,11 +135,11 @@ enough: it keeps the old code, as with every dynamic module.
 
 ### Compiler options
 
-GCC is the default. If you set `CFLAGS`, as the build tools of distributions do, add
-`-flto=auto -ffat-lto-objects` to it. Your `CFLAGS` replace the ones of this project, and without these
-two options the module still works but takes up to 4% more CPU time. Cargo does not compile zlib-ng again
-when only `CC` or `CFLAGS` change. So run `cargo clean` after you change one of them, and before you build in
-a `target` directory from before this project set `CFLAGS` itself.
+GCC is the default, and clang is supported too. If you set `CFLAGS`, as the build tools of distributions
+do, add `-flto=auto -ffat-lto-objects` to it. Your `CFLAGS` replace the ones of this project, and without
+these two options the module still works but takes up to 4% more CPU time. Cargo does not compile zlib-ng
+again when only `CC` or `CFLAGS` change. So run `cargo clean` after you change one of them, and before you
+build in a `target` directory from before this project set `CFLAGS` itself.
 
 You can also let clang optimise the C and the Rust code together:
 
@@ -153,19 +153,29 @@ from rustup, and a clang that is not newer than the LLVM of your Rust: `clang --
 show both. Rust 1.94 has LLVM 21, Rust 1.99 has LLVM 23. Older clangs work; 18, 21 and 23 are tested. If
 something does not fit, the build stops with an error.
 
-Compared with the GCC build this takes 4 to 6% off the CPU time for pages of 64 KiB and more. Up to 4 KiB
-the average difference is at most 2%, either way. At 16 KiB it was mostly faster, but by how much depends on
-where the code lands in memory: 1 to 2% in the build as it is, 8 to 10% on average over eight random orders
-of the functions. We measured only `gzip_comp_level 1` on one Intel processor (i9-14900HX), so measure your
-own case.
+Compared with the GCC build, the CPU time per response changes like this:
+
+| `gzip_comp_level` | 1 KiB | 4 KiB | 16 KiB | 64 KiB | 256 KiB |
+| --- | --- | --- | --- | --- | --- |
+| 1 | under 1% | under 1% | 5 to 7% less | 5% less | 5 to 6% less |
+| 4 | 1% more | under 1% | 2 to 3% less | under 1% | under 1% |
+| 6 | 9% more | 14 to 15% more | 2% more | 1% less | 1% less |
+| 9 | under 1% | 4 to 5% less | 3% less | 2 to 3% less | 2% less |
+
+So stay with GCC if you use level 6 and send many small responses. These are averages over 32 random
+orders of the functions, with clang 21 and 23. A single build can be up to 20% off, most of all at 16 KiB
+with level 1 and at 4 KiB with level 9, because it matters where the code lands in memory. We measured on
+one Intel processor (i9-14900HX), so measure your own case.
 
 `CC=clang` alone gives a module without this. If that fails at the link step, as with clang 14, set
 `CFLAGS=` to nothing.
 
 ## Configure
 
-There is nothing new to configure. Wherever `gzip` is on, this module does the compressing and
-follows nginx's own `gzip_*` directives. This is a good start:
+Nothing new is needed. Wherever `gzip` is on, this module does the compressing and follows nginx's
+own `gzip_*` directives. It adds one directive, `gzip_breach_guard`, which is off by default and is
+described under [Secrets in compressed pages](#secrets-in-compressed-pages). nginx does not know it
+without the module. This is a good start:
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
@@ -267,8 +277,9 @@ The rules are nginx's own. A response is compressed if all of this is true:
 - Its type is in `gzip_types`.
 - The client accepts gzip, and `gzip_proxied`, `gzip_http_version` and `gzip_disable` allow it.
 
-Then there is one rule that nginx does not have. The module leaves a response alone if you or your
-upstream sent one of these headers with it:
+Apart from `gzip_breach_guard` (see [Secrets in compressed pages](#secrets-in-compressed-pages)), there
+is one rule that nginx does not have. The module leaves a response alone if you or your upstream sent
+one of these headers with it:
 
 - `Cache-Control: no-transform`, which asks proxies not to change the body.
 - `Content-Digest`, `Repr-Digest`, `Content-MD5` or the older `Digest`. They hold a checksum of the
@@ -284,9 +295,70 @@ module, those go first. That is the way to have these codings until this module 
 
 ### Secrets in compressed pages
 
-Turn `gzip` off for pages that show a secret, such as a session or CSRF token, next to text that a
-visitor controls. The size of the compressed page can give the secret away. This attack is called
-BREACH, and it works against every gzip, not only this one.
+A page that shows a secret, such as a session or CSRF token, next to text that a visitor controls can
+give the secret away through the size of the compressed page. This attack is called BREACH, and it works
+against every gzip, not only this one. The real repair is a token that is masked anew for each request.
+Turning `gzip` off for such pages works too.
+
+If you want to keep compression for them, `gzip_breach_guard` narrows the attack:
+
+```nginx
+location /account/ {
+    gzip_breach_guard on;
+}
+```
+
+The syntax is `gzip_breach_guard on | off;`, the default is `off`, and it goes in `http`, `server`,
+`location` and `if` in `location`.
+
+With it on, a response is not compressed, also not by nginx's own gzip, if the request has a `Cookie` or
+`Authorization` header and no single `Sec-Fetch-Site` header that says exactly `same-origin` or `none`.
+Browsers set that header themselves, also after a redirect, and the scripts of a page cannot forge it.
+Everything else is compressed as before, and `Vary: Accept-Encoding` is still sent.
+
+The location that sends the response decides. If `try_files`, `error_page`, a rewrite or a
+`location ~ \.php$` takes a request to another location, turn it on there too, or for the whole server.
+In a page that uses SSI, the location of the main request decides, also for the included parts.
+
+It is not complete protection. It does not cover:
+
+- requests from your own site, so a script injected there (XSS) or text that a visitor stored on it
+- logins by IP address or client certificate
+- the `zstd` and `brotli` filter modules, which go first and compress anyway
+- `gzip_static`, which sends the `.gz` file as it is
+- an upstream that sends gzip itself
+
+The cost: a visitor with any cookie who comes from another site, for example from a search result, who
+uses plain HTTP, or whose browser does not send `Sec-Fetch-Site`, gets that response uncompressed. So do
+API clients, scripts and apps that send a cookie or `Authorization` but no `Sec-Fetch-Site`, and such
+requests between subdomains of one site.
+
+#### With configuration alone
+
+You can get much the same from a `map` that marks those responses with `Cache-Control: no-transform`,
+which this module leaves alone. Put this in the `http` block:
+
+```nginx
+map "$http_sec_fetch_site|$http_cookie$http_authorization" $breach_cache_control {
+    default                   "no-transform";
+    "~^[^|]*\|$"              "";  # no cookie and no password
+    "~^(same-origin|none)\|"  "";  # from your own site, or typed in by the user
+}
+add_header Cache-Control $breach_cache_control always;
+```
+
+It differs from the directive:
+
+- It needs this module, because nginx's own gzip compresses such a response anyway.
+- It also covers the [zstd filter module](https://github.com/myguard-labs/nginx-zstd-module), but not
+  [ngx_brotli](https://github.com/google/ngx_brotli). It covers neither `gzip_static` nor an upstream that
+  sends gzip itself.
+- The header reaches browsers and caches, and asks them not to change the body either. A `Cache-Control`
+  header that the response already has stays, as a line of its own.
+- This module adds no `Vary: Accept-Encoding` to these responses.
+- An empty `Cookie` header counts as none.
+- A `server` or `location` with an `add_header` of its own does not inherit this one. Repeat the line there.
+  What counts is the location that sends the response, also after `try_files` or a rewrite.
 
 ## Memory
 
