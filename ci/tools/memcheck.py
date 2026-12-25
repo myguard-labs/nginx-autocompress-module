@@ -40,7 +40,6 @@ CHECKED = {
         name: [[]]
         for name in (
             "header",
-            "autocompress",
             "breach_guard",
             "cache",
             "coexist",
@@ -50,10 +49,12 @@ CHECKED = {
             "acme",
         )
     },
+    "autocompress": [["Rules", "Accept", "Deflate", "Directives", "Variables"]],
     "memory": [["Lifecycle"]],
 }
-# Left out on purpose: FlatMemory measures the process.
-UNCHECKED = {"memory": {"FlatMemory"}}
+# Left out on purpose: FlatMemory measures the process, and Refused runs "nginx -t", which
+# never frees the memory of a configuration.
+UNCHECKED = {"memory": {"FlatMemory"}, "autocompress": {"Refused"}}
 # The most that one group needs, with room to spare.
 GROUP_MIB = 768
 # Both tools manage the address space themselves, so the limit that makes the

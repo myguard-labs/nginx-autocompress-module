@@ -314,8 +314,9 @@ These work in your access log, with `gzip on` as well as with `autocompress on`:
 
 A variable without a value is `-` in the log. So `$autocompress_reason` is `-` for a compressed response, and
 the others are `-` for a plain one, except `$autocompress_accept`. The sizes and the ratio are there at the
-end of the response. An answer to `HEAD` has no body and only gets `$autocompress_accept`. The reasons, of
-which the first one that applies is shown:
+end of the response. An answer to `HEAD` has no body, so it has no coding, level or sizes either. In a part
+that SSI includes, all of them are those of the whole page. The reasons are these; if more than one applies,
+you see one of them:
 
 | Reason | |
 | --- | --- |
