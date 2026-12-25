@@ -12,9 +12,9 @@
 # Cargo.toml. That is a preference, not a promise: the clippy stage checks it.
 # nginx-sys and ngx have a rev in Cargo.toml and must not move.
 #
-# A newer release that is not taken, such as a new minor of brotlic or a new major of
-# any crate, is printed, and with BUMP_NOTES written to that file, which bump-pr.sh
-# adds to the pull request. Cargo.toml is left alone: that is a decision by hand.
+# With BUMP_NOTES, that file gets the text for bump-pr.sh: the crates that moved, and
+# those with a newer release that is not taken, such as a new minor of brotlic or a
+# new major of any crate. Cargo.toml is left alone: that is a decision by hand.
 #
 # Requires: cargo. Network: crates.io and github.com. Needs no token.
 
@@ -41,10 +41,19 @@ if [ "$(git_sources)" != "$before" ]; then
     exit 1
 fi
 
-# Cargo marks each crate that has a newer release than the one it locks.
-held="$(printf '%s\n' "$log" | { grep -F '(available: ' || [ "$?" -eq 1 ]; } | sed -E 's/^ +//')"
+# lines <regex>: the lines of cargo's answer that match, without their indent.
+lines() { printf '%s\n' "$log" | { grep -E "$1" || [ "$?" -eq 1 ]; } | sed -E 's/^ +//'; }
+# section <heading> <lines>: nothing without lines.
+section() { [ -z "$2" ] || printf '%s\n\n```\n%s\n```\n\n' "$1" "$2"; }
+
 if [ -n "${BUMP_NOTES:-}" ]; then
-    printf '%s' "${held:+$held$'\n'}" > "$BUMP_NOTES"
+    moved="$(lines '^ +(Updating|Downgrading|Adding|Removing) [A-Za-z0-9_-]+ v[0-9]')"
+    # Cargo marks each crate that has a newer release than the one it locks.
+    held="$(lines '\(available: ')"
+    {
+        section "Crates that moved:" "$moved"
+        section "Crates with a newer release that this update does not take:" "$held"
+    } > "$BUMP_NOTES"
 fi
 
 if [ "$(cksum < Cargo.lock)" = "$old" ]; then

@@ -210,7 +210,12 @@ crates_() {
 }
 crates_ 0 CRATES_CHANGED=1 "an outdated lock file is updated" 1.0.1 'STUB_SED=s/1\.0\.0/1.0.1/'
 crates_ 0 CRATES_CHANGED=0 "an up-to-date one stays" 1.0.0
-case_ 0 "bump-cargo: nothing held back empties the notes" test ! -s "$crates/notes"
+case_ 0 "bump-cargo: nothing moved or held back empties the notes" test ! -s "$crates/notes"
+crates_ 0 CRATES_CHANGED=1 "what moved is said" 1.0.1 'STUB_SED=s/1\.0\.0/1.0.1/' \
+    'STUB_OUT=    Updating crates.io index
+    Updating cc v1.0.0 -> v1.0.1'
+case_ 0 "bump-cargo: what moved is in the notes" grep -qx 'Updating cc v1.0.0 -> v1.0.1' "$crates/notes"
+case_ 1 "bump-cargo: the index line is not a crate" grep -q 'crates\.io' "$crates/notes"
 crates_ 0 CRATES_CHANGED=0 "a crate that is held back is said" 1.0.0 \
     'STUB_OUT=   Unchanged brotlic v0.8.4 (available: v0.9.0)'
 case_ 0 "bump-cargo: a crate that is held back is in the notes" \
@@ -566,8 +571,9 @@ cp ci/tools/bump-pr.sh ci/tools/required-checks.json "$pr/ci/tools/"
 printf 'old\n' > "$pr/tool.sh"
 chmod +x "$pr/tool.sh"
 printf 'old\n' > "$pr/gone"
+printf 'old\n' > "$pr/Cargo.lock"
 "${clean_env[@]}" git -C "$pr" init -q -b master
-"${clean_env[@]}" git -C "$pr" add ci tool.sh gone
+"${clean_env[@]}" git -C "$pr" add ci tool.sh gone Cargo.lock
 "${clean_env[@]}" git -C "$pr" -c user.name=t -c user.email=t@example.org \
     -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm base
 cat > "$pr/bin/gh" <<'STUB'
@@ -590,6 +596,7 @@ case "$*" in
         trap 'rm -f "$GIT_INDEX_FILE"' EXIT
         git read-tree HEAD
         changes='.variables.input.fileChanges'
+        jq -r "$changes | (.additions + .deletions)[].path" <<<"$sent" | sort > "$STUB_LOG.paths"
         while IFS=$'\t' read -r path data; do
             mode="$(git ls-files -s -- "$path" | cut -d' ' -f1)"
             blob="$(base64 -d <<<"$data" | git hash-object -w --stdin)"
@@ -599,6 +606,10 @@ case "$*" in
         jq -n --arg oid "$oid" --arg tree "$(git write-tree)" --argjson signed "${STUB_SIGNED:-true}" \
             '{data: {createCommitOnBranch: {commit:
                 {oid: $oid, tree: {oid: $tree}, signature: {isValid: $signed}}}}}' | answer ;;
+    "api --paginate repos/o/r/pulls?state=open"*)
+        step list
+        echo "${STUB_OPEN:-[]}" | answer ;;
+    "api repos/o/r/issues/7/comments "*) step comment ;;
     "api repos/o/r/pulls "*)
         step pulls
         echo "{\"node_id\": \"PR_1\", \"head\": {\"sha\": \"${STUB_PR_HEAD:-$oid}\"},
@@ -621,31 +632,30 @@ esac
 STUB
 chmod +x "$pr/bin/gh"
 # pr_ <exit> <output text> <armed: 0 or 1> <last call> <description> [variable]...
-# A merge would be a call after the last one named here, and the stub refuses it.
+# A merge would be a call after the last one named here, and the stub refuses it. An empty name: no call.
 pr_() {
     local want="$1" text="$2" armed="$3" last="$4" desc="$5"; shift 5
     : > "$pr/log"
+    rm -f "$pr/log.paths"
     "${clean_env[@]}" git -C "$pr" reset -q --hard
     printf 'new\n' > "$pr/tool.sh"
+    printf '%s\n' "${lock:-new}" > "$pr/Cargo.lock"
     rm "$pr/gone"
     case_ "$want" "bump-pr: $desc" says_ "$text" "${clean_env[@]}" "PATH=$pr/bin:$PATH" \
-        "STUB_LOG=$pr/log" GH_TOKEN=stub-token GITHUB_REPOSITORY=o/r "$@" "$pr/ci/tools/bump-pr.sh"
+        "STUB_LOG=$pr/log" GH_TOKEN=stub-token GITHUB_REPOSITORY=o/r "$@" "$pr/ci/tools/bump-pr.sh" ${mode:+"$mode"}
     case_ 0 "bump-pr: $desc, auto-merge on: $armed" \
         test "$(grep -cx ARMED "$pr/log")" -eq "$armed"
     case_ 0 "bump-pr: $desc, last call" \
-        bash -c 'grep -vx ARMED "$0" | tail -n 1 | grep -qF -- "$1"' "$pr/log" "$last"
+        bash -c 'if [ -z "$1" ]; then [ ! -s "$0" ]; else
+            grep -vx ARMED "$0" | tail -n 1 | grep -qF -- "$1"; fi' "$pr/log" "$last"
     case_ 1 "bump-pr: $desc, no token in arguments or .git/config" \
         grep -q stub-token "$pr/log" "$pr/.git/config"
 }
 arm=enablePullRequestAutoMerge
 pr_ 0 "GitHub merges it when the required checks are green" 1 "$arm" \
     "with every check required, auto-merge is turned on"
-case_ 1 "bump-pr: without notes, no list of crates in the text" \
-    grep -qF "does not take" "$pr/log"
-echo 'Unchanged brotlic v0.8.4 (available: v0.9.0)' > "$badroot/notes"
-pr_ 0 "opened" 1 "$arm" "with notes of held-back crates" "BUMP_NOTES=$badroot/notes"
-case_ 0 "bump-pr: the text names it" \
-    grep -qE 'r/pulls .*does not take.*brotlic v0\.8\.4 \(available: v0\.9\.0\)' "$pr/log"
+case_ 0 "bump-pr: Cargo.lock is not in the pull request that merges by itself" \
+    test "$(cat "$pr/log.paths")" = $'gone\ntool.sh'
 case_ 0 "bump-pr: the branch starts at the checked out commit" \
     grep -qF "sha=$("${clean_env[@]}" git -C "$pr" rev-parse HEAD)" "$pr/log"
 pr_ 1 "does not require exactly" 0 rules/branches "a repository without the rule" \
@@ -957,6 +967,83 @@ for s in ci/linter/run-all.sh ci/linter/lint-*.sh; do
     case_ 2 "outside a git checkout: $s exits 2" env -u GIT_DIR -u GIT_WORK_TREE \
         "GIT_CEILING_DIRECTORIES=$badroot" bash -c 'cd "$0" && "$1"' "$nogit" "$s"
 done
+
+
+# The pull request for crates: the same commit, no auto-merge.
+mode=crates
+echo 'Updating cc v1.0.0 -> v1.0.1' > "$badroot/notes"
+pr_ 0 "does not merge by itself" 0 r/pulls "crates" "BUMP_NOTES=$badroot/notes"
+case_ 1 "bump-pr: crates never asks for auto-merge" grep -q "$arm" "$pr/log"
+case_ 0 "bump-pr: crates sends only Cargo.lock" test "$(cat "$pr/log.paths")" = Cargo.lock
+case_ 0 "bump-pr: crates has a branch of its own, from the checked out commit" grep -qE \
+    "ref=refs/heads/bump/crates-[0-9]{8} -f sha=$("${clean_env[@]}" git -C "$pr" rev-parse HEAD)" "$pr/log"
+case_ 0 "bump-pr: crates says how to start CI Deep on the branch, and what moved" grep -qE \
+    'r/pulls .*gh workflow run ci-deep\.yml -R o/r --ref bump/crates-[0-9]{8} .*cc v1\.0\.0 -> v1\.0\.1' \
+    "$pr/log"
+# open_ <repository> <branch>: an answer with that open pull request.
+open_() {
+    printf '[{"number": 7, "html_url": "https://example.org/pull/7",
+        "head": {"ref": "%s", "repo": {"full_name": "%s"}}}]' "$2" "$1"
+}
+pr_ 0 "left as it is" 0 issues/7/comments "an open one for crates is left alone" \
+    "STUB_OPEN=$(open_ o/r bump/crates-20000101)" "BUMP_NOTES=$badroot/notes"
+case_ 1 "bump-pr: an open one, no branch, commit or pull request" \
+    grep -qE 'git/refs|graphql|r/pulls ' "$pr/log"
+case_ 0 "bump-pr: an open one, the comment has what moved" \
+    grep -qE 'comments .*cc v1\.0\.0 -> v1\.0\.1' "$pr/log"
+pr_ 0 "does not merge by itself" 0 r/pulls "a fork's branch of that name does not count" \
+    "STUB_OPEN=$(open_ x/r bump/crates-20000101)"
+pr_ 0 "does not merge by itself" 0 r/pulls "the open one for versions does not count" \
+    "STUB_OPEN=$(open_ o/r bump/versions-20000101)"
+pr_ 1 "stub: list failed" 0 "state=open" "unknown whether one is open" STUB_FAIL=list
+lock=old pr_ 0 "nothing changed" 0 "" "crates with the same Cargo.lock"
+mode=nonsense
+pr_ 2 "usage:" 0 "" "an unknown argument"
+mode=
+
+# The two pull requests are jobs that do not wait for each other, and only the one for
+# versions runs without the argument. Cargo gets no token.
+# jobs_ <tree>
+jobs_() {
+    WORKFLOW_POLICY_ROOT="$1" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import sys
+
+sys.path.insert(0, "ci/linter")
+import workflow_policy as policy
+
+doc = policy.load(policy.WORKFLOWS / "bump.yml")
+jobs = dict(policy.jobs(doc))
+bad = []
+runs = {}
+for name in ("bump", "crates"):
+    job = jobs[name]
+    bad += [f"{name} has {key}" for key in ("needs", "if", "env") if key in job]
+    runs[name] = {s["run"]: s.get("env") or {} for s in job["steps"] if "run" in s}
+if "ci/tools/bump-pr.sh" not in runs["bump"] or any("cargo" in r for r in runs["bump"]):
+    bad.append("bump does not open the pull request for versions alone")
+if "ci/tools/bump-pr.sh crates" not in runs["crates"]:
+    bad.append("crates does not open the pull request for crates")
+if "GH_TOKEN" in runs["crates"].get("ci/tools/bump-cargo.sh", {"GH_TOKEN": 1}) or "env" in doc:
+    bad.append("cargo may get a token")
+print("\n".join(bad))
+sys.exit(bool(bad))
+PY
+}
+case_ 0 "bump.yml: two jobs that cannot stop each other" jobs_ .
+export -f jobs_
+# broken_ <sed script> <output text> <description>
+broken_() {
+    rm -rf "$badroot/jobs"
+    mkdir -p "$badroot/jobs/.github"
+    cp -r .github/workflows "$badroot/jobs/.github/"
+    sed -i "$1" "$badroot/jobs/.github/workflows/bump.yml"
+    case_ 1 "bump.yml: $3" says_ "$2" bash -c 'jobs_ "$1"' _ "$badroot/jobs"
+}
+broken_ 's/^    name: Newer versions$/&\n    needs: [crates]/' "bump has needs" \
+    "waiting for cargo is noticed"
+broken_ 's|run: ci/tools/bump-pr.sh crates|run: ci/tools/bump-pr.sh|' "pull request for crates" \
+    "crates without the argument is noticed"
+broken_ 's|BUMP_NOTES: .*|GH_TOKEN: x|' "may get a token" "a token for cargo is noticed"
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="
