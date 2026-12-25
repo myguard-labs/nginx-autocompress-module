@@ -71,7 +71,7 @@ moves while it runs.
 
 Bump versions (`bump.yml`) runs weekly: it checks the dependencies against new
 security advisories, and opens a pull request with newer versions of nginx, Angie,
-actions and linters, which merges by itself when the required checks are green. When a
+actions, linters and crates, which merges by itself when the required checks are green. When a
 scheduled run of CI Deep, CodeQL or Bump versions fails, an issue is opened, or the
 open one gets a comment.
 
@@ -82,6 +82,12 @@ until the next CI Deep.
 The bump takes a new nginx or Angie only with a good PGP signature by a key in
 `.github/scripts/release-keys/`. When a project signs with another key, the run fails:
 compare the new key with the project's site, then add it to that project's file.
+
+The crates move in `Cargo.lock` only, within the ranges of the `Cargo.toml` files
+(`ci/tools/bump-cargo.sh`); `nginx-sys` and `ngx` stay at their commit. A newer release
+that the ranges or the oldest supported Rust keep out, such as a new minor of `brotlic`,
+is listed in the pull request and in the log of the run. Change the range by hand. A
+week without a pull request has that list in the log only.
 
 The versions and checksums of what CI downloads are in `.github/versions.env`. Two
 kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches, and

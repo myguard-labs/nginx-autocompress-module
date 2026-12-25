@@ -185,6 +185,39 @@ pins_ 0 2.0.0 2.0.0 "equal pins, already newest"
 pins_ 1 2.0.0 1.0.0 "one pin behind, the first already newest"
 pins_ 1 1.0.0 0.9.0 "pins that disagree before a bump"
 
+# bump-cargo.sh, with a stub for cargo: STUB_SED edits the lock file as an update
+# would, STUB_OUT is what cargo says.
+crates="$badroot/crates"
+mkdir -p "$crates/ci/tools" "$crates/bin"
+cp ci/tools/bump-cargo.sh "$crates/ci/tools/"
+printf '%s\n' 'version = "1.0.0"' 'source = "git+https://example.org/x?rev=a#a"' > "$crates/lock.orig"
+cat > "$crates/bin/cargo" <<'STUB'
+#!/bin/sh
+[ "$1 $CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS" = "update fallback" ] || exit 9
+printf '%s\n' "$STUB_OUT"
+[ -z "$STUB_SED" ] || sed -i "$STUB_SED" Cargo.lock
+exit "${STUB_RC:-0}"
+STUB
+chmod +x "$crates/bin/cargo"
+# crates_ <exit> <output text> <description> <version after> [variable]...
+crates_() {
+    local want="$1" text="$2" desc="$3" after="$4"; shift 4
+    cp "$crates/lock.orig" "$crates/Cargo.lock"
+    echo stale > "$crates/notes"
+    case_ "$want" "bump-cargo: $desc" says_ "$text" env "PATH=$crates/bin:$PATH" \
+        STUB_OUT= STUB_SED= "BUMP_NOTES=$crates/notes" "$@" "$crates/ci/tools/bump-cargo.sh"
+    case_ 0 "bump-cargo: $desc, lock" grep -qx "version = \"$after\"" "$crates/Cargo.lock"
+}
+crates_ 0 CRATES_CHANGED=1 "an outdated lock file is updated" 1.0.1 'STUB_SED=s/1\.0\.0/1.0.1/'
+crates_ 0 CRATES_CHANGED=0 "an up-to-date one stays" 1.0.0
+case_ 0 "bump-cargo: nothing held back empties the notes" test ! -s "$crates/notes"
+crates_ 0 CRATES_CHANGED=0 "a crate that is held back is said" 1.0.0 \
+    'STUB_OUT=   Unchanged brotlic v0.8.4 (available: v0.9.0)'
+case_ 0 "bump-cargo: a crate that is held back is in the notes" \
+    grep -qx 'Unchanged brotlic v0.8.4 (available: v0.9.0)' "$crates/notes"
+crates_ 1 "cargo update failed" "a failing update stops it" 1.0.0 STUB_RC=101 STUB_OUT=boom
+crates_ 1 "moved a crate from git" "a moved git crate stops it" 1.0.0 'STUB_SED=s/#a/#b/'
+
 # compute-versions.sh, on a copy with stubs for the network and throw-away keys, one
 # for each project and one that has expired.
 srv="${badroot:?}/srv"
@@ -579,6 +612,12 @@ pr_() {
 arm=enablePullRequestAutoMerge
 pr_ 0 "GitHub merges it when the required checks are green" 1 "$arm" \
     "with every check required, auto-merge is turned on"
+case_ 1 "bump-pr: without notes, no list of crates in the text" \
+    grep -qF "does not take" "$pr/log"
+echo 'Unchanged brotlic v0.8.4 (available: v0.9.0)' > "$badroot/notes"
+pr_ 0 "opened" 1 "$arm" "with notes of held-back crates" "BUMP_NOTES=$badroot/notes"
+case_ 0 "bump-pr: the text names it" \
+    grep -qE 'r/pulls .*does not take.*brotlic v0\.8\.4 \(available: v0\.9\.0\)' "$pr/log"
 case_ 0 "bump-pr: the branch starts at the checked out commit" \
     grep -qF "sha=$("${clean_env[@]}" git -C "$pr" rev-parse HEAD)" "$pr/log"
 pr_ 1 "does not require exactly" 0 rules/branches "a repository without the rule" \

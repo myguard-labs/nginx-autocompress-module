@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # For bump.yml: a pull request with whatever the bump scripts changed, which merges
 # by itself. Needs GH_TOKEN, which gh reads from the environment, so that it stays
-# out of the arguments and of .git/config.
+# out of the arguments and of .git/config. The crates that bump-cargo.sh could not move
+# are in the file BUMP_NOTES, and go into the text of the pull request.
 #
 # GitHub does the merge, once every check that the base branch requires is green on
 # the current head. Without that rule it would not wait for CI, so auto-merge is
@@ -74,8 +75,13 @@ read -r oid got_tree signed <<<"$commit"
     { echo "error: commit $oid does not have the files and modes of this checkout" >&2; exit 1; }
 [ "$signed" = true ] || { echo "error: commit $oid is not signed" >&2; exit 1; }
 
+body="Weekly update of the pinned nginx, Angie, action, linter and crate versions. New nginx and Angie tarballs had a good PGP signature by a key in this repository."
+if [ -s "${BUMP_NOTES:-}" ]; then
+    body+=$'\n\nCrates with a newer release that this update does not take:\n\n```\n'
+    body+="$(cat "$BUMP_NOTES")"$'\n```'
+fi
 pr="$(gh api "repos/$repo/pulls" -f "base=$base" -f "head=$branch" -f "title=$title" \
-    -f "body=Weekly update of the pinned nginx, Angie, action and linter versions. New nginx and Angie tarballs had a good PGP signature by a key in this repository." \
+    -f "body=$body" \
     --jq '"\(.node_id) \(.head.sha) \(.html_url)"')"
 read -r id pr_head url <<<"$pr"
 echo "opened $url"
