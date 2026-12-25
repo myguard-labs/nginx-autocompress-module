@@ -1,8 +1,8 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! nginx dynamic module for adaptive, resource-aware HTTP compression. So far it has one
-//! coding, gzip with zlib-ng.
+//! nginx dynamic module for adaptive, resource-aware HTTP compression. So far it has two
+//! codings, gzip and deflate, both with zlib-ng.
 //!
 //! With `gzip on` it does what nginx's gzip directives say. `autocompress on` replaces
 //! that by the module's own directives, for which the gzip directives are the defaults.
@@ -52,16 +52,19 @@ unsafe extern "C" {
 #[repr(u8)]
 enum Coding {
     Gzip,
+    /// The zlib format of RFC 1950, never the bare data that its name suggests.
+    Deflate,
 }
 
 impl Coding {
     /// The default of `autocompress_codings`, in its order.
-    const ALL: [Self; 1] = [Self::Gzip];
+    const ALL: [Self; 2] = [Self::Gzip, Self::Deflate];
 
     /// The name in HTTP and in the configuration.
     fn name(self) -> &'static str {
         match self {
             Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
         }
     }
 }
@@ -286,7 +289,7 @@ unsafe extern "C" fn set_codings(
                     codings.len += 1;
                     continue;
                 }
-                None if is("zstd") || is("br") || is("deflate") => "is not built in",
+                None if is("zstd") || is("br") => "is not built in",
                 None => "is unknown",
             };
             return refuse(

@@ -51,7 +51,7 @@ const FIRST_SIZE: usize = 8192;
 const SMALL_BODY: i64 = 1024;
 
 /// What gzip can add to a body that it cannot shrink: 18 bytes of header and
-/// trailer, and 5 for every 16 KB. Level 1 can add more, see `most_output()`, and so can
+/// trailer, and 5 for every 16 KB. deflate has 6 bytes for those 18. Level 1 can add more, see `most_output()`, and so can
 /// a small window, by a few bytes.
 const MARGIN: i64 = 64;
 
@@ -246,9 +246,14 @@ unsafe fn client_weights(first: *const ngx_table_elt_t) -> Weights {
 /// The coding for `autocompress on`: of those that the client gives the highest weight, the
 /// first one that the site offers. None if the client takes none of them, or gives the
 /// plain body more weight.
+///
+/// deflate counts only for a client that likes it better than gzip, which can also mean that
+/// it takes no gzip. Some clients take the name for the bare data without zlib's header.
 fn pick(client: &Weights, offered: &[Coding]) -> Option<Coding> {
     let weight = |coding| match coding {
         Coding::Gzip => client.gzip,
+        Coding::Deflate if client.deflate > client.gzip => client.deflate,
+        Coding::Deflate => 0,
     };
     let mut highest = 0;
     let mut best = None;
@@ -643,6 +648,8 @@ unsafe fn facts(r: *mut ngx_http_request_t) -> Option<Facts> {
 struct Ctx {
     /// Present from the first compressor call to the last.
     compressor: Option<Compressor>,
+    /// What goes around its data. Chosen before it is taken, like the rest of its `Kind`.
+    wrapper: Wrapper,
     /// The level of that compressor. Chosen before it is taken, never changed after.
     level: u32,
     /// What `first_size()` makes of it if the whole body is here and small.
@@ -834,6 +841,10 @@ impl Ctx {
             let shared: *mut Shared = (*entry).data.cast();
             let ctx = Self {
                 compressor: None,
+                wrapper: match coding {
+                    Coding::Gzip => Wrapper::Gzip,
+                    Coding::Deflate => Wrapper::Zlib,
+                },
                 level,
                 small_level: (*conf).small_level,
                 window: (*conf).window,
@@ -874,7 +885,7 @@ impl Ctx {
         let level = self.level;
         let taken = cache::take(Kind {
             codec: Codec::Gzip,
-            wrapper: Wrapper::Gzip,
+            wrapper: self.wrapper,
             level,
             window: self.window,
         });

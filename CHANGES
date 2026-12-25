@@ -3,7 +3,7 @@ Changes with nginx-autocompress-module
     *) Change: this module takes the place of nginx-filter-zlibng2-module. It
        has all of its changes up to 219de862. The file to load is
        libngx_http_autocompress_filter_module.so, and lines in the error log
-       start with "autocompress:". It still compresses with gzip only.
+       start with "autocompress:".
 
     *) Feature: the "autocompress on" directive, for which "gzip on" is not needed,
        with "autocompress_codings", "autocompress_types",
@@ -13,6 +13,9 @@ Changes with nginx-autocompress-module
        "x-gzip" and a second header line are understood. "autocompress auto" is
        refused for now. Without "autocompress on" nothing changes, nginx's own
        rule for Accept-Encoding included.
+
+    *) Feature: with "autocompress on", a client that takes no gzip, or likes
+       deflate better, gets deflate: the zlib format of RFC 1950.
 
     *) Feature: the variables $autocompress_coding, $autocompress_level,
        $autocompress_ratio, $autocompress_bytes_in, $autocompress_bytes_out,

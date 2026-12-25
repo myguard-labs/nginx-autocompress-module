@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! gzip (RFC 1952) with zlib-ng.
+//! gzip (RFC 1952) and deflate with zlib-ng. HTTP's deflate is not the bare data of RFC
+//! 1951: it has the zlib header and checksum of RFC 1950 around it.
 
 use core::hint::black_box;
 use std::collections::TryReserveError;
@@ -45,10 +46,26 @@ struct Tail {
 }
 
 impl Gzip {
+    /// With gzip's header and checksum around the data.
     pub fn new(level: u32, window: u8) -> Result<Self, TryReserveError> {
+        Self::with(level, window, Compress::new_gzip)
+    }
+
+    /// With zlib's around it.
+    pub fn new_zlib(level: u32, window: u8) -> Result<Self, TryReserveError> {
+        Self::with(level, window, |level, window| {
+            Compress::new_with_window_bits(level, true, window)
+        })
+    }
+
+    fn with(
+        level: u32,
+        window: u8,
+        stream: impl FnOnce(Compression, u8) -> Compress,
+    ) -> Result<Self, TryReserveError> {
         check_memory()?;
         Ok(Self {
-            stream: Compress::new_gzip(Compression::new(level), window),
+            stream: stream(Compression::new(level), window),
             tail: None,
             level,
             window,

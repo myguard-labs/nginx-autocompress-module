@@ -13,7 +13,7 @@ The first part of it works today:
 | gzip, with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x | works, and is what the rest of this page describes |
 | Zstandard (`zstd`) | not implemented yet |
 | Brotli (`br`) | not implemented yet |
-| deflate, for the few clients that take no gzip | not implemented yet |
+| deflate, for the few clients that take no gzip | works, with [`autocompress on`](#autocompress) |
 | The automatic setting, which chooses by browser, traffic, CPU load and your preferences | not implemented yet |
 
 Until the other codings are here, this module does the work of nginx's own `gzip`, with about a
@@ -234,18 +234,19 @@ The [nginx documentation][gzip] explains most of these directives. A few are wor
   module built for such an nginx does not load in one without it, not even with `--with-compat`.
 
 The variable `$gzip_ratio` shows in your access log how well a response was compressed. It is `-` if
-the module did not compress it. There are [more variables](#variables).
+the module did not compress it with gzip. There are [more variables](#variables).
 
 [gzip]: https://nginx.org/en/docs/http/ngx_http_gzip_module.html
 
 ### autocompress
 
 With `autocompress on` the module follows its own directives. nginx's `gzip_*` directives are then the
-defaults, and `gzip on` is not needed. It pays off in three cases:
+defaults, and `gzip on` is not needed. It pays off in four cases:
 
 - You want settings that nginx does not have: a longest length, or conditions of your own.
 - You want the client's `Accept-Encoding` header to be followed to the letter, weights included.
 - You want level 1 to be zlib-ng's real level 1.
+- You have clients that take `deflate` and no `gzip`.
 
 ```nginx
 http {
@@ -261,11 +262,11 @@ http {
 | Directive | Default | Meaning |
 | --- | --- | --- |
 | `autocompress on \| off` | `off` | `off` leaves the location to `gzip on` or `gzip off`, as if the directive were not there |
-| `autocompress_codings coding ...` | `gzip` | The codings on offer. There is only `gzip` so far |
+| `autocompress_codings coding ...` | `gzip deflate` | The codings on offer: `gzip`, `deflate` or both |
 | `autocompress_types type ...` | those of `gzip_types` | The types to compress, next to `text/html`; `*` is every type |
 | `autocompress_min_length length` | that of `gzip_min_length` | Shorter responses stay plain, if the length is known beforehand |
 | `autocompress_max_length length` | `0`, no limit | Longer responses stay plain, if the length is known beforehand |
-| `autocompress_gzip_level level` | that of `gzip_comp_level` | 1 to 9, for bodies of every size |
+| `autocompress_gzip_level level` | that of `gzip_comp_level` | 1 to 9, for bodies of every size, with gzip and with deflate |
 | `autocompress_bypass string ...` | none | The response stays plain if one of the strings is not empty and not `0` |
 
 All of them go in `http`, `server` and `location`, and `autocompress` also in `if` in `location`. A block
@@ -281,12 +282,20 @@ What else counts with `autocompress on`:
 - `Vary: Accept-Encoding` is sent with every response that some client could get compressed, also with
   those that `autocompress_bypass` keeps plain.
 
-The client's `Accept-Encoding` header is read as [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)
+The coding with the highest weight in the client's `Accept-Encoding` header wins. Between gzip and deflate
+that is gzip, unless the client gives deflate more weight or takes no gzip, whatever the order in
+`autocompress_codings`. The two compress equally well, but old clients did not agree on what deflate is.
+This module sends what the standard says: the zlib format of
+[RFC 1950](https://www.rfc-editor.org/rfc/rfc1950). So `autocompress_codings deflate` without `gzip` leaves
+the pages plain for every browser, because browsers take both.
+
+The header is read as [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)
 says. That differs from `gzip on`, which uses nginx's own rule, in cases that browsers do not send:
 
 | `Accept-Encoding` | `gzip on` | `autocompress on` |
 | --- | --- | --- |
 | `*`, or `x-gzip`, or gzip only in a second header line | plain | gzip |
+| `deflate`, or `gzip;q=0.5, deflate` | plain, or gzip | deflate |
 | `gzip;q=0.5, identity`: the plain body is preferred | gzip | plain |
 | Not a valid list, such as `br gzip` | gzip | plain |
 
@@ -296,7 +305,7 @@ These work in your access log, with `gzip on` as well as with `autocompress on`:
 
 | Variable | Value |
 | --- | --- |
-| `$autocompress_coding` | `gzip` |
+| `$autocompress_coding` | `gzip` or `deflate` |
 | `$autocompress_level` | The level that the compressor ran at |
 | `$autocompress_ratio` | How many times smaller the body became, such as `3.25` |
 | `$autocompress_bytes_in`, `$autocompress_bytes_out` | The size of the body before and after |
@@ -363,7 +372,8 @@ The rules are nginx's own. A response is compressed if all of this is true, wher
 - It has no `Content-Encoding` yet.
 - Its length is unknown, or at least `gzip_min_length`.
 - Its type is in `gzip_types`.
-- The client accepts gzip, and `gzip_proxied`, `gzip_http_version` and `gzip_disable` allow it.
+- The client accepts gzip, or deflate with `autocompress on`, and `gzip_proxied`, `gzip_http_version` and
+  `gzip_disable` allow it.
 
 Apart from `gzip_breach_guard` (see [Secrets in compressed pages](#secrets-in-compressed-pages)) and the
 `autocompress` directives, there is one rule that nginx does not have. The module leaves a response alone if you or your upstream sent
