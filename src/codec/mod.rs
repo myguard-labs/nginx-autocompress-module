@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! The compressors behind one interface, so that the body filter does not know which one
-//! it runs. So far there is one, gzip.
+//! it runs. So far there is one, for gzip and deflate.
 //!
 //! The rules between a caller and `Encoder::step()`:
 //!
@@ -60,6 +60,8 @@ pub enum Codec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrapper {
     Gzip,
+    /// That of RFC 1950, which HTTP calls deflate.
+    Zlib,
 }
 
 /// All that is fixed when a compressor is made: one of another kind will not do.
@@ -83,6 +85,7 @@ impl Encoder {
     pub fn new(kind: Kind) -> Result<Self, TryReserveError> {
         match (kind.codec, kind.wrapper) {
             (Codec::Gzip, Wrapper::Gzip) => Gzip::new(kind.level, kind.window).map(Self::Gzip),
+            (Codec::Gzip, Wrapper::Zlib) => Gzip::new_zlib(kind.level, kind.window).map(Self::Gzip),
         }
     }
 
