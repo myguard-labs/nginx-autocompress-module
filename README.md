@@ -397,7 +397,8 @@ module, those go first. That is the way to have these codings until this module 
 A page that shows a secret, such as a session or CSRF token, next to text that a visitor controls can
 give the secret away through the size of the compressed page. This attack is called BREACH, and it works
 against every gzip, not only this one. The real repair is a token that is masked anew for each request.
-Turning `gzip` off for such pages works too.
+Turning compression off for such pages works too. That takes both `gzip off;` and `autocompress off;`:
+each of them alone leaves the other one on, also if that was set in a block around the location.
 
 If you want to keep compression for them, `gzip_breach_guard` narrows the attack:
 

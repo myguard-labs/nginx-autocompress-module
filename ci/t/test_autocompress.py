@@ -530,6 +530,21 @@ class Directives(Case):
         self.assertEqual(self.get("/on/page.html"), "gzip")
         self.assertIsNone(self.get("/on/page.html?x=1", vary=False))
 
+    def test_both_off(self):
+        """The README's advice for secret pages: one of the two alone is not enough."""
+        self.start(
+            """
+            gzip on;
+            autocompress on;
+            location /gzip/ { ROOT gzip off; }
+            location /autocompress/ { ROOT autocompress off; }
+            location /both/ { ROOT gzip off; autocompress off; }
+            """
+        )
+        self.assertEqual(self.get("/gzip/page.html"), "gzip")
+        self.assertEqual(self.get("/autocompress/page.html"), "gzip")
+        self.assertIsNone(self.get("/both/page.html", vary=False))
+
     def test_bypass(self):
         """nginx's own gzip, which is on in one location, does not step in."""
         self.start(
