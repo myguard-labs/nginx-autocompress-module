@@ -6,7 +6,7 @@
 //!
 //! The option with the lowest total wins: bytes sent, plus a price times the CPU time. The
 //! price is what a microsecond is worth in bytes, and more load doubles it, step by step.
-//! All of that is worked out once per location, into a table of 576 bytes. A response only
+//! All of that is worked out once per location, into a table of 608 bytes. A response only
 //! compares the client's weights and reads one byte.
 //!
 //! This knows nothing of nginx, so the unit tests can use it. No filter uses it yet, so
@@ -119,6 +119,8 @@ impl Cost {
 pub struct Table {
     /// Per set of codings, size class and step: a choice as `pack` makes it.
     picks: [[[u8; STEPS]; CLASSES]; SETS],
+    /// What `costs` returns.
+    costs: [u32; STEPS],
     /// The set of codings that the site allows.
     codings: usize,
 }
@@ -141,7 +143,16 @@ impl Table {
                 }
             }
         }
-        Self { picks, codings }
+        let ordinary = picks[codings][ORDINARY].map(|pick| {
+            let cost = costs.iter().find(|cost| Some(cost.choice) == unpack(pick));
+            // A level without a measurement is the same one at every step.
+            cost.map_or(1, |cost| cost.nanoseconds[ORDINARY])
+        });
+        Self {
+            picks,
+            costs: ordinary,
+            codings,
+        }
     }
 
     /// The choice for a body of this size, None if that is unknown, at a step under `STEPS`.
@@ -175,11 +186,7 @@ impl Table {
     /// The CPU time of an ordinary page at each step, for a client that accepts all that
     /// the site allows. Only the ratios matter: they tell what a step saves.
     pub fn costs(&self) -> [u32; STEPS] {
-        self.picks[self.codings][ORDINARY].map(|pick| {
-            let cost = COSTS.iter().find(|cost| Some(cost.choice) == unpack(pick));
-            // A level without a measurement is the same one at every step.
-            cost.map_or(1, |cost| cost.nanoseconds[ORDINARY])
-        })
+        self.costs
     }
 }
 

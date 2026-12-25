@@ -133,7 +133,8 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
     pub time: Instant,
-    /// The share of time it wanted a CPU, 0 to 1.
+    /// The share of time it wanted a CPU: running and waiting together. More than 1 counts
+    /// as 1: the kernel counts in ticks, so the sum of the two can be a little too high.
     pub demand: f64,
     /// The share of time it spent in the compressors. A part of the demand.
     pub own: f64,
@@ -179,7 +180,7 @@ impl<const STEPS: usize> Controller<STEPS> {
         let since = |time| sample.time.saturating_duration_since(time);
         let passed = since(self.time).as_secs_f64();
         self.time = sample.time;
-        self.demand = smooth(self.demand, sample.demand, passed);
+        self.demand = smooth(self.demand, sample.demand.min(1.0), passed);
         self.own = smooth(self.own, sample.own, passed);
 
         if self.demand > self.limits.high {

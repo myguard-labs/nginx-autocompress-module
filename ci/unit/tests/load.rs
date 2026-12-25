@@ -387,6 +387,13 @@ fn a_long_gap_is_idle_time() {
     assert_eq!(at(Duration::from_secs(80), 1.0), STEPS - 1);
 }
 
+/// Fails if a sum of running and waiting above 1 counts for more than a full CPU.
+#[test]
+fn a_demand_above_one_counts_as_one() {
+    let steps = |full| drive(60, |step, _| if step < 3 { full } else { 0.3 });
+    assert_eq!(steps(1.4), steps(1.0));
+}
+
 /// A file in place of schedstat, removed at the end of the test.
 struct Schedstat(PathBuf);
 
@@ -505,23 +512,42 @@ fn without_schedstat_the_clock_gives_the_running_part() {
 }
 
 /// Fails if `SCHEDSTAT` is another file, or its numbers are not nanoseconds of this thread.
+///
+/// Where the kernel has no such file, or prints `0 0 0` because it does not count, it checks
+/// the fallback instead. The test reads the file itself to find out, so a meter that misses
+/// numbers that are there still fails.
 #[test]
 fn the_real_file_tells_work_from_rest() {
-    let mut now = Instant::now();
-    let mut meter = Meter::new(Path::new(SCHEDSTAT), cpu_time, now);
-    assert!(meter.sees_waiting(), "{SCHEDSTAT} is missing here");
-    let demand = |shares: Option<Shares>| {
-        let Shares { running, waiting } = shares.unwrap();
-        running + waiting
-    };
-    // Busy: on the CPU or waiting for it, however full this machine is.
-    while now.elapsed() < SECOND / 4 {
-        std::hint::spin_loop();
+    let text = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let counts = !matches!(text.split_whitespace().nth(2), None | Some("0"));
+    let mut start = Instant::now();
+    CPU_TIME.set(0);
+    let mut meter = Meter::new(Path::new(SCHEDSTAT), cpu_time, start);
+    assert_eq!(meter.sees_waiting(), counts, "{text:?}");
+    if !counts {
+        CPU_TIME.set(500_000_000);
+        let (running, waiting) = (0.5, 0.0);
+        let shares = Shares { running, waiting };
+        assert_eq!(meter.sample(start + SECOND), Some(shares));
+        return;
     }
-    now = Instant::now();
-    let busy = demand(meter.sample(now));
-    assert!((0.8..1.1).contains(&busy), "{busy}");
+
+    // Busy: on the CPU or waiting for it, however full this machine is. The clock and the
+    // file are not read at the same moment, and a host can take the CPU of a virtual
+    // machine unseen. So one round of some must show it; with wrong numbers none does.
+    let busy = (0..20).any(|_| {
+        while start.elapsed() < SECOND / 4 {
+            std::hint::spin_loop();
+        }
+        start = Instant::now();
+        let Shares { running, waiting } = meter.sample(start).unwrap();
+        // This holds in each round: nothing makes a thread run for longer than it took.
+        assert!(running < 1.1, "{running}");
+        running + waiting >= 0.8
+    });
+    assert!(busy);
+    // At rest. Only the running part: on a full machine it waits for a CPU to wake up.
     std::thread::sleep(SECOND / 4);
-    let idle = demand(meter.sample(Instant::now()));
-    assert!(idle < 0.5, "{idle}");
+    let Shares { running, .. } = meter.sample(Instant::now()).unwrap();
+    assert!(running < 0.5, "{running}");
 }

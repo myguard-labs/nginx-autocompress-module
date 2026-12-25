@@ -202,6 +202,24 @@ fn load_moves_an_ordinary_page_to_less_cpu_time() {
     assert!(costs[0] >= 2 * costs[STEPS - 1], "{costs:?}");
 }
 
+/// Fails if `Table::costs` takes the measured costs for a table made from others, or if the
+/// table grows by more than that needs.
+#[test]
+fn a_table_tells_the_costs_that_it_was_made_from() {
+    let mut random = Random(3);
+    for _ in 0..50 {
+        let costs = random.costs();
+        let table = Table::with_costs(&Settings::default(), &costs);
+        let expected = core::array::from_fn(|step| {
+            let choice = table.choose(&takes(&CODINGS), Some(20_000), step).unwrap();
+            let cost = costs.iter().find(|cost| cost.choice == choice).unwrap();
+            cost.nanoseconds[2]
+        });
+        assert_eq!(table.costs(), expected);
+    }
+    assert_eq!(size_of::<Table>(), 608);
+}
+
 /// Fails if `pick` leaves out the levels that were not measured, or prefers another level
 /// than the fixed one, or if `pack` has no room for a level.
 #[test]
