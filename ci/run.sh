@@ -36,8 +36,10 @@ stage_build() {
 
 stage_clippy() {
     cargo clippy --locked --workspace --all-targets -- -D warnings
+    # The compressors that the module does not have yet are features.
+    cargo clippy --locked --all-features -- -D warnings
     # The oldest Rust that Cargo.toml promises.
-    CARGO_TARGET_DIR="$ROOT/target/oldest" cargo "+$RUST_OLDEST" check --locked
+    CARGO_TARGET_DIR="$ROOT/target/oldest" cargo "+$RUST_OLDEST" check --locked --all-features
 }
 
 stage_unit() {
@@ -203,8 +205,9 @@ stage_fuzz() {
         cargo "+$RUST_NIGHTLY" build --locked --release -p autocompress-fuzz --target "$TARGET"
     local seconds="${FUZZ_SECONDS:-60}"
     fuzz_target compressor .build/corpus ci/fuzz/regressions "$seconds"
+    fuzz_target zstd .build/corpus-zstd ci/fuzz/regressions/zstd "$seconds"
     # A small parser, for which ten minutes is enough. The compressor also reads the files
-    # in its subdirectory, which does no harm.
+    # in the subdirectories, which does no harm.
     [ "$seconds" -le 600 ] || seconds=600
     fuzz_target accept .build/corpus-accept ci/fuzz/regressions/accept "$seconds"
 }

@@ -15,6 +15,7 @@ mod cache;
 mod codec;
 
 mod contract;
+mod zstd;
 
 use cache::{Compressor, clear, idle, memory, put};
 use codec::{Codec, Kind, Op, Step, Wrapper};

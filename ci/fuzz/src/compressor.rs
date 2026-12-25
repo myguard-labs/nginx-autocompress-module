@@ -12,27 +12,13 @@
 use codec::{Codec, Kind, Op, Wrapper};
 use flate2::{Decompress, FlushDecompress, Status};
 use libfuzzer_sys::fuzz_target;
+use plan::Plan;
 
 #[path = "../../../src/cache.rs"]
 mod cache;
 #[path = "../../../src/codec/mod.rs"]
 mod codec;
-
-/// As in src/lib.rs.
-const MIN_BUFFER_SIZE: usize = 1024;
-
-/// Reads the plan for the responses; at the end of the input it reads zeros.
-struct Plan<'a>(&'a [u8]);
-
-impl<'a> Plan<'a> {
-    fn byte(&mut self) -> u8 {
-        self.0.split_off_first().copied().unwrap_or(0)
-    }
-
-    fn bytes(&mut self, most: usize) -> &'a [u8] {
-        self.0.split_off(..most.min(self.0.len())).unwrap_or(&[])
-    }
-}
+mod plan;
 
 fuzz_target!(|data: &[u8]| {
     let mut plan = Plan(data);
@@ -56,55 +42,20 @@ fn response(plan: &mut Plan) {
     let (mut compressor, _) = cache::take(kind).expect("no memory");
     let (mut plain, mut packed) = (Vec::new(), Vec::new());
     let ended = loop {
-        let step = plan.byte();
-        // A repeated piece compresses, and makes more input than the plan has bytes.
-        let piece = plan
-            .bytes(usize::from(step >> 3))
-            .repeat(1 << (plan.byte() % 12));
-        let op = match step & 7 {
-            0 => Op::End,
-            1 | 2 => Op::Flush,
-            // The client is gone.
-            3 => break false,
-            _ => Op::Run,
+        let Some(piece) = plan.piece() else {
+            break false;
         };
-        plain.extend_from_slice(&piece);
-        let room = usize::from(plan.byte()) * 17 + 1;
-        feed(&mut compressor, &piece, op, room, &mut packed);
+        plain.extend_from_slice(&piece.input);
+        let op = piece.op;
+        piece
+            .feed(&mut compressor.encoder, &mut packed)
+            .expect("compression failed");
         if op == Op::End {
             assert!(gunzip(&packed, kind.window) == plain, "{kind:?}");
             break true;
         }
     };
     cache::put(compressor, ended);
-}
-
-/// Compresses one piece the way the body filter does: again until the operation is done,
-/// in a new output buffer when one is full. The first one can have any room left, but a
-/// new one has at least 1 KiB.
-fn feed(
-    compressor: &mut cache::Compressor,
-    mut input: &[u8],
-    op: Op,
-    mut room: usize,
-    packed: &mut Vec<u8>,
-) {
-    let mut buffer = vec![0; room.max(MIN_BUFFER_SIZE)];
-    loop {
-        let result = compressor.encoder.step(input, &mut buffer[..room], op);
-        let step = result.expect("compression failed");
-        input = &input[step.read..];
-        packed.extend_from_slice(&buffer[..step.written]);
-        if step.done {
-            assert!(input.is_empty(), "done with input left");
-            return;
-        }
-        assert!(step.read + step.written != 0, "no progress");
-        room -= step.written;
-        if room == 0 {
-            room = buffer.len();
-        }
-    }
 }
 
 /// Unpacks exactly one complete gzip member with a window of 2 to the power of `window`

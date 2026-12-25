@@ -86,6 +86,13 @@ The versions and checksums of what CI downloads are in `.github/versions.env`. T
 kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches, and
 `ci/linter/install-linters.sh` has the version and checksum of actionlint and gitleaks.
 
+## Compressors
+
+`src/codec/mod.rs` has the rules that every compressor keeps, and `ci/unit/src/contract.rs`
+the tests for them. The module has gzip, from zlib-ng. zstd, from libzstd through the crate
+`zstd-safe`, is a cargo feature that is off, because no directive offers it yet. The unit
+tests, the fuzzers and Clippy turn it on. libzstd has a BSD licence.
+
 ## Release
 
 A release needs a complete green CI Deep on the exact commit to be released, with the
@@ -105,7 +112,8 @@ decided apart from it.
 
 ```text
 src/                    the module
-.cargo/config.toml      CFLAGS of a plain build, for link-time optimisation
+.cargo/config.toml      CFLAGS of a plain build, for link-time optimisation, and the
+                        defines that the compressors need in every build
 build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py
@@ -122,8 +130,8 @@ ci/linter/              the linters, see its README
 
 - A new test must fail when the code it covers is broken. Try that, and say in the
   test what makes it fail.
-- An input that the fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file,
-  one for `accept` into `accept/` there, as `.txt` if it is text.
+- An input that a fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file, one
+  for `accept` or `zstd` into the directory of that name there. Text is a `.txt` file.
 - A new workflow with tests must be started by `ci-deep.yml`, and be called by
   `ci.yml` if a pull request is to run it. One with runs of its own needs a badge in
   the README.

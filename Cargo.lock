@@ -29,6 +29,7 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "libfuzzer-sys",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -37,6 +38,7 @@ version = "0.0.0"
 dependencies = [
  "cc",
  "flate2",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -273,6 +275,7 @@ dependencies = [
  "flate2",
  "nginx-sys",
  "ngx",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -284,6 +287,12 @@ dependencies = [
  "memchr",
  "minimal-lexical",
 ]
+
+[[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "prettyplease"
@@ -396,4 +405,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]

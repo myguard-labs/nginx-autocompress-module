@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! The compressors behind one interface, so that the body filter does not know which one
-//! it runs. So far there is one, gzip.
+//! it runs. The module has one, gzip. The others are cargo features, which stay off until
+//! the filter offers them.
 //!
 //! The rules between a caller and `Encoder::step()`:
 //!
@@ -19,10 +20,12 @@
 //! Every compressor passes the tests of ci/unit/src/contract.rs.
 
 pub mod gzip;
-
-use std::collections::TryReserveError;
+#[cfg(feature = "zstd")]
+pub mod zstd;
 
 use gzip::Gzip;
+#[cfg(feature = "zstd")]
+use zstd::Zstd;
 
 /// What a step has to do with its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,46 +53,85 @@ pub struct Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodecError(pub &'static str);
 
+const NO_MEMORY: CodecError = CodecError("no memory for a compressor");
+
 /// Which compressor makes the data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
     Gzip,
+    #[cfg(feature = "zstd")]
+    #[allow(dead_code, reason = "the filter does not offer it yet")]
+    Zstd,
 }
 
 /// What goes around the data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrapper {
     Gzip,
+    /// Nothing: the format of the compressor is that of the body.
+    #[cfg(feature = "zstd")]
+    #[allow(dead_code, reason = "the filter does not offer it yet")]
+    None,
 }
 
-/// All that is fixed when a compressor is made: one of another kind will not do.
+/// All that is fixed when a compressor is made: one of another kind will not do. The length
+/// of the body is not in it, because a compressor can be used again for any length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Kind {
     pub codec: Codec,
     pub wrapper: Wrapper,
     pub level: u32,
-    /// The window is 2 to the power of this many bytes, for gzip from 9 to 15. A client
-    /// that keeps no more than that could not unpack what a larger window makes.
+    /// The window is 2 to the power of this many bytes: for gzip from 9 to 15, for zstd
+    /// from 10 to 23. A client that keeps no more than that could not unpack what a larger
+    /// window makes.
     pub window: u8,
 }
 
 /// A compressor. An enum and not a trait object: the compiler sees the whole call.
 pub enum Encoder {
     Gzip(Gzip),
+    #[cfg(feature = "zstd")]
+    Zstd(Zstd),
 }
 
 impl Encoder {
-    /// A new compressor, at the start of a body. An error if there is no memory for it.
-    pub fn new(kind: Kind) -> Result<Self, TryReserveError> {
+    /// A new compressor, at the start of a body. An error if there is no memory for it, or
+    /// no such kind.
+    pub fn new(kind: Kind) -> Result<Self, CodecError> {
         match (kind.codec, kind.wrapper) {
-            (Codec::Gzip, Wrapper::Gzip) => Gzip::new(kind.level, kind.window).map(Self::Gzip),
+            (Codec::Gzip, Wrapper::Gzip) => Gzip::new(kind.level, kind.window)
+                .map(Self::Gzip)
+                .map_err(|_| NO_MEMORY),
+            #[cfg(feature = "zstd")]
+            (Codec::Zstd, Wrapper::None) => {
+                let level = i32::try_from(kind.level).unwrap_or(i32::MAX);
+                Zstd::new(level, kind.window).map(Self::Zstd)
+            }
+            #[cfg(feature = "zstd")]
+            _ => Err(CodecError("no such kind of compressor")),
         }
     }
 
-    /// The memory that it takes, in bytes.
+    /// Announces how long the body is, in bytes: before its first step, and only if that is
+    /// certain. It makes the body smaller, or the compressor.
+    ///
+    /// If it is wrong, a step can fail, but no complete body has wrong data. A body that
+    /// comes whole in one `Op::End` needs no announcement.
+    #[cfg(feature = "zstd")]
+    #[allow(dead_code, reason = "the filter does not call it yet")]
+    pub fn set_length(&mut self, length: u64) -> Result<(), CodecError> {
+        match self {
+            Self::Gzip(_) => Ok(()),
+            Self::Zstd(zstd) => zstd.set_length(length),
+        }
+    }
+
+    /// The memory that it takes now, in bytes. zstd takes most of it at the first step.
     pub fn size(&self) -> usize {
         match self {
             Self::Gzip(gzip) => gzip.size(),
+            #[cfg(feature = "zstd")]
+            Self::Zstd(zstd) => zstd.size(),
         }
     }
 
@@ -97,6 +139,8 @@ impl Encoder {
     pub fn step(&mut self, input: &[u8], out: &mut [u8], op: Op) -> Result<Step, CodecError> {
         match self {
             Self::Gzip(gzip) => gzip.step(input, out, op),
+            #[cfg(feature = "zstd")]
+            Self::Zstd(zstd) => zstd.step(input, out, op),
         }
     }
 
@@ -105,6 +149,8 @@ impl Encoder {
     pub fn can_reset(&self, ended: bool) -> bool {
         match self {
             Self::Gzip(gzip) => gzip.can_reset(ended),
+            #[cfg(feature = "zstd")]
+            Self::Zstd(_) => true,
         }
     }
 
@@ -112,6 +158,8 @@ impl Encoder {
     pub fn reset(&mut self) {
         match self {
             Self::Gzip(gzip) => gzip.reset(),
+            #[cfg(feature = "zstd")]
+            Self::Zstd(zstd) => zstd.reset(),
         }
     }
 }
