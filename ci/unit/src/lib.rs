@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Unit tests of src/cache.rs, the one part of the module that needs no nginx.
+//! Unit tests of src/cache.rs, which needs no nginx.
 //!
 //! They are in a crate of their own, because a test program of the module itself
 //! does not link: only nginx has the functions that the filters call. Every test
