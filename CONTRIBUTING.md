@@ -120,7 +120,8 @@ src/                    the module
                         defines that the compressors need in every build
 build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
-ci/t/                   request tests: a real nginx, real sockets; bench.py
+ci/t/                   request tests: a real nginx, real sockets; bench.py; compare-modes.py,
+                        which compares configurations under the same traffic (--help)
 ci/unit/                unit tests of what needs no nginx: src/cache.rs, src/codec/,
                         src/accept.rs, src/choose.rs, src/load.rs
 ci/fuzz/                fuzzers of src/cache.rs with src/codec/, and of src/accept.rs;
