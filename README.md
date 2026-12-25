@@ -433,8 +433,10 @@ give the secret away through the size of the compressed page. This attack is cal
 against every gzip, not only this one. The real repair is a token that is masked anew for each request.
 Turning compression off for such pages works too. That takes both `gzip off;` and `autocompress off;`:
 neither turns the other one off, also not if that was turned on in a block around the location. An
-upstream can compress such a page as well. Turn that off there, or send it
-`proxy_set_header Accept-Encoding "";`.
+upstream can compress such a page as well, so turn that off there. If you cannot, put
+`proxy_set_header Accept-Encoding "";` next to the `proxy_pass`, and look whether the answers are plain now:
+most servers send plain pages then, but they do not have to. nginx takes over no `proxy_set_header` from
+outside a block that has one, so repeat the others there, such as `Host`.
 
 If you want to keep compression for them, `gzip_breach_guard` narrows the attack:
 
