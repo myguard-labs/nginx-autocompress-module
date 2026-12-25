@@ -31,11 +31,15 @@ fuzz_target!(|data: &[u8]| {
 });
 
 fn response(plan: &mut Plan) {
-    // One of the 9 levels, and one of the 7 windows that nginx allows.
+    // One of the 9 levels, one of the 7 windows that nginx allows, and mostly gzip.
     let byte = plan.byte();
     let kind = Kind {
         codec: Codec::Gzip,
-        wrapper: Wrapper::Gzip,
+        wrapper: if byte < 189 {
+            Wrapper::Gzip
+        } else {
+            Wrapper::Zlib
+        },
         level: u32::from(byte % 9 + 1),
         window: 15 - byte / 9 % 7,
     };
@@ -51,18 +55,25 @@ fn response(plan: &mut Plan) {
             .feed(&mut compressor.encoder, &mut packed)
             .expect("compression failed");
         if op == Op::End {
-            assert!(gunzip(&packed, kind.window) == plain, "{kind:?}");
+            assert!(unpack(&packed, kind) == plain, "{kind:?}");
             break true;
         }
     };
     cache::put(compressor, ended);
 }
 
-/// Unpacks exactly one complete gzip member with a window of 2 to the power of `window`
-/// bytes. In small pieces: zlib-ng can also look back in the output of the same call,
-/// however small the window.
-fn gunzip(packed: &[u8], window: u8) -> Vec<u8> {
-    let mut decoder = Decompress::new_gzip(window);
+/// Unpacks exactly one complete body with the window of its compressor. In small pieces:
+/// zlib-ng can also look back in the output of the same call, however small the window.
+fn unpack(packed: &[u8], kind: Kind) -> Vec<u8> {
+    let mut decoder = match kind.wrapper {
+        Wrapper::Gzip => Decompress::new_gzip(kind.window),
+        Wrapper::Zlib => Decompress::new_with_window_bits(true, kind.window),
+        #[allow(
+            unreachable_patterns,
+            reason = "the other fuzzers have the other codecs"
+        )]
+        _ => unreachable!("{kind:?}"),
+    };
     let (mut plain, mut piece) = (Vec::new(), [0; 128]);
     loop {
         let before = (decoder.total_in(), decoder.total_out());
@@ -72,13 +83,13 @@ fn gunzip(packed: &[u8], window: u8) -> Vec<u8> {
         match status {
             Ok(Status::StreamEnd) => break,
             Ok(Status::Ok) => {}
-            _ => panic!("window {window}: {status:?}"),
+            _ => panic!("{kind:?}: {status:?}"),
         }
     }
     assert_eq!(
         decoder.total_in(),
         packed.len() as u64,
-        "data after the member"
+        "data after the end"
     );
     plain
 }

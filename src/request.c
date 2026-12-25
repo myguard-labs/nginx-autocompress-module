@@ -24,23 +24,58 @@ ngx_uint_t autocompress_angie_status(ngx_uint_t status) {
 #endif
 }
 
+/* "gzip_disable degradation", if this nginx has it. */
+static ngx_uint_t degraded(ngx_http_request_t *r) {
+#if (NGX_HTTP_DEGRADATION)
+    ngx_http_core_loc_conf_t *clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    return clcf->gzip_disable_degradation && ngx_http_degraded(r);
+#else
+    (void)r;
+    return 0;
+#endif
+}
+
 /* Whether this client gets gzip. Vary is set first: nginx sends it either way. */
 ngx_uint_t autocompress_accepted(ngx_http_request_t *r) {
     r->gzip_vary = 1;
-#if (NGX_HTTP_DEGRADATION)
-    ngx_http_core_loc_conf_t *clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
-    if (clcf->gzip_disable_degradation && ngx_http_degraded(r)) {
+    if (degraded(r)) {
         return 0;
     }
-#endif
     if (!r->gzip_tested) {
         ngx_http_gzip_ok(r);
     }
     return r->gzip_ok;
 }
 
-/* What a compressed response needs. zlib-ng reads the body from memory. */
-void autocompress_mark_gzip(ngx_http_request_t *r) {
+/* For a response of which the client decides the coding. nginx sends the header. */
+void autocompress_vary(ngx_http_request_t *r) { r->gzip_vary = 1; }
+
+/*
+ * Whether nginx's rules allow a compressed response, whatever codings the client takes:
+ * gzip_http_version, gzip_proxied, gzip_disable, and only for a main request. nginx has
+ * them in one function with its test for gzip in Accept-Encoding, so that function sees
+ * a header which always passes. Its answer is only for this call: everything that it
+ * reads or writes here is put back.
+ */
+ngx_uint_t autocompress_allowed(ngx_http_request_t *r) {
+    static ngx_table_elt_t gzip = {1, ngx_string("Accept-Encoding"), ngx_string("gzip,"),
+                                   (u_char *)"accept-encoding", NULL};
+    ngx_table_elt_t *header = r->headers_in.accept_encoding;
+    ngx_uint_t tested = r->gzip_tested;
+    ngx_uint_t ok = r->gzip_ok;
+    if (degraded(r)) {
+        return 0;
+    }
+    r->headers_in.accept_encoding = &gzip;
+    ngx_uint_t allowed = ngx_http_gzip_ok(r) == NGX_OK;
+    r->headers_in.accept_encoding = header;
+    r->gzip_tested = tested;
+    r->gzip_ok = ok;
+    return allowed;
+}
+
+/* What a compressed response needs. The compressors read the body from memory. */
+void autocompress_mark_compressed(ngx_http_request_t *r) {
     r->main_filter_need_in_memory = 1;
     ngx_http_clear_content_length(r);
     ngx_http_clear_accept_ranges(r);

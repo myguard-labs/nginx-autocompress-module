@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! The compressors behind one interface, so that the body filter does not know which one
-//! it runs. The module has one, gzip. The others are cargo features, which stay off until
-//! the filter offers them.
+//! it runs. The module has one, for gzip and deflate. The others are cargo features, which
+//! stay off until the filter offers them.
 //!
 //! The rules between a caller and `Encoder::step()`:
 //!
@@ -75,6 +75,8 @@ pub enum Codec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrapper {
     Gzip,
+    /// That of RFC 1950, which HTTP calls deflate.
+    Zlib,
     /// Nothing: the format of the compressor is that of the body.
     #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[allow(dead_code, reason = "the filter does not offer it yet")]
@@ -109,6 +111,9 @@ impl Encoder {
     pub fn new(kind: Kind) -> Result<Self, CodecError> {
         match (kind.codec, kind.wrapper) {
             (Codec::Gzip, Wrapper::Gzip) => Gzip::new(kind.level, kind.window)
+                .map(Self::Gzip)
+                .map_err(|_| NO_MEMORY),
+            (Codec::Gzip, Wrapper::Zlib) => Gzip::new_zlib(kind.level, kind.window)
                 .map(Self::Gzip)
                 .map_err(|_| NO_MEMORY),
             #[cfg(feature = "zstd")]

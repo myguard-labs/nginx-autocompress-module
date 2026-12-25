@@ -39,6 +39,14 @@ fn gzip_kind(level: u32, window: u8) -> Kind {
     }
 }
 
+/// The same for deflate.
+fn zlib_kind(level: u32, window: u8) -> Kind {
+    Kind {
+        wrapper: Wrapper::Zlib,
+        ..gzip_kind(level, window)
+    }
+}
+
 /// The idle compressors are per thread, and so is each test: all start empty.
 const MAX_IDLE: usize = 16;
 /// One compressor at most is freed per this many responses.
@@ -116,6 +124,36 @@ fn a_compressor_is_reused_for_its_own_window_only() {
         assert!(!take_window(2, window).1, "window {window}, twice");
     }
     assert_eq!(idle(), 0);
+}
+
+/// Fails if `take` ignores the wrapper: the client would get a gzip body as deflate, or the
+/// other way round. A reset keeps the wrapper of a compressor.
+#[test]
+fn a_compressor_is_reused_for_its_own_wrapper_only() {
+    let plain = &text()[..5000];
+    let take = |kind| cache::take(kind).expect("no memory");
+    for round in 0..2 {
+        let (mut gzip, used) = take(gzip_kind(2, 15));
+        assert_eq!(used, round == 1, "gzip, round {round}");
+        assert_eq!(gunzip(&compress(&mut gzip, plain), plain.len()), plain);
+        if round == 0 {
+            // Idle while the other kind is asked for.
+            put(gzip, true);
+        }
+
+        let (mut zlib, used) = take(zlib_kind(2, 15));
+        assert_eq!(used, round == 1, "zlib, round {round}");
+        let packed = compress(&mut zlib, plain);
+        let mut unpacked = Vec::with_capacity(plain.len() + 1);
+        let mut decoder = Decompress::new_with_window_bits(true, 15);
+        let status = decoder.decompress_vec(&packed, &mut unpacked, FlushDecompress::Finish);
+        assert!(matches!(status, Ok(Status::StreamEnd)), "{status:?}");
+        assert_eq!(unpacked, plain);
+        put(zlib, true);
+    }
+    // The gzip one of the second round was not given back.
+    assert_eq!(idle(), 1);
+    assert!(!take(gzip_kind(2, 15)).1, "deflate's compressor for gzip");
 }
 
 /// Unpacks a gzip member with a window of 2 to the power of `window` bytes, one byte at a

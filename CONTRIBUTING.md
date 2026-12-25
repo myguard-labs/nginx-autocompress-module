@@ -122,9 +122,11 @@ build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py
 ci/unit/                unit tests of what needs no nginx: src/cache.rs, src/codec/,
-                        src/accept.rs
-ci/fuzz/                fuzzers of the same files; regressions/ has inputs that failed
-ci/tools/               builds nginx, installs tools, checks memory, bumps versions
+                        src/accept.rs, src/choose.rs, src/load.rs
+ci/fuzz/                fuzzers of src/cache.rs with src/codec/, and of src/accept.rs;
+                        regressions/ has inputs that failed
+ci/tools/               builds nginx, installs tools, checks memory, bumps versions,
+                        makes the cost table
 ci/linter/              the linters, see its README
 .github/versions.env    pinned versions and checksums
 .github/scripts/        finds newer nginx and Angie; the keys that sign them
@@ -136,6 +138,9 @@ ci/linter/              the linters, see its README
   test what makes it fail.
 - An input that a fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file, one
   for `accept`, `brotli` or `zstd` into the directory of that name there. Text is a `.txt` file.
+- The cost table in `src/choose.rs` is made from `ci/tools/codec-costs.csv`. After a new
+  measurement put it there, with its date and CPU, and run `ci/tools/cost-table.py`. A
+  unit test fails if the two differ.
 - A new workflow with tests must be started by `ci-deep.yml`, and be called by
   `ci.yml` if a pull request is to run it. One with runs of its own needs a badge in
   the README.

@@ -6,8 +6,8 @@
 
 use flate2::{Decompress, FlushDecompress, Status};
 
-use crate::codec::{CodecError, Encoder, Op, Step};
-use crate::{LEVELS, WINDOWS, gzip_kind, noise, text};
+use crate::codec::{CodecError, Encoder, Kind, Op, Step};
+use crate::{LEVELS, WINDOWS, gzip_kind, noise, text, zlib_kind};
 
 /// More than an empty flush may write: a header and one empty block.
 const EMPTY_FLUSH: usize = 16;
@@ -141,29 +141,45 @@ pub fn check<C: Codec>(new: impl Fn() -> C, unpack: impl Fn(&[u8]) -> (Vec<u8>, 
 
 /// Unpacks as much of a gzip member as there is.
 fn gunzip_so_far(packed: &[u8]) -> (Vec<u8>, bool) {
-    let mut decoder = Decompress::new_gzip(15);
+    unpack_so_far(Decompress::new_gzip(15), packed)
+}
+
+/// The same for deflate, with zlib's header and checksum.
+fn unzlib_so_far(packed: &[u8]) -> (Vec<u8>, bool) {
+    unpack_so_far(Decompress::new_with_window_bits(true, 15), packed)
+}
+
+fn unpack_so_far(mut decoder: Decompress, packed: &[u8]) -> (Vec<u8>, bool) {
     let mut plain = Vec::with_capacity(AMPLE);
     let status = decoder.decompress_vec(packed, &mut plain, FlushDecompress::Sync);
     let status = status.expect("damaged output");
     assert_eq!(
         decoder.total_in(),
         packed.len() as u64,
-        "data after the member"
+        "data after the end"
     );
     (plain, status == Status::StreamEnd)
 }
 
 fn gzip(level: u32, window: u8) -> impl Codec {
-    let mut encoder = Encoder::new(gzip_kind(level, window)).expect("no memory");
+    encoder(gzip_kind(level, window))
+}
+
+fn encoder(kind: Kind) -> impl Codec {
+    let mut encoder = Encoder::new(kind).expect("no memory");
     move |input: &[u8], out: &mut [u8], op| encoder.step(input, out, op)
 }
 
 /// Fails without `Tail` in src/codec/gzip.rs: a flush into 1 byte never ends.
 #[test]
-fn gzip_keeps_the_rules() {
+fn gzip_and_deflate_keep_the_rules() {
     for level in LEVELS {
         for window in WINDOWS {
             check(|| gzip(level, window), gunzip_so_far);
+        }
+        // The same compressor with another wrapper: the ends of the range will do.
+        for window in [9, 15] {
+            check(|| encoder(zlib_kind(level, window)), unzlib_so_far);
         }
     }
 }
