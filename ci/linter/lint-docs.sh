@@ -40,7 +40,7 @@ required "source file" "${names[@]}"
 # warns about a file that it cannot open.
 directives="$(grep '\.rs$' <<<"$source_files" | tr '\n' '\0' | xargs -0 perl -0ne '
     BEGIN { $SIG{__WARN__} = sub { die @_ } }
-    s{(\x27\\?"\x27|\br(#*)".*?"\2|"(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/}{$1 // ""}gse;
+    s{(\x27\\?"\x27|r(#*)".*?"\2|"(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/}{$1 // ""}gse;
     print "$1\n" while /\bdirective\(\s*ngx_string!\("(\w+)"\)/g')" ||
     die "cannot read the source files"
 mapfile -t names <<<"$directives"

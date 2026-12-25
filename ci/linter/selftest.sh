@@ -436,7 +436,7 @@ docs_ 1 "does not name the directive new_one" src/lib.rs \
     's|$|\nconst A: \&str = "text/*"; directive(ngx_string!("new_one"), 0); /* */|' \
     "a directive after a string that looks like a comment"
 # Each of these leaves a quote open for who does not know it.
-for literal in "'\"'" "'\\\\\"'" 'r"\\"' 'r#"a"b"#'; do
+for literal in "'\"'" "'\\\\\"'" 'r"\\"' 'r#"a"b"#' 'br"\\"'; do
     docs_ 0 "lint-docs" src/lib.rs "s|\$|\nx($literal); // directive(ngx_string!(\"old_one\"), 0);|" \
         "a directive in a comment after $literal"
 done
