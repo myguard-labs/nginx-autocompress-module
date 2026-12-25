@@ -41,7 +41,7 @@ stage_clippy() {
 }
 
 stage_unit() {
-    cargo test --locked -p zlibng-unit
+    cargo test --locked -p autocompress-unit
 }
 
 # Ends every part that still runs, with all that it started. Each part leads its own
@@ -200,7 +200,7 @@ stage_fuzz() {
         -Cllvm-args=-sanitizer-coverage-trace-compares
         -Cllvm-args=-asan-globals=false)
     RUSTFLAGS="${flags[*]}" CARGO_TARGET_DIR="$ROOT/target/fuzz" \
-        cargo "+$RUST_NIGHTLY" build --locked --release -p zlibng-fuzz --target "$TARGET"
+        cargo "+$RUST_NIGHTLY" build --locked --release -p autocompress-fuzz --target "$TARGET"
     local program="$ROOT/target/fuzz/$TARGET/release/compressor" seconds="${FUZZ_SECONDS:-60}"
     # A run on files executes each of them once.
     "$program" ci/fuzz/regressions/*.bin

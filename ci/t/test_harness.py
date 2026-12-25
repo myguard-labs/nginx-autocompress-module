@@ -224,7 +224,7 @@ class ErrorLog(unittest.TestCase):
         self.assert_stop_fails("left in connection")
 
     def test_panic(self):
-        self.write("[error] 1#1: *1 zlibng: panic in the body filter, request ended")
+        self.write("[error] 1#1: *1 autocompress: panic in the body filter, request ended")
         self.assert_stop_fails("panic in the body filter")
 
     def test_crashed_worker(self):
@@ -233,15 +233,15 @@ class ErrorLog(unittest.TestCase):
         self.assert_stop_fails("exited on signal 6")
 
     def test_expected_line(self):
-        self.nginx.expect_log("zlibng: panic in the body filter")
-        self.write("[error] 1#1: *1 zlibng: panic in the body filter, request ended")
+        self.nginx.expect_log("autocompress: panic in the body filter")
+        self.write("[error] 1#1: *1 autocompress: panic in the body filter, request ended")
         self.nginx.stop()
 
     def test_expected_line_hides_no_other(self):
-        self.nginx.expect_log("zlibng: panic in the body filter")
+        self.nginx.expect_log("autocompress: panic in the body filter")
         self.write(
-            "[error] 1#1: *1 zlibng: panic in the body filter, request ended",
-            "[error] 1#1: *2 zlibng: panic in the header filter, request ended",
+            "[error] 1#1: *1 autocompress: panic in the body filter, request ended",
+            "[error] 1#1: *2 autocompress: panic in the header filter, request ended",
         )
         with self.assertRaises(AssertionError) as failed:
             self.nginx.stop()

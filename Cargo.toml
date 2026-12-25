@@ -1,9 +1,11 @@
 [package]
-name = "ngx-http-zlibng-filter-module"
+name = "ngx-http-autocompress-filter-module"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "BSD-2-Clause"
+description = "Adaptive, resource-aware HTTP compression for NGINX."
+repository = "https://github.com/myguard-labs/nginx-autocompress-module"
 publish = false
 
 # The tests of src/cache.rs that need no nginx. They share Cargo.lock, so they use
@@ -12,7 +14,7 @@ publish = false
 members = ["ci/fuzz", "ci/unit"]
 
 [lib]
-name = "ngx_http_zlibng_filter_module"
+name = "ngx_http_autocompress_filter_module"
 crate-type = ["cdylib"]
 
 [dependencies]

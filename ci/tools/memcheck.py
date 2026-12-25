@@ -208,7 +208,7 @@ def main(tool, *names):
     if wrong := [message for message in map(left_out, names) if message]:
         sys.exit("\n".join(wrong))
     groups = [(name, classes) for name in names for classes in CHECKED[name]]
-    work = Path(tempfile.mkdtemp(prefix=f"zlibng-{tool}-"))
+    work = Path(tempfile.mkdtemp(prefix=f"autocompress-{tool}-"))
     number = jobs(GROUP_MIB)
     print(f"== {len(groups)} groups, {number} at a time", flush=True)
     failed, total = [], 0

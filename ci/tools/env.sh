@@ -18,7 +18,7 @@ esac
 NGINX_DIR="$ROOT/.build/$NGINX_RELEASE"
 # The program is called nginx or angie, like the release.
 NGINX_BIN="$NGINX_DIR/objs/${NGINX_RELEASE%%-*}"
-MODULE_SO="$ROOT/target/release/libngx_http_zlibng_filter_module.so"
+MODULE_SO="$ROOT/target/release/libngx_http_autocompress_filter_module.so"
 export NGINX_BUILD_DIR="$NGINX_DIR/objs"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 

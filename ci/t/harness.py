@@ -43,7 +43,7 @@ EXIT_SECONDS = 10
 
 # A crash or a fault that a client cannot see, for example after the response is out.
 # stop() fails when the error log has a line with one of these.
-BAD_LOG = ("exited on signal", "[alert]", "zlibng: panic")
+BAD_LOG = ("exited on signal", "[alert]", "autocompress: panic")
 
 # A finally or atexit handler only runs if SIGTERM ends Python the normal way. As a
 # KeyboardInterrupt, because unittest catches SystemExit in a test and goes on.
@@ -58,7 +58,7 @@ def free_port():
 
 def web_root(files, add_cleanup):
     """A temporary directory with these files, for as long as the test needs it."""
-    root = Path(tempfile.mkdtemp(prefix="zlibng-root-"))
+    root = Path(tempfile.mkdtemp(prefix="autocompress-root-"))
     add_cleanup(shutil.rmtree, root)
     for name, body in files.items():
         (root / name).write_bytes(body)
@@ -83,7 +83,7 @@ class Nginx:
     """
 
     def __init__(self, http, root, add_cleanup=None, module=True, listen="", outer=""):
-        self.work = Path(tempfile.mkdtemp(prefix="zlibng-test-"))
+        self.work = Path(tempfile.mkdtemp(prefix="autocompress-test-"))
         self.log = self.work / "error.log"
         self.process = None
         self.expected_log = []
@@ -188,9 +188,9 @@ http {{
 
     def module_log(self, start=0):
         """This module's log messages, from the given message on."""
-        return re.findall(r"zlibng: ([^\n]*?)(?:,? (?:while|client:)[^\n]*)?\n", self.log_text())[
-            start:
-        ]
+        return re.findall(
+            r"autocompress: ([^\n]*?)(?:,? (?:while|client:)[^\n]*)?\n", self.log_text()
+        )[start:]
 
     def output_buffers(self, start=0):
         """The sizes of the output buffers allocated since then, in order."""

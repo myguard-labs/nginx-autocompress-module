@@ -1,30 +1,48 @@
-# nginx-filter-zlibng2-module
+# nginx-autocompress-module
 
-If your nginx sends gzip responses, this module does that work with about a quarter less CPU
-time for pages of 16 KiB and up, and most of those pages also come out a little smaller. It
-replaces the old zlib code behind nginx's `gzip` with
-[zlib-ng](https://github.com/zlib-ng/zlib-ng), a modern and faster fork of it. You do
-not have to patch nginx or learn new directives: load one file and the `gzip` settings you
-already have keep working. Take the file out again and you are back to plain nginx. Along the
-way it fixes a few things that nginx's own gzip gets wrong, such as checksums that no longer
-match the body and caches that are not told a response depends on the client.
+**Adaptive, resource-aware HTTP compression for NGINX.**
 
-[![CI](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/ci.yml)
-[![Lint](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/lint.yml)
-[![Build&Test](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/build-test.yml)
-[![Security Scanners](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/security-scanners.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/security-scanners.yml)
-[![Fuzzing](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/fuzzing.yml)
-[![Valgrind](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/valgrind.yml)
-[![CodeQL](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/codeql.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/codeql.yml)
-[![ASan](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/asan.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/asan.yml)
-[![CI Deep](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/ci-deep.yml)
-[![Bump versions](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-filter-zlibng2-module/actions/workflows/bump.yml)
+One module that compresses every response in the way that fits it best: with gzip, deflate, Brotli
+or Zstandard, whichever the browser accepts and the server can afford at that moment. A quiet server
+spends some extra CPU time on smaller pages, a busy one switches to something cheaper. One automatic
+setting does all of that: set it and forget it. What you set yourself always wins. That is the goal.
+The first part of it works today:
+
+| | Status |
+| --- | --- |
+| gzip, with [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.x | works, and is what the rest of this page describes |
+| Zstandard (`zstd`) | not implemented yet |
+| Brotli (`br`) | not implemented yet |
+| deflate, for the few clients that take no gzip | not implemented yet |
+| The automatic setting, which chooses by browser, traffic, CPU load and your preferences | not implemented yet |
+
+Until the other codings are here, this module does the work of nginx's own `gzip`, with about a
+quarter less CPU time for pages of 16 KiB and up, and most of those pages also come out a little
+smaller. You do not have to patch nginx or learn new directives: load one file and the `gzip`
+settings you already have keep working. Take the file out again and you are back to plain nginx.
+Along the way it fixes a few things that nginx's own gzip gets wrong, such as checksums that no
+longer match the body and caches that are not told a response depends on the client.
+
+[![CI](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
+[![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
+[![Build&Test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
+[![Security Scanners](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/security-scanners.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/security-scanners.yml)
+[![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
+[![Valgrind](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/valgrind.yml)
+[![CodeQL](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/codeql.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/codeql.yml)
+[![ASan](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/asan.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/asan.yml)
+[![CI Deep](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci-deep.yml)
+[![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
 
 It is a dynamic module for nginx and [Angie](https://angie.software/), written in Rust with a
 little C.
 
 **This is still early development.** Try it on a test server before you trust it with a busy
 site.
+
+It started as a copy of
+[nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module), which stays
+a module for gzip only. Load one of the two, not both.
 
 - [How it compares](#how-it-compares)
 - [Install](#install)
@@ -102,11 +120,11 @@ make
 NGINX_BUILD_DIR=/path/to/nginx-source/objs cargo build --locked --release
 ```
 
-You now have `target/release/libngx_http_zlibng_filter_module.so`. Copy it to your server and
+You now have `target/release/libngx_http_autocompress_filter_module.so`. Copy it to your server and
 load it at the top of `nginx.conf`:
 
 ```nginx
-load_module /path/to/libngx_http_zlibng_filter_module.so;
+load_module /path/to/libngx_http_autocompress_filter_module.so;
 ```
 
 nginx refuses to start with a module that does not fit. It also refuses, and names the
@@ -150,7 +168,7 @@ There is nothing new to configure. Wherever `gzip` is on, this module does the c
 follows nginx's own `gzip_*` directives. This is a good start:
 
 ```nginx
-load_module /path/to/libngx_http_zlibng_filter_module.so;
+load_module /path/to/libngx_http_autocompress_filter_module.so;
 pid logs/nginx.pid;
 
 events {}
@@ -262,7 +280,7 @@ gets the same body. Two things do not count: a header that nginx removes, for ex
 `proxy_hide_header`, and a checksum that comes in a trailer after the body.
 
 A `HEAD` request gets the same headers as a `GET`. If you also load the `zstd` or `brotli` filter
-module, those go first.
+module, those go first. That is the way to have these codings until this module has its own.
 
 ### Secrets in compressed pages
 

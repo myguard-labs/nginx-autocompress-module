@@ -1,5 +1,5 @@
 [package]
-name = "zlibng-unit"
+name = "autocompress-unit"
 version = "0.0.0"
 edition = "2024"
 license = "BSD-2-Clause"

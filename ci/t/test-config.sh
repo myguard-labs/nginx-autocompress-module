@@ -87,7 +87,7 @@ refused() {
     perl -pe "$3" "$NGINX_BIN" >"$work/nginx"
     chmod +x "$work/nginx"
     if ! NGINX_BIN="$work/nginx" http_t "server { listen 127.0.0.1:8080; }" &&
-        grep -q "zlibng: directive \"$2\" is missing in this nginx or works differently" "$work/out"; then
+        grep -q "autocompress: directive \"$2\" is missing in this nginx or works differently" "$work/out"; then
         pass "$1"
     else
         fail "$1"

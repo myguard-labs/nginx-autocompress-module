@@ -29,7 +29,7 @@ test_flags() {
     echo "== $1 ${3:-}"
     NGINX_BUILD_DIR="$nginx/objs" cargo build --locked --release --manifest-path "$ROOT/Cargo.toml"
     NGINX_BIN="$nginx/objs/${1%%-*}" \
-        MODULE_SO="$CARGO_TARGET_DIR/release/libngx_http_zlibng_filter_module.so" \
+        MODULE_SO="$CARGO_TARGET_DIR/release/libngx_http_autocompress_filter_module.so" \
         python3 "$ROOT/ci/t/test_flags.py"
 }
 

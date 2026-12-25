@@ -1,4 +1,12 @@
-Changes with nginx-filter-zlibng2-module
+Changes with nginx-autocompress-module
+
+    *) Change: this is a module of its own now, a copy of
+       nginx-filter-zlibng2-module at a04f6602. The file to load is
+       libngx_http_autocompress_filter_module.so, and lines in the error log
+       start with "autocompress:". It still compresses with gzip only.
+
+The changes below were made as nginx-filter-zlibng2-module. Numbers of pull requests
+in the Git history up to a04f6602 are those of that repository.
 
     *) Change: the module uses nginx's "gzip" directives; the "zlibng"
        directives are gone.

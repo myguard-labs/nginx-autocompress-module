@@ -23,10 +23,10 @@ fn main() {
         .file("src/request.c")
         .includes(include)
         .flags(defines());
-    build.compile("zlibng_request");
+    build.compile("autocompress_request");
     // A module may have undefined symbols, so the linker accepts one without src/request.c
     // or zlib-ng, which nginx then cannot load.
-    for symbol in ["zlibng_header_only", "zng_deflateInit2"] {
+    for symbol in ["autocompress_header_only", "zng_deflateInit2"] {
         println!("cargo::rustc-link-arg-cdylib={}", require(symbol));
     }
 
@@ -92,7 +92,7 @@ fn link(options: &[&str]) -> Result<(), String> {
     if let Ok(linker) = env::var("RUSTC_LINKER") {
         rustc.arg(format!("-Clinker={linker}"));
     }
-    let archive = out.join("libzlibng_request.a");
+    let archive = out.join("libautocompress_request.a");
     let output = rustc
         .args(var("CARGO_ENCODED_RUSTFLAGS").split_terminator('\x1f'))
         .args(["--crate-type=cdylib", "--target", &var("TARGET")])
