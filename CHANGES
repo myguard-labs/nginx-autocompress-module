@@ -9,6 +9,11 @@ Changes with nginx-autocompress-module
        Accept-Encoding go first; between codings of the same weight the order is
        zstd, br, gzip, deflate, or that of "autocompress_codings".
 
+    *) Feature: the "brotli_static" and "zstd_static" directives send files that
+       were compressed before, as those of the Brotli and zstd modules do. The
+       choice includes the .gz files of "gzip_static", and goes by the client's
+       weights in Accept-Encoding.
+
     *) Feature: the "autocompress_memory" directive limits the memory of all
        compressors of a worker, 64m by default. With "autocompress on", a
        response that does not fit goes out plain, with "memory" in

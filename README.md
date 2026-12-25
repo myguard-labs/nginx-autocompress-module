@@ -175,7 +175,8 @@ one Intel processor (i9-14900HX), so measure your own case.
 Nothing new is needed. Wherever `gzip` is on, this module does the compressing and follows nginx's
 own `gzip_*` directives. It also has directives of its own, all off by default, which nginx does not
 know without the module: [`autocompress`](#autocompress) and those that go with it, and
-`gzip_breach_guard`, described under [Secrets in compressed pages](#secrets-in-compressed-pages).
+`gzip_breach_guard`, described under [Secrets in compressed pages](#secrets-in-compressed-pages). And it has two that you may know
+from other modules, for [ready-made files](#ready-made-files).
 This is a good start:
 
 ```nginx
@@ -350,6 +351,34 @@ This reaches `gunzip` and `gzip_static` too. Their responses get the header for 
 types outside `gzip_types`. And `gzip_static on` looks for the `.gz` file even when the client does not
 want gzip, because if that file exists, the response depends on the client. Where `gzip` is off,
 `gzip_vary` works as it always did.
+
+### Ready-made files
+
+```nginx
+location /static/ {
+    zstd_static on;
+    brotli_static on;
+    gzip_static on;
+}
+```
+
+The syntax is `brotli_static on | off | always;` and `zstd_static on | off | always;`, the default is `off`, and they
+go in `http`, `server` and `location`.
+
+With `on`, a request for `file` is answered with `file.br` or `file.zst` if that file exists and the client
+accepts it. The weights in `Accept-Encoding` decide; at equal weight the order is zstd, Brotli, gzip. `.gz`
+files take part where nginx's `gzip_static` is on, which needs an nginx that was built with it. If a file is
+missing the next one counts, and in the end the plain file. `always` sends the file to every client that does not
+get another one it accepts.
+
+`Vary: Accept-Encoding` is sent when the answer depends on the client; `gzip_vary` is not needed.
+`gzip_http_version`, `gzip_proxied` and `gzip_disable` count only for `.gz` files.
+
+Browsers refuse a `.zst` file that needs a window over 8 MB. Such a file is skipped and named in the error
+log; `zstd -t --memory=8MB file.zst` checks it.
+
+These directives replace the static modules of ngx_brotli and of the zstd module. Remove their `load_module`
+lines, or load this module first.
 
 ### gunzip and compressed logs
 
@@ -552,5 +581,5 @@ will give other numbers.
 ## License
 
 BSD-2-Clause. See [LICENSE](LICENSE). The module contains zlib-ng, zstd and Brotli, so if you pass on the
-built file, pass on their licences too: they are in [licenses](licenses). To work on the module, start with
-[CONTRIBUTING.md](CONTRIBUTING.md).
+built file, pass on their licences too: they are in [licenses](licenses). How the module works, and why it is made
+this way, is in [docs](docs/README.md). To work on it, start with [CONTRIBUTING.md](CONTRIBUTING.md).
