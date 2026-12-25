@@ -2,8 +2,9 @@ name: Bump versions
 
 # Weekly: opens a pull request with the newest nginx, Angie, actions and linters, so
 # that CI tells whether the module still works with them. It merges by itself when
-# every required check is green. CONTRIBUTING.md says what those do not cover. Also
-# checks the dependencies against new security advisories.
+# every required check is green. CONTRIBUTING.md says what those do not cover. The
+# crates get a pull request of their own, which a person merges. Also checks the
+# dependencies against new security advisories.
 
 on:
   schedule:
@@ -51,4 +52,24 @@ jobs:
         env:
           # The default token may not open pull requests in this organisation, and
           # one that it opened would start no CI.
+          GH_TOKEN: ${{ secrets.BUMP_PR_TOKEN }}
+
+  # A job of its own, so that neither of the two can stop the other. Both check out
+  # the commit that started the run.
+  crates:
+    name: Newer crates
+    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./ci/tools/install-tools.sh stable
+      # Takes no token: it needs none.
+      - run: ci/tools/bump-cargo.sh
+        env:
+          BUMP_NOTES: ${{ runner.temp }}/bump-notes.md
+      - run: ci/tools/bump-pr.sh crates
+        env:
+          BUMP_NOTES: ${{ runner.temp }}/bump-notes.md
           GH_TOKEN: ${{ secrets.BUMP_PR_TOKEN }}

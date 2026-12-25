@@ -83,7 +83,12 @@ fn the_output_has_the_window_and_the_level() {
         out
     };
     for window in 10..=24 {
-        assert_eq!(window_in(&pack(5, window)), window);
+        for level in [2, 5] {
+            assert_eq!(window_in(&pack(level, window)), window);
+        }
+        for level in [0, 1] {
+            assert_eq!(window_in(&pack(level, window)), window.max(18));
+        }
     }
     let mut sizes = [0, 1, 2, 4, 5, 9, 11].map(|level| pack(level, 19).len());
     sizes.sort();

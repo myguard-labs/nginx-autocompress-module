@@ -1,0 +1,6 @@
+# Where the old name, "zlibng", may stand, for lint-spelling.sh: a file, a space, and
+# the text that is allowed in it. It means the repository that this one started from.
+# The library is written zlib-ng and its symbols zng_, which need no line here.
+CHANGES nginx-filter-zlibng2-module
+CHANGES "zlibng"
+README.md nginx-filter-zlibng2-module
