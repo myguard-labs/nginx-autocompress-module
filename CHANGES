@@ -5,6 +5,20 @@ Changes with nginx-autocompress-module
        libngx_http_autocompress_filter_module.so, and lines in the error log
        start with "autocompress:". It still compresses with gzip only.
 
+    *) Feature: the "autocompress on" directive, for which "gzip on" is not needed,
+       with "autocompress_codings", "autocompress_types",
+       "autocompress_min_length", "autocompress_max_length",
+       "autocompress_gzip_level" and "autocompress_bypass". The "gzip" directives
+       are the defaults. The client's weights in Accept-Encoding count, and "*",
+       "x-gzip" and a second header line are understood. "autocompress auto" is
+       refused for now. Without "autocompress on" nothing changes, nginx's own
+       rule for Accept-Encoding included.
+
+    *) Feature: the variables $autocompress_coding, $autocompress_level,
+       $autocompress_ratio, $autocompress_bytes_in, $autocompress_bytes_out,
+       $autocompress_reason and $autocompress_accept. They work with "gzip on"
+       too.
+
 The changes below were made as nginx-filter-zlibng2-module. Numbers of pull requests
 in the Git history up to a04f6602 are those of that repository.
 

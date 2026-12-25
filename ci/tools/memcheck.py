@@ -40,6 +40,7 @@ CHECKED = {
         name: [[]]
         for name in (
             "header",
+            "autocompress",
             "breach_guard",
             "cache",
             "coexist",

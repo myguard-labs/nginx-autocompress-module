@@ -47,6 +47,9 @@ ngx_uint_t autocompress_accepted(ngx_http_request_t *r) {
     return r->gzip_ok;
 }
 
+/* For a response of which the client decides the coding. nginx sends the header. */
+void autocompress_vary(ngx_http_request_t *r) { r->gzip_vary = 1; }
+
 /*
  * Whether nginx's rules allow a compressed response, whatever codings the client takes:
  * gzip_http_version, gzip_proxied, gzip_disable, and only for a main request. nginx has
@@ -71,8 +74,8 @@ ngx_uint_t autocompress_allowed(ngx_http_request_t *r) {
     return allowed;
 }
 
-/* What a compressed response needs. zlib-ng reads the body from memory. */
-void autocompress_mark_gzip(ngx_http_request_t *r) {
+/* What a compressed response needs. The compressors read the body from memory. */
+void autocompress_mark_compressed(ngx_http_request_t *r) {
     r->main_filter_need_in_memory = 1;
     ngx_http_clear_content_length(r);
     ngx_http_clear_accept_ranges(r);

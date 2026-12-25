@@ -82,7 +82,11 @@ class Acme(unittest.TestCase):
     def test_challenge(self):
         """Fails if merge() in src/lib.rs takes over the settings of the http block for
         the block that answers: they are not merged there, and "not set" counts as on."""
-        for settings in ("gzip_types *;", "gzip on; gzip_types *; gzip_buffers 32 4k;"):
+        for settings in (
+            "gzip_types *;",
+            "gzip on; gzip_types *; gzip_buffers 32 4k;",
+            "autocompress on; autocompress_types *;",
+        ):
             with self.subTest(settings):
                 server = AcmeServer(self.addCleanup)
                 port = free_port()

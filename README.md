@@ -173,9 +173,10 @@ one Intel processor (i9-14900HX), so measure your own case.
 ## Configure
 
 Nothing new is needed. Wherever `gzip` is on, this module does the compressing and follows nginx's
-own `gzip_*` directives. It adds one directive, `gzip_breach_guard`, which is off by default and is
-described under [Secrets in compressed pages](#secrets-in-compressed-pages). nginx does not know it
-without the module. This is a good start:
+own `gzip_*` directives. It also has directives of its own, all off by default, which nginx does not
+know without the module: [`autocompress`](#autocompress) and those that go with it, and
+`gzip_breach_guard`, described under [Secrets in compressed pages](#secrets-in-compressed-pages).
+This is a good start:
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
@@ -233,16 +234,102 @@ The [nginx documentation][gzip] explains most of these directives. A few are wor
   module built for such an nginx does not load in one without it, not even with `--with-compat`.
 
 The variable `$gzip_ratio` shows in your access log how well a response was compressed. It is `-` if
-the module did not compress it.
+the module did not compress it. There are [more variables](#variables).
 
 [gzip]: https://nginx.org/en/docs/http/ngx_http_gzip_module.html
+
+### autocompress
+
+With `autocompress on` the module follows its own directives. nginx's `gzip_*` directives are then the
+defaults, and `gzip on` is not needed. It pays off in three cases:
+
+- You want settings that nginx does not have: a longest length, or conditions of your own.
+- You want the client's `Accept-Encoding` header to be followed to the letter, weights included.
+- You want level 1 to be zlib-ng's real level 1.
+
+```nginx
+http {
+    autocompress on;
+    autocompress_types text/css text/javascript application/javascript application/json image/svg+xml;
+    autocompress_min_length 256;
+    autocompress_gzip_level 4;
+    autocompress_bypass $arg_nocompress;
+    gzip_proxied any;
+}
+```
+
+| Directive | Default | Meaning |
+| --- | --- | --- |
+| `autocompress on \| off` | `off` | `off` leaves the location to `gzip on` or `gzip off`, as if the directive were not there |
+| `autocompress_codings coding ...` | `gzip` | The codings on offer. There is only `gzip` so far |
+| `autocompress_types type ...` | those of `gzip_types` | The types to compress, next to `text/html`; `*` is every type |
+| `autocompress_min_length length` | that of `gzip_min_length` | Shorter responses stay plain, if the length is known beforehand |
+| `autocompress_max_length length` | `0`, no limit | Longer responses stay plain, if the length is known beforehand |
+| `autocompress_gzip_level level` | that of `gzip_comp_level` | 1 to 9, for bodies of every size |
+| `autocompress_bypass string ...` | none | The response stays plain if one of the strings is not empty and not `0` |
+
+All of them go in `http`, `server` and `location`, and `autocompress` also in `if` in `location`. A block
+takes over what it does not set itself from the block around it. nginx does not start with a coding that
+the module does not have, or with a wrong level.
+
+What else counts with `autocompress on`:
+
+- `gzip_http_version`, `gzip_proxied`, `gzip_disable`, `gzip_buffers`, `gzip_no_buffer`, `gzip_window` and
+  `gzip_breach_guard` work as with `gzip on`. So does the default of `gzip_proxied`: nothing is compressed
+  for a request with a `Via` header, unless you say otherwise.
+- nginx's own gzip does nothing there, also with `gzip on`.
+- `Vary: Accept-Encoding` is sent with every response that some client could get compressed, also with
+  those that `autocompress_bypass` keeps plain.
+
+The client's `Accept-Encoding` header is read as [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)
+says. That differs from `gzip on`, which uses nginx's own rule, in cases that browsers do not send:
+
+| `Accept-Encoding` | `gzip on` | `autocompress on` |
+| --- | --- | --- |
+| `*`, or `x-gzip`, or gzip only in a second header line | plain | gzip |
+| `gzip;q=0.5, identity`: the plain body is preferred | gzip | plain |
+| Not a valid list, such as `br gzip` | gzip | plain |
+
+### Variables
+
+These work in your access log, with `gzip on` as well as with `autocompress on`:
+
+| Variable | Value |
+| --- | --- |
+| `$autocompress_coding` | `gzip` |
+| `$autocompress_level` | The level that the compressor ran at |
+| `$autocompress_ratio` | How many times smaller the body became, such as `3.25` |
+| `$autocompress_bytes_in`, `$autocompress_bytes_out` | The size of the body before and after |
+| `$autocompress_reason` | Why the body is plain, in one word |
+| `$autocompress_accept` | The codings that the client accepts, always in the order `zstd,br,gzip,deflate`, also those that this module does not have |
+
+A variable without a value is `-` in the log. So `$autocompress_reason` is `-` for a compressed response, and
+the others are `-` for a plain one, except `$autocompress_accept`. The sizes and the ratio are there at the
+end of the response. An answer to `HEAD` has no body and only gets `$autocompress_accept`. The reasons, of
+which the first one that applies is shown:
+
+| Reason | |
+| --- | --- |
+| `off` | Neither `gzip` nor `autocompress` is on |
+| `status` | The status is not one that is compressed |
+| `header` | It has a `Content-Encoding` already, or one of the headers under [What gets compressed](#what-gets-compressed) |
+| `length` | Too short, or too long |
+| `type` | The type is not in the list |
+| `client` | The client does not want it, or `gzip_http_version`, `gzip_proxied` or `gzip_disable` is against it |
+| `bypass` | `autocompress_bypass` |
+| `guard` | `gzip_breach_guard` |
+
+```nginx
+log_format compression '$status $autocompress_coding $autocompress_level '
+                       '$autocompress_bytes_in $autocompress_bytes_out $autocompress_reason';
+```
 
 ### Vary
 
 The same page can go out compressed to one visitor and plain to the next. A cache between you and
 them has to know that, or it may hand out a body that the browser cannot read. That is what
 `Vary: Accept-Encoding` is for. nginx sends it only if you remember `gzip_vary on`; this module sends
-it wherever `gzip` is on, also with the plain version.
+it wherever `gzip` or `autocompress` is on, also with the plain version.
 
 This reaches `gunzip` and `gzip_static` too. Their responses get the header for every type, also for
 types outside `gzip_types`. And `gzip_static on` looks for the `.gz` file even when the client does not
@@ -268,17 +355,18 @@ zlib-ng too. This was tested on amd64 with nginx 1.31.11, Angie 1.12.7 and zlib-
 
 ## What gets compressed
 
-The rules are nginx's own. A response is compressed if all of this is true:
+The rules are nginx's own. A response is compressed if all of this is true, where the
+[`autocompress`](#autocompress) directives take the place of the `gzip` ones if you use them:
 
-- `gzip` is on for the location.
+- `gzip` or `autocompress` is on for the location.
 - The status is 200, 403 or 404, or on Angie also 207.
 - It has no `Content-Encoding` yet.
 - Its length is unknown, or at least `gzip_min_length`.
 - Its type is in `gzip_types`.
 - The client accepts gzip, and `gzip_proxied`, `gzip_http_version` and `gzip_disable` allow it.
 
-Apart from `gzip_breach_guard` (see [Secrets in compressed pages](#secrets-in-compressed-pages)), there
-is one rule that nginx does not have. The module leaves a response alone if you or your upstream sent
+Apart from `gzip_breach_guard` (see [Secrets in compressed pages](#secrets-in-compressed-pages)) and the
+`autocompress` directives, there is one rule that nginx does not have. The module leaves a response alone if you or your upstream sent
 one of these headers with it:
 
 - `Cache-Control: no-transform`, which asks proxies not to change the body.

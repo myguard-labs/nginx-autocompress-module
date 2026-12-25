@@ -16,25 +16,28 @@
 use core::ffi::c_void;
 use core::mem::{replace, size_of};
 use core::ptr::{self, NonNull};
-use core::{fmt, slice};
+use core::{fmt, iter, slice};
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use nginx_sys::{
-    NGX_AGAIN, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
-    NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_ALERT, NGX_LOG_DEBUG, NGX_LOG_EMERG, NGX_OK,
-    ngx_alloc_chain_link, ngx_buf_t, ngx_bufs_t, ngx_chain_add_copy, ngx_chain_t,
-    ngx_chain_update_chains, ngx_create_temp_buf, ngx_http_output_body_filter_pt,
-    ngx_http_output_header_filter_pt, ngx_http_request_t, ngx_http_test_content_type,
-    ngx_http_top_body_filter, ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_int_t,
-    ngx_list_push, ngx_log_t, ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t,
-    ngx_sprintf, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
+    NGX_AGAIN, NGX_DECLINED, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
+    NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_HTTP_VAR_NOCACHEABLE, NGX_LOG_ALERT, NGX_LOG_DEBUG,
+    NGX_LOG_EMERG, NGX_OK, ngx_alloc_chain_link, ngx_buf_t, ngx_bufs_t, ngx_chain_add_copy,
+    ngx_chain_t, ngx_chain_update_chains, ngx_conf_t, ngx_create_temp_buf, ngx_http_add_variable,
+    ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt, ngx_http_request_t,
+    ngx_http_test_content_type, ngx_http_test_predicates, ngx_http_top_body_filter,
+    ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_int_t, ngx_list_push, ngx_log_t,
+    ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_str_t, ngx_table_elt_t,
+    ngx_uint_t,
 };
 use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
 
+use crate::accept::{Weights, weights};
 use crate::cache::{self, Compressor};
 use crate::codec::{Codec, CodecError, Kind, Op, Step, Wrapper};
-use crate::{LocConf, ngx_http_autocompress_filter_module};
+use crate::{Coding, LocConf, Mode, UNSET_LIST, ngx_http_autocompress_filter_module};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
 const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
@@ -69,7 +72,9 @@ unsafe extern "C" {
     fn autocompress_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_angie_status(status: ngx_uint_t) -> ngx_uint_t;
     fn autocompress_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn autocompress_mark_gzip(r: *mut ngx_http_request_t);
+    fn autocompress_vary(r: *mut ngx_http_request_t);
+    fn autocompress_allowed(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_mark_compressed(r: *mut ngx_http_request_t);
     fn autocompress_rewritten(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
 }
@@ -133,42 +138,127 @@ unsafe fn next_header(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed> {
     unsafe { NEXT_HEADER.map(|next| next(r)).ok_or(Failed) }
 }
 
-/// Every response comes through here, so this is only the test for `gzip off`.
+/// Why a response is not compressed, for `$autocompress_reason`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum Reason {
+    Status = 1,
+    Header,
+    Length,
+    Type,
+    Client,
+    Bypass,
+    Guard,
+}
+
+/// The word for each `Reason`, in the same order.
+const REASONS: [&str; Reason::Guard as usize] = [
+    "status", "header", "length", "type", "client", "bypass", "guard",
+];
+
+/// Every response comes through here, so this is only the test for a location where the
+/// module is off.
 unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment. Nothing here can panic.
     unsafe {
-        if (*loc_conf(r)).enable == 0 {
+        if (*loc_conf(r)).mode == Mode::Off {
             return next_header(r).unwrap_or(ERROR);
         }
         filter_header(r)
     }
 }
 
-/// `header_filter()` with `gzip on`. Not inlined, so that only these responses pay for
-/// its stack frame. A panic cannot leave an `extern "C"` function, so the caller needs
-/// no frame to stop one.
+/// `header_filter()` where the module is on. Not inlined, so that only these responses
+/// pay for its stack frame. A panic cannot leave an `extern "C"` function, so the caller
+/// needs no frame to stop one.
 #[inline(never)]
 unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment.
     unsafe {
         contained(r, "header filter", || {
-            if compressible(r) {
-                if fixed(r) {
-                    // No client gets another body, so nginx sends no Vary.
-                    return pass_unchanged(r);
+            let reason = match choose(r)? {
+                Ok(coding) => {
+                    start(r, coding)?;
+                    return next_header(r);
                 }
-                // From here on the answer depends on the client, so nginx sends Vary,
-                // even if this client gets the plain body.
-                if autocompress_accepted(r) != 0 {
-                    if (*loc_conf(r)).breach_guard != 0 && may_leak(r) {
-                        return pass_unchanged(r);
-                    }
-                    start(r)?;
-                }
+                Err(reason) => reason,
+            };
+            // A number in place of a pointer, see `shared()`: this needs no memory.
+            *context(r) = ptr::without_provenance_mut(reason as usize);
+            // nginx's own gzip knows neither these two rules nor those of "autocompress on".
+            if matches!(reason, Reason::Header | Reason::Guard) || (*loc_conf(r)).mode == Mode::On {
+                return pass_unchanged(r);
             }
             next_header(r)
         })
     }
+}
+
+/// The coding for a response, or why it gets none.
+unsafe fn choose(r: *mut ngx_http_request_t) -> Result<Result<Coding, Reason>, Failed> {
+    // SAFETY: r is live, see the module comment.
+    unsafe {
+        let conf = &*loc_conf(r);
+        if let Some(reason) = incompressible(r) {
+            return Ok(Err(reason));
+        }
+        if fixed(r) {
+            // No client gets another body, so nginx sends no Vary.
+            return Ok(Err(Reason::Header));
+        }
+        // From here on the answer depends on the client, so nginx sends Vary, even if this
+        // client gets the plain body.
+        let coding = match conf.mode {
+            Mode::On => {
+                autocompress_vary(r);
+                let first = (*r).headers_in.accept_encoding;
+                pick(&client_weights(first), conf.own.codings.as_slice())
+                    .filter(|_| autocompress_allowed(r) != 0)
+            }
+            _ => (autocompress_accepted(r) != 0).then_some(Coding::Gzip),
+        };
+        let Some(coding) = coding else {
+            return Ok(Err(Reason::Client));
+        };
+        if conf.mode == Mode::On && conf.own.bypass != UNSET_LIST {
+            match ngx_http_test_predicates(r, conf.own.bypass) {
+                OK => {}
+                NGX_DECLINED => return Ok(Err(Reason::Bypass)),
+                _ => return Err(Failed),
+            }
+        }
+        if conf.own.breach_guard == 1 && may_leak(r) {
+            return Ok(Err(Reason::Guard));
+        }
+        Ok(Ok(coding))
+    }
+}
+
+/// What the client's Accept-Encoding lines say; `first` is null without one.
+unsafe fn client_weights(first: *const ngx_table_elt_t) -> Weights {
+    // SAFETY: nginx links the lines of one name, and they live as long as the request.
+    unsafe {
+        let lines = iter::successors(first.as_ref(), |line| line.next.as_ref());
+        weights(lines.map(|line| line.value.as_bytes()))
+    }
+}
+
+/// The coding for `autocompress on`: of those that the client gives the highest weight, the
+/// first one that the site offers. None if the client takes none of them, or gives the
+/// plain body more weight.
+fn pick(client: &Weights, offered: &[Coding]) -> Option<Coding> {
+    let weight = |coding| match coding {
+        Coding::Gzip => client.gzip,
+    };
+    let mut highest = 0;
+    let mut best = None;
+    for &coding in offered {
+        if weight(coding) > highest {
+            highest = weight(coding);
+            best = Some(coding);
+        }
+    }
+    best.filter(|_| highest >= client.identity)
 }
 
 /// The module's configuration for the location of the request.
@@ -182,9 +272,9 @@ unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
     }
 }
 
-/// Whether stock gzip, which is on, would compress the response for a client that takes
-/// gzip. These are its rules, in its order.
-unsafe fn compressible(r: *mut ngx_http_request_t) -> bool {
+/// Why no client gets the response compressed, if there is a reason. These are the rules of
+/// stock gzip, in its order; only the longest length is ours.
+unsafe fn incompressible(r: *mut ngx_http_request_t) -> Option<Reason> {
     // SAFETY: r is live, see the module comment.
     unsafe {
         let conf = loc_conf(r);
@@ -192,14 +282,24 @@ unsafe fn compressible(r: *mut ngx_http_request_t) -> bool {
         let encoding = (*out).content_encoding;
 
         // The call is only for the other statuses.
-        (matches!(
+        let status = matches!(
             (*out).status as ngx_int_t,
             NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
-        ) || autocompress_angie_status((*out).status) != 0)
-            && (encoding.is_null() || (*encoding).value.len == 0)
-            && ((*out).content_length_n == -1 || (*out).content_length_n >= (*conf).min_length)
-            && !ngx_http_test_content_type(r, &raw mut (*conf).types).is_null()
-            && autocompress_header_only(r) == 0
+        ) || autocompress_angie_status((*out).status) != 0;
+        if !status {
+            return Some(Reason::Status);
+        }
+        if !encoding.is_null() && (*encoding).value.len != 0 {
+            return Some(Reason::Header);
+        }
+        let length = (*out).content_length_n;
+        if length != -1 && (length < (*conf).min_length || length > (*conf).max_length) {
+            return Some(Reason::Length);
+        }
+        if ngx_http_test_content_type(r, &raw mut (*conf).types).is_null() {
+            return Some(Reason::Type);
+        }
+        (autocompress_header_only(r) != 0).then_some(Reason::Status)
     }
 }
 
@@ -324,52 +424,185 @@ unsafe fn pass_unchanged(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed
     }
 }
 
-/// Sets up the compression and marks the response as gzip.
-unsafe fn start(r: *mut ngx_http_request_t) -> Result<(), Failed> {
-    // SAFETY: r is live; ngx_list_push returns room for one header or null.
+/// Sets up the compression and marks the response with the coding.
+unsafe fn start(r: *mut ngx_http_request_t, coding: Coding) -> Result<(), Failed> {
+    // SAFETY: r is live; ngx_list_push returns room for one header or null. nginx only
+    // reads the name of the coding.
     unsafe {
         // The answer to HEAD has the headers of GET, but no body to compress.
         if (*r).method != NGX_HTTP_HEAD {
-            Ctx::attach(r)?;
+            Ctx::attach(r, coding)?;
         }
 
+        let name = ngx_str_t {
+            len: coding.name().len(),
+            data: coding.name().as_ptr().cast_mut(),
+        };
         let out = &raw mut (*r).headers_out;
         let header = allocated(ngx_list_push(&raw mut (*out).headers))?.cast();
-        header.write(content_encoding(1, ngx_string!("gzip")));
+        header.write(content_encoding(1, name));
         (*out).content_encoding = header.as_ptr();
 
-        autocompress_mark_gzip(r);
+        autocompress_mark_compressed(r);
     }
     Ok(())
 }
 
-/// `$gzip_ratio`, with the same rounding and format as nginx's own handler.
+/// What a variable of this module shows.
+#[derive(Clone, Copy)]
+enum Variable {
+    Coding,
+    Level,
+    Ratio,
+    BytesIn,
+    BytesOut,
+    Reason,
+    Accept,
+}
+
+/// The variables; nginx hands their place in this list to `variable()`.
+const VARIABLES: [(ngx_str_t, Variable); 7] = [
+    (ngx_string!("autocompress_coding"), Variable::Coding),
+    (ngx_string!("autocompress_level"), Variable::Level),
+    (ngx_string!("autocompress_ratio"), Variable::Ratio),
+    (ngx_string!("autocompress_bytes_in"), Variable::BytesIn),
+    (ngx_string!("autocompress_bytes_out"), Variable::BytesOut),
+    (ngx_string!("autocompress_reason"), Variable::Reason),
+    (ngx_string!("autocompress_accept"), Variable::Accept),
+];
+
+/// Defines the variables. None if there is no memory.
+///
+/// # Safety
+/// Only for the module's preconfiguration callback, with its live configuration.
+pub unsafe fn add_variables(cf: *mut ngx_conf_t) -> Option<()> {
+    for (place, (mut name, _)) in VARIABLES.into_iter().enumerate() {
+        // SAFETY: see above; nginx copies the name.
+        unsafe {
+            let variable = ngx_http_add_variable(cf, &mut name, NGX_HTTP_VAR_NOCACHEABLE);
+            let variable = variable.as_mut()?;
+            variable.get_handler = Some(self::variable);
+            variable.data = place;
+        }
+    }
+    Some(())
+}
+
+/// The value of a variable of `VARIABLES`. In a subrequest it is that of the main request,
+/// whose body is the one that the client gets.
+unsafe extern "C" fn variable(
+    r: *mut ngx_http_request_t,
+    v: *mut ngx_http_variable_value_t,
+    place: usize,
+) -> ngx_int_t {
+    // SAFETY: r is live, and so is its main request; v is the variable to fill in. For the
+    // facts see `facts()`.
+    unsafe {
+        let r = (*r).main;
+        let facts = facts(r);
+        let sizes = facts.map(|facts| facts.sizes).filter(|sizes| sizes.1 != 0);
+        match VARIABLES[place].1 {
+            Variable::Coding => answer(r, v, facts.map(|facts| facts.coding.name())),
+            Variable::Level => {
+                let level = facts.map(|facts| facts.level).filter(|level| *level != 0);
+                answer(r, v, level)
+            }
+            Variable::Ratio => answer(r, v, sizes.map(Ratio)),
+            Variable::BytesIn => answer(r, v, sizes.map(|sizes| sizes.0)),
+            Variable::BytesOut => answer(r, v, sizes.map(|sizes| sizes.1)),
+            Variable::Reason if (*loc_conf(r)).mode == Mode::Off => answer(r, v, Some("off")),
+            Variable::Reason => {
+                let place = (*context(r)).addr().wrapping_sub(1);
+                answer(r, v, REASONS.get(place))
+            }
+            Variable::Accept => {
+                let accept = Accept(client_weights((*r).headers_in.accept_encoding));
+                answer(r, v, Some(accept))
+            }
+        }
+    }
+}
+
+/// `$gzip_ratio`.
 pub unsafe extern "C" fn gzip_ratio(
     r: *mut ngx_http_request_t,
     v: *mut ngx_http_variable_value_t,
     _data: usize,
 ) -> ngx_int_t {
-    // SAFETY: r is live and v is the variable to fill in. The context is null or
-    // was set by attach(). body_filter() can be on the stack, with a `&mut Ctx`: a
-    // later filter evaluates limit_rate, which can use this variable. So this makes
-    // no reference and reads only the sizes, which are no part of the Ctx. Two u64
-    // and a dot fit in data.
+    // SAFETY: as in `variable()`.
     unsafe {
-        let shared = shared(r);
-        if shared.is_null() || (*shared).sizes.1 == 0 {
+        let gzip = facts(r).filter(|facts| facts.coding == Coding::Gzip && facts.sizes.1 != 0);
+        answer(r, v, gzip.map(|facts| Ratio(facts.sizes)))
+    }
+}
+
+/// How many times smaller a body became, from its two sizes. With the same rounding and
+/// format as nginx's own `$gzip_ratio`.
+struct Ratio((u64, u64));
+
+impl fmt::Display for Ratio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (plain, packed) = self.0;
+        let ratio = (plain * 1000 / packed + 5) / 10;
+        write!(f, "{}.{:02}", ratio / 100, ratio % 100)
+    }
+}
+
+/// The codings that a client accepts, always in the same order.
+struct Accept(Weights);
+
+impl fmt::Display for Accept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Weights {
+            zstd,
+            br,
+            gzip,
+            deflate,
+            ..
+        } = self.0;
+        let mut comma = "";
+        for (name, weight) in [
+            ("zstd", zstd),
+            ("br", br),
+            ("gzip", gzip),
+            ("deflate", deflate),
+        ] {
+            if weight != 0 {
+                write!(f, "{comma}{name}")?;
+                comma = ",";
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fills in a variable: with the value, or with "not found", which a log shows as "-".
+unsafe fn answer(
+    r: *mut ngx_http_request_t,
+    v: *mut ngx_http_variable_value_t,
+    value: Option<impl fmt::Display>,
+) -> ngx_int_t {
+    // The longest value is a ratio: two u64 and a dot.
+    let mut text = [0; 2 * 20 + 1];
+    let mut rest = &mut text[..];
+    if let Some(value) = value {
+        _ = write!(rest, "{value}");
+    }
+    let left = rest.len();
+    let text = &text[..text.len() - left];
+    // SAFETY: r is live, and v is the variable to fill in.
+    unsafe {
+        if text.is_empty() {
             (*v).set_not_found(1);
             return OK;
         }
-        let (plain, packed) = (*shared).sizes;
-        let data: *mut u8 = ngx_pnalloc((*r).pool, 2 * 20 + 1).cast();
+        let data: *mut u8 = ngx_pnalloc((*r).pool, text.len()).cast();
         if data.is_null() {
             return ERROR;
         }
-        let ratio = (plain * 1000 / packed + 5) / 10;
-        let end = ngx_sprintf(data, c"%uL.%02uL".as_ptr(), ratio / 100, ratio % 100);
+        data.copy_from_nonoverlapping(text.as_ptr(), text.len());
         // Length, valid, not cacheable, not found, escape.
-        let len = end.offset_from(data) as u32;
-        (*v)._bitfield_1 = ngx_http_variable_value_t::new_bitfield_1(len, 1, 0, 0, 0);
+        (*v)._bitfield_1 = ngx_http_variable_value_t::new_bitfield_1(text.len() as u32, 1, 0, 0, 0);
         (*v).data = data;
     }
     OK
@@ -379,10 +612,31 @@ pub unsafe extern "C" fn gzip_ratio(
 struct Shared {
     /// `body_filter` has a `&mut` to this while the next filters run.
     ctx: Ctx,
+    /// The variables read this while the next filters run, so it is outside of `Ctx` and
+    /// used through raw pointers only.
+    facts: Facts,
+}
+
+/// What there is to know about a compressed response.
+#[derive(Clone, Copy)]
+struct Facts {
+    coding: Coding,
+    /// The level of the compressor; 0 before there is one.
+    level: u32,
     /// The size of the whole body before and after compression, once it is done.
-    /// `gzip_ratio` reads this while the next filters run, so it is outside of `Ctx`
-    /// and used through raw pointers only.
     sizes: (u64, u64),
+}
+
+/// The facts of a request, if its response is compressed.
+unsafe fn facts(r: *mut ngx_http_request_t) -> Option<Facts> {
+    // SAFETY: r is live. The context was set by attach() if there is one. body_filter() can
+    // be on the stack, with a `&mut Ctx`: a later filter evaluates limit_rate, which can use
+    // a variable. So this makes no reference, and copies only the facts, which are no part
+    // of the Ctx.
+    unsafe {
+        let shared = shared(r);
+        (!shared.is_null()).then(|| (*shared).facts)
+    }
 }
 
 /// Where the response is in the compressor.
@@ -429,7 +683,7 @@ struct Ctx {
     /// What the compressor has read and written so far.
     total: (u64, u64),
     /// The ones in `Shared`.
-    sizes: *mut (u64, u64),
+    facts: *mut Facts,
 }
 
 const _: () = assert!(
@@ -437,10 +691,21 @@ const _: () = assert!(
     "nginx's pools align to a word only, this module needs more"
 );
 
-/// The request's context for this module, or null.
-unsafe fn shared(r: *mut ngx_http_request_t) -> *mut Shared {
+/// The place for the request's context of this module.
+unsafe fn context(r: *mut ngx_http_request_t) -> *mut *mut c_void {
     // SAFETY: r is live, and nginx has a place for every module's context.
-    unsafe { (*(*r).ctx.add(ngx_http_autocompress_filter_module.ctx_index)).cast() }
+    unsafe { (*r).ctx.add(ngx_http_autocompress_filter_module.ctx_index) }
+}
+
+/// The request's context for this module, or null if the response is not compressed. Then
+/// the number of a `Reason` can be in its place, which no object has as its address.
+unsafe fn shared(r: *mut ngx_http_request_t) -> *mut Shared {
+    // SAFETY: r is live.
+    let shared = unsafe { *context(r) };
+    if shared.addr() <= REASONS.len() {
+        return ptr::null_mut();
+    }
+    shared.cast()
 }
 
 /// Runs when nginx destroys the request pool.
@@ -478,8 +743,8 @@ unsafe extern "C" fn filter_body(
     shared: *mut Shared,
 ) -> ngx_int_t {
     // SAFETY: r is live. The context was set by attach(), and only this
-    // call uses the Ctx in it: gzip_ratio(), which the filters after this one can
-    // call, reads only the sizes next to it. A filter that runs before this one can
+    // call uses the Ctx in it: the variables, which the filters after this one can
+    // evaluate, read only the facts next to it. A filter that runs before this one can
     // start a second header pass for the same request
     // (ngx_http_filter_finalize_request), but then this function is not on the stack
     // and nginx has cleared the context. The filters after this one never re-enter it.
@@ -547,7 +812,7 @@ unsafe fn flush_buf(r: *mut ngx_http_request_t) -> Result<*mut ngx_buf_t, Failed
 
 impl Ctx {
     /// Gives the request a context. The length of the response must still be there.
-    unsafe fn attach(r: *mut ngx_http_request_t) -> Result<(), Failed> {
+    unsafe fn attach(r: *mut ngx_http_request_t, coding: Coding) -> Result<(), Failed> {
         // SAFETY: r is live. The cleanup data has room for a Shared, at nginx's
         // word alignment, which is enough: see the assertion above.
         unsafe {
@@ -588,11 +853,16 @@ impl Ctx {
                 nomem: false,
                 failed: false,
                 total: (0, 0),
-                sizes: &raw mut (*shared).sizes,
+                facts: &raw mut (*shared).facts,
             };
-            shared.write(Shared { ctx, sizes: (0, 0) });
+            let facts = Facts {
+                coding,
+                level: 0,
+                sizes: (0, 0),
+            };
+            shared.write(Shared { ctx, facts });
             (*entry).handler = Some(cleanup);
-            *(*r).ctx.add(ngx_http_autocompress_filter_module.ctx_index) = (*entry).data;
+            *context(r) = (*entry).data;
         }
         Ok(())
     }
@@ -608,8 +878,10 @@ impl Ctx {
             level,
             window: self.window,
         });
-        // SAFETY: the log is that of the request pool, which is live.
+        // SAFETY: the log is that of the request pool, which is live. The facts live as long
+        // as the request, and nothing has a reference to them.
         unsafe {
+            (*self.facts).level = level;
             match &taken {
                 Ok((_, used)) => log_line!(
                     NGX_LOG_DEBUG,
@@ -903,13 +1175,13 @@ impl Ctx {
         done: bool,
     ) -> Result<bool, Failed> {
         // SAFETY: r is live, and b is the output buffer that compress() took.
-        // The sizes live as long as the request, and nothing has a reference to them.
+        // The facts live as long as the request, and nothing has a reference to them.
         unsafe {
             self.again = !done;
             match self.op {
                 Op::End if done => {
                     self.done = true;
-                    self.sizes.write(self.total);
+                    (*self.facts).sizes = self.total;
                     self.release();
                     if unread(&*b) == 0 {
                         (*b).set_temporary(0);
