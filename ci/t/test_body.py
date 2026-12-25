@@ -1,4 +1,5 @@
-"""The compressed body: round trips, flushes, slow clients, broken upstreams."""
+"""The compressed body: round trips, flushes, slow clients, broken upstreams. For gzip, and
+for the coding that CODING names."""
 
 import ctypes
 import io
@@ -10,18 +11,16 @@ import subprocess
 import threading
 import time
 import unittest
-import zlib
 from pathlib import Path
 
 import harness
+from codings import ACCEPT, CODING, ON, decoder, only_gzip, unpack
 from harness import (
-    GZIP,
     Flushes,
     Nginx,
     Upstream,
     connect,
     fetch,
-    gunzip,
     read_all,
     wait_for,
     web_root,
@@ -56,8 +55,9 @@ BODIES = {
 PIECES = [NOISE[n : n + n % 3000 + 1] for n in range(0, 12 << 20, 3001)]
 # Each ends inside NEEDLE, so sub_filter holds it back and passes on only a flush.
 PARTIAL = [b"<p>N", b"E", b"E", b"D", b"LE</p>"]
-# Enough for the compressor to write something, and less than a 64k buffer holds.
-STALL = 64 << 10
+# Enough for the compressor to write something, and a buffer that holds more than that. zstd
+# and Brotli compress up to 128 KiB at a time.
+STALL, HOLDS = (64 << 10, "64k") if CODING == "gzip" else (200 << 10, "256k")
 
 # gzip_buffers by location: the default, the smallest, and two others.
 BUFFERS = {"up": (32, 4096), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
@@ -74,6 +74,13 @@ def unknown_first(name):
 def small_first(size):
     """The first buffer for a small body that is all there: level 1 can add more than MARGIN."""
     return size + max(MARGIN, size // 8 + 22)
+
+
+def first_buffer(size):
+    """The same for a body of any size."""
+    if CODING != "gzip":
+        return size + size // 256 + MARGIN
+    return small_first(size) if size <= SMALL else size + MARGIN
 
 
 # Bodies that fit in a buffer of each of those sizes, and one byte more.
@@ -143,6 +150,13 @@ def stalls(request):
 def broken(request):
     request.start_chunked()
     request.chunk(DATA[:5000])
+    request.close_connection = True
+
+
+def cut(request):
+    """Announces more than it sends. zstd writes the length in its header."""
+    request.start(headers={"Content-Length": "100000"})
+    request.wfile.write(DATA[:5000])
     request.close_connection = True
 
 
@@ -220,6 +234,7 @@ def setUpModule():
             "flushes": flushes,
             "pieces": pieces,
             "broken": broken,
+            "cut": cut,
             "partial": partial,
             "stalls": stalls,
         },
@@ -245,7 +260,7 @@ def setUpModule():
     nginx = Nginx(
         f"""
         {buffers}
-        gzip on;
+        {ON}
         gzip_min_length 0;
         gzip_http_version 1.0;
         location /sendfile/ {{ alias {root}/; sendfile on; }}
@@ -269,10 +284,10 @@ class RoundTrip(unittest.TestCase):
         ):
             for size in SIZES:
                 with self.subTest(path=path, size=size):
-                    response = fetch(nginx.port, path.format(size), GZIP)
-                    self.assertEqual(response.headers["content-encoding"], "gzip")
+                    response = fetch(nginx.port, path.format(size), ACCEPT)
+                    self.assertEqual(response.headers["content-encoding"], CODING)
                     # assertEqual would print megabytes.
-                    self.assertTrue(gunzip(response.body) == DATA[:size])
+                    self.assertTrue(unpack(response.body) == DATA[:size])
 
 
 class Buffers(unittest.TestCase):
@@ -281,8 +296,8 @@ class Buffers(unittest.TestCase):
     def fetch(self, path, plain):
         """Returns the compressed size and the buffers used for it."""
         start = len(nginx.module_log())
-        packed = fetch(nginx.port, path, GZIP).body
-        self.assertTrue(gunzip(packed) == plain)
+        packed = fetch(nginx.port, path, ACCEPT).body
+        self.assertTrue(unpack(packed) == plain)
         return len(packed), nginx.output_buffers(start)
 
     def exchange(self, location, length_is, body, size):
@@ -304,7 +319,7 @@ class Buffers(unittest.TestCase):
         """No length, but all of the body is there when its first buffer is made."""
         for name, (number, size) in BUFFERS.items():
             for plain in (1000, size):
-                fitting = min(small_first(plain) if plain <= SMALL else plain + MARGIN, size)
+                fitting = min(first_buffer(plain), size)
                 with self.subTest(name, plain=plain):
                     # nginx makes this page itself and marks its last buffer.
                     path = f"/{name}/ssi/{plain}.html"
@@ -317,23 +332,26 @@ class Buffers(unittest.TestCase):
                     self.assertEqual(buffers, [fitting if number > 1 else size])
 
     def test_large_body_with_its_end(self):
-        """One byte over a buffer, so it is like a body of which the end is not there."""
+        """One byte over a buffer, so it is like a body of which the end is not there. Not for
+        zstd and Brotli, which need a smaller window for a longer body too."""
         for name, (_, size) in BUFFERS.items():
+            first = unknown_first(name) if CODING == "gzip" else size
             with self.subTest(name):
                 path = f"/{name}/ssi/{size + 1}.html"
-                self.assertEqual(self.fetch(path, DATA[: size + 1])[1], [unknown_first(name)])
+                self.assertEqual(self.fetch(path, DATA[: size + 1])[1], [first])
                 _, buffers = self.exchange(name, "together", "data", size + 1)
-                self.assertEqual(buffers, [unknown_first(name)])
+                self.assertEqual(buffers, [first])
 
     def test_more_after_the_end_of_the_upstream(self):
         """SSI adds a file to a page that is all there; a small buffer must not serve both."""
         for name, (number, size) in BUFFERS.items():
             with self.subTest(name):
                 _, buffers = self.fetch(f"/{name}/page", b"start " + NOISE)
-                self.assertEqual(buffers[0], len(b"start ") + MARGIN if number > 1 else size)
+                self.assertEqual(buffers[0], first_buffer(len(b"start ")) if number > 1 else size)
                 self.assertLessEqual(set(buffers[1:]), {size})
                 self.assertLessEqual(len(buffers), number)
 
+    @only_gzip
     def test_bodies_that_just_fit(self):
         """Plain or compressed, one byte around the size of one and of two buffers."""
         for name, (number, size) in BUFFERS.items():
@@ -355,6 +373,7 @@ class Buffers(unittest.TestCase):
                         self.assertLessEqual(len(buffers), number)
                         self.assertEqual(len(buffers) > 1, total > first and number > 1)
 
+    @only_gzip
     def test_small_body_that_does_not_shrink(self):
         """Level 1 adds more than MARGIN to it, and the first buffer has room for that."""
         for length_is in ("known", "together"):
@@ -367,6 +386,7 @@ class Buffers(unittest.TestCase):
             # Not a byte more than needed.
             self.assertEqual(min(spare), 0)
 
+    @only_gzip
     def test_known_body_that_outgrows_its_first_buffer(self):
         for name in ("up/wide", "one/wide"):
             over = set()
@@ -377,6 +397,7 @@ class Buffers(unittest.TestCase):
             self.assertLessEqual({-1, 0, 1}, over)
 
 
+@only_gzip
 class SmallBody(unittest.TestCase):
     """At level 1, nginx's default, a body of up to 1024 bytes runs as level 1 if its
     length is known or all of it is there when its first buffer is made."""
@@ -390,7 +411,7 @@ class SmallBody(unittest.TestCase):
         origin = f"http://127.0.0.1:{upstream.port}"
         self.nginx = Nginx(
             f"""
-            gzip on;
+            {ON}
             gzip_min_length 0;
             location /file/ {{ alias {root}/; }}
             location /ssi/ {{ alias {root}/; ssi on; }}
@@ -437,8 +458,8 @@ class SmallBody(unittest.TestCase):
         """Returns the compressed body and the levels it was compressed at."""
         server = server or self.nginx
         start = len(server.module_log())
-        packed = fetch(server.port, path, GZIP).body
-        self.assertEqual(gunzip(packed), plain)
+        packed = fetch(server.port, path, ACCEPT).body
+        self.assertEqual(unpack(packed), plain)
         log = "\n".join(server.module_log(start))
         return packed, [int(level) for level in re.findall(r"compressor \w+, level (\d)", log)]
 
@@ -527,7 +548,7 @@ class Flush(unittest.TestCase):
         """What is left goes out when nginx calls the filters again, without data."""
         small_socket = Nginx(
             f"""
-            gzip on;
+            {ON}
             gzip_http_version 1.0;
             proxy_buffering off;
             proxy_buffer_size 64k;  # a whole piece, so that no other data follows
@@ -541,44 +562,44 @@ class Flush(unittest.TestCase):
         self.check_flushes(small_socket.port, "/flushes", receive_buffer=4096)
 
     def check_flushes(self, port, path, **options):
-        # HTTP/1.0: the body is the bare gzip stream.
-        with connect(port, path, GZIP, version="1.0", **options) as sock:
+        # HTTP/1.0: the body is the bare stream.
+        with connect(port, path, ACCEPT, version="1.0", **options) as sock:
             head = b""
             while b"\r\n\r\n" not in head:
                 part = sock.recv(1)
                 self.assertTrue(part, "the header ended before its blank line")
                 head += part
-            decoder = zlib.decompressobj(31)
+            stream = decoder()
             for number, piece in enumerate(flushes.pieces):
                 plain = b""
                 while len(plain) < len(piece):
                     part = sock.recv(65536)
                     self.assertTrue(part, f"piece {number} did not arrive")
-                    plain += decoder.decompress(part)
+                    plain += stream.decompress(part)
                 self.assertEqual(plain, piece)
-                self.assertFalse(decoder.eof)
+                self.assertFalse(stream.eof)
                 flushes.decoded.release()
-            self.assertEqual(decoder.decompress(read_all(sock)), b"")
-            self.assertTrue(decoder.eof)
+            self.assertEqual(stream.decompress(read_all(sock)), b"")
+            self.assertTrue(stream.eof)
 
     def test_flushes_without_data(self):
         start = len(nginx.log_text())
-        response = fetch(nginx.port, "/sub/partial", GZIP)
+        response = fetch(nginx.port, "/sub/partial", ACCEPT)
         self.assertNotIn("[alert]", nginx.log_text()[start:])
-        self.assertEqual(gunzip(response.body), b"<p>thread</p>")
+        self.assertEqual(unpack(response.body), b"<p>thread</p>")
 
     def test_broken_upstream_does_not_end_the_body(self):
-        for path in ("/up/broken", "/up/flushed/broken"):
+        for path in ("/up/broken", "/up/flushed/broken", "/up/cut", "/up/flushed/cut"):
             with self.subTest(path):
-                response = fetch(nginx.port, path, GZIP)
+                response = fetch(nginx.port, path, ACCEPT)
                 self.assertEqual(response.status, 200)
-                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertEqual(response.headers["content-encoding"], CODING)
                 self.assertTrue(response.wire)
                 self.assertNotIn(b"\r\n0\r\n\r\n", response.raw)
-                raw = read_all(connect(nginx.port, path, GZIP, version="1.0"))
-                decoder = zlib.decompressobj(31)
-                decoder.decompress(raw.partition(b"\r\n\r\n")[2])
-                self.assertFalse(decoder.eof)
+                raw = read_all(connect(nginx.port, path, ACCEPT, version="1.0"))
+                stream = decoder()
+                stream.decompress(raw.partition(b"\r\n\r\n")[2])
+                self.assertFalse(stream.eof)
 
 
 class NoBuffer(unittest.TestCase):
@@ -590,9 +611,9 @@ class NoBuffer(unittest.TestCase):
         root = web_root({"page.html": page}, self.addCleanup)
         self.nginx = Nginx(
             f"""
-            gzip on;
+            {ON}
             gzip_http_version 1.0;
-            gzip_buffers 1 64k;
+            gzip_buffers 1 {HOLDS};
             location /many/ {{
                 alias {root}/;
                 ssi on;
@@ -614,27 +635,27 @@ class NoBuffer(unittest.TestCase):
 
     def early(self, path, wait):
         """What a client can unpack while the upstream waits, then checks the rest."""
-        # HTTP/1.0: the body is the bare gzip stream.
-        with connect(self.nginx.port, path, GZIP, version="1.0") as sock:
+        # HTTP/1.0: the body is the bare stream.
+        with connect(self.nginx.port, path, ACCEPT, version="1.0") as sock:
             sock.settimeout(wait)
             received, plain = b"", b""
-            decoder = zlib.decompressobj(31)
+            stream = decoder()
             try:
                 while not plain:
                     part = sock.recv(65536)
                     self.assertTrue(part, "the response ended early")
                     received += part
                     body = received.partition(b"\r\n\r\n")[2]
-                    decoder = zlib.decompressobj(31)
-                    plain = decoder.decompress(body)
+                    stream = decoder()
+                    plain = stream.decompress(body)
             except TimeoutError:
                 pass
             finally:
                 go_on.release()
-            self.assertFalse(decoder.eof)
+            self.assertFalse(stream.eof)
             sock.settimeout(30)
             whole = (received + read_all(sock)).partition(b"\r\n\r\n")[2]
-        self.assertTrue(gunzip(whole) == DATA[:STALL])
+        self.assertTrue(unpack(whole) == DATA[:STALL])
         return plain
 
     def test_output_arrives_while_the_upstream_waits(self):
@@ -642,10 +663,11 @@ class NoBuffer(unittest.TestCase):
         self.assertTrue(plain)
         self.assertTrue(DATA.startswith(plain))
 
+    @only_gzip
     def test_output_larger_than_a_buffer_does_not_wait(self):
         """Fails if the filter does not call the compressor again after a full buffer.
         That has all of the input by then, so nothing else would make it go on."""
-        with connect(self.nginx.port, "/many/page.html", GZIP, version="1.0") as sock:
+        with connect(self.nginx.port, "/many/page.html", ACCEPT, version="1.0") as sock:
             received = b""
             try:
                 # 67 KiB of output can come before the end, 50 without those calls.
@@ -656,18 +678,18 @@ class NoBuffer(unittest.TestCase):
             finally:
                 go_on.release()
             received += read_all(sock)
-        self.assertTrue(gunzip(received.partition(b"\r\n\r\n")[2]) == DATA[:STALL] * 2)
+        self.assertTrue(unpack(received.partition(b"\r\n\r\n")[2]) == DATA[:STALL] * 2)
 
     def test_without_it_output_waits_for_a_full_buffer(self):
         self.assertEqual(self.early("/off/", 1), b"")
 
     def test_one_small_buffer_and_a_slow_client(self):
         size = 4 * MIB
-        sock = connect(self.nginx.port, f"/small/noise/{size}", GZIP, receive_buffer=4096)
+        sock = connect(self.nginx.port, f"/small/noise/{size}", ACCEPT, receive_buffer=4096)
         self.addCleanup(sock.close)
         time.sleep(0.3)
         body = harness.Response(read_all(sock)).body
-        self.assertTrue(gunzip(body) == NOISE[:size])
+        self.assertTrue(unpack(body) == NOISE[:size])
         self.assertNotIn("[alert]", self.nginx.log_text())
 
 
@@ -700,14 +722,14 @@ class SlowClient(unittest.TestCase):
         }.items():
             with self.subTest(path):
                 start = len(nginx.module_log())
-                sock = connect(nginx.port, path, GZIP, receive_buffer=4096)
+                sock = connect(nginx.port, path, ACCEPT, receive_buffer=4096)
                 self.addCleanup(sock.close)
                 wait_for(lambda first=start: nginx.output_buffers(first), "output")
                 # A slow worker may still be filling the sockets; a spinning one never rests,
                 # also on a busy host, where it mostly waits for the CPU.
                 wait_for(self.worker_rests, "an idle worker: the worker is spinning", 60)
                 body = harness.Response(read_all(sock)).body
-                self.assertTrue(gunzip(body) == NOISE)
+                self.assertTrue(unpack(body) == NOISE)
                 buffers = nginx.output_buffers(start)
                 self.assertLessEqual(len(buffers), number)
                 # nginx itself may stop passing on an upstream's data before that.
@@ -719,12 +741,12 @@ class SlowClient(unittest.TestCase):
         for name in BUFFERS:
             with self.subTest(name):
                 start = len(nginx.module_log())
-                sock = connect(nginx.port, f"/{name}/flushed/pieces", GZIP, receive_buffer=4096)
+                sock = connect(nginx.port, f"/{name}/flushed/pieces", ACCEPT, receive_buffer=4096)
                 self.addCleanup(sock.close)
                 time.sleep(0.3)
                 self.assertNotIn("compressor returned", "\n".join(nginx.module_log(start)))
                 body = harness.Response(read_all(sock)).body
-                self.assertTrue(gunzip(body) == b"".join(PIECES))
+                self.assertTrue(unpack(body) == b"".join(PIECES))
 
 
 class PoolMemory(unittest.TestCase):
@@ -756,12 +778,12 @@ class PoolMemory(unittest.TestCase):
     def test_long_response(self):
         pages = {"short.html": bytes(self.SHORT), "long.html": bytes(self.LONG)}
         root = web_root(pages, self.addCleanup)
-        server = Nginx(f"gzip on; output_buffers 1 {self.READ};", root, self.addCleanup)
+        server = Nginx(f"{ON} output_buffers 1 {self.READ};", root, self.addCleanup)
         peaks = []
         for name, plain in pages.items():
-            sock = connect(server.port, f"/{name}", GZIP)
+            sock = connect(server.port, f"/{name}", ACCEPT)
             sock.settimeout(300)
-            self.assertTrue(gunzip(harness.Response(read_all(sock)).body) == plain)
+            self.assertTrue(unpack(harness.Response(read_all(sock)).body) == plain)
             peaks.append(self.peak(server))
         self.assertLess(peaks[1] - peaks[0], self.MAX_GROWTH)
 
@@ -796,7 +818,7 @@ class Tls(unittest.TestCase):
             f"""
             ssl_certificate {certificate};
             ssl_certificate_key {key};
-            gzip on;
+            {ON}
             gzip_min_length 0;
             gzip_http_version 1.0;
             location = /page.html {{ ssi on; gzip_buffers 1 1k; }}
@@ -823,14 +845,14 @@ class Tls(unittest.TestCase):
         sock = connect_tcp(self.nginx.port)
         self.addCleanup(sock.close)
         tls = TlsClient(sock, context)
-        tls.send(f"GET {path} HTTP/1.0\r\nAccept-Encoding: gzip\r\n\r\n".encode())
+        tls.send(f"GET {path} HTTP/1.0\r\nAccept-Encoding: {CODING}\r\n\r\n".encode())
         return tls
 
     def test_flush_ends_with_its_buffer(self):
         """Only the first output buffer is flushed; it is used for all the others too."""
         tls = self.request("/page.html")
         response = harness.Response(tls.read_all())
-        self.assertTrue(gunzip(response.body) == b"small" + self.BULK)
+        self.assertTrue(unpack(response.body) == b"small" + self.BULK)
         # A flush ends a TLS record; without one nginx fills them, 16 KB each.
         self.assertLess(tls.data_records, 2 * len(response.raw) / 16384)
 

@@ -1,0 +1,203 @@
+"""A large body must not hold up the other connections of the worker: the filter pauses, and
+goes on when nginx's event loop comes back. For gzip, and for the coding that CODING names.
+"""
+
+import random
+import re
+import socket
+import struct
+import threading
+import unittest
+
+from codings import ACCEPT, ON, decoder, unpack
+from harness import Nginx, Upstream, connect, fetch, read_all, wait_for, web_root
+
+MIB = 1 << 20
+# Hex digits, which are hard work, and in one buffer: nginx gives the filter all of it at once.
+DATA = random.Random(1).randbytes(8 * MIB).hex().encode()
+SMALL = b"small page " * 100
+# What the upstream of /waits/ sends before it waits for the client.
+EARLY = 4 * MIB
+
+go_on = threading.Semaphore(0)
+
+
+def large(request):
+    request.reply(DATA)
+
+
+def chunked(request):
+    request.chunks([DATA[: 8 * MIB], DATA[8 * MIB :]])
+
+
+def waits(request):
+    """Sends the rest once the client has unpacked most of what came before."""
+    request.start_chunked()
+    request.chunk(DATA[:EARLY])
+    go_on.acquire(timeout=60)
+    request.chunk(DATA[EARLY:])
+    request.chunk(b"")
+
+
+class FastCgi:
+    """An application that sends DATA. As much of the protocol as nginx needs for that."""
+
+    STDIN, STDOUT, END_REQUEST = 5, 6, 3
+
+    def __init__(self, add_cleanup):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        add_cleanup(self.listener.close)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                sock, _ = self.listener.accept()
+            except OSError:
+                return
+            with sock, sock.makefile("rb") as stream:
+                # The request ends with an empty record for its body.
+                while True:
+                    _, kind, _, length, padding, _ = struct.unpack("!BBHHBB", stream.read(8))
+                    stream.read(length + padding)
+                    if kind == self.STDIN and not length:
+                        break
+                body = b"Content-Type: text/html\r\n\r\n" + DATA
+                for start in range(0, len(body), 32768):
+                    self.record(sock, self.STDOUT, body[start : start + 32768])
+                self.record(sock, self.STDOUT, b"")
+                self.record(sock, self.END_REQUEST, bytes(8))
+
+    @staticmethod
+    def record(sock, kind, data):
+        sock.sendall(struct.pack("!BBHHBB", 1, kind, 1, len(data), 0, 0) + data)
+
+
+def setUpModule():
+    global nginx
+    root = web_root({"large.html": DATA, "small.html": SMALL}, unittest.addModuleCleanup)
+    upstream = Upstream(
+        {"large": large, "chunked": chunked, "waits": waits}, unittest.addModuleCleanup
+    )
+    application = FastCgi(unittest.addModuleCleanup)
+    up = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
+    # The buffers are large, so that not nginx makes the pauses.
+    nginx = Nginx(
+        f"""
+        {ON}
+        gzip_http_version 1.0;
+        gzip_buffers 64 256k;
+        output_buffers 1 32m;
+        location /proxy/ {{ {up} proxy_buffers 16 1m; proxy_busy_buffers_size 8m; }}
+        location /flushed/ {{ {up} proxy_buffering off; }}
+        location /no_buffer/ {{
+            {up}
+            gzip_no_buffer on;
+            # nginx itself holds back one that is not full.
+            proxy_buffers 256 32k;
+            proxy_busy_buffers_size 7m;
+        }}
+        location /fastcgi {{ fastcgi_pass 127.0.0.1:{application.port}; }}
+        """,
+        root,
+        unittest.addModuleCleanup,
+    )
+
+
+class Slice(unittest.TestCase):
+    def pauses(self, start):
+        """How many bytes there were in each slice since then."""
+        log = "\n".join(nginx.module_log(start))
+        return [int(size) for size in re.findall(r"pause after (\d+) bytes", log)]
+
+    def test_body_is_whole_after_many_pauses(self):
+        for path in ("/large.html", "/proxy/large", "/proxy/chunked", "/fastcgi"):
+            with self.subTest(path):
+                start = len(nginx.module_log())
+                self.assertTrue(unpack(fetch(nginx.port, path, ACCEPT).body) == DATA)
+                self.assertGreater(len(self.pauses(start)), 5)
+
+    def test_without_proxy_buffering(self):
+        """nginx has little of the body at a time then, so there may be no pause."""
+        for name in ("large", "chunked"):
+            with self.subTest(name):
+                self.assertTrue(unpack(fetch(nginx.port, f"/flushed/{name}", ACCEPT).body) == DATA)
+
+    def test_other_connections_get_their_turn(self):
+        """Without the pause the filter would compress all of the large body in one go: nginx
+        has it in one buffer, and there are enough output buffers."""
+        done = threading.Event()
+        bodies = []
+
+        def read():
+            bodies.append(fetch(nginx.port, "/large.html", ACCEPT).body)
+            done.set()
+
+        start = len(nginx.module_log())
+        reader = threading.Thread(target=read)
+        reader.start()
+        self.addCleanup(reader.join)
+        wait_for(lambda: "compressor" in "\n".join(nginx.module_log(start)), "the start", 60)
+        while not done.is_set():
+            self.assertEqual(unpack(fetch(nginx.port, "/small.html", ACCEPT).body), SMALL)
+        reader.join()
+        self.assertTrue(unpack(bodies[0]) == DATA)
+        log = nginx.module_log(start)
+        # Only the large response has buffers of this size, and only that is long enough to
+        # pause. Without a pause they come one right after the other.
+        large_one = [
+            n
+            for n, line in enumerate(log)
+            if re.match(r"output buffer \d+, 262144|pause after", line)
+        ]
+        between = log[large_one[0] : large_one[-1]]
+        served = sum("compressor returned" in line for line in between)
+        self.assertGreater(served, 5)
+
+    def test_client_that_leaves_during_a_pause(self):
+        """nginx still has the event of the pause then. Valgrind sees what is used after it
+        was freed."""
+        start = len(nginx.module_log())
+        for _ in range(10):
+            begin = len(nginx.module_log())
+            sock = connect(nginx.port, "/large.html", ACCEPT)
+            wait_for(lambda first=begin: self.pauses(first), "a pause", 60)
+            # A reset, so that nginx finds out at the next write.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            sock.close()
+            wait_for(
+                lambda first=begin: "returned" in "\n".join(nginx.module_log(first)),
+                "the compressor",
+                60,
+            )
+        self.assertEqual(unpack(fetch(nginx.port, "/small.html", ACCEPT).body), SMALL)
+        log = "\n".join(nginx.module_log(start))
+        self.assertIn("other responses take 0 bytes", log)
+
+    def test_no_buffer_and_an_upstream_that_waits(self):
+        """Fails with a pause here: what is left of the input would wait with the upstream."""
+        # HTTP/1.0: the body is the bare stream.
+        with connect(nginx.port, "/no_buffer/waits", ACCEPT, version="1.0") as sock:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                part = sock.recv(1)
+                self.assertTrue(part, "the header ended before its blank line")
+                head += part
+            stream = decoder()
+            plain = b""
+            try:
+                # The compressor itself can hold up to a window.
+                while len(plain) < EARLY - MIB:
+                    part = sock.recv(65536)
+                    self.assertTrue(part, "the response ended early")
+                    plain += stream.decompress(part)
+            finally:
+                go_on.release()
+            plain += stream.decompress(read_all(sock))
+        self.assertTrue(stream.eof)
+        self.assertTrue(plain == DATA)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,16 +7,15 @@ use std::cell::RefCell;
 
 use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, get_error_name, get_frame_content_size};
 
-use crate::cache::{self, Compressor, idle, put};
-use crate::codec::zstd::Zstd;
+use crate::cache::{self, Compressor, idle};
 use crate::codec::{Codec, CodecError, Encoder, Kind, Op, Wrapper};
 use crate::contract::{AMPLE, Outcome, check};
-use crate::{Cut, feed, noise, step, text};
+use crate::{Cut, feed, finish, noise, put, step, text};
 
 /// Of each way that libzstd has to search, one level.
 const LEVELS: [i32; 9] = [-7, -1, 1, 3, 5, 7, 13, 17, 19];
 
-fn kind(level: u32, window: u8) -> Kind {
+fn kind(level: i32, window: u8) -> Kind {
     Kind {
         codec: Codec::Zstd,
         wrapper: Wrapper::None,
@@ -25,13 +24,12 @@ fn kind(level: u32, window: u8) -> Kind {
     }
 }
 
-fn take(level: u32, window: u8) -> (Compressor, bool) {
+fn take(level: i32, window: u8) -> (Compressor, bool) {
     cache::take(kind(level, window)).expect("no compressor")
 }
 
-/// Any level, also those below 0, for which `Kind` has no room yet.
 fn encoder(level: i32, window: u8) -> Encoder {
-    Encoder::Zstd(Zstd::new(level, window).expect("no compressor"))
+    Encoder::new(kind(level, window)).expect("no compressor")
 }
 
 /// Unpacks as much of a frame as there is, as a client that keeps no more than 2 to the
@@ -107,13 +105,12 @@ fn the_output_needs_no_larger_window() {
         let plain = noise(distance).repeat(2);
         for level in [-1, 1, 6] {
             let mut encoder = encoder(level, window);
-            let mut packed = vec![0; plain.len() + AMPLE];
+            let mut packed = vec![0; AMPLE];
             // In two steps, or libzstd knows the length and may take a smaller window.
             let first = encoder.step(&plain[..1], &mut packed, Op::Run).unwrap();
-            let rest = &mut packed[first.written..];
-            let second = encoder.step(&plain[1..], rest, Op::End).unwrap();
-            assert!(first.done && second.done);
-            packed.truncate(first.written + second.written);
+            assert!(first.done);
+            packed.truncate(first.written);
+            packed.extend(finish(&mut encoder, &plain[1..], AMPLE));
 
             let case = format!("level {level}, window {window}");
             let unpacked = unpack_in_window(&packed, window);
@@ -132,17 +129,17 @@ fn the_output_needs_no_larger_window() {
 fn other_levels_and_windows_are_refused() {
     for (level, window) in [(-8, 19), (20, 19), (3, 9), (3, 24), (3, 255)] {
         assert!(
-            Zstd::new(level, window).is_err(),
+            Encoder::new(kind(level, window)).is_err(),
             "level {level}, window {window}"
         );
     }
     for (level, window) in [(-7, 10), (19, 23)] {
         assert!(
-            Zstd::new(level, window).is_ok(),
+            Encoder::new(kind(level, window)).is_ok(),
             "level {level}, window {window}"
         );
     }
-    assert!(Encoder::new(kind(u32::MAX, 19)).is_err());
+    assert!(Encoder::new(kind(i32::MIN, 19)).is_err());
     let gzip = Kind {
         wrapper: Wrapper::Gzip,
         ..kind(3, 19)
@@ -284,7 +281,7 @@ fn a_response_that_was_cut_off_leaves_nothing_behind() {
 }
 
 /// A compressor that no response used before.
-fn cache_miss(level: u32, window: u8) -> Compressor {
+fn cache_miss(level: i32, window: u8) -> Compressor {
     std::thread::spawn(move || take(level, window).0)
         .join()
         .unwrap()

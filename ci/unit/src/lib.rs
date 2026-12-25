@@ -12,25 +12,33 @@
 #[path = "../../../src/cache.rs"]
 mod cache;
 #[path = "../../../src/codec/mod.rs"]
+#[expect(dead_code, reason = "tests/allocation.rs has the estimates of memory")]
 mod codec;
 
 mod brotli;
 mod contract;
 mod zstd;
 
-use cache::{Compressor, clear, idle, memory, put};
+use cache::{Compressor, Share, clear, idle, in_use, memory, reserve};
 use codec::{Codec, Kind, Op, Step, Wrapper};
 use flate2::{Decompress, FlushDecompress, Status};
 
-fn take(level: u32) -> (Compressor, bool) {
+/// So much that only the number of idle compressors counts.
+const BUDGET: usize = 1 << 30;
+
+fn put(compressor: Compressor, ended: bool) {
+    cache::put(compressor, ended, BUDGET);
+}
+
+fn take(level: i32) -> (Compressor, bool) {
     take_window(level, 15)
 }
 
-fn take_window(level: u32, window: u8) -> (Compressor, bool) {
+fn take_window(level: i32, window: u8) -> (Compressor, bool) {
     cache::take(gzip_kind(level, window)).expect("no memory")
 }
 
-fn gzip_kind(level: u32, window: u8) -> Kind {
+fn gzip_kind(level: i32, window: u8) -> Kind {
     Kind {
         codec: Codec::Gzip,
         wrapper: Wrapper::Gzip,
@@ -40,7 +48,7 @@ fn gzip_kind(level: u32, window: u8) -> Kind {
 }
 
 /// The same for deflate.
-fn zlib_kind(level: u32, window: u8) -> Kind {
+fn zlib_kind(level: i32, window: u8) -> Kind {
     Kind {
         wrapper: Wrapper::Zlib,
         ..gzip_kind(level, window)
@@ -70,10 +78,26 @@ fn step(compressor: &mut Compressor, input: &[u8], room: usize, op: Op) -> (Step
 
 fn compress(compressor: &mut Compressor, plain: &[u8]) -> Vec<u8> {
     // Level 1 makes up to 9 bits of a byte.
-    let room = plain.len() * 9 / 8 + 1024;
-    let (step, packed) = step(compressor, plain, room, Op::End);
-    assert!(step.done, "{step:?}");
-    packed
+    finish(&mut compressor.encoder, plain, plain.len() / 8 + 1024)
+}
+
+/// Compresses what is left of a body, with room for this much more than its own size. A step
+/// takes a part of a long body only.
+fn finish(encoder: &mut codec::Encoder, plain: &[u8], more: usize) -> Vec<u8> {
+    let mut out = vec![0; plain.len() + more];
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let step = encoder
+            .step(&plain[read..], &mut out[written..], Op::End)
+            .expect("compression failed");
+        read += step.read;
+        written += step.written;
+        if step.done {
+            out.truncate(written);
+            return out;
+        }
+        assert!(step.read != 0, "{step:?}");
+    }
 }
 
 /// Unpacks exactly one complete gzip member.
@@ -238,7 +262,7 @@ fn the_compressor_that_is_idle_longest_makes_room() {
 
 /// Has one response of each level under way at once. Returns how many compressors
 /// were created for them.
-fn at_once(levels: &[u32]) -> usize {
+fn at_once(levels: &[i32]) -> usize {
     let taken: Vec<_> = levels.iter().map(|&level| take(level)).collect();
     let created = taken.iter().filter(|(_, used)| !used).count();
     for (compressor, _) in taken {
@@ -348,13 +372,136 @@ fn the_memory_of_idle_compressors_is_counted_in_bytes() {
     assert_eq!(memory(), 0);
 }
 
-const LEVELS: core::ops::RangeInclusive<u32> = 1..=9;
+/// Fails if `put` keeps more bytes than a quarter of the budget, frees more than it has to,
+/// or keeps one that is larger than that by itself.
+#[test]
+fn idle_compressors_take_a_quarter_of_the_budget() {
+    let size = take(2).0.encoder.size();
+    // Room for three.
+    let budget = 4 * (3 * size + 100);
+    let all = [3, 4, 5, 2].map(|level| take(level).0);
+    for (n, compressor) in all.into_iter().enumerate() {
+        cache::put(compressor, true, budget);
+        assert_eq!(idle(), 3.min(n + 1));
+        assert_eq!(memory(), 3.min(n + 1) * size);
+    }
+    assert!(!take(3).1, "the oldest one is still there");
+    for level in [4, 5, 2] {
+        assert!(take(level).1, "level {level} is gone");
+    }
+
+    // Exactly as much, and one byte less.
+    cache::put(take(2).0, true, 4 * size);
+    assert_eq!(idle(), 1);
+    cache::put(take(3).0, true, 4 * size - 4);
+    assert_eq!(
+        (idle(), memory()),
+        (1, size),
+        "it took the place of another one"
+    );
+    assert!(take(2).1);
+}
+
+/// Fails if `reserve` counts wrong, leaves the idle ones out, or frees one too many.
+#[test]
+fn a_response_that_does_not_fit_in_the_budget_is_refused() {
+    let size = take(2).0.encoder.size();
+    let budget = 10 * size;
+    let mut first = reserve(4 * size, budget).expect("nothing is in use");
+    for level in [3, 4] {
+        put(take(level).0, true);
+    }
+    // 4 in use and 2 idle: these 4 fit beside them, and one byte more does not.
+    let second = reserve(4 * size, budget).expect("there is room");
+    assert_eq!((in_use(), idle()), (8 * size, 2));
+    let third = reserve(1, budget).expect("an idle one can go");
+    assert_eq!((in_use(), idle()), (8 * size + 1, 1));
+    assert!(!take(3).1, "not the oldest one was freed");
+
+    // Too much for the budget, whatever is freed: then nothing is.
+    assert!(reserve(2 * size, budget).is_none());
+    assert!(reserve(usize::MAX, budget).is_none());
+    assert_eq!((in_use(), idle()), (8 * size + 1, 1));
+    drop(third);
+    assert!(reserve(2 * size, budget).is_some());
+    assert_eq!(idle(), 0);
+
+    // The estimate makes way for the real number, and the end gives all back.
+    first.set(size);
+    assert_eq!(in_use(), 5 * size);
+    drop(first);
+    drop(second);
+    assert_eq!(in_use(), 0);
+    let mut share = Share::default();
+    share.set(3);
+    assert_eq!(in_use(), 3);
+    drop(share);
+    assert_eq!(in_use(), 0);
+}
+
+/// Fails if `most_output` is less than a body takes: the filter would send it in two buffers,
+/// the second one almost empty.
+#[test]
+fn a_body_fits_in_the_room_that_is_foreseen() {
+    let zstd = Kind {
+        codec: Codec::Zstd,
+        wrapper: Wrapper::None,
+        ..gzip_kind(3, 19)
+    };
+    let brotli = Kind {
+        codec: Codec::Brotli,
+        ..zstd
+    };
+    let kinds = LEVELS
+        .flat_map(|level| [gzip_kind(level, 15), zlib_kind(level, 15)])
+        .chain((-7..=19).flat_map(|level| {
+            [10, 19].map(|window| Kind {
+                level,
+                window,
+                ..zstd
+            })
+        }))
+        .chain((0..=11).flat_map(|level| {
+            [10, 19].map(|window| Kind {
+                level,
+                window,
+                ..brotli
+            })
+        }));
+    let noise = noise(70_000);
+    for kind in kinds {
+        for length in [0, 1, 100, 1000, 1024, 5000, 16_384, 32_768, 65_536, 70_000] {
+            let mut encoder = codec::Encoder::new(kind).expect("no compressor");
+            let mut out = vec![0; kind.most_output(length)];
+            let (mut read, mut written, mut done) = (0, 0, false);
+            // A step takes 64 KiB at most.
+            for _ in 0..2 {
+                let step = encoder
+                    .step(&noise[read..length], &mut out[written..], Op::End)
+                    .expect("compression failed");
+                read += step.read;
+                written += step.written;
+                done = step.done;
+                if done {
+                    break;
+                }
+            }
+            assert!(
+                done,
+                "{kind:?}: {length} bytes need more than {}",
+                out.len()
+            );
+        }
+    }
+}
+
+const LEVELS: core::ops::RangeInclusive<i32> = 1..=9;
 /// What nginx allows for `gzip_window`: 512 bytes to 32 KiB.
 const WINDOWS: core::ops::RangeInclusive<u8> = 9..=15;
 
 /// Whether `put` keeps a compressor of this level: at level 1, `reset` is not enough
 /// after a stream that did not end.
-fn kept(level: u32, ended: bool) -> bool {
+fn kept(level: i32, ended: bool) -> bool {
     level != 1 || ended
 }
 
@@ -548,7 +695,7 @@ fn a_level_1_stream_cut_off_anywhere_leaves_correct_data() {
 }
 
 /// A compressor that no response used before.
-fn cache_miss(level: u32, window: u8) -> Compressor {
+fn cache_miss(level: i32, window: u8) -> Compressor {
     std::thread::spawn(move || take_window(level, window).0)
         .join()
         .unwrap()

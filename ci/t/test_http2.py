@@ -1,4 +1,5 @@
-"""Over HTTP/2: whole and flushed responses, resets, several streams and small windows."""
+"""Over HTTP/2: whole and flushed responses, resets, several streams and small windows.
+For gzip, and for the coding that CODING names."""
 
 import random
 import re
@@ -6,9 +7,9 @@ import socket
 import struct
 import subprocess
 import unittest
-import zlib
 
-from harness import Flushes, Nginx, Upstream, gunzip, wait_for, web_root
+from codings import CODING, ON, decoder, unpack
+from harness import Flushes, Nginx, Upstream, wait_for, web_root
 
 # Frame types and flags, RFC 9113 section 6.
 DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6, 7, 8
@@ -62,10 +63,10 @@ class H2:
         self.sock.sendall(head + payload)
 
     def request(self, path, headers=()):
-        """A GET from a client that takes gzip. headers are pairs, with lower-case names."""
+        """A GET from a client that takes this coding. headers are pairs, with lower-case names."""
         stream, self.next_id = self.next_id, self.next_id + 2
         # :method GET and :scheme http are whole entries of the static table.
-        block = b"\x82\x86" + literal(4, path) + literal(1, "test") + literal(16, "gzip")
+        block = b"\x82\x86" + literal(4, path) + literal(1, "test") + literal(16, CODING)
         block += b"".join(field(name, value) for name, value in headers)
         self.streams[stream] = {"body": b"", "window": self.window, "done": False, "headers": b""}
         self.send(HEADERS, END_STREAM | END_HEADERS, stream, block)
@@ -132,7 +133,7 @@ class H2:
         # :status 200 is entry 8 of the static table.
         if 0x88 not in state["headers"][:4]:
             raise AssertionError(f"not a 200: {state['headers'][:16]!r}")
-        return gunzip(state["body"])
+        return unpack(state["body"])
 
 
 def setUpModule():
@@ -144,10 +145,11 @@ def setUpModule():
         (root / path[1:]).write_bytes(body)
     upstream = Upstream({"flushes": flushes}, unittest.addModuleCleanup)
     rate_log = root / "rate.log"
+    ratio = "$gzip_ratio" if CODING == "gzip" else "$autocompress_ratio"
     nginx = Nginx(
         f"""
         http2 on;
-        gzip on;
+        {ON}
         gzip_min_length 0;
         location /limited/ {{
             alias {root}/;
@@ -161,8 +163,8 @@ def setUpModule():
         unittest.addModuleCleanup,
         # 100m only without a ratio, after the header went out: in the body filter.
         # Both rates are too high to slow a test down.
-        outer="""
-        map "$gzip_ratio $bytes_sent" $rate { "~^ [1-9]" 100m; default 200m; }
+        outer=f"""
+        map "{ratio} $bytes_sent" $rate {{ "~^ [1-9]" 100m; default 200m; }}
         log_format rate "$rate";
         """,
     )
@@ -186,11 +188,11 @@ class Http2(unittest.TestCase):
         client.finish(stream)
         self.assertTrue(client.body(stream) == NOISE)
 
-    def test_headers_say_gzip(self):
+    def test_headers_say_so(self):
         """curl reads the header block, which the small client above does not."""
         result = subprocess.run(
             ["curl", "-sS", "--http2-prior-knowledge", "-m", str(PATIENCE), "-D", "-"]
-            + ["-H", "Accept-Encoding: gzip", f"http://127.0.0.1:{nginx.port}/small.html"],
+            + ["-H", f"Accept-Encoding: {CODING}", f"http://127.0.0.1:{nginx.port}/small.html"],
             capture_output=True,
             check=True,
         )
@@ -198,12 +200,12 @@ class Http2(unittest.TestCase):
         lines = head.lower().split(b"\r\n")
         self.assertEqual(lines[0].split()[:2], [b"http/2", b"200"])
         encodings = [line for line in lines if line.startswith(b"content-encoding:")]
-        self.assertEqual(encodings, [b"content-encoding: gzip"])
+        self.assertEqual(encodings, [f"content-encoding: {CODING}".encode()])
         self.assertIn(b"vary: accept-encoding", lines)
-        self.assertEqual(gunzip(body), b"small page " * 100)
+        self.assertEqual(unpack(body), b"small page " * 100)
 
     def test_limit_rate_reads_the_ratio_in_the_body_filter(self):
-        """nginx asks for $gzip_ratio while the filter sends its first output.
+        """nginx asks for the ratio while the filter sends its first output.
 
         The log has the rate that nginx used, or finds it now if it used none, when
         the ratio is known.
@@ -218,13 +220,13 @@ class Http2(unittest.TestCase):
     def test_flushed_data_arrives_before_the_response_ends(self):
         client = self.connect()
         stream = client.request("/flushes")
-        decoder = zlib.decompressobj(31)
+        unpacker = decoder()
         for number, piece in enumerate(flushes.pieces):
             plain = b""
             while len(plain) < len(piece):
                 _, data = client.next_data()
                 client.grant(stream, len(data))
-                plain += decoder.decompress(data)
+                plain += unpacker.decompress(data)
                 self.assertFalse(client.streams[stream]["done"], f"ended at piece {number}")
             self.assertTrue(plain == piece, f"piece {number} differs")
             flushes.decoded.release()
@@ -272,7 +274,8 @@ class Http2(unittest.TestCase):
         after = client.request("/few/2.html")
         client.finish(after)
         self.assertTrue(client.body(after) == STREAMS["/few/2.html"])
-        self.assertEqual(self.events(start)[2], "reused")
+        # Brotli's compressors are used once.
+        self.assertEqual(self.events(start)[2], "created" if CODING == "br" else "reused")
 
 
 if __name__ == "__main__":

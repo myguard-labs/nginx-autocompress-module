@@ -6,7 +6,7 @@
 use zstd_safe::zstd_sys::ZSTD_EndDirective;
 use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, ResetDirective, get_error_name};
 
-use super::{CodecError, NO_MEMORY, Op, Step};
+use super::{CodecError, MAX_INPUT, NO_MEMORY, Op, Step};
 
 /// The levels below 1 are faster and compress less. libzstd has more at both ends, but
 /// those above 19 are for windows that a browser refuses.
@@ -49,12 +49,15 @@ impl Zstd {
     }
 
     pub fn step(&mut self, input: &[u8], out: &mut [u8], op: Op) -> Result<Step, CodecError> {
-        let directive = match op {
-            Op::Run => ZSTD_EndDirective::ZSTD_e_continue,
-            Op::Flush => ZSTD_EndDirective::ZSTD_e_flush,
-            Op::End => ZSTD_EndDirective::ZSTD_e_end,
+        let (part, directive) = match (input.get(..MAX_INPUT), op) {
+            (Some(part), _) if part.len() < input.len() => {
+                (part, ZSTD_EndDirective::ZSTD_e_continue)
+            }
+            (_, Op::Run) => (input, ZSTD_EndDirective::ZSTD_e_continue),
+            (_, Op::Flush) => (input, ZSTD_EndDirective::ZSTD_e_flush),
+            (_, Op::End) => (input, ZSTD_EndDirective::ZSTD_e_end),
         };
-        let mut from = InBuffer::around(input);
+        let mut from = InBuffer::around(part);
         let mut to = OutBuffer::around(out);
         let waiting = self
             .0
@@ -73,6 +76,56 @@ impl Zstd {
         // This part of a reset cannot fail. If it did, the next step would.
         _ = self.0.reset(ResetDirective::SessionOnly);
     }
+}
+
+/// What `Zstd::size()` is after the first step, or somewhat more, for a new compressor and a
+/// body of this length, or of any length if that is the largest number. libzstd tells it only once it has the memory.
+///
+/// These are measured numbers. ci/unit/tests/allocation.rs compares.
+pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
+    const KIB: usize = 1024;
+    // What a body cannot fill is not made.
+    let window = body
+        .checked_next_power_of_two()
+        .map_or(1 << window, |all| all.clamp(1 << 10, 1 << window));
+    let tables = match level {
+        // 0 is another name for 3.
+        0 | 3 => 740,
+        ..0 => 0,
+        1 => 40,
+        2 => 230,
+        4 => 2030,
+        5 | 6 => 3060,
+        7 | 8 => 6130,
+        9 => 12_300,
+        10 | 11 => 24_580,
+        12 => 49_150,
+        13 => 32_800,
+        14 => 49_200,
+        15 => 65_600,
+        16 => 32_800,
+        17 | 18 => 49_200,
+        _ => 82_000,
+    } * KIB;
+    // For each byte of the window. Tables that the body cannot fill are smaller, but only if
+    // libzstd knows the length.
+    let each = match level {
+        ..=4 => 12,
+        5..=10 => 10,
+        11 | 12 => 16,
+        _ => 21,
+    };
+    let tables = if body == usize::MAX {
+        tables
+    } else {
+        tables.min(each * window)
+    };
+    // Room for the best way through a block, which the high levels look for.
+    let ways = if level > 10 { 118 * KIB } else { 0 };
+    // The input and output that wait, and the parts found in a block.
+    let block = window.min(128 * KIB);
+    let waiting = window + 6 * block + if level > 17 { 5 * block } else { 0 };
+    72 * KIB + ways + waiting + tables
 }
 
 #[cold]

@@ -9,7 +9,7 @@ use std::collections::TryReserveError;
 
 use flate2::{Compress, Compression, FlushCompress, Status};
 
-use super::{CodecError, Op, Step};
+use super::{CodecError, MAX_INPUT, Op, Step};
 
 /// What a new compressor with the largest window takes from malloc. It asks for 350,448
 /// bytes in two blocks, at every level: 104 bytes for flate2 and the rest for zlib-ng. The
@@ -18,9 +18,6 @@ pub const NEW_SIZE: usize = 344 * 1024;
 
 /// The largest window, as a power of two.
 const MAX_WINDOW: u8 = 15;
-
-/// The most input for one call of zlib-ng, which counts in 32 bits.
-const MAX_INPUT: usize = 1 << 30;
 
 /// With less room than this, a flush goes through `Tail`. zlib-ng does not tell whether
 /// a flush that filled its buffer is complete, and if it was, the next call writes
@@ -32,7 +29,7 @@ pub struct Gzip {
     stream: Compress,
     /// The rest of a flush that found too little room.
     tail: Option<Tail>,
-    level: u32,
+    level: i32,
     window: u8,
 }
 
@@ -47,36 +44,33 @@ struct Tail {
 
 impl Gzip {
     /// With gzip's header and checksum around the data.
-    pub fn new(level: u32, window: u8) -> Result<Self, TryReserveError> {
+    pub fn new(level: i32, window: u8) -> Result<Self, TryReserveError> {
         Self::with(level, window, Compress::new_gzip)
     }
 
     /// With zlib's around it.
-    pub fn new_zlib(level: u32, window: u8) -> Result<Self, TryReserveError> {
+    pub fn new_zlib(level: i32, window: u8) -> Result<Self, TryReserveError> {
         Self::with(level, window, |level, window| {
             Compress::new_with_window_bits(level, true, window)
         })
     }
 
     fn with(
-        level: u32,
+        level: i32,
         window: u8,
         stream: impl FnOnce(Compression, u8) -> Compress,
     ) -> Result<Self, TryReserveError> {
         check_memory()?;
         Ok(Self {
-            stream: stream(Compression::new(level), window),
+            stream: stream(Compression::new(level.unsigned_abs()), window),
             tail: None,
             level,
             window,
         })
     }
 
-    /// zlib-ng has 4 bytes for each one of the window: the window twice, and an index of
-    /// two bytes. All the rest is the same for every window. malloc gives whole pages.
     pub fn size(&self) -> usize {
-        let less = 4 * ((1 << MAX_WINDOW) - (1 << self.window));
-        (NEW_SIZE - less).next_multiple_of(4096)
+        size(self.window)
     }
 
     pub fn step(&mut self, input: &[u8], out: &mut [u8], op: Op) -> Result<Step, CodecError> {
@@ -162,6 +156,14 @@ impl Gzip {
         self.stream.reset();
         self.tail = None;
     }
+}
+
+/// What a compressor with this window takes. zlib-ng has 4 bytes for each one of the window:
+/// the window twice, and an index of two bytes. All the rest is the same for every window.
+/// malloc gives whole pages.
+pub fn size(window: u8) -> usize {
+    let less = 4 * ((1 << MAX_WINDOW) - (1 << window));
+    (NEW_SIZE - less).next_multiple_of(4096)
 }
 
 /// An error if there is no memory for a new compressor. flate2 cannot report that: it

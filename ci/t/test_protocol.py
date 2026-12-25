@@ -1,10 +1,11 @@
 """What HTTP asks of a coding filter: the responses that must not be coded, and the
-headers of HEAD and 304."""
+headers of HEAD and 304. For gzip, and for the coding that CODING names."""
 
 import re
 import unittest
 
-from harness import GZIP, Nginx, Upstream, fetch, gunzip, web_root
+from codings import ACCEPT, CODING, OFF, ON, unpack
+from harness import GZIP, Nginx, Upstream, fetch, web_root
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
 MODIFIED = "Mon, 01 Jan 2024 00:00:00 GMT"
@@ -31,22 +32,26 @@ def setUpModule():
     root = web_root({"page.html": PAGE}, unittest.addModuleCleanup)
     upstream = Upstream({"status": status, "cached": cached}, unittest.addModuleCleanup)
     up = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
-    http = f"""
-        gzip on;
+
+    def http(on, off):
+        return f"""
+        {on}
         location /any/ {{ alias {root}/; gzip_types *; }}
         location = /made {{ return 200 "{"x" * 50}"; }}
         location /up/ {{ {up} }}
-        location /up_off/ {{ {up} gzip off; }}
+        location /up_off/ {{ {up} {off} }}
         location /cache/ {{ {up} proxy_cache pages; }}
-    """
+        """
 
     def cache(name):
         return f"proxy_cache_path {root}/{name} keys_zone=pages:1m;"
 
-    module = Nginx(http, root, unittest.addModuleCleanup, outer=cache("module"))
+    module = Nginx(http(ON, OFF), root, unittest.addModuleCleanup, outer=cache("module"))
     # nginx's own gzip. The module sends Vary by itself.
     outer = f"gzip_vary on; {cache('plain')}"
-    plain = Nginx(http, root, unittest.addModuleCleanup, module=False, outer=outer)
+    plain = Nginx(
+        http("gzip on;", "gzip off;"), root, unittest.addModuleCleanup, module=False, outer=outer
+    )
 
 
 def without(headers, *names):
@@ -57,7 +62,7 @@ class Status(unittest.TestCase):
     def test_no_content_and_not_modified_from_an_origin(self):
         """nginx's own 204 and 304 have no type, so they would be left alone for that
         too. These have one, and no length: only the status says that there is no body."""
-        for code, headers in ((204, GZIP), (304, {**GZIP, "If-None-Match": '"v1"'})):
+        for code, headers in ((204, ACCEPT), (304, {**ACCEPT, "If-None-Match": '"v1"'})):
             with self.subTest(code):
                 response = fetch(module.port, f"/up/status/{code}", headers)
                 reference = fetch(module.port, f"/up_off/status/{code}", headers)
@@ -65,8 +70,8 @@ class Status(unittest.TestCase):
                 self.assertEqual(response.headers["content-type"], "text/html")
                 self.assertEqual(head_lines(response), head_lines(reference))
         # The location does compress.
-        response = fetch(module.port, "/page.html", GZIP)
-        self.assertEqual(gunzip(response.body), PAGE)
+        response = fetch(module.port, "/page.html", ACCEPT)
+        self.assertEqual(unpack(response.body), PAGE)
 
 
 class Head(unittest.TestCase):
@@ -80,15 +85,17 @@ class Head(unittest.TestCase):
             # HEAD comes first, so it is the one that fills the cache.
             ("/cache/cached/head", 200),
         ):
-            for headers in (GZIP, {}):
+            for headers in (ACCEPT, {}):
                 with self.subTest(path=path, headers=headers):
                     start = len(module.module_log())
                     head = fetch(module.port, path, headers, method="HEAD")
                     self.assertNotIn("compressor", "\n".join(module.module_log(start)))
                     get = fetch(module.port, path, headers)
-                    reference = fetch(plain.port, path, headers, method="HEAD")
+                    reference = fetch(plain.port, path, headers and GZIP, method="HEAD")
                     self.assertEqual((head.status, head.wire), (code, b""))
-                    self.assertEqual(head.headers.get("content-encoding") == "gzip", bool(headers))
+                    self.assertEqual(
+                        head.headers.get("content-encoding"), CODING if headers else None
+                    )
                     self.assertEqual("content-length" in head.headers, not headers)
                     self.assertEqual(head.headers["vary"], "Accept-Encoding")
                     # nginx sends no Transfer-Encoding with HEAD.
@@ -96,6 +103,8 @@ class Head(unittest.TestCase):
                         without(head.headers, "date"),
                         without(get.headers, "date", "transfer-encoding"),
                     )
+                    if headers:
+                        reference.headers["content-encoding"] = CODING
                     self.assertEqual(
                         without(head.headers, "date"), without(reference.headers, "date")
                     )
@@ -112,7 +121,7 @@ class NotModified(unittest.TestCase):
     def test_no_body_and_no_coding(self):
         # gzip_types * takes a response without a type too, as this 304 is.
         for path in ("/page.html", "/any/page.html", "/cache/cached/validated"):
-            full = fetch(module.port, path, GZIP)
+            full = fetch(module.port, path, ACCEPT)
             etag = full.headers["etag"]
             self.assertRegex(etag, r'^W/"')
             conditions = (
@@ -121,7 +130,7 @@ class NotModified(unittest.TestCase):
                 {"If-Modified-Since": full.headers["last-modified"]},
             )
             for condition in conditions:
-                for headers in (GZIP, {}):
+                for headers in (ACCEPT, {}):
                     for method in ("GET", "HEAD"):
                         with self.subTest(path=path, condition=condition, method=method):
                             start = len(module.module_log())
