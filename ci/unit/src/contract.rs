@@ -12,14 +12,14 @@ use crate::{LEVELS, WINDOWS, gzip_kind, noise, text, zlib_kind};
 /// More than an empty flush may write: a header and one empty block.
 const EMPTY_FLUSH: usize = 16;
 /// Room for all that an operation in these tests writes.
-const AMPLE: usize = 1 << 17;
+pub const AMPLE: usize = 1 << 17;
 /// More steps than any of them takes, also at one byte each.
 const MOST_STEPS: usize = 100_000;
 
-type Outcome = Result<Step, CodecError>;
+pub type Outcome = Result<Step, CodecError>;
 
 /// `Encoder::step()`, or a broken one.
-trait Codec: FnMut(&[u8], &mut [u8], Op) -> Outcome {}
+pub trait Codec: FnMut(&[u8], &mut [u8], Op) -> Outcome {}
 impl<F: FnMut(&[u8], &mut [u8], Op) -> Outcome> Codec for F {}
 
 /// Repeats one operation until it is done, as a caller must, with a new buffer of `room`
@@ -90,7 +90,7 @@ fn go_through(
 }
 
 /// Fails if the compressors that `new` makes break a rule.
-fn check<C: Codec>(new: impl Fn() -> C, unpack: impl Fn(&[u8]) -> (Vec<u8>, bool)) {
+pub fn check<C: Codec>(new: impl Fn() -> C, unpack: impl Fn(&[u8]) -> (Vec<u8>, bool)) {
     let (text, noise) = (text(), noise(5000));
     for body in [&text[..0], &text[..1], &text[..5000], &noise] {
         let (first, rest) = body.split_at(body.len() / 3);
@@ -120,9 +120,17 @@ fn check<C: Codec>(new: impl Fn() -> C, unpack: impl Fn(&[u8]) -> (Vec<u8>, bool
             for room in [1, 7] {
                 go_through(&mut new(), &unpack, plan, |_| room);
             }
-            // Every buffer as large as the output that goes into it.
-            let exact = go_through(&mut new(), &unpack, plan, |n| ample[n].0.max(1));
-            let (size, steps) = exact[plan.len() - 1];
+            // Every buffer as large as the output that goes into it. With less room than
+            // before, libzstd can write a few bytes more: then another round.
+            let last = plan.len() - 1;
+            let mut sizes = ample;
+            let (size, steps) = loop {
+                let exact = go_through(&mut new(), &unpack, plan, |n| sizes[n].0.max(1));
+                if exact[last].0 <= sizes[last].0 {
+                    break exact[last];
+                }
+                sizes = exact;
+            };
             assert!(
                 steps == 1,
                 "{steps} steps for the end, which fits in {size} bytes"

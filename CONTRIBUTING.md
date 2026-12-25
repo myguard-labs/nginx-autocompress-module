@@ -45,7 +45,8 @@ A pull request starts `.github/workflows/ci.yml`, which calls these:
 
 Valgrind, ASan and fuzzing are not part of a pull request. CI Deep (`ci-deep.yml`)
 runs monthly and has every test: it starts Lint, CodeQL, Build&Test, Security
-Scanners, Valgrind and ASan (all servers), Fuzzing (an hour) and at the end CI, each
+Scanners, Valgrind and ASan (all servers), Fuzzing (an hour for each compressor) and at
+the end CI, each
 as a run of its own. It also compares with nginx that has the zlib-ng patch
 (`ci/run.sh comparison`), makes a coverage report, and builds and tests the README's
 build with clang (`ci/run.sh clang`).
@@ -70,7 +71,8 @@ moves while it runs.
 
 Bump versions (`bump.yml`) runs weekly: it checks the dependencies against new
 security advisories, and opens a pull request with newer versions of nginx, Angie,
-actions and linters, which merges by itself when the required checks are green. When a
+actions and linters, which merges by itself when the required checks are green. Newer
+crates come in a second pull request, which never merges by itself. When a
 scheduled run of CI Deep, CodeQL or Bump versions fails, an issue is opened, or the
 open one gets a comment.
 
@@ -82,9 +84,36 @@ The bump takes a new nginx or Angie only with a good PGP signature by a key in
 `.github/scripts/release-keys/`. When a project signs with another key, the run fails:
 compare the new key with the project's site, then add it to that project's file.
 
+The pull request for crates changes `Cargo.lock` only, within the ranges of the
+`Cargo.toml` files (`ci/tools/bump-cargo.sh`); `nginx-sys` and `ngx` stay at their
+commit. Its text lists the crates that moved, and the newer releases that the ranges or
+the oldest supported Rust keep out, such as a new minor of `brotlic`; change a range by
+hand. A week without a pull request has that list in the log of the run only.
+
+zlib-ng, libzstd and Brotli come with these crates, so a person merges it, after a
+complete CI Deep run on its branch, with the fuzzers, ASan and Valgrind:
+
+```sh
+gh workflow run ci-deep.yml --ref bump/crates-<date>
+ci/tools/release-check.sh <head commit of the branch>    # exit 0: that run is there
+```
+
+While such a pull request is open, the weekly run opens no other and does not touch its
+branch; it adds a comment with what it found. Close it to get a new one.
+
 The versions and checksums of what CI downloads are in `.github/versions.env`. Two
 kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches, and
 `ci/linter/install-linters.sh` has the version and checksum of actionlint and gitleaks.
+
+## Compressors
+
+`src/codec/mod.rs` has the rules that every compressor keeps, and `ci/unit/src/contract.rs`
+the tests for them. The module has gzip, from zlib-ng. There are two more, but no directive
+offers them yet, so they are cargo features that are off. The unit tests, the fuzzers and
+Clippy turn them on:
+
+- `zstd`: libzstd through the crate `zstd-safe`, both with a BSD licence.
+- `brotli`: Google's encoder through the crate `brotlic`, both with the MIT licence.
 
 ## Release
 
@@ -105,7 +134,8 @@ decided apart from it.
 
 ```text
 src/                    the module
-.cargo/config.toml      CFLAGS of a plain build, for link-time optimisation
+.cargo/config.toml      CFLAGS of a plain build, for link-time optimisation, and the
+                        defines that the compressors need in every build
 build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py
@@ -124,8 +154,8 @@ ci/linter/              the linters, see its README
 
 - A new test must fail when the code it covers is broken. Try that, and say in the
   test what makes it fail.
-- An input that the fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file,
-  one for `accept` into `accept/` there, as `.txt` if it is text.
+- An input that a fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file, one
+  for `accept`, `brotli` or `zstd` into the directory of that name there. Text is a `.txt` file.
 - The cost table in `src/choose.rs` is made from `ci/tools/codec-costs.csv`. After a new
   measurement put it there, with its date and CPU, and run `ci/tools/cost-table.py`. A
   unit test fails if the two differ.

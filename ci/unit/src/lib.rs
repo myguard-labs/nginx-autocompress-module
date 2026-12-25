@@ -14,7 +14,9 @@ mod cache;
 #[path = "../../../src/codec/mod.rs"]
 mod codec;
 
+mod brotli;
 mod contract;
+mod zstd;
 
 use cache::{Compressor, clear, idle, memory, put};
 use codec::{Codec, Kind, Op, Step, Wrapper};

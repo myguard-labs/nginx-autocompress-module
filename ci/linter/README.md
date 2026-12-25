@@ -20,7 +20,7 @@ LINT_ONLY="sh python" ci/linter/run-all.sh
 | `python` | `*.py` | ruff, check and format | Lint |
 | `sh` | shell scripts | shellcheck from warning | Lint |
 | `yaml` | `*.yml` | yamllint, actionlint, zizmor (pedantic) | Lint |
-| `spelling` | all text | codespell | Lint |
+| `spelling` | all text | codespell; the module's old name, allowed only as `old-name-allow.txt` says | Lint |
 | `workflows` | workflows, README, `ci/run.sh`, `ci/tools/env.sh` | `workflow_policy.py`: only GitHub's runners or the `POOL` variable, no `pull_request_target`; only `ci.yml` starts on a pull request; CI Deep has every stage, every job of `ci.yml` and every server; a called workflow gets no secret; a badge for every workflow with runs of its own and none for one without, no link to a missing one | Lint |
 | `gitleaks` | what is staged | gitleaks, pinned in `install-linters.sh` | Lint |
 

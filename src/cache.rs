@@ -10,9 +10,8 @@
 
 use core::cell::RefCell;
 use core::mem::ManuallyDrop;
-use std::collections::TryReserveError;
 
-use crate::codec::{Encoder, Kind};
+use crate::codec::{CodecError, Encoder, Kind};
 
 const MAX_IDLE: usize = 16;
 
@@ -48,7 +47,7 @@ thread_local! {
 
 /// A compressor at the start of a body, and whether it was used before.
 /// An error if a new one is needed and there is no memory for it.
-pub fn take(kind: Kind) -> Result<(Compressor, bool), TryReserveError> {
+pub fn take(kind: Kind) -> Result<(Compressor, bool), CodecError> {
     let idle = IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
         let same_kind = |slot: &&mut Option<Compressor>| matches!(slot, Some(c) if c.kind == kind);
