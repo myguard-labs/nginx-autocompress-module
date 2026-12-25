@@ -205,6 +205,7 @@ stage_fuzz() {
         cargo "+$RUST_NIGHTLY" build --locked --release -p autocompress-fuzz --target "$TARGET"
     local seconds="${FUZZ_SECONDS:-60}"
     fuzz_target compressor .build/corpus ci/fuzz/regressions "$seconds"
+    fuzz_target brotli .build/corpus-brotli ci/fuzz/regressions/brotli "$seconds"
     fuzz_target zstd .build/corpus-zstd ci/fuzz/regressions/zstd "$seconds"
     # A small parser, for which ten minutes is enough. The compressor also reads the files
     # in the subdirectories, which does no harm.

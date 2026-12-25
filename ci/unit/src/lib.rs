@@ -14,6 +14,7 @@ mod cache;
 #[path = "../../../src/codec/mod.rs"]
 mod codec;
 
+mod brotli;
 mod contract;
 mod zstd;
 

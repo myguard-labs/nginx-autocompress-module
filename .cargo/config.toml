@@ -2,7 +2,9 @@
 # that can do it. A CFLAGS from outside, also an empty one, replaces this.
 [env]
 CFLAGS = "-flto -ffat-lto-objects"
-# Also with a CFLAGS from outside: these are added to it. libzstd calls two functions for
-# tracing, if some other library in the process has them; it must not.
-CFLAGS_x86_64_unknown_linux_gnu = "-DZSTD_TRACE=0"
-CFLAGS_aarch64_unknown_linux_gnu = "-DZSTD_TRACE=0"
+# Also with a CFLAGS from outside: these are added to it. Without memory, Brotli would end
+# the worker with exit(); this makes it an error. libzstd calls two functions for tracing, if
+# some other library in the process has them; it must not. ci/tools/check-symbols.sh and the
+# unit tests see if one is missing.
+CFLAGS_x86_64_unknown_linux_gnu = "-DBROTLI_ENCODER_CLEANUP_ON_OOM -DZSTD_TRACE=0"
+CFLAGS_aarch64_unknown_linux_gnu = "-DBROTLI_ENCODER_CLEANUP_ON_OOM -DZSTD_TRACE=0"

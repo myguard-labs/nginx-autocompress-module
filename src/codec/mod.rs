@@ -19,10 +19,14 @@
 //!
 //! Every compressor passes the tests of ci/unit/src/contract.rs.
 
+#[cfg(feature = "brotli")]
+pub mod brotli;
 pub mod gzip;
 #[cfg(feature = "zstd")]
 pub mod zstd;
 
+#[cfg(feature = "brotli")]
+use brotli::Brotli;
 use gzip::Gzip;
 #[cfg(feature = "zstd")]
 use zstd::Zstd;
@@ -62,6 +66,9 @@ pub enum Codec {
     #[cfg(feature = "zstd")]
     #[allow(dead_code, reason = "the filter does not offer it yet")]
     Zstd,
+    #[cfg(feature = "brotli")]
+    #[allow(dead_code, reason = "the filter does not offer it yet")]
+    Brotli,
 }
 
 /// What goes around the data.
@@ -69,7 +76,7 @@ pub enum Codec {
 pub enum Wrapper {
     Gzip,
     /// Nothing: the format of the compressor is that of the body.
-    #[cfg(feature = "zstd")]
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[allow(dead_code, reason = "the filter does not offer it yet")]
     None,
 }
@@ -82,8 +89,8 @@ pub struct Kind {
     pub wrapper: Wrapper,
     pub level: u32,
     /// The window is 2 to the power of this many bytes: for gzip from 9 to 15, for zstd
-    /// from 10 to 23. A client that keeps no more than that could not unpack what a larger
-    /// window makes.
+    /// from 10 to 23, for Brotli from 10 to 24. A client that keeps no more than that could
+    /// not unpack what a larger window makes.
     pub window: u8,
 }
 
@@ -92,6 +99,8 @@ pub enum Encoder {
     Gzip(Gzip),
     #[cfg(feature = "zstd")]
     Zstd(Zstd),
+    #[cfg(feature = "brotli")]
+    Brotli(Brotli),
 }
 
 impl Encoder {
@@ -107,7 +116,12 @@ impl Encoder {
                 let level = i32::try_from(kind.level).unwrap_or(i32::MAX);
                 Zstd::new(level, kind.window).map(Self::Zstd)
             }
-            #[cfg(feature = "zstd")]
+            #[cfg(feature = "brotli")]
+            (Codec::Brotli, Wrapper::None) => {
+                let level = u8::try_from(kind.level).unwrap_or(u8::MAX);
+                Brotli::new(level, kind.window).map(Self::Brotli)
+            }
+            #[cfg(any(feature = "brotli", feature = "zstd"))]
             _ => Err(CodecError("no such kind of compressor")),
         }
     }
@@ -117,21 +131,30 @@ impl Encoder {
     ///
     /// If it is wrong, a step can fail, but no complete body has wrong data. A body that
     /// comes whole in one `Op::End` needs no announcement.
-    #[cfg(feature = "zstd")]
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
     #[allow(dead_code, reason = "the filter does not call it yet")]
     pub fn set_length(&mut self, length: u64) -> Result<(), CodecError> {
         match self {
             Self::Gzip(_) => Ok(()),
+            #[cfg(feature = "zstd")]
             Self::Zstd(zstd) => zstd.set_length(length),
+            #[cfg(feature = "brotli")]
+            Self::Brotli(brotli) => {
+                brotli.set_length(length);
+                Ok(())
+            }
         }
     }
 
-    /// The memory that it takes now, in bytes. zstd takes most of it at the first step.
+    /// The memory that it takes, in bytes. For zstd that is now, and most of it comes with
+    /// the first step. For Brotli it is the most that it can become.
     pub fn size(&self) -> usize {
         match self {
             Self::Gzip(gzip) => gzip.size(),
             #[cfg(feature = "zstd")]
             Self::Zstd(zstd) => zstd.size(),
+            #[cfg(feature = "brotli")]
+            Self::Brotli(brotli) => brotli.size(),
         }
     }
 
@@ -141,6 +164,8 @@ impl Encoder {
             Self::Gzip(gzip) => gzip.step(input, out, op),
             #[cfg(feature = "zstd")]
             Self::Zstd(zstd) => zstd.step(input, out, op),
+            #[cfg(feature = "brotli")]
+            Self::Brotli(brotli) => brotli.step(input, out, op),
         }
     }
 
@@ -151,6 +176,8 @@ impl Encoder {
             Self::Gzip(gzip) => gzip.can_reset(ended),
             #[cfg(feature = "zstd")]
             Self::Zstd(_) => true,
+            #[cfg(feature = "brotli")]
+            Self::Brotli(_) => false,
         }
     }
 
@@ -160,6 +187,9 @@ impl Encoder {
             Self::Gzip(gzip) => gzip.reset(),
             #[cfg(feature = "zstd")]
             Self::Zstd(zstd) => zstd.reset(),
+            // Google's encoder has no reset, and `can_reset()` says so.
+            #[cfg(feature = "brotli")]
+            Self::Brotli(_) => {}
         }
     }
 }

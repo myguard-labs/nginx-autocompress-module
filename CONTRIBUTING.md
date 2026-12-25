@@ -45,7 +45,8 @@ A pull request starts `.github/workflows/ci.yml`, which calls these:
 
 Valgrind, ASan and fuzzing are not part of a pull request. CI Deep (`ci-deep.yml`)
 runs monthly and has every test: it starts Lint, CodeQL, Build&Test, Security
-Scanners, Valgrind and ASan (all servers), Fuzzing (an hour) and at the end CI, each
+Scanners, Valgrind and ASan (all servers), Fuzzing (an hour for each compressor) and at
+the end CI, each
 as a run of its own. It also compares with nginx that has the zlib-ng patch
 (`ci/run.sh comparison`), makes a coverage report, and builds and tests the README's
 build with clang (`ci/run.sh clang`).
@@ -89,9 +90,12 @@ kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetche
 ## Compressors
 
 `src/codec/mod.rs` has the rules that every compressor keeps, and `ci/unit/src/contract.rs`
-the tests for them. The module has gzip, from zlib-ng. zstd, from libzstd through the crate
-`zstd-safe`, is a cargo feature that is off, because no directive offers it yet. The unit
-tests, the fuzzers and Clippy turn it on. libzstd has a BSD licence.
+the tests for them. The module has gzip, from zlib-ng. There are two more, but no directive
+offers them yet, so they are cargo features that are off. The unit tests, the fuzzers and
+Clippy turn them on:
+
+- `zstd`: libzstd through the crate `zstd-safe`, both with a BSD licence.
+- `brotli`: Google's encoder through the crate `brotlic`, both with the MIT licence.
 
 ## Release
 
@@ -131,7 +135,7 @@ ci/linter/              the linters, see its README
 - A new test must fail when the code it covers is broken. Try that, and say in the
   test what makes it fail.
 - An input that a fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file, one
-  for `accept` or `zstd` into the directory of that name there. Text is a `.txt` file.
+  for `accept`, `brotli` or `zstd` into the directory of that name there. Text is a `.txt` file.
 - A new workflow with tests must be started by `ci-deep.yml`, and be called by
   `ci.yml` if a pull request is to run it. One with runs of its own needs a badge in
   the README.

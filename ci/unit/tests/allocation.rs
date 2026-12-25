@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! The memory that zstd takes, and what happens if there is none.
+//! The memory that zstd and Brotli take, and what happens if there is none.
 //!
 //! In a file of its own, because this program has its own malloc. That counts what the C
 //! library takes, and can refuse one request.
@@ -14,6 +14,8 @@ mod codec;
 
 use core::cell::Cell;
 use core::ffi::c_void;
+use std::io::Read;
+use std::panic::catch_unwind;
 
 use codec::{Codec, Encoder, Kind, Op, Wrapper};
 
@@ -115,6 +117,18 @@ fn text(length: usize) -> Vec<u8> {
     (0..).flat_map(line).take(length).collect()
 }
 
+/// Bytes that do not compress.
+fn noise(length: usize) -> Vec<u8> {
+    let mut seed = 1u64;
+    let mut byte = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 24) as u8
+    };
+    (0..length).map(|_| byte()).collect()
+}
+
 fn zstd(level: u32, window: u8) -> Kind {
     Kind {
         codec: Codec::Zstd,
@@ -124,11 +138,25 @@ fn zstd(level: u32, window: u8) -> Kind {
     }
 }
 
-/// Compresses the body in pieces as they come from a file, and gives the output.
-fn compress(encoder: &mut Encoder, plain: &[u8]) -> Result<Vec<u8>, codec::CodecError> {
-    let mut out = vec![0; plain.len() + 4096];
+fn brotli(level: u32, window: u8) -> Kind {
+    Kind {
+        codec: Codec::Brotli,
+        ..zstd(level, window)
+    }
+}
+
+/// As much as a buffer from a file has.
+const PIECE: usize = 32 * 1024;
+
+/// Compresses the body in pieces of this size, and gives the output.
+fn compress(
+    encoder: &mut Encoder,
+    plain: &[u8],
+    piece: usize,
+) -> Result<Vec<u8>, codec::CodecError> {
+    let mut out = vec![0; plain.len() * 5 / 4 + 4096];
     let mut written = 0;
-    let mut pieces = plain.chunks(32 * 1024).peekable();
+    let mut pieces = plain.chunks(piece).peekable();
     while let Some(piece) = pieces.next() {
         let op = if pieces.peek().is_some() {
             Op::Run
@@ -170,7 +198,7 @@ fn zstd_takes_its_size() {
         for length in [0, 4096, 65_536, 1 << 20, 4096] {
             if length != 0 {
                 encoder.set_length(length as u64).unwrap();
-                compress(&mut encoder, &plain[..length]).unwrap();
+                compress(&mut encoder, &plain[..length], PIECE).unwrap();
                 encoder.reset();
             }
             let (size, taken) = (encoder.size(), SEEN.get().now as usize);
@@ -198,10 +226,10 @@ fn zstd_without_memory_gives_an_error() {
     for n in 0.. {
         start(Some(n));
         let result = watch(|| Encoder::new(zstd(3, 19))).and_then(|mut encoder| {
-            let result = compress(&mut encoder, &plain);
+            let result = compress(&mut encoder, &plain, PIECE);
             if result.is_err() {
                 encoder.reset();
-                let packed = compress(&mut encoder, &plain).expect("there is memory again");
+                let packed = compress(&mut encoder, &plain, PIECE).expect("there is memory again");
                 assert!(unzstd(&packed, plain.len()) == plain, "request {n}");
             }
             result
@@ -214,4 +242,105 @@ fn zstd_without_memory_gives_an_error() {
         refused += 1;
     }
     assert!(refused >= 2, "malloc is not replaced");
+}
+
+/// The most that Brotli has while it compresses this, and its `size` for the length.
+fn brotli_takes(kind: Kind, plain: &[u8], piece: usize) -> (usize, usize) {
+    start(None);
+    let mut encoder = watch(|| Encoder::new(kind)).expect("no compressor");
+    let any = encoder.size();
+    encoder.set_length(plain.len() as u64).unwrap();
+    let size = encoder.size();
+    compress(&mut encoder, plain, piece).unwrap();
+    watch(|| drop(encoder));
+    let Seen { now, peak, .. } = SEEN.get();
+    assert_eq!(now, 0, "not all is given back");
+    assert!(size <= any, "less for any length than for this one");
+    (peak as usize, size)
+}
+
+/// Fails if `size` is less than what a body takes, for example after an update of Brotli,
+/// or more than about twice as much.
+#[test]
+fn brotli_takes_no_more_than_its_size() {
+    let text = text(1 << 22);
+    let noise = noise(1 << 22);
+    let digit = |byte: &u8| b"0123456789abcdef"[usize::from(byte & 15)];
+    let digits: Vec<u8> = noise.iter().map(digit).collect();
+    for (level, window) in (0..=11).flat_map(|level| [10, 16, 17, 19, 22].map(|w| (level, w))) {
+        // The high levels take long, and 4 MiB does so at any level.
+        let most = match level {
+            0..=8 if window == 22 => 1 << 22,
+            0..=8 => 1 << 20,
+            9 => 262_144,
+            _ => 65_536,
+        };
+        for length in [1000, 9000, 65_536, 262_144, 1 << 20, 1 << 22] {
+            if length > most {
+                break;
+            }
+            // Digits take the most at many levels, and noise at the others. A body in
+            // several small pieces takes a whole window at once.
+            let few = (length / 3 + 1).min(PIECE);
+            let ways = [
+                (&digits, PIECE),
+                (&noise, 2 * PIECE),
+                (&digits, few),
+                (&text, few),
+            ];
+            let taken = ways
+                .map(|(body, piece)| brotli_takes(brotli(level, window), &body[..length], piece));
+            let (peak, size) = taken.into_iter().max().unwrap();
+            let case = format!("level {level}, window {window}, {length} bytes");
+            assert!(peak <= size, "{case}: {peak} bytes, not {size}");
+            // Below level 2 there is little to be wrong about.
+            let too_much = size > 2 * peak + 150 * 1024;
+            assert!(!too_much, "{case}: only {peak} bytes, not {size}");
+        }
+    }
+}
+
+/// Refuses each request of a response in turn. Fails without the define in
+/// .cargo/config.toml: the program ends. Fails without `check` in src/codec/brotli.rs: a
+/// body that comes in one step is empty then, and that is reported as a success.
+#[test]
+fn brotli_without_memory_gives_an_error() {
+    let ways = [
+        (0, 60_000, 60_000),
+        (0, 60_000, 7000),
+        (1, 60_000, 60_000),
+        (1, 60_000, 7000),
+        (5, 60_000, 60_000),
+        (5, 60_000, 7000),
+        (9, 60_000, 60_000),
+        // This one is slow.
+        (11, 9000, 9000),
+        (11, 9000, 2000),
+    ];
+    for (level, length, piece) in ways {
+        let plain = text(length);
+        let mut refused = 0;
+        for n in 0.. {
+            start(Some(n));
+            let Ok(encoder) = catch_unwind(|| watch(|| Encoder::new(brotli(level, 19)))) else {
+                // Only if malloc refuses less than it just gave. The filter ends the
+                // request on a panic, and the worker goes on.
+                assert_eq!(n, 1, "level {level}");
+                refused += 1;
+                continue;
+            };
+            let result = encoder.and_then(|mut encoder| compress(&mut encoder, &plain, piece));
+            if !SEEN.get().refused {
+                let mut unpacked = Vec::new();
+                let packed = result.unwrap();
+                let mut reader = brotlic::DecompressorReader::new(&packed[..]);
+                reader.read_to_end(&mut unpacked).expect("damaged output");
+                assert!(unpacked == plain, "level {level}");
+                break;
+            }
+            assert!(result.is_err(), "level {level}, request {n}: not noticed");
+            refused += 1;
+        }
+        assert!(refused > 3, "malloc is not replaced");
+    }
 }

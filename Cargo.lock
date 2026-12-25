@@ -27,6 +27,7 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 name = "autocompress-fuzz"
 version = "0.0.0"
 dependencies = [
+ "brotlic",
  "flate2",
  "libfuzzer-sys",
  "zstd-safe",
@@ -36,6 +37,7 @@ dependencies = [
 name = "autocompress-unit"
 version = "0.0.0"
 dependencies = [
+ "brotlic",
  "cc",
  "flate2",
  "zstd-safe",
@@ -65,6 +67,24 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "brotlic"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2191d58e061de06588bbed469453b84b6f732c1040a4ea76ae0551ea1c203958"
+dependencies = [
+ "brotlic-sys",
+]
+
+[[package]]
+name = "brotlic-sys"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44564126338ef14526ee5eddb56795cde7fc432ced4f3cfc39f1ec4fe74929c8"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "cc"
@@ -271,6 +291,7 @@ dependencies = [
 name = "ngx-http-autocompress-filter-module"
 version = "0.1.0"
 dependencies = [
+ "brotlic",
  "cc",
  "flate2",
  "nginx-sys",
