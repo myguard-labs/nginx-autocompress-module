@@ -1,48 +1,112 @@
-# How nginx-autocompress-module works, and why
+# Adaptive compression for nginx
 
-This is the technical description: how the parts fit together, which choices were made and for what
-reason, and how all of it is tested. The other documents are for something else:
+**A technical paper on nginx-autocompress-module: what it does, how it works, why it is made this way, and how we
+know that it does what it says.**
 
-- [README](../README.md): install, configure, what to expect.
-- [CONTRIBUTING](../CONTRIBUTING.md): the commands to build, test and release.
-- The comments at the head of each source file: the details of that file.
+Every web server compresses its pages, and nearly every one does it with a setting that somebody chose once: one
+format, one level, for every visitor, at every hour. This module replaces that setting. It speaks gzip, deflate, Brotli
+and Zstandard, picks for each response what the browser prefers, and stays within limits that keep the server
+healthy. The goal is one line of configuration that never has to be looked at again.
 
-If this page and the code disagree, the code is right and this page has a fault. A linter compares the
-two, see [Keeping this page right](#keeping-this-page-right).
-
-- [Where it stands](#where-it-stands)
-- [What it must do](#what-it-must-do)
-- [The parts](#the-parts)
-- [A response, step by step](#a-response-step-by-step)
-- [Configuration](#configuration)
-- [Which coding a client gets](#which-coding-a-client-gets)
-- [The compressors](#the-compressors)
-- [Memory](#memory)
-- [One response must not hold up the others](#one-response-must-not-hold-up-the-others)
-- [Ready-made files](#ready-made-files)
-- [HTTP rules](#http-rules)
-- [Security](#security)
-- [Living in nginx](#living-in-nginx)
-- [The automatic choice](#the-automatic-choice)
-- [The build](#the-build)
-- [Tests](#tests)
-- [CI](#ci)
-- [Known limits](#known-limits)
-- [Keeping this page right](#keeping-this-page-right)
-
-## Where it stands
-
-| Part | State |
+| At a glance | |
 | --- | --- |
-| gzip in the place of nginx's own, with `gzip on` | works |
-| gzip, deflate, zstd and Brotli, with `autocompress on` | works, at fixed levels |
-| Memory budget, time slices, variables, `gzip_breach_guard` | works |
-| Ready-made `.br` and `.zst` files, with `brotli_static` and `zstd_static` | works |
-| Choosing the coding and the level by size, load and preference | the logic is written and tested, but not in the module yet |
+| Page of 64 KiB, against nginx's own gzip | 6% smaller with gzip, 12% with zstd, 13% with Brotli |
+| CPU time for that page | a quarter less with gzip, about half with zstd, about twice with Brotli |
+| To install | one file to load; nginx is not patched, and existing `gzip` settings keep working |
+| Longest wait of others behind a body of 16 MiB | 10 ms, was 148 ms |
+| Memory of all compressors | one limit per worker |
+| Runs in | nginx 1.26.3 and later, and Angie |
+| Written in | Rust, with a little C |
+| Not finished | choosing the level by itself, see [What works today](#what-works-today) |
 
-## What it must do
+The numbers are explained under [What it brings](#what-it-brings).
 
-Four goals decide most questions. In this order:
+**How to read this.** The four parts can be read apart:
+
+| Part | For whom | Answers |
+| --- | --- | --- |
+| [1. The case](#1-the-case) | anybody who runs a web server | Why this exists, and what it brings |
+| [2. How it works](#2-how-it-works) | developers, and curious administrators | The way of a response, and the reason for each choice |
+| [3. How we know](#3-how-we-know) | who has to trust it | Tests, CI and releases |
+| [4. Reference](#4-reference) | who changes it, people and coding agents alike | Rules that must hold, where to change what, file by file |
+
+Other documents have what is left out here: the [README](../README.md) how to install and configure it,
+[CONTRIBUTING](../CONTRIBUTING.md) the commands to build, test and release it.
+
+## 1. The case
+
+### The problem
+
+Compression is a trade: CPU time of the server against bytes on the line. The best deal is different for each response.
+
+- **It depends on the browser.** Nearly all of them take Brotli and most take Zstandard, which beat gzip. nginx
+  itself only has gzip, and the modules that add the others each have settings of their own.
+- **It depends on the page.** For 1 KiB the format hardly matters. For 256 KiB it is the difference between 1 and 3
+  milliseconds of CPU time.
+- **It depends on the moment.** On a quiet night a server can spend more on smaller pages. At the
+  peak the same setting makes everybody wait.
+
+A fixed level cannot follow any of that. In practice it is left at the default, or at a number from an old article.
+
+And there is more to go wrong than speed. A cache that is not told that a page has two forms hands the wrong
+one to a visitor. A checksum of the plain page is false for the compressed one. A large file that is being compressed
+makes all other visitors of that worker wait. A lack of memory can end the worker.
+
+### The answer
+
+```mermaid
+flowchart LR
+    page["Page from a file<br/>or an application"] --> q1{"May it be<br/>compressed?"}
+    q1 -- no --> plain["Plain page"]
+    q1 -- yes --> q2{"What does the<br/>browser prefer?"}
+    q2 -- nothing --> plain
+    q2 -- "zstd, br, gzip<br/>or deflate" --> q3{"Room within the<br/>memory limit?"}
+    q3 -- no --> plain
+    q3 -- yes --> comp["Compress in slices<br/>of a millisecond"]
+    comp --> out["Smaller page"]
+```
+
+One module does all of it, so there is one place that decides. Whatever goes wrong on the way, the visitor gets the plain
+page, or an error that is visible as one. Never a damaged page.
+
+### What it brings
+
+One page of 64 KiB, with the settings that each has by itself:
+
+```mermaid
+xychart-beta
+    title "Size of a 64 KiB page, in bytes (lower is better)"
+    x-axis ["nginx gzip", "module gzip", "module zstd", "module Brotli"]
+    y-axis "bytes" 0 --> 26000
+    bar [24041, 22559, 21075, 20882]
+```
+
+```mermaid
+xychart-beta
+    title "CPU time for a 64 KiB page, in microseconds (lower is better)"
+    x-axis ["nginx gzip", "module gzip", "module zstd", "module Brotli"]
+    y-axis "microseconds" 0 --> 1100
+    bar [512, 387, 229, 968]
+```
+
+| | Bytes | Against nginx | CPU time | Against nginx |
+| --- | --- | --- | --- | --- |
+| nginx's own gzip, level 1 | 24,041 | | 512 us | |
+| this module, gzip | 22,559 | 6% less | 387 us | 24% less |
+| this module, zstd | 21,075 | 12% less | 229 us | 55% less |
+| this module, Brotli | 20,882 | 13% less | 968 us | 89% more |
+
+zstd is the best deal of these: smaller than gzip and quicker. Brotli saves about 1% more for four times the time. That
+is why zstd goes first when a browser likes both equally.
+
+**What these numbers are worth.** They are of generated HTML, on one Intel processor, with one connection. The gzip rows
+and the other two come from different runs, in which the module's gzip took 387 and 395 us, so read the
+last two CPU rows as "about half" and "about twice". Other pages and machines give other numbers. The
+[README](../README.md#performance) has all sizes, and the few cases where this module does worse.
+
+### The principles
+
+Four goals decide most questions. If two of them clash, the first one wins:
 
 1. **Never a wrong response.** Every body unpacks to exactly what the site made, and every cache is told
    when the answer depends on the client. A response that cannot be finished ends with an error, never
@@ -56,23 +120,48 @@ Four goals decide most questions. In this order:
 That explains choices that would look odd on their own: the module refuses to compress a response with a
 checksum, sends `Vary` without being asked, and gives up on memory it could still have taken.
 
-## The parts
+### What works today
 
-| File | What it does | Knows nginx |
-| --- | --- | --- |
-| `src/lib.rs` | The module as nginx sees it: directives, merging of blocks, start and end of a worker, the tables that nginx looks up | yes |
-| `src/filter.rs` | The header filter, the body filter and the variables | yes |
-| `src/static_files.rs` | Sends files that were compressed before: a second nginx module in the same file | yes |
-| `src/static_files/zstd_frame.rs` | Whether a browser can unpack a `.zst` file | no |
-| `src/request.c` | One-line functions for request flags and nginx macros | yes |
-| `src/accept.rs` | Reads `Accept-Encoding` into a weight per coding | no |
-| `src/cache.rs` | Idle compressors, and the memory budget of the worker | no |
-| `src/codec/mod.rs` | One interface for every compressor, and its rules | no |
-| `src/codec/gzip.rs` | gzip and deflate, with zlib-ng | no |
-| `src/codec/zstd.rs` | zstd, with libzstd | no |
-| `src/codec/brotli.rs` | Brotli, with Google's encoder | no |
-| `src/choose.rs` | Coding and level by size, load and preference; not in the module yet | no |
-| `src/load.rs` | How busy the worker is, in six steps; not in the module yet | no |
+| Part | State |
+| --- | --- |
+| gzip in the place of nginx's own, with `gzip on` | works |
+| gzip, deflate, zstd and Brotli, with `autocompress on` | works, at fixed levels |
+| Memory budget, time slices, variables, `gzip_breach_guard` | works |
+| Ready-made `.br` and `.zst` files, with `brotli_static` and `zstd_static` | works |
+| Choosing the coding and the level by size, load and preference | the logic is written and tested, but not in the module yet |
+
+Everything in this paper is about what works, unless the text says otherwise.
+
+## 2. How it works
+
+### Two halves
+
+The module has two halves. One talks to nginx, the other knows nothing of it:
+
+```mermaid
+flowchart TB
+    subgraph A["Knows nginx"]
+        lib["lib.rs<br/>directives, start and end"]
+        filter["filter.rs<br/>header and body filter"]
+        static["static_files.rs<br/>ready-made files"]
+        c["request.c<br/>request flags"]
+    end
+    subgraph B["Plain Rust, tested without a server"]
+        accept["accept.rs<br/>what the client takes"]
+        cache["cache.rs<br/>memory and idle compressors"]
+        codec["codec/<br/>zlib-ng, zstd, Brotli"]
+        frame["zstd_frame.rs<br/>can a browser read it"]
+    end
+    lib --> filter
+    lib --> static
+    filter --> c
+    static --> c
+    filter --> accept
+    filter --> cache
+    cache --> codec
+    static --> accept
+    static --> frame
+```
 
 **Why half of them know nothing of nginx.** A test program cannot link against nginx: the functions that a
 filter calls exist only inside a running server. Whatever is free of nginx can be unit tested and fuzzed as
@@ -87,12 +176,34 @@ is right, and the head of `src/filter.rs` has the assumptions that all of them s
 the wrong place. In C the compiler places them, with the headers of the nginx that the module is built for.
 nginx macros are easier there too. `src/request.c` has nothing else.
 
-## A response, step by step
+### A response, step by step
 
 nginx passes every response through a chain of filters: first its headers, then its body in any number of
 pieces. This module is a link in both chains.
 
-### The header
+```mermaid
+sequenceDiagram
+    participant S as Site or upstream
+    participant H as Header filter
+    participant B as Body filter
+    participant E as Compressor
+    participant C as Client
+    S->>H: status, type, length
+    H->>H: compress, how, and is there memory?
+    H->>C: headers with Content-Encoding and Vary
+    S->>B: first bytes
+    B->>E: made now, or an idle one taken
+    loop until the body ends
+        S->>B: piece
+        B->>E: Run, Flush or End
+        E->>B: bytes read, bytes written, done
+        B->>C: compressed piece
+        Note over B: after 1 ms, others go first
+    end
+    B->>E: back to the idle ones, or freed
+```
+
+#### The header
 
 `header_filter()` first tests whether the module is on for the location. If it is not, that test is all the
 module costs. If it is, `choose()` goes through these questions, and the first "no" ends it:
@@ -115,7 +226,7 @@ response gets `Content-Encoding`, loses its length and its byte ranges, and its 
 stream of events. The compressor comes with the first bytes, so a thousand waiting streams cost no
 compressor memory.
 
-### The body
+#### The body
 
 `body_filter()` works in a loop: take an input buffer (`load`), find an output buffer (`make_room`), run the
 compressor once (`compress`), and send what is ready (`send`). What each part has to get right:
@@ -144,40 +255,7 @@ at zlib-ng's level 1 and everything else at level 2. zlib-ng's level 1 is quick,
 bytes than the level 1 of nginx's zlib. Up to 1 KiB that rarely costs a network packet. Above it, users who
 switch would see their pages grow. `autocompress_gzip_level` is taken literally.
 
-## Configuration
-
-nginx's own `gzip_*` directives keep working, because people have them already. The module does not define
-them again. It reads the values of nginx's gzip module after nginx has merged them, by looking up each
-directive in the table of that module and reading the place that the table names. If a directive is missing
-or has another handler, nginx does not start and the message names the directive. Guessing would be worse
-than not starting.
-
-The directives of the module itself are:
-
-| Directive | Why it exists |
-| --- | --- |
-| `autocompress` | Turns on what nginx's `gzip` cannot express: several codings, and weights |
-| `autocompress_codings` | Which codings may be used; the order decides between equals |
-| `autocompress_types`, `autocompress_min_length`, `autocompress_max_length` | What to compress; without them the `gzip_*` values count |
-| `autocompress_gzip_level`, `autocompress_zstd_level`, `autocompress_br_level` | The level per coding; the numbers of one mean nothing for another |
-| `autocompress_zstd_window`, `autocompress_br_window` | The most that a compressor looks back, which is most of its memory |
-| `autocompress_bypass` | Conditions of the site: the body stays plain, and `Vary` is still sent |
-| `autocompress_memory` | The budget of a worker, see [Memory](#memory) |
-| `gzip_breach_guard` | See [Security](#security) |
-| `brotli_static`, `zstd_static` | The names of the older modules, so that a site can switch without a change, see [Ready-made files](#ready-made-files) |
-
-A location is in one of three modes. `Off` does nothing. `Gzip` follows nginx's rules to the letter, as a
-replacement for its gzip. `On` follows the rules of this module. `off` in a deeper block wins over `on` around
-it, as everywhere in nginx.
-
-Wrong values stop the start, with the file and the line. Each value is checked against its range before it is
-converted, so no number can wrap around on its way to a C library.
-
-**Why the plan is to have fewer directives.** Levels, windows and types are things that the module should
-know better than a busy administrator. When the automatic choice is in, the directives for them go, and
-`autocompress on` is meant to be the only line that a site needs.
-
-## Which coding a client gets
+### Which coding a client gets
 
 `src/accept.rs` reads all `Accept-Encoding` lines as one list, by
 [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3), into a weight from 0 to 1000 per coding.
@@ -196,7 +274,7 @@ RFC 1950, but some old clients expect the bare data of RFC 1951. gzip has the sa
 **A client without the header gets the plain body.** The standard allows any coding then. In practice such
 clients are scripts that cannot unpack one.
 
-## The compressors
+### The compressors
 
 All of them are behind `Encoder` in `src/codec/mod.rs`. The filter gives input, room for output, and one of
 three operations: `Run`, `Flush` or `End`. It gets back how much was read and written, and whether the
@@ -235,7 +313,7 @@ What is special about each:
 zstd and Brotli are cargo features, both on by default. A module without one refuses its name in the
 configuration.
 
-## Memory
+### Memory
 
 A compressor takes from 0.1 to 10 MiB, for as long as the response takes. Many slow clients at once would add
 up, so there are two rules, both in `src/cache.rs`.
@@ -256,7 +334,7 @@ leaves nothing behind. If a response was cut off, a gzip compressor that a reset
 
 There are no locks: nginx runs all filters of a worker on one thread, and the list belongs to that thread.
 
-## One response must not hold up the others
+### One response must not hold up the others
 
 A worker serves many connections with one thread. While it compresses, all others wait. For a body of 16 MiB
 from a fast disk that was 148 ms.
@@ -270,7 +348,7 @@ nginx handles whatever else is waiting, and comes back in the next round. The sa
 - With `gzip_no_buffer`, a response from an upstream does not pause. nginx's event pipe would hold back data
   that must go out at once.
 
-## Ready-made files
+### Ready-made files
 
 `brotli_static` and `zstd_static` send `page.html.br` or `page.html.zst` in the place of `page.html`. That is not a
 filter but a content handler, so it is a second nginx module. Both are in one shared object, and one
@@ -286,7 +364,7 @@ filter but a content handler, so it is a second nginx module. Both are in one sh
 - **A `.zst` file that needs a window over 8 MiB is skipped**, with a line in the error log. Tools that compress from a
   pipe with a large window make such files, and no browser unpacks them. The header of the file tells.
 
-## HTTP rules
+### HTTP rules
 
 - **`Vary: Accept-Encoding` goes with every response that some client could get in another form**, also with the
   plain one. nginx sends it only with `gzip_vary on`, and forgetting that makes a cache hand compressed pages
@@ -302,7 +380,7 @@ filter but a content handler, so it is a second nginx module. Both are in one sh
 - **Statuses** are a short list: 200, 403 and 404, and 207 on Angie. "Everything from 200 to 299" would include
   204 and 205, which have no body, and 206, which is a part.
 
-## Security
+### Security
 
 **Input.** `Accept-Encoding` comes from strangers. Its parser goes over the header once, allocates nothing, and
 is fuzzed. What the compressors read can be chosen by an attacker as well, so they are fuzzed with
@@ -321,7 +399,40 @@ cookies or a password gets no compression unless the browser itself says that it
 **Libraries.** `deny.toml` lets in only known sources and licences, and `cargo-deny` checks every pull request
 and every week for known vulnerabilities.
 
-## Living in nginx
+### Configuration
+
+nginx's own `gzip_*` directives keep working, because people have them already. The module does not define
+them again. It reads the values of nginx's gzip module after nginx has merged them, by looking up each
+directive in the table of that module and reading the place that the table names. If a directive is missing
+or has another handler, nginx does not start and the message names the directive. Guessing would be worse
+than not starting.
+
+The directives of the module itself are:
+
+| Directive | Why it exists |
+| --- | --- |
+| `autocompress` | Turns on what nginx's `gzip` cannot express: several codings, and weights |
+| `autocompress_codings` | Which codings may be used; the order decides between equals |
+| `autocompress_types`, `autocompress_min_length`, `autocompress_max_length` | What to compress; without them the `gzip_*` values count |
+| `autocompress_gzip_level`, `autocompress_zstd_level`, `autocompress_br_level` | The level per coding; the numbers of one mean nothing for another |
+| `autocompress_zstd_window`, `autocompress_br_window` | The most that a compressor looks back, which is most of its memory |
+| `autocompress_bypass` | Conditions of the site: the body stays plain, and `Vary` is still sent |
+| `autocompress_memory` | The budget of a worker, see [Memory](#memory) |
+| `gzip_breach_guard` | See [Security](#security) |
+| `brotli_static`, `zstd_static` | The names of the older modules, so that a site can switch without a change, see [Ready-made files](#ready-made-files) |
+
+A location is in one of three modes. `Off` does nothing. `Gzip` follows nginx's rules to the letter, as a
+replacement for its gzip. `On` follows the rules of this module. `off` in a deeper block wins over `on` around
+it, as everywhere in nginx.
+
+Wrong values stop the start, with the file and the line. Each value is checked against its range before it is
+converted, so no number can wrap around on its way to a C library.
+
+**Why the plan is to have fewer directives.** Levels, windows and types are things that the module should
+know better than a busy administrator. When the automatic choice is in, the directives for them go, and
+`autocompress on` is meant to be the only line that a site needs.
+
+### Living in nginx
 
 **Place in the chain.** `ngx_module_order` puts the module after everything that changes text (SSI, `sub_filter`,
 charset, `gunzip`) and after the separate zstd and Brotli filter modules, if they are loaded. Those go first,
@@ -342,9 +453,19 @@ be undefined behaviour in Rust, so `merge()` looks for that first.
 **Reload.** Configuration lives in nginx's pools and goes with them. Idle compressors belong to the worker and
 are freed when it ends. A new module file needs a restart: a reload keeps the old code, for every module.
 
-## The automatic choice
+### The automatic choice
 
 Not in the module yet. Both halves are written, and tested without a server.
+
+```mermaid
+flowchart LR
+    k["Kernel: how long the worker<br/>ran and waited"] --> load["load.rs<br/>step 0 to 5"]
+    csv["Measured costs<br/>of every level"] --> table["choose.rs<br/>table per location"]
+    load --> pick["Coding and level"]
+    table --> pick
+    size["Size of the body"] --> pick
+    client["What the client takes"] --> pick
+```
 
 **What to choose** (`src/choose.rs`). Every option, a coding at a level, has a measured CPU time and size for six
 classes of body size. The option with the lowest total wins, where the total is the bytes plus a price times the
@@ -367,7 +488,7 @@ forth around the limit.
 It will only be the default if measurements show it to be about as good as the best fixed setting, on a quiet
 server and on a full one. `ci/t/compare-modes.py` makes that comparison.
 
-## The build
+### The build
 
 `cargo build` makes one shared object with all libraries inside. Nothing has to be installed on the server.
 
@@ -383,12 +504,17 @@ server and on a full one. `ci/t/compare-modes.py` makes that comparison.
 - **`nginx-sys` and `ngx` are pinned to a commit.** The releases do not compile for Angie.
 - **Rust 1.85** is the oldest supported version, and CI builds with it.
 
-## Tests
+## 3. How we know
+
+A compressor that is wrong once in a million responses looks fine in every demonstration. So the claims in this paper are
+held by tests, and the tests are tested too.
+
+### Tests
 
 Every test must fail if the code that it covers is broken, and says what makes it fail. A test that cannot
 fail proves nothing.
 
-### Against a real server
+#### Against a real server
 
 `ci/t/` starts a real nginx and talks to it over sockets, with a client of its own (`ci/t/harness.py`). An HTTP library
 would hide what matters: the exact bytes, their timing, and how a response ends. Any alert in the error log
@@ -423,7 +549,7 @@ decoders of `ci/t/codings.py`.
 `bench.py` compares CPU time and size with nginx's own gzip. In CI only the sizes count: they are the same on
 every machine, and the time is not.
 
-### Without a server
+#### Without a server
 
 - **Unit tests** (`ci/unit/`) are in a crate of their own that includes the source files. One of them has its own
   `malloc()`, to count what the libraries take and to make each allocation fail once.
@@ -434,10 +560,21 @@ every machine, and the time is not.
 - **Valgrind and AddressSanitizer** run the server tests again (`ci/tools/memcheck.py`). They need an nginx that
   gives every small piece of memory its own block, or an overflow stays inside a larger one, unseen.
 
-## CI
+### CI
 
 `ci/run.sh` has every stage, and the workflows only call it. So a failure in CI can be repeated on any machine
 with the same command.
+
+```mermaid
+flowchart LR
+    pr["Every pull request<br/>ci.yml"] --> t["Tests on four servers<br/>linters, scanners, CodeQL"]
+    week["Every week<br/>bump.yml"] --> v["New versions<br/>new advisories"]
+    v --> pr
+    month["Every month and<br/>before a release<br/>ci-deep.yml"] --> t
+    month --> deep["Valgrind, AddressSanitizer<br/>fuzzing, coverage"]
+    deep --> rel["Release allowed for<br/>exactly this commit"]
+    t --> rel
+```
 
 | Stage | What it does |
 | --- | --- |
@@ -451,7 +588,7 @@ with the same command.
 | `coverage` | A report of what the tests reach; no threshold, it is there to be read |
 | `clang` | The README's build with clang |
 
-### On a pull request
+#### On a pull request
 
 `ci.yml` is the only workflow that a pull request starts. It calls four others:
 
@@ -465,17 +602,17 @@ with the same command.
 One workflow that calls the others means one place that decides what a pull request needs. If each started by
 itself, a run of everything would do the work twice.
 
-### Every month, and before a release
+#### Every month, and before a release
 
 `ci-deep.yml` runs everything: the four above on all servers, and also `valgrind.yml`, `asan.yml`, `fuzzing.yml` with an
 hour for each compressor, the comparison, the coverage report and the build with clang.
 
 Those are not part of a pull request because they take too long for every change, on machines that are
-shared with other projects. The price is that a fault which only they see can be on `master` until the next run. That is why a
-release needs a complete run on its exact commit, which `ci/tools/release-check.sh` checks. A run of one part, or
+shared with other projects. The price is that a fault which only they see can be on `master` until the next
+run. That is why a release needs a complete run on its exact commit, which `ci/tools/release-check.sh` checks. A run of one part, or
 with less fuzzing, does not count, and does not look as if it did: only a complete run has the job "Complete run".
 
-### Every week
+#### Every week
 
 `bump.yml` opens two pull requests, because their risks differ:
 
@@ -488,7 +625,7 @@ It also looks for new security advisories, since those appear without any change
 
 `notify-scheduled-failure.yml` opens an issue when a scheduled run fails. Otherwise nobody would see it.
 
-### Choices behind it
+#### Choices behind it
 
 - **Everything is pinned**: actions by commit, tools and tarballs by version and checksum
   (`.github/versions.env`). A run of today and one of next month test the same thing, unless a pull request
@@ -505,7 +642,77 @@ It also looks for new security advisories, since those appear without any change
 - **Jobs do not stop each other.** If one server fails, the others go on, because the difference between them is
   often the answer.
 
-### Scripts
+## 4. Reference
+
+This part is for looking things up. It is written so that a coding agent can work from it too: every rule has a
+number and a place in the code, names are exact, and a linter keeps the names right.
+
+### Rules that must hold
+
+A change that breaks one of these is wrong, however good the reason seems. The last column is where to look when one of
+them fails.
+
+| Rule | | Kept in | Tested by |
+| --- | --- | --- | --- |
+| R1 | A complete response unpacks to exactly the original body | `src/filter.rs`, `src/codec/mod.rs` | `ci/t/test_body.py`, `ci/fuzz/` |
+| R2 | A response that cannot be finished ends with an error, never with a clean end | `src/filter.rs` | `ci/t/test_body.py` |
+| R3 | A step without progress ends the request; it is never repeated | `src/filter.rs` | `ci/unit/src/contract.rs` |
+| R4 | A compressor belongs to one response at a time | `src/cache.rs` | `ci/t/test_cache.py`, `ci/fuzz/` |
+| R5 | The highest weight in `Accept-Encoding` wins; weight 0 is a refusal | `src/accept.rs`, `src/filter.rs` | `ci/t/test_autocompress.py`, `ci/unit/tests/accept.rs` |
+| R6 | `Vary: Accept-Encoding` goes with every form of a response that has more than one | `src/filter.rs`, `src/lib.rs` | `ci/t/test_header.py`, `ci/t/test_proxy_cache.py` |
+| R7 | A body with a checksum or `no-transform` is not changed | `src/filter.rs` | `ci/t/test_header.py` |
+| R8 | No zstd window over 8 MiB reaches a client | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/t/test_static.py` |
+| R9 | Memory is reserved before the client is promised a coding | `src/filter.rs`, `src/cache.rs` | `ci/t/test_autocompress.py` |
+| R10 | No library can end the worker, and a panic ends one request only | `build.rs`, `src/filter.rs` | `ci/tools/check-symbols.sh`, `ci/unit/tests/allocation.rs` |
+| R11 | With `gzip on` alone, nginx's rules decide who gets gzip | `src/request.c`, `src/filter.rs` | `ci/t/test_autocompress.py`, `ci/t/test_config.py` |
+| R12 | The module exports only `ngx_` symbols and takes no compressor from outside | `src/lib.rs`, `deny.toml` | `ci/tools/check-symbols.sh` |
+
+### Where to change what
+
+| To change | Start in | Do not forget |
+| --- | --- | --- |
+| Add or change a directive | `src/lib.rs` | inheritance and errors in `ci/t/test_autocompress.py`; the README |
+| Which responses are compressed | `incompressible()` and `fixed()` in `src/filter.rs` | `Vary` for the plain form as well (R6) |
+| How a client's wishes are read | `src/accept.rs` | unit tests and the fuzzer; the table of differences in the README |
+| Add a compressor | a file in `src/codec/`, and `src/codec/mod.rs` | the contract tests, a fuzzer, `most_memory()`, a licence in `licenses/` |
+| How much memory is kept or allowed | `src/cache.rs` | `ci/unit/tests/allocation.rs` |
+| Costs of the levels | `ci/tools/codec-costs.csv`, then `ci/tools/cost-table.py` | never edit the table in `src/choose.rs` by hand |
+| Ready-made files | `src/static_files.rs` | the comparison with `gzip_static` in `ci/t/test_static.py` |
+| A test against a server | `ci/t/` | the lists in `ci/run.sh` and `ci/tools/memcheck.py` |
+| A check in CI | a stage in `ci/run.sh`, then the workflow | `ci/linter/workflow_policy.py` tells what else |
+| A version that CI uses | `.github/versions.env` | version and checksum together |
+
+### Check a change
+
+```sh
+source ci/tools/env.sh          # where the test server and the module are
+ci/run.sh build clippy unit     # quick
+ci/run.sh build test            # all tests against a server
+NGINX=angie ci/run.sh build test
+ci/linter/run-all.sh            # this page is checked here too
+```
+
+Each command ends with 0 if all is well. A linter that ends with 2 did not run: a tool is missing.
+
+### Source files
+
+| File | What it does | Knows nginx |
+| --- | --- | --- |
+| `src/lib.rs` | The module as nginx sees it: directives, merging of blocks, start and end of a worker, the tables that nginx looks up | yes |
+| `src/filter.rs` | The header filter, the body filter and the variables | yes |
+| `src/static_files.rs` | Sends files that were compressed before: a second nginx module in the same file | yes |
+| `src/static_files/zstd_frame.rs` | Whether a browser can unpack a `.zst` file | no |
+| `src/request.c` | One-line functions for request flags and nginx macros | yes |
+| `src/accept.rs` | Reads `Accept-Encoding` into a weight per coding | no |
+| `src/cache.rs` | Idle compressors, and the memory budget of the worker | no |
+| `src/codec/mod.rs` | One interface for every compressor, and its rules | no |
+| `src/codec/gzip.rs` | gzip and deflate, with zlib-ng | no |
+| `src/codec/zstd.rs` | zstd, with libzstd | no |
+| `src/codec/brotli.rs` | Brotli, with Google's encoder | no |
+| `src/choose.rs` | Coding and level by size, load and preference; not in the module yet | no |
+| `src/load.rs` | How busy the worker is, in six steps; not in the module yet | no |
+
+### Scripts of CI
 
 | Script | What it does |
 | --- | --- |
@@ -522,7 +729,7 @@ It also looks for new security advisories, since those appear without any change
 
 The checkers are described in [ci/linter/README.md](../ci/linter/README.md).
 
-## Known limits
+### Known limits
 
 - A 304 has the strong `ETag` and no `Vary`, where its 200 has a weak one and `Vary`. nginx's own gzip does the same.
 - `autocompress_max_length` looks at a length that is known beforehand. A body of unknown length is compressed
@@ -535,11 +742,26 @@ The checkers are described in [ci/linter/README.md](../ci/linter/README.md).
 - If an older Brotli or zstd static module is loaded before this one, it gets the directives and makes the choice.
 - An upstream that compresses by itself bypasses the module.
 
-## Keeping this page right
+### Words used here
+
+| Word | Meaning |
+| --- | --- |
+| coding | The format of a compressed body: gzip, deflate, zstd or br (Brotli) |
+| weight | The number after `q=` in `Accept-Encoding`, from 0 to 1; without it, 1 |
+| level | How hard a compressor tries. The numbers of one coding mean nothing for another |
+| window | How far back a compressor looks for text that it has seen, and how much a client must keep |
+| flush | Send on what there is, without waiting for more |
+| filter | A step that every response passes in nginx |
+| upstream | The application or server behind nginx that makes the page |
+| worker | A process of nginx; each serves many connections with one thread |
+
+### Keeping this page right
 
 A change of behaviour, a directive, a file or a part of CI comes with its change of this page, in the same pull
 request. `ci/linter/lint-docs.sh` fails if this page does not name a source file, a directive, a stage, a
 workflow, a server test or a script, or if it names a file that is not there.
 
-That check sees names, not meaning. Whether the reasons still hold is for the person who makes the change and
+If this page and the code disagree, the code is right and this page has a fault.
+
+The check sees names, not meaning. Whether the reasons still hold is for the person who makes the change and
 the one who reviews it.
