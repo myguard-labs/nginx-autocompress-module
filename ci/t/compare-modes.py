@@ -95,15 +95,17 @@ def made(kind, size, rng):
     pick = rng.choice
     number = rng.randrange
     lines = {
-        "json": lambda: json.dumps(
-            {
-                "id": number(10**7),
-                pick(WORDS): " ".join(rng.choices(WORDS, k=number(2, 9))),
-                pick(WORDS): number(10**5) / 100,
-                pick(WORDS): pick([True, False, None]),
-            }
-        )
-        + ",",
+        "json": lambda: (
+            json.dumps(
+                {
+                    "id": number(10**7),
+                    pick(WORDS): " ".join(rng.choices(WORDS, k=number(2, 9))),
+                    pick(WORDS): number(10**5) / 100,
+                    pick(WORDS): pick([True, False, None]),
+                }
+            )
+            + ","
+        ),
         "js": lambda: (
             f"function {pick(WORDS)}{pick(WORDS).title()}({pick(WORDS)}) {{\n"
             f"  const {pick(WORDS)} = document.querySelector('.{pick(WORDS)}-{number(99)}');\n"
