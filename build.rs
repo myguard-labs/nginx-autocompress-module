@@ -25,12 +25,28 @@ fn main() {
         .flags(defines());
     build.compile("autocompress_request");
     // A module may have undefined symbols, so the linker accepts one without src/request.c
-    // or zlib-ng, which nginx then cannot load.
-    for symbol in ["autocompress_header_only", "zng_deflateInit2"] {
+    // or a compressor, which nginx then cannot load.
+    let mut symbols = vec!["autocompress_header_only", "zng_deflateInit2"];
+    let compiler = build.get_compiler();
+    for (feature, symbol, define, why) in CODECS {
+        if env::var_os(format!("CARGO_FEATURE_{feature}")).is_none() {
+            continue;
+        }
+        symbols.push(symbol);
+        if !defines_have(compiler.args(), define) {
+            let target = env::var("TARGET").expect("cargo sets it").replace('-', "_");
+            panic!(
+                "the C compiler's options lack -D{define}: without it {why}. Set \
+                 CFLAGS_{target}=\"-DBROTLI_ENCODER_CLEANUP_ON_OOM -DZSTD_TRACE=0\", as \
+                 .cargo/config.toml of this project does for the targets that it knows. Cargo \
+                 reads that file only if it is started in the directory of the project or below"
+            );
+        }
+    }
+    for symbol in symbols {
         println!("cargo::rustc-link-arg-cdylib={}", require(symbol));
     }
 
-    let compiler = build.get_compiler();
     if !has_lto(compiler.args()) {
         return;
     }
@@ -46,6 +62,11 @@ fn main() {
         let mut options = ["-fuse-ld=bfd", "-fno-lto"].into_iter();
         if let Some(option) = options.find(|option| link(&[option]).is_ok()) {
             println!("cargo::rustc-link-arg-cdylib={option}");
+            if option == "-fuse-ld=bfd" {
+                // Or GCC compiles one part after the other, and warns of that.
+                let jobs = env::var("NUM_JOBS").expect("cargo sets it");
+                println!("cargo::rustc-link-arg-cdylib=-flto={jobs}");
+            }
         }
     } else if compiler.is_like_clang() {
         if env::var("CARGO_ENCODED_RUSTFLAGS").is_ok_and(|f| f.contains("linker-plugin-lto")) {
@@ -64,6 +85,36 @@ fn main() {
             );
         }
     }
+}
+
+/// For each cargo feature with a compressor: a function that the module needs from it, and the
+/// define that its C code must have. The crates get their options from the same variables as
+/// src/request.c, so its options show whether it has that.
+const CODECS: [(&str, &str, &str, &str); 2] = [
+    (
+        "BROTLI",
+        "BrotliEncoderCompressStream",
+        "BROTLI_ENCODER_CLEANUP_ON_OOM",
+        "Brotli ends the nginx worker when memory runs out",
+    ),
+    (
+        "ZSTD",
+        "ZSTD_compressStream2",
+        "ZSTD_TRACE=0",
+        "libzstd calls functions of other libraries in nginx, if they have the names",
+    ),
+];
+
+/// True when the compiler's options have this define, and none after it takes it away or
+/// gives it another value.
+pub fn defines_have<S: AsRef<OsStr>>(options: &[S], define: &str) -> bool {
+    let name = |define: &str| define.split('=').next().map(str::to_owned);
+    options
+        .iter()
+        .filter_map(|option| option.as_ref().to_str())
+        .filter_map(|option| Some((option.get(..2)?, option.get(2..)?)))
+        .rfind(|(kind, text)| matches!(*kind, "-D" | "-U") && name(text) == name(define))
+        .is_some_and(|(kind, text)| kind == "-D" && text == define)
 }
 
 /// The option that makes the link fail without this symbol: it defines another name for
