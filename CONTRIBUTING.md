@@ -122,7 +122,7 @@ ci/linter/              the linters, see its README
 - A new test must fail when the code it covers is broken. Try that, and say in the
   test what makes it fail.
 - An input that the fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file,
-  one for `accept` into `accept/` there.
+  one for `accept` into `accept/` there, as `.txt` if it is text.
 - A new workflow with tests must be started by `ci-deep.yml`, and be called by
   `ci.yml` if a pull request is to run it. One with runs of its own needs a badge in
   the README.

@@ -212,8 +212,8 @@ stage_fuzz() {
 # fuzz_target <program> <corpus> <inputs that failed before> <seconds>
 fuzz_target() {
     local program="$ROOT/target/fuzz/$TARGET/release/$1"
-    # A run on files executes each of them once.
-    "$program" "$3"/*.bin
+    # A run on files executes each of them once. *.* leaves a subdirectory out.
+    "$program" "$3"/*.*
     if [ "$4" -gt 0 ]; then
         mkdir -p "$2" .build/crashes
         "$program" -max_total_time="$4" -max_len=512 -timeout=10 -print_final_stats=1 \
