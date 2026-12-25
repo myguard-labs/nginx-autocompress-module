@@ -640,7 +640,10 @@ unsafe fn facts(r: *mut ngx_http_request_t) -> Option<Facts> {
     // of the Ctx.
     unsafe {
         let shared = shared(r);
-        (!shared.is_null()).then(|| (*shared).facts)
+        if shared.is_null() {
+            return None;
+        }
+        Some((*shared).facts)
     }
 }
 
