@@ -9,11 +9,10 @@
 //! per worker without a lock.
 
 use core::cell::RefCell;
-use core::hint::black_box;
 use core::mem::ManuallyDrop;
 use std::collections::TryReserveError;
 
-use flate2::{Compress, Compression};
+use crate::codec::Encoder;
 
 const MAX_IDLE: usize = 16;
 
@@ -22,14 +21,8 @@ const MAX_IDLE: usize = 16;
 /// one of 16 are gone about 16,000 responses after a peak.
 const FREE_EVERY: u32 = 1024;
 
-/// What a new compressor takes from malloc. It asks for 350,448 bytes in two blocks, at
-/// every level: 104 bytes for flate2 and the rest for zlib-ng. The other 1808 bytes are
-/// for what malloc adds. ci/unit/tests/memory.rs measures it. This is for the largest
-/// window; a smaller one takes less.
-pub const NEW_SIZE: usize = 344 * 1024;
-
 pub struct Compressor {
-    pub stream: Compress,
+    pub encoder: Encoder,
     level: u32,
     window: u8,
     /// `Idle::returned` when it came back.
@@ -54,7 +47,7 @@ thread_local! {
     };
 }
 
-/// A compressor at the start of a gzip stream, and whether it was used before.
+/// A compressor at the start of a body, and whether it was used before.
 /// An error if a new one is needed and there is no memory for it.
 ///
 /// Its window is 2 to the power of `window` bytes, from 9 to 15. One with a larger window
@@ -69,16 +62,12 @@ pub fn take(level: u32, window: u8) -> Result<(Compressor, bool), TryReserveErro
     });
     match idle {
         Some(mut compressor) => {
-            // The last response may have been cut off anywhere. reset() is enough for
-            // that at levels 2 to 9, and put() keeps no such compressor of level 1.
-            compressor.stream.reset();
+            compressor.encoder.reset();
             Ok((compressor, true))
         }
         None => {
-            check_memory()?;
-            let stream = Compress::new_gzip(Compression::new(level), window);
             let compressor = Compressor {
-                stream,
+                encoder: Encoder::new(level, window)?,
                 level,
                 window,
                 returned: 0,
@@ -88,31 +77,11 @@ pub fn take(level: u32, window: u8) -> Result<(Compressor, bool), TryReserveErro
     }
 }
 
-/// An error if there is no memory for a new compressor. flate2 cannot report that: it
-/// panics without the large block, and without the small one it aborts the worker. So
-/// this asks for as much in one block, and gives it back at once. An abort is still
-/// possible, if malloc has this much but then not the small block.
-///
-/// The block is made small before it is freed. If glibc frees one this large, it no
-/// longer gives blocks of that size pages of their own, and then the compressors of a
-/// peak do not go back to the system. The first compressor that is freed has the same
-/// effect, so this helps for the first peak; memory of later ones goes back only in part.
-fn check_memory() -> Result<(), TryReserveError> {
-    let mut block = Vec::<u8>::new();
-    block.try_reserve_exact(NEW_SIZE)?;
-    // Or the compiler can leave the allocation out.
-    black_box(&mut block).push(0);
-    block.shrink_to_fit();
-    black_box(&block);
-    Ok(())
-}
-
 /// Keeps a compressor. If there are enough, it replaces the one idle longest.
-/// `ended` is whether it has reported the end of its stream.
+/// `ended` is whether an `Op::End` was done. If it was not, the response was cut off, and
+/// a compressor that a reset does not clean is freed.
 pub fn put(mut compressor: Compressor, ended: bool) {
-    // zlib-ng's level 1 keeps an open block across reset(), and the next response
-    // would be corrupt. Only the end of the stream closes it for sure.
-    if compressor.level == 1 && !ended {
+    if !compressor.encoder.can_reset(ended) {
         return;
     }
     IDLE.with(|idle| {

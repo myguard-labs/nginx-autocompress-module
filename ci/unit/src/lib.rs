@@ -1,19 +1,24 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Unit tests of src/cache.rs, the one part of the module that needs no nginx.
+//! Unit tests of src/cache.rs and src/codec/, the parts of the module that need no nginx.
 //!
 //! They are in a crate of their own, because a test program of the module itself
 //! does not link: only nginx has the functions that the filters call. Every test
-//! names a change to cache.rs that makes it fail.
+//! names a change that makes it fail.
 
 #![cfg(test)]
 
 #[path = "../../../src/cache.rs"]
 mod cache;
+#[path = "../../../src/codec/mod.rs"]
+mod codec;
+
+mod contract;
 
 use cache::{Compressor, clear, idle, put};
-use flate2::{Decompress, FlushCompress, FlushDecompress, Status};
+use codec::{Op, Step};
+use flate2::{Decompress, FlushDecompress, Status};
 
 fn take(level: u32) -> (Compressor, bool) {
     take_window(level, 15)
@@ -35,13 +40,20 @@ fn text() -> Vec<u8> {
         .collect()
 }
 
+/// One step with this much room. Returns its output too.
+fn step(compressor: &mut Compressor, input: &[u8], room: usize, op: Op) -> (Step, Vec<u8>) {
+    let mut out = vec![0; room];
+    let result = compressor.encoder.step(input, &mut out, op);
+    let step = result.expect("compression failed");
+    out.truncate(step.written);
+    (step, out)
+}
+
 fn compress(compressor: &mut Compressor, plain: &[u8]) -> Vec<u8> {
     // Level 1 makes up to 9 bits of a byte.
-    let mut packed = Vec::with_capacity(plain.len() * 9 / 8 + 1024);
-    let status = compressor
-        .stream
-        .compress_vec(plain, &mut packed, FlushCompress::Finish);
-    assert!(matches!(status, Ok(Status::StreamEnd)), "{status:?}");
+    let room = plain.len() * 9 / 8 + 1024;
+    let (step, packed) = step(compressor, plain, room, Op::End);
+    assert!(step.done, "{step:?}");
     packed
 }
 
@@ -141,7 +153,7 @@ fn the_output_needs_no_larger_window() {
                     let unpacked = gunzip_in_window(&packed, window - 1);
                     assert!(unpacked.is_none(), "level {level}: {window} is not used");
                 }
-                compressor.stream.reset();
+                compressor.encoder.reset();
                 assert!(packed.len() <= larger, "level {level}, {window}");
                 larger = packed.len();
             }
@@ -281,14 +293,10 @@ fn kept(level: u32, ended: bool) -> bool {
 fn a_response_that_was_cut_off_leaves_nothing_behind() {
     let plain = text();
     for (level, window) in LEVELS.flat_map(|level| [9, 12, 15].map(|w| (level, w))) {
-        for flush in [FlushCompress::None, FlushCompress::Sync] {
+        for op in [Op::Run, Op::Flush] {
             for (input, room) in [(0, 0), (1, 100), (70_000, 100), (plain.len(), 5000)] {
                 let (mut compressor, _) = take_window(level, window);
-                let mut start = Vec::with_capacity(room);
-                let status = compressor
-                    .stream
-                    .compress_vec(&plain[..input], &mut start, flush);
-                assert!(matches!(status, Ok(Status::Ok | Status::BufError)));
+                step(&mut compressor, &plain[..input], room, op);
                 put(compressor, false);
 
                 let (mut compressor, used) = take_window(level, window);
@@ -296,7 +304,7 @@ fn a_response_that_was_cut_off_leaves_nothing_behind() {
                 let packed = compress(&mut compressor, &plain);
                 assert!(
                     gunzip(&packed, plain.len()) == plain,
-                    "level {level}, window {window}, {flush:?} after {input} bytes in {room}"
+                    "level {level}, window {window}, {op:?} after {input} bytes in {room}"
                 );
                 let fresh = compress(&mut cache_miss(level, window), &plain);
                 assert!(
@@ -327,7 +335,7 @@ fn noise(len: usize) -> Vec<u8> {
 #[derive(Clone, Copy, Debug)]
 struct Cut {
     piece: usize,
-    flush: FlushCompress,
+    op: Op,
     finish: bool,
     room: usize,
     calls: usize,
@@ -335,26 +343,22 @@ struct Cut {
 
 /// Compresses as `cut` says. Returns the output, and whether the stream ended.
 fn feed(compressor: &mut Compressor, plain: &[u8], cut: Cut) -> (Vec<u8>, bool) {
-    let mut out = vec![0; cut.room];
     let (mut packed, mut at) = (Vec::new(), 0usize);
+    let mut end = plain.len().min(cut.piece);
     for _ in 0..cut.calls {
-        let end = plain.len().min(at.saturating_add(cut.piece));
         let last = cut.finish && end == plain.len();
-        let flush = if last {
-            FlushCompress::Finish
-        } else {
-            cut.flush
-        };
-        let stream = &mut compressor.stream;
-        let before = (stream.total_in(), stream.total_out());
-        let status = stream.compress(&plain[at..end], &mut out, flush);
-        at += (stream.total_in() - before.0) as usize;
-        let produced = (stream.total_out() - before.1) as usize;
-        packed.extend_from_slice(&out[..produced]);
-        match status.expect("compression failed") {
-            Status::StreamEnd => return (packed, true),
-            _ if !cut.finish && at == plain.len() && produced < cut.room => break,
-            _ => {}
+        let op = if last { Op::End } else { cut.op };
+        let (step, out) = step(compressor, &plain[at..end], cut.room, op);
+        at += step.read;
+        packed.extend_from_slice(&out);
+        if step.done && op == Op::End {
+            return (packed, true);
+        }
+        if step.done {
+            if !cut.finish && at == plain.len() {
+                break;
+            }
+            end = plain.len().min(at.saturating_add(cut.piece));
         }
     }
     (packed, false)
@@ -373,17 +377,17 @@ fn any_cut_off_response_leaves_correct_data() {
     let kinds = [&text, &noise, &mixed];
     let all = usize::MAX;
     let feeds = [
-        (all, FlushCompress::None, false),
-        (all, FlushCompress::Sync, false),
-        (777, FlushCompress::Sync, false),
-        (3000, FlushCompress::None, true),
+        (all, Op::Run, false),
+        (all, Op::Flush, false),
+        (777, Op::Flush, false),
+        (3000, Op::Run, true),
     ];
-    // A flush into under 7 bytes never ends, so those have a number of calls.
+    // The room for the output of a step, and the number of steps.
     let outputs = [(0, 1), (7, 3), (100, 1), (1024, all), (1 << 17, all)];
     // The next response: in one go or in flushed pieces.
     let whole = Cut {
         piece: all,
-        flush: FlushCompress::Sync,
+        op: Op::Flush,
         finish: true,
         room: 1 << 17,
         calls: all,
@@ -407,11 +411,11 @@ fn any_cut_off_response_leaves_correct_data() {
         let mut count = 0;
         for (kind, plain) in kinds.iter().enumerate() {
             for length in [0, 1, 300, 4097, 32_769, 70_000] {
-                for (piece, flush, finish) in feeds {
+                for (piece, op, finish) in feeds {
                     for (room, calls) in outputs {
                         let cut = Cut {
                             piece,
-                            flush,
+                            op,
                             finish,
                             room,
                             calls,
@@ -450,21 +454,16 @@ fn a_level_1_stream_cut_off_anywhere_leaves_correct_data() {
     let text = text();
     let (body, next) = (&text[..1024], &text[5000..6024]);
     let size = compress(&mut cache_miss(1, 15), body).len();
-    // The input, the flush after it, and the room for the output.
-    let inputs = (0..=body.len()).flat_map(|n| {
-        [FlushCompress::None, FlushCompress::Sync].map(|flush| (&body[..n], flush, 4096))
-    });
-    let outputs = (0..size).map(|room| (body, FlushCompress::Finish, room));
+    // The input, what to do with it, and the room for the output.
+    let inputs =
+        (0..=body.len()).flat_map(|n| [Op::Run, Op::Flush].map(|op| (&body[..n], op, 4096)));
+    let outputs = (0..size).map(|room| (body, Op::End, room));
     let mut reused = 0;
-    for (input, flush, room) in inputs.chain(outputs) {
-        let case = format!("{flush:?} after {} bytes in {room}", input.len());
+    for (input, op, room) in inputs.chain(outputs) {
+        let case = format!("{op:?} after {} bytes in {room}", input.len());
         let (mut compressor, _) = take(1);
-        let mut start = Vec::with_capacity(room);
-        let status = compressor.stream.compress_vec(input, &mut start, flush);
-        assert!(
-            matches!(status, Ok(Status::Ok | Status::BufError)),
-            "{case}"
-        );
+        let (cut, _) = step(&mut compressor, input, room, op);
+        assert!(op != Op::End || !cut.done, "{case}");
         put(compressor, false);
 
         let (mut compressor, used) = take(1);

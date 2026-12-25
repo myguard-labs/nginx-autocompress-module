@@ -8,7 +8,7 @@ description = "Adaptive, resource-aware HTTP compression for NGINX."
 repository = "https://github.com/myguard-labs/nginx-autocompress-module"
 publish = false
 
-# The tests of src/cache.rs that need no nginx. They share Cargo.lock, so they use
+# The tests of src/cache.rs and src/codec/ need no nginx. They share Cargo.lock, so they use
 # the zlib-ng that ships. A plain cargo build leaves them out.
 [workspace]
 members = ["ci/fuzz", "ci/unit"]

@@ -109,8 +109,8 @@ src/                    the module
 build.rs                compiles src/request.c, chooses the linker for that
 ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py
-ci/unit/                unit tests of src/cache.rs, which needs no nginx
-ci/fuzz/                fuzzer of src/cache.rs; regressions/ has inputs that failed
+ci/unit/                unit tests of src/cache.rs and src/codec/, which need no nginx
+ci/fuzz/                fuzzer of the same files; regressions/ has inputs that failed
 ci/tools/               builds nginx, installs tools, checks memory, bumps versions
 ci/linter/              the linters, see its README
 .github/versions.env    pinned versions and checksums

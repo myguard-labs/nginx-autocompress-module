@@ -8,6 +8,7 @@
 //! `gzip_breach_guard`.
 
 mod cache;
+mod codec;
 mod filter;
 
 use core::ffi::{c_char, c_void};

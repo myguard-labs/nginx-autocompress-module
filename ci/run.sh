@@ -220,7 +220,7 @@ stage_comparison() {
     NGINX_BIN="$servers/patched/objs/nginx" python3 ci/t/test_comparison_patch.py
 }
 
-# A report, not a check: which lines of src/*.rs the request tests execute.
+# A report, not a check: which lines of src/ the request tests execute.
 stage_coverage() {
     local dir="$ROOT/target/coverage" tools
     tools="$(rustc --print target-libdir)/../bin"
@@ -232,9 +232,9 @@ stage_coverage() {
     ./ci/tools/build-filter.sh zstd brotli
     request_tests
     "$tools/llvm-profdata" merge -sparse "$dir"/profiles/*.profraw -o "$dir/all.profdata"
-    "$tools/llvm-cov" report "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT"/src/*.rs |
+    "$tools/llvm-cov" report "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT/src" |
         tee "$dir/report.txt"
-    "$tools/llvm-cov" show "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT"/src/*.rs \
+    "$tools/llvm-cov" show "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT/src" \
         >"$dir/lines.txt"
 }
 
