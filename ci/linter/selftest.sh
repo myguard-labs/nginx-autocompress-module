@@ -370,6 +370,34 @@ nginx_ 1 'src/x\.c:1:.*include' '#include <ngx_core.h>' "include order is checke
 nginx_ 0 'clean' '#include <ngx_core.h> /* NOLINT-nginx */' "include order honours NOLINT-nginx"
 nginx_ 1 'src/x\.c:1:.*trailing' '// x ' "one file still gives file:line"
 
+# lint-spelling.sh: the module's old name, with a stub for codespell. It is written in
+# two parts here, as this file is checked too.
+old=zlib'ng'
+named="$badroot/named"
+mkdir -p "$named/ci/linter" "$named/bin"
+git -C "$named" init -q
+cp ci/linter/lib.sh ci/linter/lint-spelling.sh ci/linter/old-name-allow.txt "$named/ci/linter/"
+printf '#!/bin/sh\nexit 0\n' > "$named/bin/codespell"
+chmod +x "$named/bin/codespell"
+# named_ <exit> <output text> <file> <line> <description>
+named_() {
+    printf '%s\n' "$4" > "$named/$3"
+    case_ "$1" "lint-spelling: $5" says_ "$2" env -u LINT_MODE "PATH=$named/bin:$PATH" \
+        bash -c 'cd "$0" && exec ci/linter/lint-spelling.sh "$1"' "$named" "$3"
+    rm "$named/$3"
+}
+named_ 1 "x.c:1:" x.c "the ${old}_page line" "the old name is found"
+named_ 1 "x.c:1:" x.c "ZLIB${old#zlib}" "in capitals too"
+named_ 0 "1 file(s)" x.c "zlib-ng and zng_deflate" "the library keeps its name"
+named_ 0 "1 file(s)" README.md "[nginx-filter-${old}2-module](x/nginx-filter-${old}2-module)" \
+    "an allowed text"
+named_ 1 "README.md:1:" README.md "nginx-filter-${old}2-module has ${old} too" \
+    "another use beside an allowed one"
+named_ 1 "x.c:1:" x.c "nginx-filter-${old}2-module" "a text allowed in another file only"
+named_ 1 "$old.c  <- old name" "$old.c" "x" "a file name"
+case_ 0 "lint-spelling: the tree has no other use of the old name" \
+    env -u LINT_MODE "PATH=$named/bin:$PATH" ci/linter/lint-spelling.sh
+
 # install-linters.sh with an older ruff first on PATH and pipx's bin directory
 # not on it. Every tool is a stub; sudo and apt-get only fail.
 inst="$badroot/inst"

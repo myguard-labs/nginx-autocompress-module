@@ -6,7 +6,7 @@ not depend on the machine's load: "--rounds 0" checks only those.
 Three nginx with the same configuration run: two without the module and one with
 it. Their workers share one core, the client has another. What is measured is a
 worker's CPU time from the scheduler, so waiting and the client do not count.
-Each round takes three short samples per body size: stock, zlibng, stock, with
+Each round takes three short samples per body size: stock, module, stock, with
 the two stock ones swapped every round. The module's sample is divided by
 the mean of its two neighbours, which cancels drift in clock speed and
 load. The verdict is the median of those ratios: other work on the machine
@@ -211,11 +211,11 @@ def load():
     return " ".join(f"{average:.1f}" for average in os.getloadavg())
 
 
-def judge(size, bytes_stock, bytes_zlibng, ratio=None, noise=None):
+def judge(size, bytes_stock, bytes_module, ratio=None, noise=None):
     """The targets this body size misses."""
     _, limit, bytes_limit = SIZES[size]
-    if bytes_zlibng > bytes_limit * bytes_stock:
-        yield f"size {bytes_zlibng} bytes, stock {bytes_stock}, target {bytes_limit:.2f}x"
+    if bytes_module > bytes_limit * bytes_stock:
+        yield f"size {bytes_module} bytes, stock {bytes_stock}, target {bytes_limit:.2f}x"
     if ratio is not None and ratio > limit:
         yield f"CPU time {ratio:.3f}x stock, target {limit:.2f}x"
     if noise is not None and not 1 - MAX_NOISE <= noise <= 1 + MAX_NOISE:
@@ -237,25 +237,25 @@ def measure(clients, rounds):
     for number in range(rounds):
         first, last = ("stock1", "stock2") if number % 2 else ("stock2", "stock1")
         for size in SIZES:
-            times = {at: sample(clients[at], size) for at in (first, "zlibng", last)}
-            samples[size].append((times["stock1"], times["zlibng"], times["stock2"]))
+            times = {at: sample(clients[at], size) for at in (first, "module", last)}
+            samples[size].append((times["stock1"], times["module"], times["stock2"]))
 
-    print("\n              bytes            CPU us/response   zlibng/stock          stock/stock")
-    print("   body   stock  zlibng      stock   zlibng   median (quartiles)    median (quartiles)")
+    print("\n              bytes            CPU us/response   module/stock          stock/stock")
+    print("   body   stock  module      stock   module   median (quartiles)    median (quartiles)")
     missed = []
     for size, rows in samples.items():
         stock = min(map(len, clients["stock1"].bodies[size] | clients["stock2"].bodies[size]))
-        zlibng = max(map(len, clients["zlibng"].bodies[size]))
-        line = f"{size // KIB:3} KiB {stock:7} {zlibng:7}"
+        module = max(map(len, clients["module"].bodies[size]))
+        line = f"{size // KIB:3} KiB {stock:7} {module:7}"
         ratio = noise = None
         if rows:
             ratio, ratio_text = spread([z / ((a + b) / 2) for a, z, b in rows])
             noise, noise_text = spread([b / a for a, _, b in rows])
             stock_time = statistics.median((a + b) / 2 for a, _, b in rows)
-            zlibng_time = statistics.median(z for _, z, _ in rows)
-            line += f" {stock_time:10.1f} {zlibng_time:8.1f}   {ratio_text}   {noise_text}"
+            module_time = statistics.median(z for _, z, _ in rows)
+            line += f" {stock_time:10.1f} {module_time:8.1f}   {ratio_text}   {noise_text}"
         print(line)
-        missed += [f"{size // KIB} KiB: {m}" for m in judge(size, stock, zlibng, ratio, noise)]
+        missed += [f"{size // KIB} KiB: {m}" for m in judge(size, stock, module, ratio, noise)]
     return missed
 
 
@@ -287,7 +287,7 @@ def main():
     if options.rounds or options.profile:
         cpus = tuple(map(int, options.cpus.split(","))) if options.cpus else pick_cpus()
 
-    with tempfile.TemporaryDirectory(prefix="zlibng-bench-") as root:
+    with tempfile.TemporaryDirectory(prefix="autocompress-bench-") as root:
         for size, body in pages.items():
             Path(root, f"{size}.html").write_bytes(body)
         level = f"gzip_comp_level {options.level};" if options.level is not None else ""
@@ -295,18 +295,18 @@ def main():
         try:
             servers["stock1"] = start_nginx(root, module=False)
             servers["stock2"] = start_nginx(root, module=False)
-            servers["zlibng"] = start_nginx(root, module=True, settings=level)
+            servers["module"] = start_nginx(root, module=True, settings=level)
             if cpus:
                 for nginx in servers.values():
                     os.sched_setaffinity(nginx.worker(), {cpus[0]})
                 os.sched_setaffinity(0, {cpus[1]})
-            print_conditions(servers["zlibng"], cpus)
+            print_conditions(servers["module"], cpus)
             clients = {name: Client(nginx, pages) for name, nginx in servers.items()}
             log_sizes = [nginx.log.stat().st_size for nginx in servers.values()]
             if options.profile:
                 end = time.monotonic() + PROFILE_SECONDS
                 while time.monotonic() < end:
-                    sample(clients["zlibng"], options.profile * KIB)
+                    sample(clients["module"], options.profile * KIB)
                 return 0
             missed = measure(clients, options.rounds)
             if [nginx.log.stat().st_size for nginx in servers.values()] != log_sizes:
