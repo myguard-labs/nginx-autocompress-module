@@ -376,7 +376,8 @@ that it weighs higher.
 `gzip_http_version`, `gzip_proxied` and `gzip_disable` count only for `.gz` files.
 
 Browsers refuse a `.zst` file that needs a window over 8 MB, or a dictionary. Such a file is skipped and named
-in the error log; `zstd -t --memory=8MB file.zst` checks it.
+in the error log; `zstd -t --memory=8MB file.zst` checks it. A file that does not give the number of its
+dictionary (`zstd --no-dictID`) is not noticed, and goes out.
 
 These directives replace the static modules of ngx_brotli and of the zstd module. Remove their `load_module`
 lines, or load this module first.

@@ -362,9 +362,11 @@ filter but a content handler, so it is a second nginx module. Both are in one sh
 - **Everything else is as `gzip_static` does it**: the cache of open files, `directio`, `disable_symlinks`, byte ranges,
   conditional requests and the lines in the log. The tests compare whole answers with those of `gzip_static`.
   Unlike a body that is compressed on the fly, such a file is the same every time, so ranges are allowed.
-- **A `.zst` file that needs a window over 8 MiB, or a dictionary, is skipped**, with a line in the error log. Tools that
-  compress from a pipe with a large window make such files, and no browser unpacks them. The header of the file tells. If somebody joined several `.zst` files
-  into one, only the first is looked at: finding the others would take a read for every block, for each request.
+- **A `.zst` file that needs a window over 8 MiB, or a dictionary, is skipped**, with a line in the error log.
+  Tools that compress from a pipe with a large window make such files, and no browser unpacks them. The header of
+  the file tells, unless the dictionary's number was left out (`zstd --no-dictID`): such a file goes out. If
+  somebody joined several `.zst` files into one, only the first is looked at: finding the others would take a read
+  for every block, for each request.
 
 ### HTTP rules
 

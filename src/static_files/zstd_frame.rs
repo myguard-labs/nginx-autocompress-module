@@ -4,7 +4,8 @@
 //! Whether a browser can unpack a `.zst` file, from the headers at its start (RFC 8878,
 //! section 3.1). A build tool that does not know the length of what it compresses often
 //! writes a file that needs a window of up to 128 MiB, which every browser refuses. A file
-//! that was made with a dictionary says so, and no browser has that dictionary.
+//! that was made with a dictionary has its number, and no browser has that dictionary. An
+//! encoder can leave the number out: such a file cannot be told from a good one here.
 //!
 //! A file can hold several frames, one after the other. Only the first one with data is
 //! looked at: to find the next, every block of the file would have to be read for each
