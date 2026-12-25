@@ -12,7 +12,8 @@ Changes with nginx-autocompress-module
     *) Feature: the "brotli_static" and "zstd_static" directives send files that
        were compressed before, as those of the Brotli and zstd modules do. The
        choice includes the .gz files of "gzip_static", and goes by the client's
-       weights in Accept-Encoding.
+       weights in Accept-Encoding. A .zst file that needs a window over 8 MB,
+       or a dictionary, is not sent.
 
     *) Feature: the "autocompress_memory" directive limits the memory of all
        compressors of a worker, 64m by default. With "autocompress on", a

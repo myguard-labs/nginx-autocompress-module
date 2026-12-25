@@ -165,8 +165,8 @@ stage_test() {
     jobs="$(python3 ci/tools/memcheck.py --jobs "$PART_MIB")"
     echo "== ${#parts[@]} parts, $jobs at a time"
     # At most nine parts compile (test-flags.sh, test-no-gzip.sh, test-defines.sh, the
-    # other modules, clippy and unit). Side by side each gets half the jobs: 4 times CARGO_BUILD_JOBS
-    # in all.
+    # other modules, clippy and unit). Side by side each gets half the jobs, rounded up: nine
+    # times that in all, about 4.5 times CARGO_BUILD_JOBS.
     compile="$CARGO_BUILD_JOBS"
     [ "$jobs" -eq 1 ] || compile=$(((compile + 1) / 2))
     CARGO_BUILD_JOBS="$compile" run_parts "$jobs" "${parts[@]}"

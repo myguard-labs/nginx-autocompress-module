@@ -541,6 +541,15 @@ unsafe fn unpacks(
                      take at most 8 MB: compress it with a window log of 23 or less"
                 ),
             ),
+            Err(Problem::Dictionary(dictionary)) => log_error(
+                r,
+                error,
+                0,
+                format_args!(
+                    "autocompress: \"{path}\" needs dictionary {dictionary}, which browsers do \
+                     not have: compress it without one"
+                ),
+            ),
         }
         Ok(false)
     }

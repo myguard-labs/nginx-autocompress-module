@@ -38,7 +38,7 @@ required "source file" "${names[@]}"
 mapfile -t names < <(grep '\.rs$' <<<"$source_files" | tr '\n' '\0' |
     xargs -0 perl -0ne 'print "$1\n" while /\bdirective\(\s*ngx_string!\("(\w+)"\)/g')
 required directive "${names[@]}"
-mapfile -t names < <(sed -n 's/^stage_\([a-z]*\)() .*/\1/p' ci/run.sh)
+mapfile -t names < <(sed -n 's/^stage_\([A-Za-z0-9_-]*\)() .*/\1/p' ci/run.sh)
 required "stage of ci/run.sh" "${names[@]}"
 mapfile -t names < <(base '^\.github/workflows/[^/]*\.yml$')
 required workflow "${names[@]}"

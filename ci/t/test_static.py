@@ -67,10 +67,14 @@ class Choice(Case):
             files[name] = PAGE
             files |= {f"{name}.{kind}": PACKED[kind] for kind in present}
         root = web_root(files, cls.addClassCleanup)
+        packed = web_root(
+            {name: data for name, data in files.items() if not name.endswith(".html")},
+            cls.addClassCleanup,
+        )
 
-        def location(name, zstd="off", brotli="off", gzip="off", more=""):
+        def location(name, zstd="off", brotli="off", gzip="off", more="", at=root):
             return (
-                f"location /{name}/ {{ alias {root}/; zstd_static {zstd};"
+                f"location /{name}/ {{ alias {at}/; zstd_static {zstd};"
                 f" brotli_static {brotli}; gzip_static {gzip}; {more} }}\n"
             )
 
@@ -83,7 +87,7 @@ class Choice(Case):
             + location("always-br", brotli="always")
             + location("always-two", "always", "always")
             + location("floor-zst", "always", "on")
-            + location("floor-gz", "off", "on", "always", "gunzip on;")
+            + location("floor-gz", "off", "on", "always", "gunzip on;", at=packed)
             + location("none")
             + location("disable", "on", "on", "on", "gzip_disable Old;")
             + location("version", "on", "on", "on", "gzip_http_version 1.0;")
@@ -92,9 +96,10 @@ class Choice(Case):
             cls.addClassCleanup,
         )
 
-    def each_set(self, location, value, order, varies, headers=(), **options):
+    def each_set(self, location, value, order, varies, headers=(), plain=True, **options):
         """`order` is what the client gets, the first one that is there. `varies` are the
-        files that make the answer depend on the client."""
+        files that make the answer depend on the client. Without `plain` there is no plain
+        file, so a client that gets no other one gets 404, unless gunzip has a .gz file."""
         for present in self.SETS:
             path = f"/{location}/{'-'.join(['page', *present])}.html"
             with self.subTest(path, accept=value):
@@ -102,6 +107,9 @@ class Choice(Case):
                 response = fetch(
                     self.nginx.port, path, {**accept(value), **dict(headers)}, **options
                 )
+                if kind is None and not plain and "gz" not in present:
+                    self.assertEqual(response.status, 404)
+                    continue
                 self.check(response, kind, bool({*varies} & {*present}))
 
     def test_weights(self):
@@ -165,23 +173,29 @@ class Choice(Case):
 
     def test_only_gz_files_with_gunzip(self):
         """gzip_static always with gunzip, for a site that has no plain files."""
-        self.each_set("floor-gz", "br, gzip", ["br", "gz"], ["br", "gz"])
-        self.each_set("floor-gz", "gzip, br;q=0.5", ["gz", "br"], ["br", "gz"])
-        self.each_set("floor-gz", "zstd", [], ["br", "gz"])
+        for value, order in (
+            ("br, gzip", ["br", "gz"]),
+            ("gzip, br;q=0.5", ["gz", "br"]),
+            ("zstd", []),
+        ):
+            self.each_set("floor-gz", value, order, ["br", "gz"], plain=False)
 
     def test_gzip_rules_are_for_gz_only(self):
         """gzip_disable, gzip_http_version and gzip_proxied: the two modules never had them,
         and gzip_static does."""
-        every = ["br", "gz"]
+        value = "gzip, br;q=0.5, zstd;q=0.7"
+        every = ["gz", "zst", "br"]
+        exempt = ["zst", "br"]
         old = {"User-Agent": "Old"}
         via = {"Via": "1.1 proxy"}
-        self.each_set("disable", "gzip, br;q=0.5", every[::-1], KINDS)
-        self.each_set("disable", "gzip, br;q=0.5", ["br"], KINDS, old)
-        self.each_set("all", "gzip, br;q=0.5", ["br"], KINDS, version="1.0")
-        self.each_set("version", "gzip, br;q=0.5", every[::-1], KINDS, version="1.0")
-        self.each_set("all", "gzip, br;q=0.5", ["br"], KINDS, via)
-        self.each_set("proxied", "gzip, br;q=0.5", every[::-1], KINDS, via)
-        self.each_set("always-br", None, ["br"], [], {**old, **via}, version="1.0")
+        self.each_set("disable", value, every, KINDS)
+        self.each_set("disable", value, exempt, KINDS, old)
+        self.each_set("all", value, exempt, KINDS, version="1.0")
+        self.each_set("version", value, every, KINDS, version="1.0")
+        self.each_set("all", value, exempt, KINDS, via)
+        self.each_set("proxied", value, every, KINDS, via)
+        for kind in ("zst", "br"):
+            self.each_set(f"always-{kind}", None, [kind], [], {**old, **via}, version="1.0")
 
 
 # The three modules must do the same here. All files have the same bytes and the same time, so
@@ -320,7 +334,9 @@ class LikeGzipStatic(unittest.TestCase):
         for name, expected in levels.items():
             self.assertEqual([level for level, _ in answer(name)[1]], expected, name)
         self.assertIn(SAME, start("plain", "always")("after.html")[0])
-        self.assertNotIn(b" 206 ", start("ranges")("page.html", part)[0])
+        raw = start("ranges")("page.html", part)[0]
+        self.assertTrue(raw.startswith(b"HTTP/1.1 200 "), raw[:100])
+        self.assertIn(coded, raw)
         for setting in ("symlinks", "symlinks_from"):
             answer = start(setting)
             self.assertIn(coded, answer("page.html")[0])
@@ -390,6 +406,11 @@ class ZstdFiles(Case):
         "wide-later": (SKIPPED + tool("zstd", "-qc", "--long=27"), TOO_WIDE),
         "skipped": (SKIPPED, NOT_ZSTD),
         "five": (SKIPPED * 5 + PACKED["zst"], NOT_ZSTD),
+        # An empty frame with a window of 1 KiB and dictionary 258.
+        "dictionary": (
+            struct.pack("<IBBH", 0xFD2FB528, 2, 0, 258) + b"\1\0\0",
+            "needs dictionary 258, which browsers do not have",
+        ),
     }
     GOOD = {
         "one": SKIPPED + PACKED["zst"],
@@ -408,6 +429,7 @@ class ZstdFiles(Case):
         packed = web_root(files, cls.addClassCleanup)
         for name in cls.BAD:
             (packed / f"{name}.html.br").write_bytes(PACKED["br"])
+        cls.settings = ("", "directio 1;", "open_file_cache max=99;")
         cls.servers = [
             Nginx(
                 f"zstd_static on; {setting} location /two/ {{ alias {packed}/; brotli_static on; }}"
@@ -415,13 +437,13 @@ class ZstdFiles(Case):
                 cls.root,
                 cls.addClassCleanup,
             )
-            for setting in ("", "directio 1;", "open_file_cache max=99;")
+            for setting in cls.settings
         ]
 
     def test_bad(self):
-        for server in self.servers:
+        for setting, server in zip(self.settings, self.servers, strict=True):
             for name, (_, reason) in self.BAD.items():
-                with self.subTest(name):
+                with self.subTest(name, setting=setting):
                     start = len(server.log_text())
                     self.check(fetch(server.port, f"/{name}.html", accept("zstd")), None, False)
                     line = rf"\[error\] .*\"{self.root}/{name}\.html\.zst\" {reason}"
@@ -432,9 +454,9 @@ class ZstdFiles(Case):
                     )
 
     def test_good(self):
-        for server in self.servers:
+        for setting, server in zip(self.settings, self.servers, strict=True):
             for name, packed in self.GOOD.items():
-                with self.subTest(name):
+                with self.subTest(name, setting=setting):
                     response = fetch(server.port, f"/{name}.html", accept("zstd"))
                     self.assertEqual(response.headers.get("content-encoding"), "zstd")
                     self.assertTrue(response.body == packed)

@@ -574,6 +574,15 @@ fn set_cpus(set: &[u64; 16]) {
     assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
 }
 
+/// Sets the flag when it is dropped, also by a panic.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Fails if the time spent waiting is lost. Two threads on one CPU: each wants it all the
 /// time and gets about half, as with a neighbour or a CPU limit. What runs alone would stay
 /// under the load that calls for a step.
@@ -590,6 +599,8 @@ fn a_wait_for_the_cpu_is_part_of_the_load() {
 
     let over = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        // Also on a panic, or the scope would wait for the thread for ever.
+        let _stop = SetOnDrop(&over);
         // It starts with the CPUs of this thread.
         scope.spawn(|| {
             while !over.load(Ordering::Relaxed) {
@@ -616,7 +627,6 @@ fn a_wait_for_the_cpu_is_part_of_the_load() {
                 });
                 shares.waiting >= 0.25 && step > 0
             });
-        over.store(true, Ordering::Relaxed);
         assert!(waited, "{seen:?}");
     });
     set_cpus(&before);

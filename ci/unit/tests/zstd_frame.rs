@@ -14,8 +14,11 @@ use std::io;
 use zstd_frame::{HEADER, LARGEST_WINDOW, MOST_SKIPPED, Problem, check};
 use zstd_safe::{CCtx, CParameter};
 
+/// What verdict() gives for a file that needs a dictionary. No window is this small.
+const DICTIONARY: u64 = 1;
+
 /// The verdict on these bytes as a whole file: 0 if it is good, the window if that is too
-/// large, `None` if it is not zstd.
+/// large, `DICTIONARY` if it needs one, `None` if it is not zstd.
 fn verdict(file: &[u8]) -> Option<u64> {
     let result = check(|place, header| {
         let rest = usize::try_from(place)
@@ -29,6 +32,7 @@ fn verdict(file: &[u8]) -> Option<u64> {
     match result {
         Ok(()) => Some(0),
         Err(Problem::Window(window)) => Some(window),
+        Err(Problem::Dictionary(_)) => Some(DICTIONARY),
         Err(Problem::NotZstd) => None,
         Err(Problem::Read(error)) => panic!("{error}"),
     }
@@ -71,11 +75,12 @@ fn one_segment() {
         let file = |flag: u8, length: &[u8]| {
             header(flag << 6 | 0x20 | dictionary, &[&id, length].concat())
         };
-        assert_eq!(verdict(&file(0, &[0xff])), Some(0));
-        assert_eq!(verdict(&file(1, &[0xff, 0xff])), Some(0));
-        assert_eq!(verdict(&file(2, &limit[..4])), Some(0));
+        let good = if size == 0 { 0 } else { DICTIONARY };
+        assert_eq!(verdict(&file(0, &[0xff])), Some(good));
+        assert_eq!(verdict(&file(1, &[0xff, 0xff])), Some(good));
+        assert_eq!(verdict(&file(2, &limit[..4])), Some(good));
         assert_eq!(verdict(&file(2, &above[..4])), Some(LARGEST_WINDOW + 1));
-        assert_eq!(verdict(&file(3, &limit)), Some(0));
+        assert_eq!(verdict(&file(3, &limit)), Some(good));
         assert_eq!(verdict(&file(3, &above)), Some(LARGEST_WINDOW + 1));
         assert_eq!(verdict(&file(3, &[0xff; 8])), Some(u64::MAX));
         // Cut off in the length.
@@ -83,6 +88,40 @@ fn one_segment() {
         assert_eq!(verdict(&file(1, &limit[..1])), None);
         assert_eq!(verdict(&file(2, &limit[..3])), None);
         assert_eq!(verdict(&file(3, &limit[..7])), None);
+    }
+}
+
+/// Fails if a file passes that no browser can unpack without a dictionary, or if its number
+/// is read from the wrong place. The number 0 says that there is none.
+#[test]
+fn a_dictionary() {
+    let number = |file: &[u8]| {
+        let result = check(|_, header| {
+            header[..file.len()].copy_from_slice(file);
+            Ok(file.len())
+        });
+        match result {
+            Ok(()) => 0,
+            Err(Problem::Dictionary(number)) => number,
+            Err(problem) => panic!("{problem:?}"),
+        }
+    };
+    for (kind, bytes, expected) in [
+        (1_u8, &[7][..], 7),
+        (2, &[1, 2], 0x0201),
+        (3, &[1, 2, 3, 4], 0x0403_0201),
+        (1, &[0], 0),
+        (2, &[0; 2], 0),
+        (3, &[0; 4], 0),
+        // Any byte that is not 0 counts.
+        (3, &[0, 0, 0, 1], 1 << 24),
+    ] {
+        // The window byte, or the length of one segment, is around it.
+        assert_eq!(number(&header(kind, &[&[8], bytes].concat())), expected);
+        assert_eq!(
+            number(&header(0x20 | kind, &[bytes, &[9]].concat())),
+            expected
+        );
     }
 }
 

@@ -16,7 +16,8 @@ use core::mem::ManuallyDrop;
 
 use crate::codec::{CodecError, Encoder, Kind};
 
-/// zlib-ng's take 5.4 MiB then. zstd's can be far larger, so for those the bytes count.
+/// The most idle compressors a worker keeps. Those of zlib-ng take 5.3 MiB then. Those of zstd
+/// can be far larger, so for them the bytes count.
 const MAX_IDLE: usize = 16;
 
 /// The part of the budget that idle compressors can take.

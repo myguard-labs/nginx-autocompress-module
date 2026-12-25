@@ -2,14 +2,16 @@
 goes on when nginx's event loop comes back. For gzip, and for the coding that CODING names.
 """
 
+import os
 import random
 import re
+import signal
 import socket
 import struct
 import threading
 import unittest
 
-from codings import ACCEPT, ON, decoder, unpack
+from codings import ACCEPT, CODING, ON, decoder, unpack
 from harness import Nginx, Upstream, connect, fetch, read_all, wait_for, web_root
 
 MIB = 1 << 20
@@ -127,22 +129,35 @@ class Slice(unittest.TestCase):
     def test_other_connections_get_their_turn(self):
         """Without the pause the filter would compress all of the large body in one go: nginx
         has it in one buffer, and there are enough output buffers."""
-        done = threading.Event()
         bodies = []
 
         def read():
-            try:
-                bodies.append(fetch(nginx.port, "/large.html", ACCEPT).body)
-            finally:
-                done.set()
+            bodies.append(fetch(nginx.port, "/large.html", ACCEPT).body)
 
+        others = [socket.create_connection(("127.0.0.1", nginx.port), 30) for _ in range(10)]
+        for sock in others:
+            self.addCleanup(sock.close)
+        # nginx has accepted them once it answers a later one.
+        self.assertEqual(unpack(fetch(nginx.port, "/small.html", ACCEPT).body), SMALL)
+        worker = nginx.worker()
         start = len(nginx.module_log())
         reader = threading.Thread(target=read)
         reader.start()
         self.addCleanup(reader.join)
         wait_for(lambda: "compressor" in "\n".join(nginx.module_log(start)), "the start", 60)
-        while not done.is_set():
-            self.assertEqual(unpack(fetch(nginx.port, "/small.html", ACCEPT).body), SMALL)
+        # All requests are there when nginx goes on, however slow this process is.
+        os.kill(worker, signal.SIGSTOP)
+        try:
+            headers = {"Host": "test", **ACCEPT, "Connection": "close"}
+            lines = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+            for sock in others:
+                sock.sendall(f"GET /small.html HTTP/1.1\r\n{lines}\r\n".encode())
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        for sock in others:
+            head = read_all(sock).partition(b"\r\n\r\n")[0] + b"\r\n"
+            self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head)
+            self.assertIn(b"\r\nContent-Encoding: %b\r\n" % CODING.encode(), head)
         reader.join()
         self.assertTrue(bodies, "the large response failed, see the output above")
         self.assertTrue(unpack(bodies[0]) == DATA)
@@ -156,12 +171,11 @@ class Slice(unittest.TestCase):
         ]
         between = log[large_one[0] : large_one[-1]]
         served = sum("compressor returned" in line for line in between)
-        self.assertGreater(served, 5)
+        self.assertGreaterEqual(served, len(others))
 
     def test_client_that_leaves_during_a_pause(self):
         """nginx still has the event of the pause then. Valgrind sees what is used after it
         was freed."""
-        start = len(nginx.module_log())
         for _ in range(10):
             begin = len(nginx.module_log())
             sock = connect(nginx.port, "/large.html", ACCEPT)
@@ -174,22 +188,29 @@ class Slice(unittest.TestCase):
                 "the compressor",
                 60,
             )
+        start = len(nginx.module_log())
         self.assertEqual(unpack(fetch(nginx.port, "/small.html", ACCEPT).body), SMALL)
-        log = "\n".join(nginx.module_log(start))
-        self.assertIn("other responses take 0 bytes", log)
+
+        def left():
+            log = "\n".join(nginx.module_log(start))
+            return re.findall(r"other responses take (\d+) bytes", log)
+
+        wait_for(left, "the small response's compressor", 60)
+        # The last line is that of the small response: nothing of the large ones is counted.
+        self.assertEqual(left()[-1], "0")
 
     def test_no_buffer_and_an_upstream_that_waits(self):
         """Fails with a pause here: what is left of the input would wait with the upstream."""
         # HTTP/1.0: the body is the bare stream.
         with connect(nginx.port, "/no_buffer/waits", ACCEPT, version="1.0") as sock:
-            head = b""
-            while b"\r\n\r\n" not in head:
-                part = sock.recv(1)
-                self.assertTrue(part, "the header ended before its blank line")
-                head += part
-            stream = decoder()
-            plain = b""
             try:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    part = sock.recv(1)
+                    self.assertTrue(part, "the header ended before its blank line")
+                    head += part
+                stream = decoder()
+                plain = b""
                 # The compressor itself can hold up to a window.
                 while len(plain) < EARLY - MIB:
                     part = sock.recv(65536)

@@ -128,7 +128,7 @@ def made(kind, size, rng):
     while length < size:
         parts.append(lines())
         length += len(parts[-1]) + 1
-    return "\n".join(parts)[:size].encode()
+    return "".join(f"{part}\n" for part in parts)[:size].encode()
 
 
 def corpus(root):
@@ -272,12 +272,16 @@ def check(bodies, root, unpack, checked):
 
 def start_nginx(root, directives):
     nginx = Nginx(COMMON + directives, root)
-    # The harness logs at debug level, which would be measured too.
-    config = nginx.work / "nginx.conf"
-    config.write_text(config.read_text().replace(" debug;", " error;"))
-    old = nginx.worker()
-    nginx.process.send_signal(signal.SIGHUP)
-    wait_for(lambda: nginx.workers() not in ([], [old]) and len(nginx.workers()) == 1, "reload")
+    try:
+        # The harness logs at debug level, which would be measured too.
+        config = nginx.work / "nginx.conf"
+        config.write_text(config.read_text().replace(" debug;", " error;"))
+        old = nginx.worker()
+        nginx.process.send_signal(signal.SIGHUP)
+        wait_for(lambda: nginx.workers() not in ([], [old]) and len(nginx.workers()) == 1, "reload")
+    except BaseException:
+        nginx.stop()
+        raise
     return nginx
 
 

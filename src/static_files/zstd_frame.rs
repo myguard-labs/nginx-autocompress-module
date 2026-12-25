@@ -3,7 +3,8 @@
 
 //! Whether a browser can unpack a `.zst` file, from the headers at its start (RFC 8878,
 //! section 3.1). A build tool that does not know the length of what it compresses often
-//! writes a file that needs a window of up to 128 MiB, which every browser refuses.
+//! writes a file that needs a window of up to 128 MiB, which every browser refuses. A file
+//! that was made with a dictionary says so, and no browser has that dictionary.
 //!
 //! A file can hold several frames, one after the other. Only the first one with data is
 //! looked at: to find the next, every block of the file would have to be read for each
@@ -27,6 +28,8 @@ pub enum Problem {
     NotZstd,
     /// The window that the file needs.
     Window(u64),
+    /// The number of the dictionary that the file needs.
+    Dictionary(u64),
 }
 
 /// Looks at the first frame with data. `read` fills the buffer from this place in the file
@@ -41,10 +44,11 @@ pub fn check(
         match frame(header.get(..there).unwrap_or(&header)) {
             None => return Err(Problem::NotZstd),
             Some(Frame::Skipped { length }) => place += length,
-            Some(Frame::Data { window }) if window > LARGEST_WINDOW => {
+            Some(Frame::Data { window, .. }) if window > LARGEST_WINDOW => {
                 return Err(Problem::Window(window));
             }
-            Some(Frame::Data { .. }) => return Ok(()),
+            Some(Frame::Data { dictionary: 0, .. }) => return Ok(()),
+            Some(Frame::Data { dictionary, .. }) => return Err(Problem::Dictionary(dictionary)),
         }
     }
     Err(Problem::NotZstd)
@@ -53,11 +57,11 @@ pub fn check(
 enum Frame {
     Data {
         window: u64,
+        /// Its number. 0 is no dictionary, or one that the file does not tell about.
+        dictionary: u64,
     },
     /// A frame that a decoder skips, with its length in the file.
-    Skipped {
-        length: u64,
-    },
+    Skipped { length: u64 },
 }
 
 /// Reads the header of a frame. `None` if it is not one of zstd or is cut off.
@@ -74,11 +78,14 @@ fn frame(header: &[u8]) -> Option<Frame> {
     }
     let one_segment = descriptor & 0x20 != 0;
     // After the descriptor come the window, the number of the dictionary and the length.
-    let length_at = 5 + usize::from(!one_segment) + [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let dictionary_at = 5 + usize::from(!one_segment);
+    let dictionary_size = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let length_at = dictionary_at + dictionary_size;
     let length_size = match descriptor >> 6 {
         0 => usize::from(one_segment),
         flag => 1 << flag,
     };
+    let dictionary = number(header, dictionary_at, dictionary_size)?;
     let length = number(header, length_at, length_size)?;
     let window = if one_segment {
         // The window is the length of the data. If that has 2 bytes it is 256 more, which is
@@ -89,7 +96,7 @@ fn frame(header: &[u8]) -> Option<Frame> {
         let base = 1 << (10 + (byte >> 3));
         base + base / 8 * (byte & 7)
     };
-    Some(Frame::Data { window })
+    Some(Frame::Data { window, dictionary })
 }
 
 /// A little-endian number of `size` bytes, or `None` if the header ends before it does.

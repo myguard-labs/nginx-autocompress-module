@@ -111,12 +111,22 @@ pub fn defines_have<S: AsRef<OsStr>>(options: &[S], define: &str) -> bool {
     fn parts(define: &str) -> (&str, &str) {
         define.split_once('=').unwrap_or((define, "1"))
     }
-    options
-        .iter()
-        .filter_map(|option| option.as_ref().to_str())
-        .filter_map(|option| Some((option.get(..2)?, option.get(2..)?)))
-        .rfind(|(kind, text)| matches!(*kind, "-D" | "-U") && parts(text).0 == parts(define).0)
-        .is_some_and(|(kind, text)| kind == "-D" && parts(text) == parts(define))
+    let mut options = options.iter().filter_map(|option| option.as_ref().to_str());
+    let mut defined = false;
+    while let Some(option) = options.next() {
+        let Some(kind @ ("-D" | "-U")) = option.get(..2) else {
+            continue;
+        };
+        // The name can also be the next argument, as in `-D NAME`.
+        let text = match option.get(2..) {
+            Some("") | None => options.next().unwrap_or_default(),
+            Some(text) => text,
+        };
+        if parts(text).0 == parts(define).0 {
+            defined = kind == "-D" && parts(text) == parts(define);
+        }
+    }
+    defined
 }
 
 /// The option that makes the link fail without this symbol: it defines another name for

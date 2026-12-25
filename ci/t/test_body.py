@@ -597,8 +597,12 @@ class Flush(unittest.TestCase):
                 self.assertTrue(response.wire)
                 self.assertNotIn(b"\r\n0\r\n\r\n", response.raw)
                 raw = read_all(connect(nginx.port, path, ACCEPT, version="1.0"))
+                head, _, body = raw.partition(b"\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head)
+                self.assertIn(b"\r\nContent-Encoding: %b\r\n" % CODING.encode(), head + b"\r\n")
+                self.assertTrue(body)
                 stream = decoder()
-                stream.decompress(raw.partition(b"\r\n\r\n")[2])
+                stream.decompress(body)
                 self.assertFalse(stream.eof)
 
 

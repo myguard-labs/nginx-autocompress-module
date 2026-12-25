@@ -299,7 +299,7 @@ says. That differs from `gzip on`, which uses nginx's own rule, in cases that br
 | `Accept-Encoding` | `gzip on` | `autocompress on` |
 | --- | --- | --- |
 | `x-gzip`, or gzip only in a second header line | plain | gzip |
-| `*` | plain | the first of `autocompress_codings` |
+| `*` | plain | the first of `autocompress_codings`, but gzip before deflate |
 | `deflate`, or `gzip;q=0.5, deflate` | plain, or gzip | deflate |
 | `gzip;q=0.5, identity`: the plain body is preferred | gzip | plain |
 | Not a valid list, such as `br gzip` | gzip | plain |
@@ -374,8 +374,8 @@ get another one it accepts.
 `Vary: Accept-Encoding` is sent when the answer depends on the client; `gzip_vary` is not needed.
 `gzip_http_version`, `gzip_proxied` and `gzip_disable` count only for `.gz` files.
 
-Browsers refuse a `.zst` file that needs a window over 8 MB. Such a file is skipped and named in the error
-log; `zstd -t --memory=8MB file.zst` checks it.
+Browsers refuse a `.zst` file that needs a window over 8 MB, or a dictionary. Such a file is skipped and named
+in the error log; `zstd -t --memory=8MB file.zst` checks it.
 
 These directives replace the static modules of ngx_brotli and of the zstd module. Remove their `load_module`
 lines, or load this module first.
@@ -576,9 +576,9 @@ module lets them go first, and then goes on. With pages of 16 MiB under way, a s
 connection waited 10 ms at most with zstd and with gzip, and 9 ms with Brotli. It was 148 ms with gzip
 before the module did this. A single step cannot be cut short, so very high levels take longer.
 
-All of this was measured with generated HTML over one keep-alive connection, with one worker on one core
-of an Intel i9-14900HX, using nginx 1.31.11, zlib 1.3.2 and zlib-ng 2.3.3. Your pages and your hardware
-will give other numbers.
+All of this was measured with generated HTML, with one worker on one core of an Intel i9-14900HX, using
+nginx 1.31.11, zlib 1.3.2 and zlib-ng 2.3.3; the sizes and CPU times over one keep-alive connection. Your
+pages and your hardware will give other numbers.
 
 ## License
 

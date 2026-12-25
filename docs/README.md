@@ -315,8 +315,8 @@ configuration.
 
 ### Memory
 
-A compressor takes from 0.1 to 10 MiB, for as long as the response takes. Many slow clients at once would add
-up, so there are two rules, both in `src/cache.rs`.
+With the default levels and windows a compressor takes from 0.1 to 10 MiB, and far more with higher levels
+and larger windows, for as long as the response takes. Many slow clients at once would add up, so there are two rules, both in `src/cache.rs`.
 
 **A budget per worker** (`autocompress_memory`, 64 MiB). A response reserves its share before the client is
 promised a coding. After that there is no way back, because the header is gone. If the share does not fit, the
@@ -361,8 +361,8 @@ filter but a content handler, so it is a second nginx module. Both are in one sh
 - **Everything else is as `gzip_static` does it**: the cache of open files, `directio`, `disable_symlinks`, byte ranges,
   conditional requests and the lines in the log. The tests compare whole answers with those of `gzip_static`.
   Unlike a body that is compressed on the fly, such a file is the same every time, so ranges are allowed.
-- **A `.zst` file that needs a window over 8 MiB is skipped**, with a line in the error log. Tools that compress from a
-  pipe with a large window make such files, and no browser unpacks them. The header of the file tells. If somebody joined several `.zst` files
+- **A `.zst` file that needs a window over 8 MiB, or a dictionary, is skipped**, with a line in the error log. Tools that
+  compress from a pipe with a large window make such files, and no browser unpacks them. The header of the file tells. If somebody joined several `.zst` files
   into one, only the first is looked at: finding the others would take a read for every block, for each request.
 
 ### HTTP rules
@@ -563,8 +563,9 @@ every machine, and the time is not.
 
 ### CI
 
-`ci/run.sh` has every stage, and the workflows only call it. So a failure in CI can be repeated on any machine
-with the same command.
+`ci/run.sh` has every build and test stage, and `ci/linter/run-all.sh` the linters and security scanners; the
+workflows call them. So a failure in them can be repeated on any machine with the same command. CodeQL runs on
+GitHub only.
 
 ```mermaid
 flowchart LR
@@ -630,7 +631,7 @@ It also looks for new security advisories, since those appear without any change
 
 - **Everything is pinned**: actions by commit, tools and tarballs by version and checksum
   (`.github/versions.env`). A run of today and one of next month test the same thing, unless a pull request
-  says otherwise.
+  says otherwise. CodeQL is the exception: its rules change.
 - **Checks are checked.** `ci/linter/selftest.sh` breaks things on purpose and looks whether the checks notice. A
   linter that is not installed is an error, not "nothing found".
 - **Rules for workflows are code** (`ci/linter/workflow_policy.py`): no `pull_request_target`, no secret for a called
@@ -650,8 +651,8 @@ number and a place in the code, names are exact, and a linter keeps the names ri
 
 ### Rules that must hold
 
-A change that breaks one of these is wrong, however good the reason seems. The last column is where to look when one of
-them fails.
+A change that breaks one of these is wrong, however good the reason seems. When one of them fails, look in the column
+"Kept in"; the column "Tested by" says what notices it.
 
 | Rule | | Kept in | Tested by |
 | --- | --- | --- | --- |

@@ -424,6 +424,8 @@ docs_ 1 "the directive gzip_breach_guard" "$page" 's|`gzip_breach_guard`|guard|g
 docs_ 1 "the directive brand_new" src/lib.rs \
     's|directive\(\n|directive(ngx_string!("brand_new"), 0);\ndirective(\n|' "a new directive"
 docs_ 1 "the stage of ci/run.sh brandnew" ci/run.sh 's|$|\nstage_brandnew() {\n|' "a new stage"
+docs_ 1 "the stage of ci/run.sh brand_new-2" ci/run.sh 's|$|\nstage_brand_new-2() {\n|' \
+    "a new stage with a digit, _ and -"
 docs_ 1 "names src/gone.rs, which is not there" "$page" 's|$|\n`src/gone.rs`|' "a path to nothing"
 docs_ 2 "names nothing" "$page" 's|`||g' "a page without names is no clean one"
 

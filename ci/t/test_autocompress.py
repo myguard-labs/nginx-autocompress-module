@@ -271,7 +271,8 @@ class Accept(Case):
 
 class Offer(Case):
     """All four codings. The client's weights go first, and the order of the site decides only
-    between codings of the same weight."""
+    between codings of the same weight. But of gzip and deflate at the same weight it is gzip,
+    whatever the order."""
 
     ALL = ("zstd", "br", "gzip", "deflate")
 
