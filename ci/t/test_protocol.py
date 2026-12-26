@@ -4,10 +4,11 @@ headers of HEAD and 304. For gzip, and for the coding that CODING names."""
 import re
 import unittest
 
-from codings import ACCEPT, CODING, OFF, ON, STOCK, unpack
-from harness import GZIP, Nginx, Upstream, fetch, web_root
+from codings import ACCEPT, CODING, OFF, ON, SHORTEST, STOCK, unpack
+from harness import GZIP, Nginx, Upstream, fetch, wait_for, web_root
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
+SSI_PREFIX = b"<p>before</p>" * 24
 MODIFIED = "Mon, 01 Jan 2024 00:00:00 GMT"
 
 
@@ -22,35 +23,141 @@ def cached(request):
     request.reply(PAGE, headers)
 
 
+def revalidated(request):
+    """A page that a cache keeps for a moment, and then asks for with its ETag."""
+    if request.headers["If-None-Match"] == '"v1"':
+        request.start(304, {"ETag": '"v1"'})
+    else:
+        request.reply(PAGE, {"ETag": '"v1"', "Last-Modified": MODIFIED})
+
+
+def small(request):
+    request.reply(PAGE[: SHORTEST - 1], {"ETag": '"v1"', "Last-Modified": MODIFIED})
+
+
+def encoded(request):
+    headers = {"ETag": '"v1"', "Last-Modified": MODIFIED, "Content-Encoding": "other"}
+    request.reply(PAGE, headers)
+
+
+def chunked(request):
+    headers = {"ETag": '"v1"', "Last-Modified": MODIFIED, "Transfer-Encoding": "chunked"}
+    request.start(headers=headers)
+    request.chunk(PAGE)
+    request.chunk(b"")
+
+
+def typed(request):
+    headers = {
+        "ETag": '"v1"',
+        "Last-Modified": MODIFIED,
+        "Content-Type": "text/html; charset=utf-8",
+    }
+    request.reply(PAGE, headers)
+
+
 def head_lines(response):
     """The status line and the headers, without Date."""
     return re.sub(rb"\r\nDate: [^\r]*", b"", response.raw.partition(b"\r\n\r\n")[0])
 
 
 def setUpModule():
-    global module, plain
-    root = web_root({"page.html": PAGE}, unittest.addModuleCleanup)
-    upstream = Upstream({"status": status, "cached": cached}, unittest.addModuleCleanup)
+    global module, plain, bypass_log, capture_log
+    pages = {
+        "page.html": PAGE,
+        "page.bin": PAGE,
+        "short.html": PAGE[: SHORTEST - 1],
+        "threshold.html": PAGE[:SHORTEST],
+    }
+    pages["parts.html"] = SSI_PREFIX + b'<!--# include virtual="/page.html" --><p>after</p>'
+    root = web_root(pages, unittest.addModuleCleanup)
+    bypass_log = root / "bypass.log"
+    capture_log = root / "captures.log"
+    routes = (status, cached, revalidated, small, encoded, chunked, typed)
+    upstream = Upstream({route.__name__: route for route in routes}, unittest.addModuleCleanup)
     up = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
 
-    def http(on, off):
+    def http(on, off, fixed=""):
         return f"""
         {on}
         location /any/ {{ alias {root}/; gzip_types *; }}
         location = /made {{ return 200 "{"x" * 300}"; }}
         location /up/ {{ {up} }}
         location /up_off/ {{ {up} {off} }}
-        location /cache/ {{ {up} proxy_cache pages; }}
+        location /cache/ {{ {up} proxy_cache pages; proxy_cache_valid 200 1h; }}
+        location /again/ {{
+            {up}
+            proxy_cache pages;
+            proxy_cache_key again$uri;
+            proxy_cache_valid 200 1s;
+            proxy_cache_revalidate on;
+            add_header X-Cache $upstream_cache_status;
+        }}
+        location /ssi/ {{ alias {root}/; ssi on; }}
+        location /fixed/ {{ alias {root}/; add_header Cache-Control no-transform; {fixed} }}
+        location /proxied/ {{ alias {root}/; gzip_proxied any; }}
+        location /not_proxied/ {{ alias {root}/; gzip_proxied off; }}
+        location /vary_off/ {{ alias {root}/; gzip_vary off; }}
+        location /off/ {{ alias {root}/; {off} }}
+        """
+
+    # What nginx's own gzip does not have.
+    own = f"""
+        set $bypass_query $arg_plain;
+        location /guard/ {{ alias {root}/; gzip_breach_guard on; }}
+    """
+    legacy = {"br": "brotli", "zstd": "zstd"}.get(CODING)
+    if legacy:
+        own += f"location /legacy/ {{ alias {root}/; autocompress off; {legacy} on; }}"
+    if CODING != "gzip":
+        # The type is in the variable for a 200, and nginx takes it out for a 304.
+        rule = "autocompress_bypass $plain;"
+        own += f"location /bypass/ {{ alias {root}/; {rule} }}"
+        own += f"""
+            location /bypass_proxy/ {{
+                {up}
+                proxy_cache pages;
+                proxy_cache_valid 200 1h;
+                access_log {bypass_log} probe;
+                {rule}
+            }}
+            location /status_bypass/ {{
+                alias {root}/;
+                add_header X-Skip $status_skip always;
+                autocompress_bypass $status_skip;
+            }}
+            location ~ ^/captures/(page)[.]html$ {{
+                alias {root}/$1.html;
+                autocompress_bypass $regex_skip;
+                access_log {capture_log} captures if=$location_capture;
+            }}
         """
 
     def cache(name):
         return f"proxy_cache_path {root}/{name} keys_zone=pages:1m;"
 
-    module = Nginx(http(ON, OFF), root, unittest.addModuleCleanup, outer=cache("module"))
+    outer = f"""
+        map "$sent_http_content_type $bypass_query" $plain {{
+            "text/html 1" 1;
+            "text/html; charset=utf-8 1" 1;
+            default "";
+        }}
+        map $status $status_skip {{ 200 1; default 0; }}
+        map $status $regex_skip {{ ~^20(0)$ 0; default 0; }}
+        map $1 $location_capture {{ page 1; default 0; }}
+        log_format probe "$http_x_case|$sent_http_content_type|$plain";
+        log_format captures "$http_x_case";
+        {cache("module")}
+    """
+    module = Nginx(http(ON, OFF) + own, root, unittest.addModuleCleanup, outer=outer)
     # nginx's own gzip. The module sends Vary by itself.
     outer = f"gzip_vary on; {cache('plain')}"
     plain = Nginx(
-        http(STOCK, "gzip off;"), root, unittest.addModuleCleanup, module=False, outer=outer
+        http(STOCK, "gzip off;", fixed="gzip off;"),
+        root,
+        unittest.addModuleCleanup,
+        module=False,
+        outer=outer,
     )
 
 
@@ -111,38 +218,337 @@ class Head(unittest.TestCase):
 
 
 class NotModified(unittest.TestCase):
-    """A 304 has no body and no coding, whatever the client accepts.
+    """RFC 9110, section 15.4.5: a 304 has the headers that the 200 would have, but no body
+    and no coding. nginx's own gzip forgets Vary and the weak ETag."""
 
-    Its ETag is the strong one and it has no Vary, unlike the 200 with gzip: nginx
-    makes the 304 before this filter and takes the type away, and its own gzip does
-    the same. So only the part of the ETag that both have is compared, and Vary not.
-    """
+    # About the body, which a 304 does not have.
+    BODY = ("content-type", "content-length", "content-encoding", "transfer-encoding")
 
-    def test_no_body_and_no_coding(self):
-        # gzip_types * takes a response without a type too, as this 304 is.
-        for path in ("/page.html", "/any/page.html", "/cache/cached/validated"):
-            full = fetch(module.port, path, ACCEPT)
-            etag = full.headers["etag"]
-            self.assertRegex(etag, r'^W/"')
-            conditions = (
-                {"If-None-Match": etag},
-                {"If-None-Match": etag[2:]},
-                {"If-Modified-Since": full.headers["last-modified"]},
+    def get(self, path, headers, **options):
+        """The answer, without a compressor for it."""
+        start = len(module.module_log())
+        response = fetch(module.port, path, headers, **options)
+        self.assertNotIn("compressor", "\n".join(module.module_log(start)))
+        return response
+
+    def check(self, path, headers, coded, varies):
+        """Every 304 of this page for a client that sends these headers."""
+        full = fetch(module.port, path, headers)
+        self.assertEqual(full.status, 200)
+        self.assertEqual(full.headers.get("content-encoding"), CODING if coded else None)
+        self.assertEqual("vary" in full.headers, varies)
+        etag, date = full.headers["etag"], full.headers["last-modified"]
+        self.assertEqual(etag.startswith("W/"), coded)
+        strong = etag.removeprefix("W/")
+        for condition in (
+            {"If-None-Match": etag},
+            {"If-None-Match": strong},
+            {"If-None-Match": f'"other", W/{strong}'},
+            {"If-None-Match": "*"},
+            {"If-Modified-Since": date},
+            {"If-Modified-Since": date, "If-None-Match": etag},
+        ):
+            for method in ("GET", "HEAD"):
+                with self.subTest(path, headers=headers, condition=condition, method=method):
+                    response = self.get(path, {**headers, **condition}, method=method)
+                    self.assertEqual((response.status, response.wire), (304, b""))
+                    self.assertEqual(
+                        without(response.headers, "date"),
+                        without(full.headers, "date", "accept-ranges", *self.BODY),
+                    )
+                    count = head_lines(response).count(b"\r\nVary: ")
+                    self.assertEqual(count, int(varies))
+
+    def test_page_that_is_compressed(self):
+        for path in (
+            "/page.html",
+            "/threshold.html",
+            # gzip_types * takes a response without a type too, as a 304 is.
+            "/any/page.html",
+            "/any/page.bin",
+            # The 200 has Vary there too.
+            "/vary_off/page.html",
+            "/cache/cached/validated",
+            "/cache/chunked/validated",
+        ):
+            with self.subTest(path=path):
+                self.check(path, ACCEPT, coded=True, varies=True)
+                self.check(path, {}, coded=False, varies=True)
+
+    def test_page_that_stays_plain(self):
+        """A plain 304 matches native nginx, with native gzip disabled for no-transform."""
+        for path in (
+            "/page.bin",
+            "/short.html",
+            "/any/short.html",
+            "/cache/small/one",
+            "/off/page.html",
+            "/fixed/page.html",
+        ):
+            for headers in (ACCEPT, {}):
+                with self.subTest(path=path, headers=headers):
+                    self.check(path, headers, coded=False, varies=False)
+                    full = fetch(module.port, path, headers)
+                    conditions = {
+                        "If-Modified-Since": full.headers["last-modified"],
+                        "If-None-Match": full.headers["etag"],
+                    }
+                    response = fetch(module.port, path, {**headers, **conditions})
+                    wanted = fetch(plain.port, path, {**(GZIP if headers else {}), **conditions})
+                    self.assertEqual((response.status, wanted.status), (304, 304))
+                    self.assertEqual(head_lines(response), head_lines(wanted))
+
+    def test_status_dependent_cache_control_keeps_its_validator(self):
+        root = web_root({"page.html": PAGE}, self.addCleanup)
+        policies = {
+            "on200": ("200 no-transform; default public;", True, "public"),
+            "on304": ("304 no-transform; default public;", False, "no-transform"),
+            "always": ("default no-transform;", True, "no-transform"),
+            "never": ("default public;", False, "public"),
+        }
+        for name, (mapping, fixed, actual) in policies.items():
+            server = Nginx(
+                f"{ON} add_header Cache-Control $policy always;",
+                root,
+                self.addCleanup,
+                outer=f"map $status $policy {{ {mapping} }}",
             )
-            for condition in conditions:
-                for headers in (ACCEPT, {}):
-                    for method in ("GET", "HEAD"):
-                        with self.subTest(path=path, condition=condition, method=method):
-                            start = len(module.module_log())
-                            response = fetch(
-                                module.port, path, {**headers, **condition}, method=method
-                            )
-                            self.assertEqual((response.status, response.wire), (304, b""))
-                            self.assertNotIn("content-encoding", response.headers)
-                            self.assertNotIn("content-length", response.headers)
-                            self.assertEqual(response.headers["etag"].removeprefix("W/"), etag[2:])
-                            log = "\n".join(module.module_log(start))
-                            self.assertNotIn("compressor", log)
+            for method in ("GET", "HEAD"):
+                with self.subTest(policy=name, method=method):
+                    full = fetch(server.port, "/page.html", ACCEPT, method=method)
+                    self.assertEqual(full.status, 200)
+                    self.assertEqual(
+                        full.headers.get("content-encoding"), None if fixed else CODING
+                    )
+                    tag = full.headers["etag"]
+                    self.assertEqual(tag.startswith('W/"'), not fixed)
+                    response = fetch(
+                        server.port,
+                        "/page.html",
+                        {**ACCEPT, "If-None-Match": tag},
+                        method=method,
+                    )
+                    self.assertEqual((response.status, response.wire), (304, b""))
+                    self.assertEqual(response.headers["cache-control"], actual)
+                    self.assertEqual(response.headers["etag"], tag)
+                    self.assertEqual(response.headers.get("vary"), full.headers.get("vary"))
+
+    def test_status_dependent_expires_preserves_different_cache_control(self):
+        def origin(request):
+            request.reply(
+                PAGE,
+                {"Content-Type": "text/html", "ETag": '"page"', "Cache-Control": "no-transform"},
+            )
+
+        root = web_root({}, self.addCleanup)
+        upstream = Upstream({"page": origin}, self.addCleanup)
+        for expires_on in (200, 304):
+            with self.subTest(expires_on=expires_on):
+                server = Nginx(
+                    f"""{ON}
+                    location / {{
+                        proxy_pass http://127.0.0.1:{upstream.port};
+                        proxy_cache pages;
+                        proxy_cache_valid 200 1h;
+                        expires $expiry;
+                    }}""",
+                    root,
+                    self.addCleanup,
+                    outer=f"""
+                        proxy_cache_path {root}/expiry-{expires_on} keys_zone=pages:1m;
+                        map $status $expiry {{ {expires_on} epoch; default off; }}
+                    """,
+                )
+                full = fetch(server.port, "/page", ACCEPT)
+                self.assertEqual(full.status, 200)
+                self.assertEqual(
+                    full.headers["cache-control"],
+                    "no-cache" if expires_on == 200 else "no-transform",
+                )
+                tag = full.headers["etag"]
+                self.assertEqual(tag.startswith('W/"'), expires_on == 200)
+                response = fetch(server.port, "/page", {**ACCEPT, "If-None-Match": tag})
+                self.assertEqual((response.status, response.wire), (304, b""))
+                self.assertEqual(
+                    response.headers["cache-control"],
+                    "no-cache" if expires_on == 304 else "no-transform",
+                )
+                self.assertEqual(response.headers["etag"], tag)
+                self.assertEqual(response.headers.get("vary"), full.headers.get("vary"))
+
+    def test_client_that_gets_it_plain(self):
+        """Vary, and the strong ETag."""
+        via = {**ACCEPT, "Via": "1.1 proxy"}
+        self.check("/not_proxied/page.html", via, coded=False, varies=True)
+        self.check("/proxied/page.html", via, coded=True, varies=True)
+        cookie = {**ACCEPT, "Cookie": "a=b"}
+        self.check("/guard/page.html", cookie, coded=False, varies=True)
+        self.check("/guard/page.html", ACCEPT, coded=True, varies=True)
+
+    @unittest.skipIf(CODING == "gzip", "a directive of autocompress on")
+    def test_bypass(self):
+        """Fails if the condition does not see the type of the page."""
+        self.check("/bypass/page.html?plain=1", ACCEPT, coded=False, varies=True)
+        self.check("/bypass/page.html", ACCEPT, coded=True, varies=True)
+        self.check("/bypass_proxy/typed/one?plain=1", ACCEPT, coded=False, varies=True)
+        self.check("/bypass_proxy/typed/one", ACCEPT, coded=True, varies=True)
+
+    @unittest.skipIf(CODING == "gzip", "a directive of autocompress on")
+    def test_bypass_uses_the_200_but_logs_the_304(self):
+        path = "/bypass_proxy/typed/log?plain=1"
+        full = fetch(module.port, path, {**ACCEPT, "X-Case": "full"})
+        self.assertNotIn("content-encoding", full.headers)
+        again = {**ACCEPT, "If-None-Match": full.headers["etag"], "X-Case": "conditional"}
+        response = self.get(path, again)
+        self.assertEqual((response.status, response.wire), (304, b""))
+        self.assertNotIn("content-type", response.headers)
+        self.assertEqual(response.headers["etag"], full.headers["etag"])
+
+        def lines():
+            return bypass_log.read_text().splitlines()
+
+        wait_for(lambda: any(line.startswith("conditional|") for line in lines()), "the 304 log")
+        observed = [line for line in lines() if line.startswith(("full|", "conditional|"))]
+        self.assertEqual(observed, ["full|text/html; charset=utf-8|1", "conditional|-|"])
+
+    @unittest.skipIf(CODING == "gzip", "a directive of autocompress on")
+    def test_bypass_preserves_location_captures(self):
+        path = "/captures/page.html"
+        full = fetch(module.port, path, {**ACCEPT, "X-Case": "full"})
+        self.assertEqual((full.status, full.headers["content-encoding"]), (200, CODING))
+        again = {**ACCEPT, "If-None-Match": full.headers["etag"], "X-Case": "conditional"}
+        response = self.get(path, again)
+        self.assertEqual((response.status, response.wire), (304, b""))
+        self.assertEqual(response.headers["etag"], full.headers["etag"])
+
+        def logged():
+            return "conditional" in capture_log.read_text().splitlines()
+
+        wait_for(logged, "the conditional access log")
+        self.assertEqual(capture_log.read_text().splitlines(), ["conditional"])
+
+    @unittest.skipUnless(CODING in ("br", "zstd"), "Brotli and zstd legacy directives")
+    def test_legacy(self):
+        self.check("/legacy/page.html", ACCEPT, coded=True, varies=True)
+        self.check("/legacy/page.html", {}, coded=False, varies=True)
+
+    @unittest.skipIf(CODING == "gzip", "a directive of autocompress on")
+    def test_status_bypass_keeps_its_validator(self):
+        path = "/status_bypass/page.html"
+        full = fetch(module.port, path, ACCEPT)
+        tag = full.headers["etag"]
+        self.assertRegex(tag, r'^"')
+        self.assertEqual(full.headers["x-skip"], "1")
+        response = self.get(path, {**ACCEPT, "If-None-Match": tag})
+        self.assertEqual((response.status, response.wire), (304, b""))
+        self.assertEqual(response.headers["x-skip"], "0")
+        self.assertEqual(response.headers["etag"], tag)
+
+    def test_page_that_has_a_coding(self):
+        """It is not for this module, so its 304 is that of nginx."""
+        path = "/cache/encoded/one"
+        for server in (module, plain):
+            self.assertEqual(fetch(server.port, path, ACCEPT).headers["content-encoding"], "other")
+        again = {**ACCEPT, "If-None-Match": '"v1"'}
+        response = self.get(path, again)
+        self.assertEqual(response.status, 304)
+        self.assertEqual(response.headers["etag"], '"v1"')
+        self.assertEqual(head_lines(response), head_lines(fetch(plain.port, path, again)))
+
+    def test_revalidated_cache(self):
+        """After revalidation nginx evaluates the client's condition against the cached page.
+        A matching validator yields 304 and a nonmatching one yields 200."""
+        path = "/again/revalidated/one"
+        fetch(module.port, path)
+        for headers, condition, wanted in (
+            (ACCEPT, 'W/"v1"', (304, 'W/"v1"')),
+            ({}, '"v1"', (304, '"v1"')),
+            (ACCEPT, '"other"', (200, 'W/"v1"')),
+        ):
+            with self.subTest(headers=headers, condition=condition):
+                found = []
+
+                def expired(headers=headers, condition=condition, found=found):
+                    found[:] = [fetch(module.port, path, {**headers, "If-None-Match": condition})]
+                    self.assertIn(found[0].headers["x-cache"], ("HIT", "REVALIDATED"))
+                    return found[0].headers["x-cache"] == "REVALIDATED"
+
+                wait_for(expired, "the end of the time in the cache", 60)
+                response = found[0]
+                self.assertEqual((response.status, response.headers["etag"]), wanted)
+                self.assertEqual(response.headers["vary"], "Accept-Encoding")
+
+    def test_page_with_parts(self):
+        """SSI takes ETag and Last-Modified out of the 200, but nginx still has them to
+        compare with. The parts are subrequests with the client's conditions."""
+        etag = fetch(module.port, "/off/parts.html").headers["etag"]
+        response = self.get("/ssi/parts.html", {**ACCEPT, "If-None-Match": etag})
+        self.assertEqual((response.status, response.wire), (304, b""))
+        self.assertEqual(response.headers["etag"], f"W/{etag}")
+        self.assertEqual(response.headers["vary"], "Accept-Encoding")
+        part = fetch(module.port, "/off/page.html").headers["etag"]
+        response = fetch(module.port, "/ssi/parts.html", {**ACCEPT, "If-None-Match": part})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["vary"], "Accept-Encoding")
+        self.assertEqual(unpack(response.body), SSI_PREFIX + PAGE + b"<p>after</p>")
+
+    def test_conditions_are_those_of_nginx(self):
+        """If-Match compares with the strong ETag, so the weak one that the client has does not
+        match. RFC 9110, section 13.1.1, asks for that."""
+        old, new = "Mon, 01 Jan 2001 00:00:00 GMT", "Fri, 01 Jan 2100 00:00:00 GMT"
+        for path in ("/page.html", "/cache/cached/conditions", "/page.bin"):
+            strong = fetch(plain.port, path).headers["etag"]
+            self.assertRegex(strong, '^"')
+            for conditions, code in (
+                ({"If-Match": strong}, 200),
+                ({"If-Match": f"W/{strong}"}, 412),
+                ({"If-Match": "*"}, 200),
+                ({"If-Match": '"other"'}, 412),
+                ({"If-Match": strong, "If-None-Match": strong}, 304),
+                ({"If-Match": strong, "If-None-Match": f"W/{strong}"}, 304),
+                ({"If-Match": f"W/{strong}", "If-None-Match": strong}, 412),
+                ({"If-Unmodified-Since": new}, 200),
+                ({"If-Unmodified-Since": old}, 412),
+                ({"If-Unmodified-Since": new, "If-None-Match": strong}, 304),
+                ({"If-Unmodified-Since": old, "If-None-Match": strong}, 412),
+                ({"If-None-Match": '"other"'}, 200),
+                ({"If-Modified-Since": old}, 200),
+            ):
+                with self.subTest(path, conditions=conditions):
+                    response = fetch(module.port, path, {**ACCEPT, **conditions})
+                    reference = fetch(plain.port, path, {**GZIP, **conditions})
+                    self.assertEqual((response.status, reference.status), (code, code))
+                    if code == 200 and path != "/page.bin":
+                        self.assertEqual(response.headers["etag"], f"W/{strong}")
+                        self.assertEqual(unpack(response.body), PAGE)
+                    if code == 304 and path != "/page.bin":
+                        # This is all that differs.
+                        reference.headers |= {"vary": "Accept-Encoding", "etag": f"W/{strong}"}
+                    if code == 304:
+                        self.assertEqual(
+                            without(response.headers, "date"), without(reference.headers, "date")
+                        )
+
+    def test_if_range(self):
+        """It takes a strong ETag only (RFC 9110, section 13.1.5), also in a request with a
+        condition for a 304. Without a match the client gets the whole page."""
+        for path in ("/page.html", "/page.bin"):
+            strong = fetch(plain.port, path).headers["etag"]
+            for tag, code in ((strong, 206), (f"W/{strong}", 200)):
+                again = {"Range": "bytes=0-9", "If-Range": tag, "If-None-Match": '"other"'}
+                for accepts in (ACCEPT, {}):
+                    # A page that is compressed has no ranges.
+                    coded = bool(accepts) and path == "/page.html"
+                    with self.subTest(path, tag=tag, accepts=accepts):
+                        response = fetch(module.port, path, {**accepts, **again})
+                        reference = fetch(plain.port, path, {**(accepts and GZIP), **again})
+                        self.assertEqual(response.status, 200 if coded else code)
+                        self.assertEqual(reference.status, response.status)
+                        if coded:
+                            self.assertEqual(response.headers.get("content-encoding"), CODING)
+                            self.assertEqual(unpack(response.body), PAGE)
+                        else:
+                            self.assertEqual(response.body, PAGE[:10] if code == 206 else PAGE)
 
 
 if __name__ == "__main__":

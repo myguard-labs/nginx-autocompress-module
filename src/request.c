@@ -94,6 +94,206 @@ ngx_uint_t autocompress_allowed(ngx_http_request_t *r) {
     return degraded(r) ? 0 : autocompress_gzip_policy(r);
 }
 
+static void *copy_array(ngx_pool_t *pool, const void *input, size_t count, size_t width) {
+    if (input == NULL || count > SIZE_MAX / width) {
+        return NULL;
+    }
+
+    size_t bytes = count * width;
+    void *copy = ngx_palloc(pool, bytes);
+    if (copy != NULL) {
+        ngx_memcpy(copy, input, bytes);
+    }
+    return copy;
+}
+
+typedef struct {
+    ngx_http_variable_value_t *variables;
+#if (NGX_PCRE)
+    int *captures;
+    ngx_uint_t ncaptures;
+    u_char *captures_data;
+    unsigned realloc_captures;
+#endif
+} autocompress_bypass_state_t;
+
+static autocompress_bypass_state_t bypass_state(ngx_http_request_t *r) {
+    autocompress_bypass_state_t state;
+    state.variables = r->variables;
+#if (NGX_PCRE)
+    state.captures = r->captures;
+    state.ncaptures = r->ncaptures;
+    state.captures_data = r->captures_data;
+    state.realloc_captures = r->realloc_captures;
+#endif
+    return state;
+}
+
+static void set_bypass_state(ngx_http_request_t *r, const autocompress_bypass_state_t *state) {
+    r->variables = state->variables;
+#if (NGX_PCRE)
+    r->captures = state->captures;
+    r->ncaptures = state->ncaptures;
+    r->captures_data = state->captures_data;
+    r->realloc_captures = state->realloc_captures;
+#endif
+}
+
+/* Save values before the headers filter can cache variables that describe the 304. */
+void *autocompress_save_bypass_state(ngx_http_request_t *r) {
+    ngx_http_core_main_conf_t *core = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+    autocompress_bypass_state_t *saved = ngx_palloc(r->pool, sizeof(*saved));
+    if (saved == NULL) {
+        return NULL;
+    }
+
+    *saved = bypass_state(r);
+    if (core->variables.nelts != 0) {
+        saved->variables = copy_array(r->pool, r->variables, core->variables.nelts,
+            sizeof(*r->variables));
+        if (saved->variables == NULL) {
+            return NULL;
+        }
+    }
+
+#if (NGX_PCRE)
+    if (r->captures != NULL) {
+        saved->captures = copy_array(r->pool, r->captures, core->ncaptures, sizeof(*r->captures));
+        if (saved->captures == NULL) {
+            return NULL;
+        }
+    }
+#endif
+    return saved;
+}
+
+/* Probe with the saved cache and restore the actual response's variables and captures. */
+ngx_int_t autocompress_probe_bypasses(ngx_http_request_t *r, ngx_array_t *const *lists,
+    size_t count, const void *saved) {
+    if (saved == NULL) {
+        return NGX_ERROR;
+    }
+    autocompress_bypass_state_t actual = bypass_state(r);
+    set_bypass_state(r, saved);
+    ngx_int_t result = NGX_OK;
+    for (size_t i = 0; i < count; i++) {
+        if (lists[i] == NULL || lists[i] == NGX_CONF_UNSET_PTR) {
+            continue;
+        }
+        result = ngx_http_test_predicates(r, lists[i]);
+        if (result != NGX_OK) {
+            break;
+        }
+    }
+
+    set_bypass_state(r, &actual);
+    return result;
+}
+
+/* Find a native header's copy in the flat probe list. Some modules set a
+ * dedicated field without also putting the header in the list. */
+static ngx_table_elt_t *probe_header_copy(ngx_pool_t *pool, const ngx_list_t *source,
+    ngx_table_elt_t *copies, const ngx_table_elt_t *header) {
+    ngx_table_elt_t *entry = copies;
+    for (const ngx_list_part_t *part = &source->part; part != NULL; part = part->next) {
+        const ngx_table_elt_t *entries = part->elts;
+        for (ngx_uint_t i = 0; i < part->nelts; i++) {
+            if (&entries[i] == header) {
+                return &entry[i];
+            }
+        }
+        entry += part->nelts;
+    }
+    return copy_array(pool, header, 1, sizeof(*header));
+}
+
+static ngx_int_t probe_header_chain(ngx_pool_t *pool, const ngx_list_t *source,
+    ngx_table_elt_t *copies, ngx_table_elt_t **link, const ngx_table_elt_t *header) {
+    for (; header != NULL; header = header->next) {
+        *link = probe_header_copy(pool, source, copies, header);
+        if (*link == NULL) {
+            return NGX_ERROR;
+        }
+        link = &(*link)->next;
+    }
+    *link = NULL;
+    return NGX_OK;
+}
+
+/* The headers filter can overwrite existing fields and add new list members.
+ * Copy its writable headers, including the Cache-Control and Link chains. */
+static ngx_int_t prepare_probe_headers(ngx_http_request_t *r,
+    const ngx_http_headers_out_t *actual) {
+    size_t count = 0;
+    for (const ngx_list_part_t *part = &actual->headers.part; part != NULL; part = part->next) {
+        if (part->nelts >= SIZE_MAX / sizeof(ngx_table_elt_t) - count) {
+            return NGX_ERROR;
+        }
+        count += part->nelts;
+    }
+    if (ngx_list_init(&r->headers_out.headers, r->pool, count + 1,
+                      sizeof(ngx_table_elt_t)) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_table_elt_t *copies = r->headers_out.headers.part.elts;
+    ngx_table_elt_t *entry = copies;
+    for (const ngx_list_part_t *part = &actual->headers.part; part != NULL; part = part->next) {
+        ngx_memcpy(entry, part->elts, part->nelts * sizeof(*entry));
+        entry += part->nelts;
+    }
+    r->headers_out.headers.part.nelts = count;
+
+    if (probe_header_chain(r->pool, &actual->headers, copies, &r->headers_out.cache_control,
+                           actual->cache_control) != NGX_OK ||
+        probe_header_chain(r->pool, &actual->headers, copies, &r->headers_out.link,
+                           actual->link) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_table_elt_t **single[] = {
+        &r->headers_out.expires, &r->headers_out.last_modified, &r->headers_out.etag,
+    };
+    for (size_t i = 0; i < sizeof(single) / sizeof(*single); i++) {
+        if (*single[i] != NULL) {
+            *single[i] = probe_header_copy(r->pool, &actual->headers, copies, *single[i]);
+            if (*single[i] == NULL) {
+                return NGX_ERROR;
+            }
+        }
+    }
+    return NGX_OK;
+}
+
+/* Replay just nginx's headers filter for the 200. Its terminating filter does
+ * not send anything. Even allocation failures restore the mutable state. */
+ngx_int_t autocompress_probe_headers(ngx_http_request_t *r,
+    ngx_http_output_header_filter_pt filter, ngx_uint_t (*fixed)(ngx_http_request_t *),
+    ngx_uint_t *no_transform) {
+    if (filter == NULL) {
+        return NGX_ERROR;
+    }
+    const autocompress_bypass_state_t *isolated = autocompress_save_bypass_state(r);
+    if (isolated == NULL) {
+        return NGX_ERROR;
+    }
+    autocompress_bypass_state_t variables = bypass_state(r);
+    ngx_http_headers_out_t actual = r->headers_out;
+    unsigned expect_trailers = r->expect_trailers;
+    set_bypass_state(r, isolated);
+    ngx_int_t result = prepare_probe_headers(r, &actual);
+    if (result == NGX_OK) {
+        result = filter(r);
+        if (result == NGX_OK) {
+            *no_transform = fixed(r);
+        }
+    }
+    r->headers_out = actual;
+    r->expect_trailers = expect_trailers;
+    set_bypass_state(r, &variables);
+    return result;
+}
+
 /* Let gunzip use the selector's acceptance of a gzip_static on file. */
 void autocompress_mark_static_gzip(ngx_http_request_t *r) {
     r->gzip_tested = 1;

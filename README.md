@@ -347,6 +347,11 @@ client's accepted encodings. This applies to plain variants too. With `gzip on;`
 also applies to stock `gzip_static` and `gunzip` where they set the gzip vary flag.
 When `gzip` is off, the stock filters follow their normal `gzip_vary` setting.
 
+A locally generated 304 carries the `Vary` and `ETag` that the module would send
+for the selected response, including a weak ETag for dynamic compression.
+`If-Match` and `If-Range` still use the applicable strong validator. An upstream
+304 passes through the compression filter as received.
+
 ### Ready-made files
 
 ```nginx

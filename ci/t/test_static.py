@@ -754,6 +754,46 @@ class Together(Case):
                 else:
                     self.assertEqual(other.headers.get("content-encoding"), coding)
 
+    def test_not_modified(self):
+        """A 304 has the ETag and the Vary of the 200: the strong ETag of the file that was
+        there, and the weak one of a page that a compressor makes."""
+        files = {"page.html": PAGE, "other.html": PAGE, "page.txt": PAGE, "alone.txt": PAGE}
+        files |= {f"page.{ext}.{kind}": PACKED[kind] for ext in ("html", "txt") for kind in KINDS}
+        self.files(files)
+        every = "brotli_static on; zstd_static on; gzip_static on;"
+        automatic = f"{every} autocompress on;"
+        requests = (("br, zstd;q=0.5", "br"), ("zstd", "zst"), ("gzip", "gz"), (None, None))
+        for http in (every, f"{every} gzip on;", automatic, "gzip on;"):
+            nginx = self.start(http)
+            for name in files:
+                for value, kind in requests:
+                    if name.count(".") > 1:
+                        continue
+                    with self.subTest(http, name=name, accept=value):
+                        full = fetch(nginx.port, f"/{name}", accept(value))
+                        if name == "page.html" and http == every and kind is not None:
+                            self.assertEqual(full.status, 200)
+                            self.assertEqual(full.headers.get("content-encoding"), KINDS[kind][0])
+                            self.assertEqual(full.body, PACKED[kind])
+                            self.assertRegex(full.headers["etag"], r'^"[^"]+"$')
+                        if name == "page.html" and http == "gzip on;":
+                            if kind == "gz":
+                                self.assertEqual(full.headers.get("content-encoding"), "gzip")
+                                self.assertRegex(full.headers["etag"], r'^W/"[^"]+"$')
+                            elif kind is None:
+                                self.assertRegex(full.headers["etag"], r'^"[^"]+"$')
+                        if name == "other.html" and http == automatic and kind is not None:
+                            coding, unpack = KINDS[kind]
+                            self.assertEqual(full.status, 200)
+                            self.assertEqual(full.headers.get("content-encoding"), coding)
+                            self.assertRegex(full.headers["etag"], r'^W/"[^"]+"$')
+                            self.assertTrue(unpack(full.body) == PAGE)
+                        again = {**accept(value), "If-None-Match": full.headers["etag"]}
+                        response = fetch(nginx.port, f"/{name}", again)
+                        self.assertEqual((response.status, response.wire), (304, b""))
+                        self.assertEqual(response.headers["etag"], full.headers["etag"])
+                        self.assertEqual(vary(response), vary(full))
+
     def test_where_the_directives_count(self):
         """The location that answers decides, also after a redirect inside nginx."""
         self.files(

@@ -31,8 +31,9 @@ use nginx_sys::{
     ngx_current_msec, ngx_hash_t, ngx_http_add_variable, ngx_http_output_body_filter_pt,
     ngx_http_output_header_filter_pt, ngx_http_request_t, ngx_http_test_content_type,
     ngx_http_test_predicates, ngx_http_top_body_filter, ngx_http_top_header_filter,
-    ngx_http_variable_value_t, ngx_int_t, ngx_list_push, ngx_log_t, ngx_msec_t, ngx_pcalloc,
-    ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
+    ngx_http_variable_value_t, ngx_http_weak_etag, ngx_int_t, ngx_list_push, ngx_log_t, ngx_msec_t,
+    ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_str_t, ngx_table_elt_t,
+    ngx_uint_t,
 };
 use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
@@ -43,7 +44,7 @@ use crate::choose::{Choice, Coding, STEPS};
 use crate::codec::{Codec, CodecError, Kind, Op, Step, Wrapper};
 use crate::legacy::Settings;
 use crate::{BUFFERS, LocConf, Mode, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module};
-use crate::{types, worker};
+use crate::{not_modified, types, worker};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
 const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
@@ -84,6 +85,12 @@ unsafe extern "C" {
     fn autocompress_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_vary(r: *mut ngx_http_request_t);
     fn autocompress_allowed(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_probe_bypasses(
+        r: *mut ngx_http_request_t,
+        conditions: *const *mut ngx_array_t,
+        count: usize,
+        saved: *const c_void,
+    ) -> ngx_int_t;
     fn autocompress_mark_compressed(r: *mut ngx_http_request_t);
     fn autocompress_rewritten(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
@@ -175,11 +182,17 @@ const REASONS: [&str; Reason::Memory as usize] = [
 unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment. Nothing here can panic.
     unsafe {
-        if (*loc_conf(r)).mode == Mode::Off {
+        if !enabled(r) {
             return next_header(r).unwrap_or(ERROR);
         }
         filter_header(r)
     }
+}
+
+/// Whether compression is enabled for this location.
+pub(crate) unsafe fn enabled(r: *mut ngx_http_request_t) -> bool {
+    // SAFETY: r is live and the module has merged the location configuration.
+    unsafe { (*loc_conf(r)).mode != Mode::Off }
 }
 
 /// `header_filter()` where the module is on. Not inlined, so that only these responses
@@ -190,13 +203,16 @@ unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment.
     unsafe {
         contained(r, "header filter", || {
-            let reason = match choose(r)? {
+            let reason = match choose(r, Admission::Reserve)? {
                 Ok(plan) => {
                     start(r, plan)?;
                     return next_header(r);
                 }
                 Err(reason) => reason,
             };
+            if reason == Reason::Status {
+                like_the_page(r)?;
+            }
             // A number in place of a pointer, see `shared()`: this needs no memory.
             *context(r) = ptr::without_provenance_mut(reason as usize);
             // nginx's own gzip knows neither these two rules nor those of "autocompress on".
@@ -208,18 +224,42 @@ unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
     }
 }
 
+/// Gives a locally generated 304 the variation and validator of the selected response.
+#[cold]
+unsafe fn like_the_page(r: *mut ngx_http_request_t) -> Result<(), Failed> {
+    // SAFETY: r is live. The selection sets Vary and nginx has already evaluated conditions.
+    unsafe {
+        if let Some(plan) = not_modified::with_page(r, || choose(r, Admission::Check)) {
+            if plan?.is_ok() {
+                ngx_http_weak_etag(r);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Reserve,
+    /// Apply the same limits for the 304 without reserving or evicting encoder memory.
+    Check,
+}
+
 /// How to compress a response, or why it stays plain.
-unsafe fn choose(r: *mut ngx_http_request_t) -> Result<Result<Plan, Reason>, Failed> {
+unsafe fn choose(
+    r: *mut ngx_http_request_t,
+    admission: Admission,
+) -> Result<Result<Plan, Reason>, Failed> {
     // SAFETY: r is live, see the module comment.
     unsafe {
         let conf = &*loc_conf(r);
         if conf.mode == Mode::Old {
-            return choose_old(r, conf);
+            return choose_old(r, conf, admission);
         }
         if let Some(reason) = incompressible(r) {
             return Ok(Err(reason));
         }
-        if fixed(r) {
+        if fixed(r, admission) {
             // No client gets another body, so nginx sends no Vary.
             return Ok(Err(Reason::Header));
         }
@@ -253,7 +293,11 @@ unsafe fn choose(r: *mut ngx_http_request_t) -> Result<Result<Plan, Reason>, Fai
             return Ok(Err(Reason::Client));
         };
         if conf.mode == Mode::On
-            && (bypassed(r, conf.own.bypass)? || bypassed(r, conf.old().zstd.bypass.value)?)
+            && bypassed(
+                r,
+                &[conf.own.bypass, conf.old().zstd.bypass.value],
+                admission,
+            )?
         {
             return Ok(Err(Reason::Bypass));
         }
@@ -266,27 +310,74 @@ unsafe fn choose(r: *mut ngx_http_request_t) -> Result<Result<Plan, Reason>, Fai
             if cache::in_use().saturating_add(plan.memory()) > conf.memory / 4 * 3 {
                 plan = plan.or_lightest(r, conf);
             }
-            let Some(share) = cache::reserve(plan.memory(), conf.memory) else {
-                warn_of_memory((*(*r).connection).log);
-                return Ok(Err(Reason::Memory));
-            };
-            plan.share = share;
+            let memory = plan.memory();
+            if admission == Admission::Check {
+                if cache::in_use().saturating_add(memory) > conf.memory {
+                    return Ok(Err(Reason::Memory));
+                }
+            } else {
+                let Some(share) = cache::reserve(memory, conf.memory) else {
+                    warn_of_memory((*(*r).connection).log);
+                    return Ok(Err(Reason::Memory));
+                };
+                plan.share = share;
+            }
         }
         Ok(Ok(plan))
     }
+}
+
+/// Whether the location may evaluate a bypass for a locally generated 304.
+pub(crate) unsafe fn has_bypass(r: *mut ngx_http_request_t) -> bool {
+    // SAFETY: r is live. Only active modes have merged legacy settings.
+    unsafe {
+        let conf = &*loc_conf(r);
+        match conf.mode {
+            Mode::On => conf.has_bypass() || configured_bypass(conf.old().zstd.bypass.value),
+            Mode::Old => {
+                conf.old().zstd.on.value && configured_bypass(conf.old().zstd.bypass.value)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn configured_bypass(list: *mut ngx_array_t) -> bool {
+    list != UNSET_LIST && !list.is_null()
 }
 
 /// Whether one of these conditions keeps the response plain. The list is from nginx's own
 /// handler, `UNSET_LIST` or null if there is no directive.
 unsafe fn bypassed(
     r: *mut ngx_http_request_t,
-    conditions: *mut ngx_array_t,
+    conditions: &[*mut ngx_array_t],
+    admission: Admission,
 ) -> Result<bool, Failed> {
-    if conditions == UNSET_LIST || conditions.is_null() {
+    let mut configured = conditions
+        .iter()
+        .copied()
+        .filter(|&list| configured_bypass(list))
+        .peekable();
+    if configured.peek().is_none() {
         return Ok(false);
     }
-    // SAFETY: r is live, and the list lives as long as the configuration.
-    match unsafe { ngx_http_test_predicates(r, conditions) } {
+    // SAFETY: r is live, and the lists live as long as the configuration.
+    let result = unsafe {
+        if admission == Admission::Check {
+            autocompress_probe_bypasses(
+                r,
+                conditions.as_ptr(),
+                conditions.len(),
+                not_modified::bypass_state(r),
+            )
+        } else {
+            configured
+                .map(|list| ngx_http_test_predicates(r, list))
+                .find(|&result| result != OK)
+                .unwrap_or(OK)
+        }
+    };
+    match result {
         OK => Ok(false),
         NGX_DECLINED => Ok(true),
         _ => Err(Failed),
@@ -338,6 +429,7 @@ unsafe fn client_of(r: *mut ngx_http_request_t, conf: &LocConf) -> Weights {
 unsafe fn choose_old(
     r: *mut ngx_http_request_t,
     conf: &LocConf,
+    admission: Admission,
 ) -> Result<Result<Plan, Reason>, Failed> {
     // SAFETY: r is live, see the module comment. The tables of types are only read.
     unsafe {
@@ -387,7 +479,7 @@ unsafe fn choose_old(
             let nearest = reasons.into_iter().flatten().filter_map(Result::err).max();
             return Ok(Err(nearest.unwrap_or(Reason::Type)));
         }
-        if fixed(r) {
+        if fixed(r, admission) {
             return Ok(Err(Reason::Header));
         }
 
@@ -401,7 +493,7 @@ unsafe fn choose_old(
         if fits(zstd_fits) {
             bypass_vary(r, conf)?;
             if whole && client.zstd != 0 {
-                out_by_condition = bypassed(r, zstd.bypass.value)?;
+                out_by_condition = bypassed(r, &[zstd.bypass.value], admission)?;
                 zstd_weight = if out_by_condition { 0 } else { client.zstd };
             }
         }
@@ -469,12 +561,17 @@ unsafe fn choose_old(
             if !plan.shrink(left) {
                 continue;
             }
+            if admission == Admission::Check {
+                return Ok(Ok(plan));
+            }
             if let Some(share) = cache::reserve(plan.memory(), conf.memory) {
                 plan.share = share;
                 return Ok(Ok(plan));
             }
         }
-        warn_of_memory((*(*r).connection).log);
+        if admission == Admission::Reserve {
+            warn_of_memory((*(*r).connection).log);
+        }
         Ok(Err(Reason::Memory))
     }
 }
@@ -722,7 +819,27 @@ unsafe fn old_type(r: *mut ngx_http_request_t, conf: &LocConf) -> bool {
 
 /// Whether the response has a header that forbids another body or that is only true
 /// for this one. Stock gzip has no such rule.
-unsafe fn fixed(r: *mut ngx_http_request_t) -> bool {
+unsafe fn fixed(r: *mut ngx_http_request_t, admission: Admission) -> bool {
+    // SAFETY: r is live. Check uses the snapshot for the corresponding 200.
+    unsafe {
+        let page_policy = match admission {
+            Admission::Check => not_modified::no_transform(r),
+            Admission::Reserve => None,
+        };
+        page_policy == Some(true)
+            || any_header(r, |name, value| {
+                (page_policy.is_none() || !name.eq_ignore_ascii_case(b"Cache-Control"))
+                    && fixes(name, value)
+            })
+    }
+}
+
+pub(crate) unsafe extern "C" fn has_no_transform(r: *mut ngx_http_request_t) -> ngx_uint_t {
+    // SAFETY: the headers probe calls this with live header storage.
+    unsafe { any_header(r, cache_control_fixes) as ngx_uint_t }
+}
+
+unsafe fn any_header(r: *mut ngx_http_request_t, test: impl Fn(&[u8], &[u8]) -> bool) -> bool {
     // SAFETY: r is live. Every part of nginx's list has nelts headers.
     unsafe {
         let mut part = &raw const (*r).headers_out.headers.part;
@@ -731,7 +848,7 @@ unsafe fn fixed(r: *mut ngx_http_request_t) -> bool {
             for i in 0..(*part).nelts {
                 let header = &*headers.add(i);
                 // nginx does not send a header with hash 0.
-                if header.hash != 0 && fixes(header.key.as_bytes(), header.value.as_bytes()) {
+                if header.hash != 0 && test(header.key.as_bytes(), header.value.as_bytes()) {
                     return true;
                 }
             }
@@ -753,13 +870,15 @@ fn fixes(name: &[u8], value: &[u8]) -> bool {
             name.eq_ignore_ascii_case(b"Repr-Digest") || name.eq_ignore_ascii_case(b"Content-MD5")
         }
         14 => name.eq_ignore_ascii_case(b"Content-Digest"),
-        13 => {
-            name.eq_ignore_ascii_case(b"Cache-Control")
-                && may_have_no_transform(value)
-                && no_transform(value)
-        }
+        13 => cache_control_fixes(name, value),
         _ => false,
     }
+}
+
+fn cache_control_fixes(name: &[u8], value: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"Cache-Control")
+        && may_have_no_transform(value)
+        && no_transform(value)
 }
 
 /// False when a value cannot hold `no-transform`, because the twelve bytes are not
