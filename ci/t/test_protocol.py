@@ -4,7 +4,7 @@ headers of HEAD and 304. For gzip, and for the coding that CODING names."""
 import re
 import unittest
 
-from codings import ACCEPT, CODING, OFF, ON, unpack
+from codings import ACCEPT, CODING, OFF, ON, STOCK, unpack
 from harness import GZIP, Nginx, Upstream, fetch, web_root
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
@@ -37,7 +37,7 @@ def setUpModule():
         return f"""
         {on}
         location /any/ {{ alias {root}/; gzip_types *; }}
-        location = /made {{ return 200 "{"x" * 50}"; }}
+        location = /made {{ return 200 "{"x" * 300}"; }}
         location /up/ {{ {up} }}
         location /up_off/ {{ {up} {off} }}
         location /cache/ {{ {up} proxy_cache pages; }}
@@ -50,7 +50,7 @@ def setUpModule():
     # nginx's own gzip. The module sends Vary by itself.
     outer = f"gzip_vary on; {cache('plain')}"
     plain = Nginx(
-        http("gzip on;", "gzip off;"), root, unittest.addModuleCleanup, module=False, outer=outer
+        http(STOCK, "gzip off;"), root, unittest.addModuleCleanup, module=False, outer=outer
     )
 
 

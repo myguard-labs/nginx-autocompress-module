@@ -700,6 +700,60 @@ class Together(Case):
                 self.assertTrue(unpack(response.body) == PAGE)
             self.assertIn("compressor", "\n".join(nginx.module_log()))
 
+    def test_what_is_for_compressing_only(self):
+        """A ready-made file is there because the site made it, it costs nothing, and it is the
+        same for everybody. So what keeps a page from being compressed does not count for it,
+        as in gzip_static and the two modules. Each location shows with a page that has no
+        files that its lines do something there, except "ignored": "autocompress on" takes no
+        notice of levels, and there it is enough that the lines do no harm."""
+        self.files(
+            {"page.html": PAGE, "other.html": PAGE}
+            | {f"page.html.{kind}": PACKED[kind] for kind in KINDS}
+        )
+        every = "zstd, br, gzip"
+        elsewhere = {"Cookie": "a=b", "Sec-Fetch-Site": "cross-site"}
+        locations = {
+            "none": ("", every, {}, "zst", "zstd"),
+            "codings": ("autocompress_codings gzip;", every, {}, "zst", "gzip"),
+            # A busy machine must not change the choice.
+            "order": (
+                "autocompress_codings br zstd; autocompress_test step=0;",
+                every,
+                {},
+                "zst",
+                "br",
+            ),
+            "gzip": ("gzip off;", "gzip", {}, "gz", None),
+            "brotli": ("brotli off;", "br", {}, "br", None),
+            "zstd": ("zstd off;", "zstd", {}, "zst", None),
+            "bypass": ("autocompress_bypass 1;", "br", {}, "br", None),
+            "old-bypass": ("zstd_bypass 1;", "zstd", {}, "zst", None),
+            "guard": ("", "br", elsewhere, "br", None),
+            "via": ("", "gzip", {"Via": "1.1 proxy"}, "gz", "gzip"),
+            "proxied": ("gzip_proxied off;", "gzip", {"Via": "1.1 proxy"}, None, None),
+            "length": ("brotli_min_length 1m;", "br", {}, "br", None),
+            "ignored": ("zstd_comp_level 22; brotli_comp_level 11;", "br", {}, "br", "br"),
+        }
+        # The other lines of the two modules stay in the configuration. This client's codings
+        # have the same weight, so on a quiet server the automatic choice could be any of them.
+        nginx = self.start(
+            "".join(
+                f"location /{name}/ {{ alias {self.root}/; {lines} }}\n"
+                for name, (lines, *_) in locations.items()
+            ),
+            outer="autocompress on; zstd on; brotli on; zstd_window_log 24; brotli_window 16m;"
+            "zstd_static on; brotli_static on; gzip_static on;",
+        )
+        for name, (_, value, headers, kind, coding) in locations.items():
+            with self.subTest(name):
+                headers = {**accept(value), **headers}
+                self.check(fetch(nginx.port, f"/{name}/page.html", headers), kind, True)
+                other = fetch(nginx.port, f"/{name}/other.html", headers)
+                if name == "none":
+                    self.assertIn("content-encoding", other.headers)
+                else:
+                    self.assertEqual(other.headers.get("content-encoding"), coding)
+
     def test_where_the_directives_count(self):
         """The location that answers decides, also after a redirect inside nginx."""
         self.files(

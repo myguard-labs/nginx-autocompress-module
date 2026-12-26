@@ -41,7 +41,7 @@ fn response(plan: &mut Plan) {
         level: LEVELS[byte % LEVELS.len()],
         window: WINDOWS[byte / LEVELS.len() % WINDOWS.len()],
     };
-    let (mut compressor, _) = cache::take(kind).expect("no compressor");
+    let (mut compressor, _) = cache::take(kind, usize::MAX).expect("no compressor");
     // As the length of a piece, so that it is right now and then.
     let announced = plan.byte() & 1 == 1;
     let length = announced.then(|| u64::from(plan.byte() & 31) << (plan.byte() % 12));

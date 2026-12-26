@@ -8,7 +8,7 @@ import re
 import subprocess
 import unittest
 
-from codings import ACCEPT, CODING, OFF, ON, unpack
+from codings import ACCEPT, CODING, OFF, ON, SHORTEST, STOCK, unpack
 from harness import GZIP, NGINX_BIN, Nginx, Upstream, fetch, gunzip, web_root
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
@@ -128,7 +128,7 @@ CASES = FIXED | FREE | {"accept-ranges": [("Accept-Ranges", "bytes")]}
 def setUpModule():
     global module, plain
     pages = {f"page.{suffix}": PAGE for suffix in ("html", "txt", "bin")}
-    pages |= {f"{size}.html": PAGE[:size] for size in (19, 20)}
+    pages |= {f"{size}.html": PAGE[:size] for size in (SHORTEST - 1, SHORTEST)}
     root = web_root(pages, unittest.addModuleCleanup)
     upstream = Upstream(
         {
@@ -153,8 +153,8 @@ def setUpModule():
         location /proxied/ {{ {alias} gzip_proxied any; }}
         location /http10/ {{ {alias} gzip_http_version 1.0; }}
         location /msie6/ {{ {alias} gzip_disable msie6; }}
-        location = /200 {{ return 200 "{"x" * 50}"; }}
-        location = /201 {{ return 201 "{"x" * 50}"; }}
+        location = /200 {{ return 200 "{"x" * 300}"; }}
+        location = /201 {{ return 201 "{"x" * 300}"; }}
         location = /204 {{ return 204; }}
         location = /403 {{ return 403; }}
         location = /500 {{ return 500; }}
@@ -187,7 +187,7 @@ def setUpModule():
     )
     # The module sends Vary by itself.
     plain = Nginx(
-        http.replace("ON\n", "gzip on;\n", 1).replace("OFF }", "gzip off; }"),
+        http.replace("ON\n", f"{STOCK}\n", 1).replace("OFF }", "gzip off; }"),
         root,
         unittest.addModuleCleanup,
         module=False,
@@ -221,14 +221,18 @@ class Accepted(unittest.TestCase):
         self.accepted("/text/page.txt")
         self.accepted("/text/page.html")
         self.accepted("/any/page.bin")
+        if CODING != "gzip":
+            self.accepted("/page.txt")
 
     def test_lengths(self):
-        self.accepted("/20.html")
+        self.accepted(f"/{SHORTEST}.html")
         self.accepted("/up/chunked")
 
     def test_client_conditions(self):
         self.accepted("/page.html", {"Accept-Encoding": f"{OTHER}, {CODING};q=0.5"})
         self.accepted("/proxied/page.html", {"Via": "1.1 proxy"})
+        if CODING != "gzip":
+            self.accepted("/page.html", {"Via": "1.1 proxy"})
         self.accepted("/http10/page.html", version="1.0")
 
     def test_etag_is_weak_and_still_validates(self):
@@ -302,10 +306,11 @@ class Declined(unittest.TestCase):
         self.assertEqual(self.declined("/up/encoded").headers["content-encoding"], OTHER)
 
     def test_too_short(self):
-        self.declined("/19.html")
+        self.declined(f"/{SHORTEST - 1}.html")
 
     def test_type(self):
-        self.declined("/page.txt")
+        if CODING == "gzip":
+            self.declined("/page.txt")
         self.declined("/page.bin")
 
     def test_client_does_not_accept_it(self):
@@ -319,7 +324,8 @@ class Declined(unittest.TestCase):
 
     def test_gzip_ok_conditions(self):
         self.declined("/page.html", version="1.0")
-        self.declined("/page.html", {**ACCEPT, "Via": "1.1 proxy"})
+        if CODING == "gzip":
+            self.declined("/page.html", {**ACCEPT, "Via": "1.1 proxy"})
         self.declined("/msie6/page.html", {**ACCEPT, "User-Agent": "Mozilla/4.0 (MSIE 5.5;)"})
 
     def test_degradation_is_there_on_mainline(self):
@@ -426,8 +432,9 @@ class Vary(unittest.TestCase):
             ("/vary_on/page.html", ACCEPT, 1),
             ("/vary_on/page.html", {}, 1),
             ("/vary_off/page.html", ACCEPT, 1),
-            ("/page.txt", ACCEPT, 0),
-            ("/19.html", ACCEPT, 0),
+            ("/page.txt", ACCEPT, int(CODING != "gzip")),
+            ("/page.bin", ACCEPT, 0),
+            (f"/{SHORTEST - 1}.html", ACCEPT, 0),
             ("/off/page.html", ACCEPT, 0),
         ):
             with self.subTest(path=path, headers=headers):

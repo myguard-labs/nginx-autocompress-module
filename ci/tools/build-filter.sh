@@ -38,6 +38,14 @@ build_filter() (
     # The same nginx source and configure arguments as the test nginx.
     read -r sha args <"$NGINX_DIR/.stamp"
     read -ra args <<<"$args"
+    if [ "$name" = zstd ]; then
+        # Exercise the pinned filter's real context-budget check.
+        cc_opt=""
+        for arg in "${args[@]}"; do
+            [[ $arg != --with-cc-opt=* ]] || cc_opt="${arg#--with-cc-opt=}"
+        done
+        args+=("--with-cc-opt=${cc_opt:+$cc_opt }-DZSTD_STATIC_LINKING_ONLY")
+    fi
     stamp="$commits $sha ${args[*]}"
     if [ -f "$module" ] && built "$work" "$stamp"; then exit 0; fi
     # A failed build leaves no module, not even an older one.

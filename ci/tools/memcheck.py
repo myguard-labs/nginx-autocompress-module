@@ -53,7 +53,11 @@ CHECKED = {
     "autocompress": [
         ["Rules", "Accept", "Offer", "Memory", "Deflate", "Directives", "Variables"],
     ],
-    "static": [["Choice", "LikeGzipStatic", "ZstdFiles", "Together"]],
+    "automatic": [["Http2", "SetAndForgetInFull"], ["EveryStep"]],
+    "legacy": [["Blocks", "Variables", "OldModules"], ["DropIn", "Together"]],
+    "static": [
+        ["Choice", "LikeGzipStatic", "ZstdFiles", "Together", "StaticValidators", "ProbeLifetime"],
+    ],
     "memory": [["Lifecycle"]],
 }
 # The groups that also run for other codings, see ci/t/codings.py. The long classes of body
@@ -64,9 +68,16 @@ CODED = {
     "http2": [[]],
 }
 CODINGS = ("zstd", "br")
-# Left out on purpose: FlatMemory measures the process, and Refused runs "nginx -t", which
-# never frees the memory of a configuration.
-UNCHECKED = {"memory": {"FlatMemory"}, "autocompress": {"Refused"}, "static": {"Refused"}}
+# Left out on purpose: FlatMemory measures the process, Load is about time, SameAsBefore
+# compares sizes, SetAndForgetInFull does all that SetAndForget does, and the others run
+# "nginx -t", which never frees the memory of a configuration.
+UNCHECKED = {
+    "memory": {"FlatMemory"},
+    "autocompress": {"Refused"},
+    "automatic": {"Load", "SetAndForget"},
+    "legacy": {"Directives", "Contract", "Place", "Notices", "SameAsBefore"},
+    "static": {"Refused"},
+}
 # The most that one group needs, with room to spare.
 GROUP_MIB = 768
 # Both tools manage the address space themselves, so the limit that makes the

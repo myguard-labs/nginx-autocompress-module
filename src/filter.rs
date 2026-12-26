@@ -14,6 +14,7 @@
 //! are valid as long as the request.
 
 use core::cell::Cell;
+use core::cmp::Reverse;
 use core::ffi::c_void;
 use core::mem::{replace, size_of};
 use core::ptr::{self, NonNull};
@@ -25,9 +26,9 @@ use std::time::{Duration, Instant};
 use nginx_sys::{
     NGX_AGAIN, NGX_DECLINED, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
     NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_HTTP_VAR_NOCACHEABLE, NGX_LOG_ALERT, NGX_LOG_DEBUG,
-    NGX_LOG_EMERG, NGX_LOG_WARN, NGX_OK, ngx_alloc_chain_link, ngx_buf_t, ngx_bufs_t,
+    NGX_LOG_EMERG, NGX_LOG_WARN, NGX_OK, ngx_alloc_chain_link, ngx_array_t, ngx_buf_t, ngx_bufs_t,
     ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_conf_t, ngx_create_temp_buf,
-    ngx_current_msec, ngx_http_add_variable, ngx_http_output_body_filter_pt,
+    ngx_current_msec, ngx_hash_t, ngx_http_add_variable, ngx_http_output_body_filter_pt,
     ngx_http_output_header_filter_pt, ngx_http_request_t, ngx_http_test_content_type,
     ngx_http_test_predicates, ngx_http_top_body_filter, ngx_http_top_header_filter,
     ngx_http_variable_value_t, ngx_int_t, ngx_list_push, ngx_log_t, ngx_msec_t, ngx_pcalloc,
@@ -36,10 +37,13 @@ use nginx_sys::{
 use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
 
-use crate::accept::{Weights, weights};
+use crate::accept::{LOWEST, Weights, weights};
 use crate::cache::{self, Compressor, Share};
+use crate::choose::{Choice, Coding, STEPS};
 use crate::codec::{Codec, CodecError, Kind, Op, Step, Wrapper};
-use crate::{Coding, LocConf, Mode, UNSET_LIST, ngx_http_autocompress_filter_module};
+use crate::legacy::Settings;
+use crate::{BUFFERS, LocConf, Mode, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module};
+use crate::{types, worker};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
 const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
@@ -49,7 +53,7 @@ const AGAIN: ngx_int_t = NGX_AGAIN as ngx_int_t;
 /// there are more buffers.
 const FIRST_SIZE: usize = 8192;
 
-/// The longest body, in bytes, that is compressed at `LocConf::small_level`.
+/// The longest body, in bytes, that `gzip on` compresses at `LocConf::small_level`.
 const SMALL_BODY: usize = 1024;
 
 /// How long the compressor of one response can run before the other connections of the worker
@@ -146,8 +150,9 @@ unsafe fn next_header(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed> {
     unsafe { NEXT_HEADER.map(|next| next(r)).ok_or(Failed) }
 }
 
-/// Why a response is not compressed, for `$autocompress_reason`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Why a response is not compressed, for `$autocompress_reason`. The first four are in the
+/// order of the tests.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(usize)]
 enum Reason {
     Status = 1,
@@ -208,6 +213,9 @@ unsafe fn choose(r: *mut ngx_http_request_t) -> Result<Result<Plan, Reason>, Fai
     // SAFETY: r is live, see the module comment.
     unsafe {
         let conf = &*loc_conf(r);
+        if conf.mode == Mode::Old {
+            return choose_old(r, conf);
+        }
         if let Some(reason) = incompressible(r) {
             return Ok(Err(reason));
         }
@@ -217,33 +225,48 @@ unsafe fn choose(r: *mut ngx_http_request_t) -> Result<Result<Plan, Reason>, Fai
         }
         // From here on the answer depends on the client, so nginx sends Vary, even if this
         // client gets the plain body.
-        let coding = match conf.mode {
+        let length = u64::try_from((*r).headers_out.content_length_n).ok();
+        let (choice, levels) = match conf.mode {
             Mode::On => {
                 autocompress_vary(r);
-                let first = (*r).headers_in.accept_encoding;
-                pick(&client_weights(first), conf.own.codings.as_slice())
-                    .filter(|_| autocompress_allowed(r) != 0)
+                bypass_vary(r, conf)?;
+                let client = client_of(r, conf);
+                let step = match conf.forced().step {
+                    Some(step) => step.into(),
+                    None => worker::step(ngx_current_msec, (*(*r).connection).log),
+                };
+                let choice = conf.table().choose(&client, length, step);
+                let choice = choice.filter(|_| autocompress_allowed(r) != 0);
+                (choice, Levels::Chosen(step))
             }
-            _ => (autocompress_accepted(r) != 0).then_some(Coding::Gzip),
+            _ => {
+                let small = length.is_some_and(|length| length <= SMALL_BODY as u64);
+                let choice = Choice {
+                    coding: Coding::Gzip,
+                    level: if small { conf.small_level } else { conf.level },
+                };
+                let choice = (autocompress_accepted(r) != 0).then_some(choice);
+                (choice, Levels::Small(conf.small_level))
+            }
         };
-        let Some(coding) = coding else {
+        let Some(choice) = choice else {
             return Ok(Err(Reason::Client));
         };
-        if conf.mode == Mode::On && conf.own.bypass != UNSET_LIST {
-            match ngx_http_test_predicates(r, conf.own.bypass) {
-                OK => {}
-                NGX_DECLINED => return Ok(Err(Reason::Bypass)),
-                _ => return Err(Failed),
-            }
+        if conf.mode == Mode::On
+            && (bypassed(r, conf.own.bypass)? || bypassed(r, conf.old().zstd.bypass.value)?)
+        {
+            return Ok(Err(Reason::Bypass));
         }
-        if conf.own.breach_guard == 1 && may_leak(r) {
+        if conf.breach_guard && may_leak(r) {
             return Ok(Err(Reason::Guard));
         }
-        let mut plan = Plan::new(r, conf, coding);
+        let mut plan = Plan::new(r, conf, choice, levels);
         // The last test, because it takes the memory. The answer to HEAD needs none.
         if conf.mode == Mode::On && (*r).method != NGX_HTTP_HEAD {
-            let bytes = plan.kind.most_memory(plan.length);
-            let Some(share) = cache::reserve(bytes, conf.memory) else {
+            if cache::in_use().saturating_add(plan.memory()) > conf.memory / 4 * 3 {
+                plan = plan.or_lightest(r, conf);
+            }
+            let Some(share) = cache::reserve(plan.memory(), conf.memory) else {
                 warn_of_memory((*(*r).connection).log);
                 return Ok(Err(Reason::Memory));
             };
@@ -253,49 +276,277 @@ unsafe fn choose(r: *mut ngx_http_request_t) -> Result<Result<Plan, Reason>, Fai
     }
 }
 
+/// Whether one of these conditions keeps the response plain. The list is from nginx's own
+/// handler, `UNSET_LIST` or null if there is no directive.
+unsafe fn bypassed(
+    r: *mut ngx_http_request_t,
+    conditions: *mut ngx_array_t,
+) -> Result<bool, Failed> {
+    if conditions == UNSET_LIST || conditions.is_null() {
+        return Ok(false);
+    }
+    // SAFETY: r is live, and the list lives as long as the configuration.
+    match unsafe { ngx_http_test_predicates(r, conditions) } {
+        OK => Ok(false),
+        NGX_DECLINED => Ok(true),
+        _ => Err(Failed),
+    }
+}
+
+/// Tell caches which header the bypass depends on, or prevent unvalidated reuse when a
+/// direct bypass dependency is missing from the configured field.
+unsafe fn bypass_vary(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<(), Failed> {
+    let zstd = &conf.old().zstd;
+    let value = if conf.zstd_bypass_wildcard {
+        ngx_string!("*")
+    } else {
+        zstd.bypass_vary.value
+    };
+    if !value.is_empty() && (!zstd.bypass.value.is_null() || conf.has_bypass()) {
+        // SAFETY: r is live; ngx_list_push returns room for one header or null.
+        unsafe {
+            let header = allocated(ngx_list_push(&raw mut (*r).headers_out.headers))?;
+            header.cast().write(ngx_table_elt_t {
+                hash: 1,
+                key: ngx_string!("Vary"),
+                value,
+                lowcase_key: ptr::null_mut(),
+                next: ptr::null_mut(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// What the client accepts, with `autocompress on`. A response longer than `zstd_max_length`
+/// gets no zstd.
+unsafe fn client_of(r: *mut ngx_http_request_t, conf: &LocConf) -> Weights {
+    // SAFETY: r is live, see the module comment.
+    unsafe {
+        let mut client = client_weights((*r).headers_in.accept_encoding);
+        let length = u64::try_from((*r).headers_out.content_length_n).ok();
+        if length.is_some_and(|length| length > conf.old().zstd.max_length.value) {
+            client.zstd = 0;
+        }
+        client
+    }
+}
+
+/// `choose()` for `brotli on` and `zstd on`: each coding has its own rules, those of the
+/// module that this one replaces, and gzip those of nginx. The client's weights go first.
+#[inline(never)]
+unsafe fn choose_old(
+    r: *mut ngx_http_request_t,
+    conf: &LocConf,
+) -> Result<Result<Plan, Reason>, Failed> {
+    // SAFETY: r is live, see the module comment. The tables of types are only read.
+    unsafe {
+        let Settings { brotli, zstd, .. } = conf.old();
+        let out = &raw mut (*r).headers_out;
+        let encoding = (*out).content_encoding;
+        if !encoding.is_null() && (*encoding).value.len != 0 {
+            return Ok(Err(Reason::Header));
+        }
+        if autocompress_header_only(r) != 0 {
+            return Ok(Err(Reason::Status));
+        }
+        let status = (*out).status as ngx_int_t;
+        let usual = matches!(
+            status,
+            NGX_HTTP_OK | NGX_HTTP_FORBIDDEN | NGX_HTTP_NOT_FOUND
+        ) || autocompress_angie_status((*out).status) != 0;
+        // No 204 and 205, which have no body, and no 206, which is a part of one.
+        let others = matches!(status, 201..=203 | 207..=299 | 410);
+        let length = (*out).content_length_n;
+        let test = |status: bool, lengths: (u64, u64), types: *const ngx_hash_t| {
+            if !status {
+                Err(Reason::Status)
+            } else if u64::try_from(length)
+                .is_ok_and(|length| length < lengths.0 || length > lengths.1)
+            {
+                Err(Reason::Length)
+            } else if ngx_http_test_content_type(r, types.cast_mut()).is_null() {
+                Err(Reason::Type)
+            } else {
+                Ok(())
+            }
+        };
+        let lengths = (zstd.min_length.value, zstd.max_length.value);
+        let zstd_on = zstd.on.value;
+        let zstd_fits = zstd_on.then(|| test(usual || others, lengths, &zstd.types_hash));
+        let brotli_on = brotli.on.value;
+        let lengths = (brotli.min_length.value, u64::MAX);
+        let brotli_fits = brotli_on.then(|| test(usual, lengths, &brotli.types_hash));
+        let lengths = (conf.min_length as u64, u64::MAX);
+        let gzip_fits = conf.gzip_on.then(|| test(usual, lengths, &conf.types));
+
+        let fits = |test| test == Some(Ok(()));
+        if !(fits(zstd_fits) || fits(brotli_fits) || fits(gzip_fits)) {
+            // Of the codings that are on, the one that came nearest.
+            let reasons = [zstd_fits, brotli_fits, gzip_fits];
+            let nearest = reasons.into_iter().flatten().filter_map(Result::err).max();
+            return Ok(Err(nearest.unwrap_or(Reason::Type)));
+        }
+        if fixed(r) {
+            return Ok(Err(Reason::Header));
+        }
+
+        // From here on the answer depends on the client.
+        autocompress_vary(r);
+        let client = client_weights((*r).headers_in.accept_encoding);
+        // nginx compresses only a whole page, not the parts that SSI includes.
+        let whole = ptr::eq((*r).main, r);
+        let mut zstd_weight = 0;
+        let mut out_by_condition = false;
+        if fits(zstd_fits) {
+            bypass_vary(r, conf)?;
+            if whole && client.zstd != 0 {
+                out_by_condition = bypassed(r, zstd.bypass.value)?;
+                zstd_weight = if out_by_condition { 0 } else { client.zstd };
+            }
+        }
+        let brotli_weight = if fits(brotli_fits) && whole {
+            client.br
+        } else {
+            0
+        };
+        // nginx has its own rule for the header, which can take gzip where the weight is 0.
+        let gzip_weight = if fits(gzip_fits) && autocompress_accepted(r) != 0 {
+            client.gzip.max(LOWEST)
+        } else {
+            0
+        };
+
+        // In the order of the old filters. The sort keeps it for equal weights.
+        let mut codings = [
+            (zstd_weight, Coding::Zstd, conf.zstd_level),
+            (brotli_weight, Coding::Br, conf.brotli_level),
+            (gzip_weight, Coding::Gzip, conf.level),
+        ];
+        codings.sort_by_key(|(weight, ..)| Reverse(*weight));
+        if codings[0].0 == 0 {
+            return Ok(Err(if out_by_condition {
+                Reason::Bypass
+            } else {
+                Reason::Client
+            }));
+        }
+        if conf.breach_guard && may_leak(r) {
+            return Ok(Err(Reason::Guard));
+        }
+
+        for (_, coding, level) in codings.into_iter().filter(|(weight, ..)| *weight != 0) {
+            let small = u64::try_from(length).is_ok_and(|length| length <= SMALL_BODY as u64);
+            let (level, levels) = match coding {
+                Coding::Gzip if small => (conf.small_level, Levels::Small(conf.small_level)),
+                Coding::Gzip => (level, Levels::Small(conf.small_level)),
+                _ => (level, Levels::Set(level)),
+            };
+            let mut plan = Plan::new(r, conf, Choice { coding, level }, levels);
+            // As with "gzip on" alone, gzip always goes on.
+            if coding == Coding::Gzip {
+                return Ok(Ok(plan));
+            }
+            let cap = match (coding, zstd.memory.value) {
+                (Coding::Zstd, most @ 1..) => most.try_into().unwrap_or(usize::MAX),
+                _ => usize::MAX,
+            };
+            plan.reuse_limit = cap;
+            // HEAD must honor the configured limit without reserving worker memory.
+            if (*r).method == NGX_HTTP_HEAD {
+                if cap != usize::MAX && !plan.shrink(cap) {
+                    continue;
+                }
+                return Ok(Ok(plan));
+            }
+            if coding == Coding::Zstd {
+                plan.buffers = zstd.buffers.value;
+            } else {
+                plan.buffers = BUFFERS;
+            }
+            plan.no_buffer = false;
+            let left = conf.memory.saturating_sub(cache::in_use()).min(cap);
+            if !plan.shrink(left) {
+                continue;
+            }
+            if let Some(share) = cache::reserve(plan.memory(), conf.memory) {
+                plan.share = share;
+                return Ok(Ok(plan));
+            }
+        }
+        warn_of_memory((*(*r).connection).log);
+        Ok(Err(Reason::Memory))
+    }
+}
+
 /// What the header filter decides about a compressed response.
 struct Plan {
     coding: Coding,
     kind: Kind,
+    levels: Levels,
+    /// The most output buffers, and their size.
+    buffers: ngx_bufs_t,
+    /// `gzip_no_buffer`.
+    no_buffer: bool,
     /// The length of the body, if it is certain and the compressor has a use for it.
     length: Option<u64>,
     /// The memory that the response counts for.
     share: Share,
+    /// The most memory an idle compressor may bring into this response.
+    reuse_limit: usize,
+}
+
+/// Which level a body gets if its length is known only later, with its first bytes. After
+/// that the level stays.
+#[derive(Clone, Copy)]
+enum Levels {
+    /// `gzip on`: this one, if the body has at most `SMALL_BODY` bytes.
+    Small(i8),
+    /// `autocompress on`: the one of the table for that length, at this step of the load. A
+    /// response keeps the step at which it began. As for `Set`, only if the memory is enough.
+    Chosen(usize),
+    /// `zstd on` or `brotli on`: this one, if the memory that the response counts for is
+    /// enough. It is not what it began with if that was too much for a longer body.
+    Set(i8),
+    /// The same as without the length: some of the response is out already.
+    Fixed,
 }
 
 impl Plan {
     /// The length of the response must still be there.
-    unsafe fn new(r: *mut ngx_http_request_t, conf: &LocConf, coding: Coding) -> Self {
+    unsafe fn new(
+        r: *mut ngx_http_request_t,
+        conf: &LocConf,
+        choice: Choice,
+        levels: Levels,
+    ) -> Self {
         // SAFETY: r is live, see the module comment.
         let length = unsafe { (*r).headers_out.content_length_n };
-        let (codec, wrapper, level, window) = match coding {
-            Coding::Gzip | Coding::Deflate => {
-                let small = (0..=SMALL_BODY as i64).contains(&length);
-                let wrapper = match coding {
-                    Coding::Gzip => Wrapper::Gzip,
-                    _ => Wrapper::Zlib,
-                };
-                let level = if small { conf.small_level } else { conf.level };
-                (Codec::Gzip, wrapper, level, conf.window)
-            }
-            Coding::Zstd => (
-                Codec::Zstd,
-                Wrapper::None,
-                conf.zstd.level,
-                conf.zstd.window,
-            ),
-            Coding::Br => (Codec::Brotli, Wrapper::None, conf.br.level, conf.br.window),
+        let (codec, wrapper) = match choice.coding {
+            Coding::Gzip => (Codec::Gzip, Wrapper::Gzip),
+            Coding::Deflate => (Codec::Gzip, Wrapper::Zlib),
+            Coding::Zstd => (Codec::Zstd, Wrapper::None),
+            Coding::Br => (Codec::Brotli, Wrapper::None),
+        };
+        let window = match codec {
+            Codec::Gzip => conf.window,
+            Codec::Zstd => conf.zstd_window,
+            Codec::Brotli => conf.brotli_window,
         };
         let mut plan = Self {
-            coding,
+            coding: choice.coding,
             kind: Kind {
                 codec,
                 wrapper,
-                level,
+                level: choice.level.into(),
                 window,
             },
+            levels,
+            buffers: conf.buffers,
+            no_buffer: conf.no_buffer != 0,
             length: None,
             share: Share::default(),
+            reuse_limit: usize::MAX,
         };
         let length = usize::try_from(length).ok();
         if let Some(length) = length.filter(|_| codec != Codec::Gzip) {
@@ -304,25 +555,51 @@ impl Plan {
             // length ends a body of zstd.
             // SAFETY: r is live.
             let certain = unsafe { autocompress_rewritten(r) } == 0;
-            fit(&mut plan.kind, &mut plan.length, length, certain);
+            plan.kind.fit(&mut plan.length, length, certain);
         }
         plan
     }
-}
 
-/// Makes the compressor of a body smaller that has this length, and probably no more. `certain`
-/// is whether that is sure. If it is wrong the output is only larger.
-fn fit(kind: &mut Kind, known: &mut Option<u64>, length: usize, certain: bool) {
-    if certain {
-        *known = Some(length as u64);
-        // libzstd does the rest, and one compressor can serve all lengths then.
-        if kind.codec == Codec::Zstd {
-            return;
-        }
+    fn memory(&self) -> usize {
+        self.kind.most_memory(self.length)
     }
-    // A window of Brotli has 16 bytes less than its power of two. 1 KiB is the least.
-    let bits = (length.saturating_add(15) | 1023).ilog2() + 1;
-    kind.window = kind.window.min(bits as u8);
+
+    /// Takes a smaller window and then a lower level, until this is all the memory that it
+    /// needs. False if the lowest one needs more.
+    fn shrink(&mut self, memory: usize) -> bool {
+        if self.memory() <= memory {
+            return true;
+        }
+        // Up to this window it is the length of a page that counts.
+        self.kind.window = self.kind.window.min(WINDOW);
+        while self.memory() > memory && self.kind.level > 1 {
+            self.kind.level -= 1;
+        }
+        self.memory() <= memory
+    }
+
+    /// This one, or the one that takes the least memory, of the codings that the client likes
+    /// as much. For when little memory is left: it is as if the worker were at the last step.
+    #[cold]
+    unsafe fn or_lightest(self, r: *mut ngx_http_request_t, conf: &LocConf) -> Self {
+        const LAST: usize = STEPS - 1;
+        let mut lightest = self;
+        // SAFETY: r is live, and its length still there.
+        unsafe {
+            let length = u64::try_from((*r).headers_out.content_length_n).ok();
+            let client = client_of(r, conf);
+            for coding in conf.table().options(&client) {
+                if let Some(level) = conf.table().level(coding, length, LAST) {
+                    let choice = Choice { coding, level };
+                    let plan = Self::new(r, conf, choice, Levels::Chosen(LAST));
+                    if plan.memory() < lightest.memory() {
+                        lightest = plan;
+                    }
+                }
+            }
+        }
+        lightest
+    }
 }
 
 /// Logs that a response stays plain for want of memory, if the last such line is old enough.
@@ -364,31 +641,6 @@ pub unsafe fn client_weights(first: *const ngx_table_elt_t) -> Weights {
     }
 }
 
-/// The coding for `autocompress on`: of those that the client gives the highest weight, the
-/// first one that the site offers. None if the client takes none of them, or gives the
-/// plain body more weight.
-///
-/// deflate counts only for a client that likes it better than gzip, which can also mean that
-/// it takes no gzip. Some clients take the name for the bare data without zlib's header.
-fn pick(client: &Weights, offered: &[Coding]) -> Option<Coding> {
-    let weight = |coding| match coding {
-        Coding::Zstd => client.zstd,
-        Coding::Br => client.br,
-        Coding::Gzip => client.gzip,
-        Coding::Deflate if client.deflate > client.gzip => client.deflate,
-        Coding::Deflate => 0,
-    };
-    let mut highest = 0;
-    let mut best = None;
-    for &coding in offered {
-        if weight(coding) > highest {
-            highest = weight(coding);
-            best = Some(coding);
-        }
-    }
-    best.filter(|_| highest >= client.identity)
-}
-
 /// The module's configuration for the location of the request.
 unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
     // SAFETY: r is live, and create_loc_conf made this module's entry.
@@ -401,11 +653,11 @@ unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
 }
 
 /// Why no client gets the response compressed, if there is a reason. These are the rules of
-/// stock gzip, in its order; only the longest length is ours.
+/// stock gzip, in its order.
 unsafe fn incompressible(r: *mut ngx_http_request_t) -> Option<Reason> {
     // SAFETY: r is live, see the module comment.
     unsafe {
-        let conf = loc_conf(r);
+        let conf = &*loc_conf(r);
         let out = &raw mut (*r).headers_out;
         let encoding = (*out).content_encoding;
 
@@ -421,14 +673,51 @@ unsafe fn incompressible(r: *mut ngx_http_request_t) -> Option<Reason> {
             return Some(Reason::Header);
         }
         let length = (*out).content_length_n;
-        if length != -1 && (length < (*conf).min_length || length > (*conf).max_length) {
+        if length != -1 && length < conf.min_length {
             return Some(Reason::Length);
         }
-        if ngx_http_test_content_type(r, &raw mut (*conf).types).is_null() {
+        // nginx reads the hash and caches the lowercased type on the request.
+        if !built_in_type(r, conf)
+            && ngx_http_test_content_type(r, (&raw const conf.types).cast_mut()).is_null()
+            && !old_type(r, conf)
+        {
             return Some(Reason::Type);
         }
         (autocompress_header_only(r) != 0).then_some(Reason::Status)
     }
+}
+
+/// Whether the location has `autocompress on`, and that compresses the type of the response
+/// without a directive.
+unsafe fn built_in_type(r: *mut ngx_http_request_t, conf: &LocConf) -> bool {
+    if conf.mode != Mode::On {
+        return false;
+    }
+    // SAFETY: r is live. The length without parameters is at most that of the whole.
+    unsafe {
+        let out = &raw const (*r).headers_out;
+        let text = (*out).content_type.as_bytes();
+        text.get(..(*out).content_type_len)
+            .is_some_and(types::compresses_well)
+    }
+}
+
+/// Whether the location has `autocompress on`, and `brotli_types` or `zstd_types` has the type
+/// of the response.
+unsafe fn old_type(r: *mut ngx_http_request_t, conf: &LocConf) -> bool {
+    if conf.mode != Mode::On {
+        return false;
+    }
+    let Settings { brotli, zstd, .. } = conf.old();
+    // The hashes also have the types that hold without a directive.
+    [
+        (brotli.types.given(), &raw const brotli.types_hash),
+        (zstd.types.given(), &raw const zstd.types_hash),
+    ]
+    .into_iter()
+    .filter(|(types, _)| types.is_some())
+    // SAFETY: r is live, and nginx only reads the table.
+    .any(|(_, hash)| unsafe { !ngx_http_test_content_type(r, hash.cast_mut()).is_null() })
 }
 
 /// Whether the response has a header that forbids another body or that is only true
@@ -582,6 +871,7 @@ unsafe fn start(r: *mut ngx_http_request_t, plan: Plan) -> Result<(), Failed> {
 enum Variable {
     Coding,
     Level,
+    Step,
     Ratio,
     BytesIn,
     BytesOut,
@@ -590,9 +880,10 @@ enum Variable {
 }
 
 /// The variables; nginx hands their place in this list to `variable()`.
-const VARIABLES: [(ngx_str_t, Variable); 7] = [
+const VARIABLES: [(ngx_str_t, Variable); 8] = [
     (ngx_string!("autocompress_coding"), Variable::Coding),
     (ngx_string!("autocompress_level"), Variable::Level),
+    (ngx_string!("autocompress_step"), Variable::Step),
     (ngx_string!("autocompress_ratio"), Variable::Ratio),
     (ngx_string!("autocompress_bytes_in"), Variable::BytesIn),
     (ngx_string!("autocompress_bytes_out"), Variable::BytesOut),
@@ -633,6 +924,7 @@ unsafe extern "C" fn variable(
         match VARIABLES[place].1 {
             Variable::Coding => answer(r, v, facts.map(|facts| facts.coding.name())),
             Variable::Level => answer(r, v, facts.and_then(|facts| facts.level)),
+            Variable::Step => answer(r, v, facts.and_then(|facts| facts.step)),
             Variable::Ratio => answer(r, v, sizes.map(Ratio)),
             Variable::BytesIn => answer(r, v, sizes.map(|sizes| sizes.0)),
             Variable::BytesOut => answer(r, v, sizes.map(|sizes| sizes.1)),
@@ -659,6 +951,54 @@ pub unsafe extern "C" fn gzip_ratio(
     unsafe {
         let gzip = facts(r).filter(|facts| facts.coding == Coding::Gzip && facts.sizes.1 != 0);
         answer(r, v, gzip.map(|facts| Ratio(facts.sizes)))
+    }
+}
+
+/// A variable of an old module.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum OldVariable {
+    BrotliRatio,
+    ZstdRatio,
+    ZstdBytesIn,
+    ZstdBytesOut,
+}
+
+/// The value of the `OldVariable` with this number, for a response with that coding.
+pub unsafe extern "C" fn old_variable(
+    r: *mut ngx_http_request_t,
+    v: *mut ngx_http_variable_value_t,
+    shown: usize,
+) -> ngx_int_t {
+    const BROTLI_RATIO: usize = OldVariable::BrotliRatio as usize;
+    const ZSTD_RATIO: usize = OldVariable::ZstdRatio as usize;
+    const ZSTD_BYTES_IN: usize = OldVariable::ZstdBytesIn as usize;
+    let coding = match shown {
+        BROTLI_RATIO => Coding::Br,
+        _ => Coding::Zstd,
+    };
+    // SAFETY: as in `variable()`.
+    unsafe {
+        let sizes = facts(r)
+            .filter(|facts| facts.coding == coding && facts.sizes.1 != 0)
+            .map(|facts| facts.sizes);
+        match shown {
+            BROTLI_RATIO => answer(r, v, sizes.map(Ratio)),
+            ZSTD_RATIO => answer(r, v, sizes.map(LongRatio)),
+            ZSTD_BYTES_IN => answer(r, v, sizes.map(|sizes| sizes.0)),
+            _ => answer(r, v, sizes.map(|sizes| sizes.1)),
+        }
+    }
+}
+
+/// `Ratio` as the zstd module writes it: three digits, and not rounded.
+struct LongRatio((u64, u64));
+
+impl fmt::Display for LongRatio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (plain, packed) = self.0;
+        let thousandths = plain % packed * 1000 / packed;
+        write!(f, "{}.{thousandths:03}", plain / packed)
     }
 }
 
@@ -702,6 +1042,19 @@ impl fmt::Display for Accept {
     }
 }
 
+/// Marks a variable as missing, including when nginx passes uninitialized output storage.
+///
+/// # Safety
+/// `value` must be aligned and writable.
+pub(crate) unsafe fn variable_not_found(value: *mut ngx_http_variable_value_t) -> ngx_int_t {
+    unsafe {
+        let flags = ngx_http_variable_value_t::new_bitfield_1(0, 0, 0, 1, 0);
+        (&raw mut (*value)._bitfield_1).write(flags);
+        (&raw mut (*value).data).write(ptr::null_mut());
+    }
+    OK
+}
+
 /// Fills in a variable: with the value, or with "not found", which a log shows as "-".
 unsafe fn answer(
     r: *mut ngx_http_request_t,
@@ -719,8 +1072,7 @@ unsafe fn answer(
     // SAFETY: r is live, and v is the variable to fill in.
     unsafe {
         if text.is_empty() {
-            (*v).set_not_found(1);
-            return OK;
+            return variable_not_found(v);
         }
         let data: *mut u8 = ngx_pnalloc((*r).pool, text.len()).cast();
         if data.is_null() {
@@ -749,6 +1101,8 @@ struct Facts {
     coding: Coding,
     /// The level of the compressor, once there is one.
     level: Option<i32>,
+    /// The step of the load at which it was chosen, with `autocompress on`.
+    step: Option<usize>,
     /// The size of the whole body before and after compression, once it is done.
     sizes: (u64, u64),
 }
@@ -774,14 +1128,19 @@ struct Ctx {
     compressor: Option<Compressor>,
     /// The kind of that compressor. Chosen before it is taken, never changed after.
     kind: Kind,
-    /// The level that `first_size()` makes of it for gzip and deflate, if the whole body is
-    /// here and small.
-    small_level: i32,
+    /// The level that `first_size()` can make of it, if the whole body is here.
+    levels: Levels,
+    /// The time in the compressor counts for the load controller.
+    timed: bool,
     /// The length of the body, if it is certain before the compressor is taken.
     length: Option<u64>,
     /// The memory that the response counts for, and the most that all of them can.
     share: Share,
     budget: usize,
+    reuse_limit: usize,
+    /// As in `Plan`.
+    buffers: ngx_bufs_t,
+    no_buffer: bool,
     /// The last byte is compressed; whatever follows passes through.
     done: bool,
     /// The request pool's log.
@@ -979,16 +1338,24 @@ impl Ctx {
             // one should need. If it is too small, the rest takes another buffer
             // or, if there is only one, another round.
             let first = length.map_or(0, |length| {
-                plan.kind.most_output(length).min((*conf).buffers.size)
+                plan.kind.most_output(length).min(plan.buffers.size)
             });
+            let step = match plan.levels {
+                Levels::Chosen(step) => Some(step),
+                Levels::Small(_) | Levels::Set(_) | Levels::Fixed => None,
+            };
             let shared: *mut Shared = (*entry).data.cast();
             let ctx = Self {
                 compressor: None,
                 kind: plan.kind,
-                small_level: (*conf).small_level,
+                levels: plan.levels,
+                timed: step.is_some_and(|step| step != 0),
                 length: plan.length,
                 share: plan.share,
                 budget: (*conf).memory,
+                reuse_limit: plan.reuse_limit,
+                buffers: plan.buffers,
+                no_buffer: plan.no_buffer,
                 done: false,
                 log: (*(*r).pool).log,
                 input: ptr::null_mut(),
@@ -1012,6 +1379,7 @@ impl Ctx {
             let facts = Facts {
                 coding: plan.coding,
                 level: None,
+                step,
                 sizes: (0, 0),
             };
             shared.write(Shared { ctx, facts });
@@ -1026,7 +1394,7 @@ impl Ctx {
     #[inline(never)]
     fn acquire(&self) -> Result<Compressor, Failed> {
         let level = self.kind.level;
-        let taken = cache::take(self.kind).and_then(|(mut compressor, used)| {
+        let taken = cache::take(self.kind, self.reuse_limit).and_then(|(mut compressor, used)| {
             if let Some(length) = self.length {
                 compressor.encoder.set_length(length)?;
             }
@@ -1138,7 +1506,7 @@ impl Ctx {
                     }
                 }
                 if self.slice.over && self.has_work() {
-                    if autocompress_pause(r, ((*loc_conf(r)).no_buffer != 0).into()) != 0 {
+                    if autocompress_pause(r, self.no_buffer.into()) != 0 {
                         self.paused = true;
                         log_line!(
                             NGX_LOG_DEBUG,
@@ -1195,7 +1563,7 @@ impl Ctx {
                     if self.compressor.is_none() && unread(&*b) == 0 {
                         // Nothing is compressed yet: only the header must go out.
                         // A body that comes in pieces keeps its level.
-                        self.small_level = self.kind.level;
+                        self.levels = Levels::Fixed;
                         self.queue(r, flush_buf(r)?)?;
                         continue;
                     }
@@ -1213,19 +1581,19 @@ impl Ctx {
     /// before the compressor has seen any of it. If all of the body is here, the buffer
     /// is no larger than it should need, as for a known length: nginx takes a small one
     /// from the request pool, but calls malloc() for one of 4 KiB. This also chooses the
-    /// level of a small body that is all here, and the level stays; for zstd and Brotli
-    /// it makes the compressor smaller.
+    /// level of a body that is all here, and the level stays; for zstd and Brotli it makes
+    /// the compressor smaller.
     unsafe fn first_size(&mut self, r: *mut ngx_http_request_t) -> usize {
         // SAFETY: r is live. in_buf is live, and the buffers in the input are null or live:
         // they are all from this call of the filter, and nothing writes to them here.
         unsafe {
-            let ngx_bufs_t { num, size } = (*loc_conf(r)).buffers;
+            let conf = &*loc_conf(r);
+            let ngx_bufs_t { num, size } = self.buffers;
             // The longest body for which it makes a difference that all of it is here.
-            let gzip = self.kind.codec == Codec::Gzip;
-            let longest = if gzip {
+            let longest = if conf.mode == Mode::Gzip || matches!(self.levels, Levels::Small(_)) {
                 size
             } else {
-                size.max(1 << self.kind.window)
+                size.max(1 << WINDOW)
             };
 
             let mut waiting = self.in_buf.map_or(0, |b| unread(b.as_ref()));
@@ -1248,12 +1616,24 @@ impl Ctx {
             let limit = if waiting <= longest
                 && (ended || (several && autocompress_upstream_ended(r) != 0))
             {
-                if gzip {
-                    if waiting <= SMALL_BODY && (ended || autocompress_rewritten(r) == 0) {
-                        self.kind.level = self.small_level;
+                if ended || autocompress_rewritten(r) == 0 {
+                    let level = match self.levels {
+                        Levels::Small(level) => (waiting <= SMALL_BODY).then_some(level),
+                        Levels::Chosen(step) => {
+                            let coding = (*self.facts).coding;
+                            conf.table().level(coding, Some(waiting as u64), step)
+                        }
+                        Levels::Set(level) => Some(level),
+                        Levels::Fixed => None,
+                    };
+                    if self.kind.codec == Codec::Gzip {
+                        // Every level takes the same memory.
+                        self.kind.level = level.map_or(self.kind.level, i32::from);
+                    } else {
+                        let most = self.share.get();
+                        self.kind
+                            .settle(&mut self.length, level, waiting, ended, most);
                     }
-                } else if ended || autocompress_rewritten(r) == 0 {
-                    fit(&mut self.kind, &mut self.length, waiting, ended);
                 }
                 self.kind.most_output(waiting)
             } else if several {
@@ -1282,8 +1662,7 @@ impl Ctx {
                 self.out_buf = Some(b);
                 return Ok(Some(b));
             }
-            let buffers = (*loc_conf(r)).buffers;
-            if self.bufs >= buffers.num {
+            if self.bufs >= self.buffers.num {
                 self.nomem = true;
                 return Ok(None);
             }
@@ -1304,7 +1683,7 @@ impl Ctx {
                 self.bufs,
                 self.buf_size
             );
-            self.buf_size = buffers.size;
+            self.buf_size = self.buffers.size;
             Ok(Some(b))
         }
     }
@@ -1337,7 +1716,11 @@ impl Ctx {
                 None => self.acquire()?,
             };
             let encoder = &mut compressor.encoder;
+            let clock = self.timed.then(Instant::now);
             let result = self.slice.time(|| encoder.step(input, room, self.op));
+            if let Some(clock) = clock {
+                worker::spent(clock.elapsed());
+            }
             if first {
                 // libzstd has taken its memory now.
                 self.share.set(encoder.size());
@@ -1422,7 +1805,7 @@ impl Ctx {
 
             // gzip_no_buffer: what there is goes out once the input is used up, not
             // only when the buffer is full. nginx complains about an empty buffer.
-            if (*loc_conf(r)).no_buffer != 0
+            if self.no_buffer
                 && self.input.is_null()
                 && self.in_buf.is_none()
                 && self.out_buf.is_some()

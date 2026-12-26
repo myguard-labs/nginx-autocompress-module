@@ -2,6 +2,7 @@
 # The module may export only ngx_* symbols, must not import any function of zlib, libzstd
 # or Brotli, and must carry native zlib-ng (zng_*), not the compat names. It has no
 # decoder of libzstd or Brotli; a debug build does, so this is for a release build.
+# It does not have the directive of the tests, src/forced.rs.
 # Built with the compiler and the CFLAGS of the project, it must have LTO over the
 # compressors.
 set -euo pipefail
@@ -16,29 +17,54 @@ fail() {
     status=1
 }
 
+# grep distinguishes an absent match (1) from a failed scan (2 or higher).
+scan() {
+    local result
+    grep "$@" && return 0
+    result=$?
+    if [ "$result" -ne 1 ]; then
+        echo "symbol check: scanner failed (exit $result)" >&2
+        return "$result"
+    fi
+}
+
 exported="$(nm -D --defined-only "$so" | awk '{print $NF}')"
 for table in ngx_modules ngx_module_names ngx_module_order; do
-    grep -qx "$table" <<<"$exported" || fail "missing export" "$table"
+    match="$(scan -x "$table" <<<"$exported")"
+    [ -n "$match" ] || fail "missing export" "$table"
 done
-other="$(grep -v '^ngx_' <<<"$exported" || true)"
+other="$(scan -v '^ngx_' <<<"$exported")"
 [ -z "$other" ] || fail "unexpected exports" "$other"
 
 # Also weak ones, which nginx can do without: another library in it could have them.
-imported="$(nm -D --undefined-only "$so" | awk '{print $NF}' |
-    grep -E '^((zng_)?(deflate|inflate)|(ZSTD|HUF|FSE)_|Brotli)' || true)"
+undefined="$(nm -D --undefined-only "$so" | awk '{print $NF}')"
+imported="$(scan -E '^((zng_)?(deflate|inflate)|(ZSTD|HUF|FSE)_|Brotli)' <<<"$undefined")"
 [ -z "$imported" ] || fail "functions of a compressor imported from outside the module" "$imported"
 # Without its define in .cargo/config.toml, Brotli ends the worker when memory runs out.
-ends="$(nm -D --undefined-only "$so" | awk '{print $NF}' | grep -E '^_?exit(@|$)' || true)"
+ends="$(scan -E '^_?exit(@|$)' <<<"$undefined")"
 [ -z "$ends" ] || fail "the module can end the worker" "$ends"
 
 all="$(nm --defined-only "$so" | awk '{print $NF}')"
-grep -qx 'zng_deflateInit2' <<<"$all" || fail "native zlib-ng is not linked in" "zng_deflateInit2 not found"
+native="$(scan -x 'zng_deflateInit2' <<<"$all")"
+[ -n "$native" ] || fail "native zlib-ng is not linked in" "zng_deflateInit2 not found"
 # zlib's public names only: zlib-ng also has internal deflate_* and inflate_*.
-compat="$(grep -E '^(deflate|inflate)(Init2?_?|End|Reset)?$' <<<"$all" || true)"
+compat="$(scan -E '^(deflate|inflate)(Init2?_?|End|Reset)?$' <<<"$all")"
 [ -z "$compat" ] || fail "zlib-compatible names linked in (zlib-ng-compat?)" "$compat"
 
-decoder="$(grep -E '^(ZSTD_(decompress|createD)|HUF_decompress|BrotliDecoder)' <<<"$all" || true)"
+decoder="$(scan -E '^(ZSTD_(decompress|createD)|HUF_decompress|BrotliDecoder)' <<<"$all")"
 [ -z "$decoder" ] || fail "a decoder is linked in, which the module does not use" "$decoder"
+
+# The name of the directive is in the table that nginx reads, so a module with it has the text.
+directive() { scan -aoFm1 autocompress_test "$1"; }
+found="$(directive "$so")"
+if [ -n "$found" ]; then
+    fail "built for the tests only, with --features test-directive" autocompress_test
+fi
+testing="${so%/*}/testing/${so##*/}"
+if [ -f "$testing" ]; then
+    found="$(directive "$testing")"
+    [ -n "$found" ] || fail "the search for the directive of the tests misses it" "$testing"
+fi
 
 # A file that was compiled by itself leaves its name in the symbol table; with LTO it does not.
 # With clang (see the README) the Rust code must be in it too, not only zlib-ng.
@@ -48,7 +74,7 @@ case "${RUSTFLAGS:-}" in
     *) [ -n "${CC+set}${CFLAGS+set}" ] || alone='(deflate|zstd_compress|encode)\.c' ;;
 esac
 if [ -n "$alone" ]; then
-    files="$(readelf -sW "$so" | awk '$4 == "FILE" {print $NF}' | grep -xE "$alone" || true)"
+    files="$(readelf -sW "$so" | awk '$4 == "FILE" {print $NF}' | scan -xE "$alone")"
     [ -z "$files" ] || fail "no link-time optimisation, compiled by themselves; run \"cargo clean\" if they are from an older build" "$files"
 fi
 

@@ -7,8 +7,7 @@
 //! one. Running covers every byte, handshake and script of this worker. Waiting covers the
 //! rest of the machine and a CPU limit of the container.
 //!
-//! This knows nothing of nginx, so the unit tests can use it. No filter uses it yet, so
-//! src/lib.rs has no `mod` line for it, and it is not in the module.
+//! This knows nothing of nginx, so the unit tests can use it. src/worker.rs connects it.
 
 use core::time::Duration;
 use std::fs::File;
@@ -185,7 +184,10 @@ impl<const STEPS: usize> Controller<STEPS> {
         self.own = smooth(self.own, sample.own, passed);
 
         if self.demand > self.limits.high {
-            if self.step + 1 < STEPS {
+            // The smoothed load falls slowly. Without the second condition a burst of less
+            // than a second, of the worker or of a neighbour, would go on to the last step
+            // after it is over, and a load between the limits would keep it there.
+            if self.step + 1 < STEPS && sample.demand > self.limits.high {
                 let steps = if self.demand > FULL { 2 } else { 1 };
                 self.step = (self.step + steps).min(STEPS - 1);
                 self.changed = sample.time;

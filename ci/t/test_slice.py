@@ -11,7 +11,7 @@ import struct
 import threading
 import unittest
 
-from codings import ACCEPT, CODING, ON, decoder, unpack
+from codings import ACCEPT, CODING, TUNED, decoder, unpack
 from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
 
 MIB = 1 << 20
@@ -87,7 +87,7 @@ def setUpModule():
     # The buffers are large, so that not nginx makes the pauses.
     nginx = Nginx(
         f"""
-        {ON}
+        {TUNED}
         gzip_http_version 1.0;
         gzip_buffers 64 256k;
         output_buffers 1 32m;

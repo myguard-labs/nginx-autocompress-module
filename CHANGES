@@ -5,9 +5,33 @@ Changes with nginx-autocompress-module
        libngx_http_autocompress_filter_module.so, and lines in the error log
        start with "autocompress:".
 
-    *) Feature: zstd and Brotli, with "autocompress on". The client's weights in
-       Accept-Encoding go first; between codings of the same weight the order is
-       zstd, br, gzip, deflate, or that of "autocompress_codings".
+    *) Feature: "autocompress on" is all that a site needs: zstd, Brotli, gzip or
+       deflate, and the level, are chosen for each response by what the client
+       takes, the size of the page and how busy the worker is. The client's
+       weights in Accept-Encoding go first. "gzip on" is not needed, the types
+       that compress well are built in, the shortest length is 256, and
+       requests with a "Via" header are compressed too. "gzip_types" adds to
+       the types, and the other "gzip" directives that take a response out
+       still count.
+
+    *) Feature: the options "autocompress_codings", "autocompress_prefer" and
+       "autocompress_bypass".
+
+    *) Feature: this module also takes the place of ngx_http_brotli_filter_module
+       and ngx_http_zstd_filter_module. Their directives and variables work as
+       before, without "autocompress on". Replace their "load_module" lines by
+       the one of this module. The client's weights decide between the codings,
+       zstd has level 19 and a window of 8 MiB at most, and
+       "autocompress_memory" holds for both. Dictionaries are not used yet, and
+       a notice at the start says so if there is one.
+
+    *) Feature: next to "autocompress on" the old directives can stay. The types,
+       the shortest lengths, "zstd_max_length" and "zstd_bypass" count, and an
+       "off" in a block below. What only tunes is ignored, and a notice at the
+       start names it.
+
+    *) Change: with "autocompress on", "gzip_breach_guard" is on by default, for
+       all codings.
 
     *) Feature: the "brotli_static" and "zstd_static" directives send files that
        were compressed before, as those of the Brotli and zstd modules do. The
@@ -16,9 +40,11 @@ Changes with nginx-autocompress-module
        or a dictionary, is not sent.
 
     *) Feature: the "autocompress_memory" directive limits the memory of all
-       compressors of a worker, 64m by default. With "autocompress on", a
-       response that does not fit goes out plain, with "memory" in
-       $autocompress_reason. Idle compressors take a quarter of it at most.
+       compressors of a worker, 64m by default. With "autocompress on",
+       above three quarters of the budget the module looks for a lighter
+       coding among those the client weights equally. A response goes out
+       plain with "memory" in $autocompress_reason if its compressor cannot
+       fit. Idle compressors take a quarter of the budget at most.
 
     *) Change: a large body no longer holds up the other connections of its
        worker: after about a millisecond they go first. This is so for
@@ -29,22 +55,15 @@ Changes with nginx-autocompress-module
 
     *) The licences of zlib-ng, zstd and Brotli are in "licenses".
 
-    *) Feature: the "autocompress on" directive, for which "gzip on" is not needed,
-       with "autocompress_codings", "autocompress_types",
-       "autocompress_min_length", "autocompress_max_length",
-       "autocompress_gzip_level" and "autocompress_bypass". The "gzip" directives
-       are the defaults. The client's weights in Accept-Encoding count, and "*",
-       "x-gzip" and a second header line are understood. "autocompress auto" is
-       refused for now. Without "autocompress on" nothing changes, nginx's own
-       rule for Accept-Encoding included.
-
     *) Feature: with "autocompress on", a client that takes no gzip, or likes
        deflate better, gets deflate: the zlib format of RFC 1950.
 
     *) Feature: the variables $autocompress_coding, $autocompress_level,
        $autocompress_ratio, $autocompress_bytes_in, $autocompress_bytes_out,
-       $autocompress_reason and $autocompress_accept. They work with "gzip on"
-       too.
+       $autocompress_reason and $autocompress_accept.
+       They work with "gzip on" too.
+       The variable $autocompress_step records the load step used for an
+       adaptive choice.
 
 The changes below were made as nginx-filter-zlibng2-module. Numbers of pull requests
 in the Git history up to a04f6602 are those of that repository.

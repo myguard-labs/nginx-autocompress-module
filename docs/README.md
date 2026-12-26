@@ -4,12 +4,10 @@ With the AC-53 candidate, an eligible HTML response may leave as Brotli on a qui
 explicit client preference can choose gzip in both cases. Compression trades bytes on the network for work on the
 server. This module makes that trade per response while keeping the site's rules about what can be compressed.
 
-**Implementation status.** Master at `e1d6950` has the gzip replacement, a fixed-selection mode for gzip,
-deflate, Brotli and Zstandard, and serving of ready-made `.br` and `.zst` files. This guide describes adaptive
-selection and the legacy Brotli and zstd filter directives as implemented on the pending AC-53 branch
-(`e716cd8`). Use the configuration for the revision you build. The adaptive mode and compatibility directives
-described here are candidate features. Dictionary compression and the change to conditional response metadata
-are separate work.
+**Implementation status.** The baseline at `7930a1a` has the gzip replacement, fixed selection for gzip,
+deflate, Brotli and Zstandard, and serving of ready-made `.br` and `.zst` files. This source contains
+the AC-53 candidate for adaptive selection and legacy Brotli and zstd filter directives. Use the configuration
+for the revision you build. Dictionary compression and the change to conditional response metadata are separate work.
 
 | Part | What you will find |
 | --- | --- |
@@ -285,8 +283,8 @@ to `off`. Use `brotli_static` and `zstd_static` in `http`, `server` or `location
 No static handler is installed unless one of the module's two static directives enables it somewhere. Configuring
 dynamic compression, bypass or the BREACH guard controls the dynamic filter. Static selection uses the static
 switches. With `gzip_static on`, the selector checks nginx's gzip request rules for `.gz` files. With
-`gzip_static always`, it skips that check even when the client accepts gzip. In an AC-53 automatic location,
-replacing an unset `gzip_proxied` default can affect `gzip_static on` for requests with `Via`. Explicit
+`gzip_static always`, it skips that check even when the client accepts gzip. In an AC-53 automatic location
+with no explicit `gzip_proxied`, requests with `Via` are eligible for `gzip_static on`. Explicit
 `gzip_proxied` settings still apply. [nginx gzip proxy policy](https://nginx.org/en/docs/http/ngx_http_gzip_module.html#gzip_proxied)
 
 The zstd check reads the header of the first data frame after at most four skippable frames. It skips a file
@@ -299,7 +297,7 @@ later data frames in a concatenated file. Prepare and validate the sidecars when
 
 #### Master recipe
 
-This complete master example enables fixed-selection compression. The child location uses the module's gzip
+This complete example for the `7930a1a` master baseline enables fixed-selection compression. The child location uses the module's gzip
 replacement at a fixed level. Set the module path for your nginx build and the document root for your site.
 The inline MIME map covers HTML, CSS and JavaScript. Use your site's full MIME map when serving other file types.
 
@@ -337,7 +335,8 @@ http {
 On master, `autocompress_types` and `autocompress_min_length` default to the corresponding gzip settings.
 `autocompress_max_length` can set an upper bound for bodies with a known length. The fixed codec settings are
 `autocompress_gzip_level`, `autocompress_zstd_level`, `autocompress_br_level`,
-`autocompress_zstd_window` and `autocompress_br_window`. See the [master directive guide](../README.md#autocompress)
+`autocompress_zstd_window` and `autocompress_br_window`. See the
+[baseline directive guide](https://github.com/myguard-labs/nginx-autocompress-module/blob/7930a1ab9ee5eb6641fa79823a9de39ea9f05c92/README.md#autocompress)
 for the full configuration.
 
 #### AC-53 directives
@@ -370,13 +369,25 @@ location and coexistence. With `autocompress off` the legacy switches can still 
 
 The built-in minimum for a known body is 256 bytes. The shortest explicitly configured `gzip_min_length`,
 `brotli_min_length` or `zstd_min_length` replaces that default. The built-in type list includes HTML, CSS,
-JavaScript, WebAssembly, uncompressed fonts and subtypes ending in `+json` or `+xml`, including SVG. It
-omits types such as PNG, video, ZIP, WOFF2 and `text/event-stream`. Explicit `gzip_types`, `brotli_types`
-and `zstd_types` can add types. A known body larger than `zstd_max_length` removes zstd as a candidate. An
+JavaScript, WebAssembly, uncompressed fonts and subtypes ending in `+json` or `+xml`. Of the image, audio
+and video types, the built-in list includes only SVG. It also omits ZIP, WOFF2 and `text/event-stream`.
+Explicit `gzip_types`, `brotli_types` and `zstd_types` can add types. A known body larger than
+`zstd_max_length` removes zstd as a candidate. An
 unknown-length body that starts compression is allowed to finish. `zstd_bypass` applies to all codings in
 automatic mode and to zstd in legacy mode. `zstd_bypass_vary` can name a single field for a header-dependent
 bypass. In automatic mode nginx's `gzip_http_version`, `gzip_disable` and explicit `gzip_proxied` also
 apply to all offered codings.
+
+The configuration checks native `$http_*`, `$cookie_*` and `$content_type` references in `zstd_bypass`
+and in any `autocompress_bypass` sharing the legacy Vary policy. Dedicated header variables use their
+canonical field. Generic header variables can also match underscore spellings when a server on the
+same listener accepts them. If the named field leaves a direct dependency
+uncovered, nginx warns at startup and the module emits `Vary: *` on affected responses, including plain
+responses. A stored response with that wildcard fails cache selection without validation. Operators
+set the cache policy for standalone `autocompress_bypass`, `map` results, custom variables and other
+derived inputs such as `$host` or `$content_length`.
+[HTTP Semantics, Vary](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5) and
+[HTTP Caching, cache key selection](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1).
 
 Here are the compatibility directives and the parts of their behavior that matter when moving a configuration.
 
@@ -387,12 +398,13 @@ Here are the compatibility directives and the parts of their behavior that matte
 | `zstd`, `zstd_types`, `zstd_min_length`, `zstd_max_length`, `zstd_bypass`, `zstd_bypass_vary` | Enable and define eligibility and client-dependent bypass for legacy zstd. |
 | `zstd_comp_level`, `zstd_window_log`, `zstd_long`, `zstd_target_cblock_size` | For legacy zstd, level 0 means the default level 3. Parsed values can be wider than runtime values. Runtime clamps levels to -7 through 19 and window size to 8 MiB. The long-distance and target block options have no effect. |
 | `zstd_buffers`, `zstd_buffers_unsafe`, `zstd_max_cctx_memory` | Buffer settings and a context limit for legacy zstd. The budget can force a lower level or another coding. |
-| `zstd_dict_file`, `zstd_dict_file_unsafe`, `zstd_dict_strict_path`, `zstd_dcz_dict_file`, `zstd_dcz_dict_trust_hashes`, `zstd_dcz_assume_secure_transport` | Compatibility syntax. A configured dictionary file triggers a startup notice and responses use ordinary compression. `zstd_static_dict_bypass` is unavailable without the old static module. |
+| `zstd_dict_file`, `zstd_dict_file_unsafe`, `zstd_dict_strict_path`, `zstd_dcz_dict_file`, `zstd_dcz_dict_trust_hashes`, `zstd_dcz_assume_secure_transport` | Compatibility syntax. A configured dictionary file triggers a startup notice and responses use ordinary compression. |
+| `zstd_static_dict_bypass` | Unsupported by this module. The legacy zstd static module must own this directive if the configuration uses it. |
 
 Explicit tuning settings from the recognized list are ignored in automatic mode and reported together at
 startup. Some names such as `gzip_vary` and `brotli_buffers` have their own compatibility semantics.
 In gzip-only mode, nginx presents its explicit level 1 the same way it presents the default. The module uses
-zlib-ng level 1 through 1 KiB and level 2 for larger bodies in that case.
+zlib-ng level 1 when it knows before starting compression that the body is at most 1 KiB. Otherwise it uses level 2.
 
 #### Logs and the BREACH guard
 
@@ -513,9 +525,9 @@ paths in the tables are relative to the AC-53 snapshot identified above.
 | Area | Start with |
 | --- | --- |
 | nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables |
-| Compatibility | AC-53 `./src/legacy.rs` for legacy directives, variables, startup notices and dictionary placeholders, AC-53 `./src/legacy/values.rs` for ranges and inheritance |
-| Negotiation and policy | `src/accept.rs` for weights, AC-53 `./src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, AC-53 `./src/forced.rs` for test overrides |
-| Worker state | AC-53 `./src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
+| Compatibility | `src/legacy.rs` for legacy directives, variables, startup notices and dictionary placeholders, `src/legacy/values.rs` for ranges and inheritance |
+| Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
+| Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |
 

@@ -24,6 +24,20 @@ if CODING == "gzip":
     ON, OFF = "gzip on;", "gzip off;"
 else:
     ON, OFF = f"autocompress on; autocompress_codings {CODING};", "autocompress off;"
+# nginx's own gzip with the same rules, to compare with, and the shortest body that it takes.
+# "autocompress on" has rules of its own where nginx's defaults are of little use.
+if CODING == "gzip":
+    STOCK, SHORTEST = "gzip on;", 20
+else:
+    SHORTEST = 256
+    STOCK = f"gzip on; gzip_min_length {SHORTEST}; gzip_proxied any; gzip_types text/plain;"
+    # nginx's pages for errors are shorter than that.
+    LONG_ERRORS = "error_page 403 404 /page.html;"
+    ON, STOCK = f"{ON} {LONG_ERRORS}", f"{STOCK} {LONG_ERRORS}"
+# For the tests about buffers and compressors: "autocompress on" ignores gzip_buffers and
+# gzip_no_buffer, and the load of this machine must not change the level.
+LEVEL = {"deflate": 4, "zstd": 3, "br": 4}.get(CODING)
+TUNED = f"{ON} autocompress_test level={LEVEL} gzip_buffers;" if LEVEL else ON
 
 only_gzip = unittest.skipUnless(CODING == "gzip", "about the levels and the format of gzip")
 
