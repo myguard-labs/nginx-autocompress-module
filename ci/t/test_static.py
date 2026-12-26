@@ -10,6 +10,7 @@ from pathlib import Path
 
 from harness import MODULE_SO, NGINX_BIN, Nginx, connect, fetch, gunzip, read_all, web_root
 from test_coexist import unbrotli, unzstd
+from test_header import DEGRADATION
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(4000))
 # The suffix of a file, its name in HTTP, and what unpacks it.
@@ -61,12 +62,21 @@ class Choice(Case):
 
     @classmethod
     def setUpClass(cls):
-        files = {}
+        files = {
+            "empty.html": PAGE,
+            "empty.html.gz": b"",
+            "forced-error.html": PAGE,
+            "forced-error.html.br": PACKED["br"],
+            "locked.html": PAGE,
+            "locked.html.zst": PACKED["zst"],
+        }
         for present in cls.SETS:
             name = f"{'-'.join(['page', *present])}.html"
             files[name] = PAGE
             files |= {f"{name}.{kind}": PACKED[kind] for kind in present}
         root = web_root(files, cls.addClassCleanup)
+        (root / "locked.html.br").symlink_to("page-br.html.br")
+        os.mkfifo(root / "forced-error.html.zst")
         packed = web_root(
             {name: data for name, data in files.items() if not name.endswith(".html")},
             cls.addClassCleanup,
@@ -78,23 +88,36 @@ class Choice(Case):
                 f" brotli_static {brotli}; gzip_static {gzip}; {more} }}\n"
             )
 
+        degraded = location("degraded", "on", "on", "on", "gzip_disable degradation;")
         cls.nginx = Nginx(
-            location("all", "on", "on", "on")
+            location(
+                "all",
+                "on",
+                "on",
+                "on",
+                f"location /all/stock/ {{ alias {root}/; "
+                "zstd_static off; brotli_static off; gzip_vary on; }",
+            )
             + location("zst", zstd="on")
             + location("br", brotli="on")
             + location("two", "on", "on")
             + location("always-zst", zstd="always")
             + location("always-br", brotli="always")
             + location("always-two", "always", "always")
-            + location("floor-zst", "always", "on")
+            + location("floor-zst", "always", "on", more="disable_symlinks on;")
             + location("floor-gz", "off", "on", "always", "gunzip on;", at=packed)
+            + location("on-gunzip", "off", "on", "on", "gunzip on;", at=packed)
+            + location("floor-zst-gunzip", "always", "off", "on", "gunzip on;")
             + location("none")
             + location("disable", "on", "on", "on", "gzip_disable Old;")
             + location("version", "on", "on", "on", "gzip_http_version 1.0;")
-            + location("proxied", "on", "on", "on", "gzip_proxied any;"),
+            + location("proxied", "on", "on", "on", "gzip_proxied any;")
+            + (degraded if DEGRADATION else ""),
             root,
             cls.addClassCleanup,
+            outer="degradation sbrk=1;" if DEGRADATION else "",
         )
+        cls.nginx.expect_log('locked.html.br" failed')
 
     def each_set(self, location, value, order, varies, headers=(), plain=True, **options):
         """`order` is what the client gets, the first one that is there. `varies` are the
@@ -122,10 +145,15 @@ class Choice(Case):
             "gzip, br;q=0.9, zstd;q=0.8": ["gz", "br", "zst"],
             "br, gzip;q=0.5, zstd;q=0.7": ["br", "zst", "gz"],
             "zstd;q=0.2, br;q=0.3, gzip;q=0.1": ["br", "zst", "gz"],
+            "gzip;q=0.1": ["gz"],
+            "gzip;q=0.1, identity;q=1": [],
+            "gzip;q=0.9, identity;q=0.1": ["gz"],
             "br;q=0, gzip;q=0.001, zstd;q=0": ["gz"],
             "gzip;q=0, br;q=0.001": ["br"],
             "BR ;q=0.5 ,\tZstd;q=0.4": ["br", "zst"],
-            "br;q=0, *": ["zst"],
+            "br;q=0, *": ["zst", "gz"],
+            "*": ["zst", "br", "gz"],
+            "x-gzip": ["gz"],
             "*;q=0": [],
             "identity, br;q=0.5, zstd;q=0.5": [],
             "identity;q=0.5, br;q=0.5": ["br"],
@@ -142,6 +170,37 @@ class Choice(Case):
         for path, kind in (("page-br.html", "br"), ("page-zst-br.html", "br")):
             lines = [("Accept-Encoding", "gzip"), ("Accept-Encoding", "br, zstd;q=0.1")]
             self.check(fetch(self.nginx.port, f"/two/{path}", lines), kind, True)
+        lines = [("Accept-Encoding", "br"), ("Accept-Encoding", "gzip")]
+        self.check(fetch(self.nginx.port, "/all/page-gz.html", lines), "gz", True)
+
+    def test_inherited_stock_gzip(self):
+        """A child with both module directives off still uses inherited stock gzip_static."""
+        for value, kind in (("gzip;q=0.1, identity;q=1", "gz"), ("identity", None)):
+            self.check(fetch(self.nginx.port, "/all/stock/page-gz.html", accept(value)), kind, True)
+
+    def test_gunzip_keeps_negotiated_gzip(self):
+        path = "/on-gunzip/page-gz.html"
+        line = ("Accept-Encoding", "gzip, identity;q=0")
+        for lines in ([line], [("Accept-Encoding", "br"), line]):
+            with self.subTest(lines=lines):
+                self.check(fetch(self.nginx.port, path, lines), "gz", True)
+        lines = [
+            ("Accept-Encoding", "identity, zstd;q=0"),
+            ("Accept-Encoding", "x-gzip;q=0.5"),
+        ]
+        self.check(fetch(self.nginx.port, "/floor-zst-gunzip/page-zst-gz.html", lines), "gz", True)
+
+    def test_empty_gzip(self):
+        response = fetch(self.nginx.port, "/all/empty.html", accept("gzip"))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get("content-encoding"), "gzip")
+        self.assertEqual(response.body, b"")
+        self.assertEqual(vary(response), [b"Accept-Encoding"])
+        self.check(
+            fetch(self.nginx.port, "/all/empty.html", accept("gzip;q=0.1, identity")),
+            None,
+            True,
+        )
 
     def test_one_directive(self):
         """Fails if a directive also turns another file on."""
@@ -173,6 +232,23 @@ class Choice(Case):
         self.each_set("floor-zst", "br", ["br", "zst"], both)
         self.each_set("floor-zst", "br, zstd", ["zst", "br"], both)
         self.each_set("floor-zst", None, ["zst"], both)
+        value = "identity, br;q=0.5, zstd;q=0"
+        # A readable Brotli file beats an unacceptable forced file. Without a usable
+        # forced file, the client's preference for identity applies as usual.
+        for path, kind in (
+            ("page-zst-br.html", "br"),
+            ("page-zst.html", "zst"),
+            ("locked.html", "zst"),
+            ("page-br.html", None),
+        ):
+            with self.subTest(path=path):
+                self.check(fetch(self.nginx.port, f"/floor-zst/{path}", accept(value)), kind, True)
+
+    def test_forced_file_error(self):
+        value = "identity, br;q=0.5, zstd;q=0"
+        response = fetch(self.nginx.port, "/floor-zst/forced-error.html", accept(value))
+        self.assertEqual(response.status, 404)
+        self.assertEqual(vary(response), [])
 
     def test_only_gz_files_with_gunzip(self):
         """gzip_static always with gunzip, for a site that has no plain files."""
@@ -193,12 +269,22 @@ class Choice(Case):
         via = {"Via": "1.1 proxy"}
         self.each_set("disable", value, every, KINDS)
         self.each_set("disable", value, exempt, KINDS, old)
+        self.check(
+            fetch(self.nginx.port, "/disable/page-gz.html", {**accept("x-gzip"), **old}),
+            None,
+            True,
+        )
         self.each_set("all", value, exempt, KINDS, version="1.0")
         self.each_set("version", value, every, KINDS, version="1.0")
         self.each_set("all", value, exempt, KINDS, via)
         self.each_set("proxied", value, every, KINDS, via)
         for kind in ("zst", "br"):
             self.each_set(f"always-{kind}", None, [kind], [], {**old, **via}, version="1.0")
+
+    @unittest.skipUnless(DEGRADATION, "nginx is built without the degradation module")
+    def test_static_gzip_under_degradation(self):
+        """Like stock gzip_static, the static selector still serves the gzip file."""
+        self.check(fetch(self.nginx.port, "/degraded/page-gz.html", accept("gzip")), "gz", True)
 
 
 # The three modules must do the same here. All files have the same bytes and the same time, so

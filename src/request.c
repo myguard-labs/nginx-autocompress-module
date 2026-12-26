@@ -57,21 +57,29 @@ void autocompress_vary(ngx_http_request_t *r) { r->gzip_vary = 1; }
  * a header which always passes. Its answer is only for this call: everything that it
  * reads or writes here is put back.
  */
-ngx_uint_t autocompress_allowed(ngx_http_request_t *r) {
+ngx_uint_t autocompress_gzip_policy(ngx_http_request_t *r) {
     static ngx_table_elt_t gzip = {1, ngx_string("Accept-Encoding"), ngx_string("gzip,"),
                                    (u_char *)"accept-encoding", NULL};
     ngx_table_elt_t *header = r->headers_in.accept_encoding;
     ngx_uint_t tested = r->gzip_tested;
     ngx_uint_t ok = r->gzip_ok;
-    if (degraded(r)) {
-        return 0;
-    }
     r->headers_in.accept_encoding = &gzip;
     ngx_uint_t allowed = ngx_http_gzip_ok(r) == NGX_OK;
     r->headers_in.accept_encoding = header;
     r->gzip_tested = tested;
     r->gzip_ok = ok;
     return allowed;
+}
+
+/* Dynamic compression also observes gzip_disable degradation. */
+ngx_uint_t autocompress_allowed(ngx_http_request_t *r) {
+    return degraded(r) ? 0 : autocompress_gzip_policy(r);
+}
+
+/* Let gunzip use the selector's acceptance of a gzip_static on file. */
+void autocompress_mark_static_gzip(ngx_http_request_t *r) {
+    r->gzip_tested = 1;
+    r->gzip_ok = 1;
 }
 
 /* What a compressed response needs. The compressors read the body from memory. */
