@@ -13,6 +13,7 @@ import socket
 import struct
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 from codings import unpack
 from harness import Nginx, fetch, wait_for, web_root
@@ -115,10 +116,16 @@ class Application:
 
 class ApplicationCleanup(unittest.TestCase):
     def test_cleanup_releases_the_listener_and_joins_the_worker(self):
-        app = Application("scgi", self.addCleanup)
-        self.doCleanups()
-        self.assertEqual(app.listener.fileno(), -1)
-        self.assertFalse(app.worker.is_alive())
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            tracked_listener = Mock(wraps=listener)
+            with patch.object(socket, "create_server", return_value=tracked_listener):
+                app = Application("scgi", self.addCleanup)
+            with patch.object(app.worker, "join", wraps=app.worker.join) as join:
+                self.doCleanups()
+            tracked_listener.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            join.assert_called_once_with(timeout=5)
+            self.assertEqual(listener.fileno(), -1)
+            self.assertFalse(app.worker.is_alive())
 
 
 class Upstreams(unittest.TestCase):
