@@ -460,6 +460,7 @@ establishes a particular behavior.
 | AC-53 legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
+| Upstream coding, signed headers and explicit omission | `test_upstream.py` |
 | Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py`, `test_memory.py`, `ci/unit/tests/allocation.rs`, AC-53 `./ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |

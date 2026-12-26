@@ -24,7 +24,7 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static)
+REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static upstream)
 # Those that also run for the other codings, see ci/t/codings.py. deflate only has headers of
 # its own.
 CODED_TESTS=({zstd,br}:{body,slice,header,http2,protocol} deflate:{header,protocol})
