@@ -2,7 +2,9 @@
 # The module may export only ngx_* symbols, must not import any function of zlib, libzstd
 # or Brotli, and must carry native zlib-ng (zng_*), not the compat names. It has no
 # decoder of libzstd or Brotli; a debug build does, so this is for a release build.
-# It does not have the directive of the tests, src/forced.rs.
+# It does not have the directive of the tests, src/forced.rs. Without an argument it checks
+# what "ci/run.sh build" made, and needs the module with the directive in testing/ too, to
+# show that the search finds it. With a path that module may be missing, and it says so.
 # Built with the compiler and the CFLAGS of the project, it must have LTO over the
 # compressors.
 set -euo pipefail
@@ -64,6 +66,10 @@ testing="${so%/*}/testing/${so##*/}"
 if [ -f "$testing" ]; then
     found="$(directive "$testing")"
     [ -n "$found" ] || fail "the search for the directive of the tests misses it" "$testing"
+elif [ "$#" -eq 0 ]; then
+    fail "no module to show that the search for the directive of the tests can find it" "$testing"
+else
+    echo "symbol check: no $testing, so the search for the directive of the tests is not shown to work"
 fi
 
 # A file that was compiled by itself leaves its name in the symbol table; with LTO it does not.

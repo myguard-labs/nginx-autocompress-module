@@ -343,18 +343,28 @@ class EveryStep(Answers):
     STEPS = range(6)
 
     def test_every_client_and_size(self):
+        log_format = "log_format facts 'coding=$autocompress_coding step=$autocompress_step';"
         for settings in (ONE_LINE, f"{ONE_LINE} {FULL}"):
             root = web_root(FILES, self.addCleanup)
             self.serve(
-                settings,
+                f"{log_format} {settings}",
                 "".join(
-                    f"location /{step}/ {{ alias {root}/; autocompress_test step={step}; }}"
+                    f"location /{step}/ {{ alias {root}/; access_log {root}/{step}.log facts;"
+                    f" autocompress_test step={step}; }}"
                     for step in self.STEPS
                 ),
             )
             for step in self.STEPS:
                 with self.subTest(settings=settings, step=step):
                     self.every_client(f"/{step}")
+                    self.assert_logged_step(root / f"{step}.log", step)
+
+    def assert_logged_step(self, log, step):
+        """Each compressed response of every_client() was chosen at this step."""
+        requests = len(SIZES) * len(CLIENTS) * 2
+        wait_for(lambda: log.read_text().count("\n") == requests, "the log lines")
+        lines = [dict(re.findall(r"(\w+)=(\S+)", line)) for line in log.read_text().splitlines()]
+        self.assertEqual({line["step"] for line in lines if line["coding"] != "-"}, {str(step)})
 
 
 class Load(Case):

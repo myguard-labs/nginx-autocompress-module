@@ -6,12 +6,14 @@ The upstreams are a second nginx with "gzip on", and an application for the othe
 Both send back the Accept-Encoding that they got, as X-Got.
 """
 
+import contextlib
 import gzip
 import itertools
 import re
 import socket
 import struct
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -32,6 +34,8 @@ class Application:
 
     def __init__(self, protocol, add_cleanup):
         self.answer = getattr(self, protocol)
+        # For close(): the connection that the worker answers now, if any.
+        self.lock, self.active, self.closing = threading.Lock(), None, False
         self.worker = threading.Thread(target=self.serve, daemon=True)
         self.listener = socket.create_server(("127.0.0.1", 0))
         add_cleanup(self.close)
@@ -44,6 +48,13 @@ class Application:
             self.listener.shutdown(socket.SHUT_RDWR)
         finally:
             self.listener.close()
+            # A request that never ends must not hold close(). A slow one may take its time.
+            with self.lock:
+                self.closing = True
+                if self.active:
+                    # The client may have reset the connection already.
+                    with contextlib.suppress(OSError):
+                        self.active.shutdown(socket.SHUT_RDWR)
             if self.worker.ident is not None:
                 self.worker.join(timeout=5)
                 if self.worker.is_alive():
@@ -56,7 +67,19 @@ class Application:
             except OSError:
                 return
             with sock, sock.makefile("rb") as stream:
-                self.answer(sock, stream)
+                with self.lock:
+                    if self.closing:
+                        return
+                    self.active = sock
+                try:
+                    self.answer(sock, stream)
+                except (OSError, ValueError, struct.error):
+                    # What a request that close() cut short does. Any other time it is a fault.
+                    if not self.closing:
+                        raise
+                finally:
+                    with self.lock:
+                        self.active = None
 
     @staticmethod
     def page(params):
@@ -126,6 +149,44 @@ class ApplicationCleanup(unittest.TestCase):
             join.assert_called_once_with(timeout=5)
             self.assertEqual(listener.fileno(), -1)
             self.assertFalse(app.worker.is_alive())
+
+    def test_cleanup_stops_a_worker_that_waits_for_the_rest_of_a_request(self):
+        for protocol in ("scgi", "uwsgi", "fastcgi"):
+            with self.subTest(protocol=protocol), patch.object(threading, "excepthook") as hook:
+                app = Application(protocol, self.addCleanup)
+                answering = threading.Event()
+
+                def signalled(sock, stream, answer=app.answer, answering=answering):
+                    answering.set()
+                    answer(sock, stream)
+
+                app.answer = signalled
+                with socket.create_connection(("127.0.0.1", app.port), 5) as client:
+                    client.sendall(b"1")
+                    self.assertTrue(answering.wait(5))
+                    self.doCleanups()
+                    self.assertFalse(app.worker.is_alive())
+                hook.assert_not_called()
+
+    def test_a_slow_request_gets_its_answer(self):
+        app = Application("scgi", self.addCleanup)
+        with socket.create_connection(("127.0.0.1", app.port), 5) as client:
+            client.sendall(b"4:")
+            time.sleep(2.5)
+            client.sendall(b"a\0b\0")
+            with client.makefile("rb") as stream:
+                self.assertEqual(stream.read(), app.page({b"a": b"b"}))
+
+    def test_a_short_request_outside_cleanup_is_not_hidden(self):
+        with patch.object(threading, "excepthook") as hook:
+            app = Application("uwsgi", self.addCleanup)
+            with socket.create_connection(("127.0.0.1", app.port), 5) as client:
+                client.sendall(b"1")
+                client.shutdown(socket.SHUT_WR)
+                app.worker.join(timeout=5)
+            self.assertFalse(app.worker.is_alive())
+            hook.assert_called_once()
+            self.assertIs(hook.call_args.args[0].exc_type, struct.error)
 
 
 class Upstreams(unittest.TestCase):
