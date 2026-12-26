@@ -93,19 +93,19 @@ higher `identity` weight selects the plain body. The [master recipe](#master-rec
 
 #### AC-53 module layout
 
-In AC-53, one `load_module` line loads the filter, a configuration module, and a static content handler. The configuration
-module in `legacy.rs` sees settings before nginx's gzip merge, while it can still distinguish
-an explicit `off` from an unset flag. The filter uses the merged values in [lib.rs](../src/lib.rs). The
-content handler in [static_files.rs](../src/static_files.rs) handles files compressed in advance.
+In the pinned AC-53 snapshot, one `load_module` line loads the filter, a configuration module, and a static
+content handler. The configuration module in `AC-53: src/legacy.rs` sees settings before nginx's gzip merge, while it can still distinguish
+an explicit `off` from an unset flag. The filter uses the merged values in `src/lib.rs`. The
+content handler in `src/static_files.rs` handles files compressed in advance.
 
 The response order is deliberate. The filter follows the listed transformation filters such as SSI, sub_filter
 and charset, and any separately loaded Brotli and zstd filters that the module order identifies. nginx's gzip
 filter sees the response afterward. Configuration merge order and response filter order serve different purposes.
-See the registration and ordering tables in [lib.rs](../src/lib.rs).
+See the registration and ordering tables in `src/lib.rs`.
 
-[request.c](../src/request.c) wraps nginx macros and request or buffer bit-fields using the server headers used to
+`src/request.c` wraps nginx macros and request or buffer bit-fields using the server headers used to
 build the module. Negotiation, the load controller, type matching, encoder work and cache accounting can be
-tested from Rust without linking a server. [filter.rs](../src/filter.rs) documents the request, pointer and buffer
+tested from Rust without linking a server. `src/filter.rs` documents the request, pointer and buffer
 lifetime assumptions at the Rust and nginx boundary.
 
 ### A response, step by step
@@ -171,7 +171,7 @@ lower-ranked coding when an earlier one cannot fit the budget. The static handle
 
 ### The automatic choice in AC-53
 
-At configuration time [choose.rs](../src/choose.rs) builds a table for each distinct set of applicable settings.
+At configuration time the candidate’s `src/choose.rs` builds a table for each distinct set of applicable settings.
 For an accepted set of codings, it compares predicted bytes plus a price for CPU time. The price doubles per load
 step. The site preference adjusts the starting price. Among options within 3% of the lowest total, it uses the
 configured coding order and the modeled CPU cost constraint. Raising the step for the same size class and
@@ -284,8 +284,9 @@ to `off`. Use `brotli_static` and `zstd_static` in `http`, `server` or `location
 
 No static handler is installed unless one of the module's two static directives enables it somewhere. Configuring
 dynamic compression, bypass or the BREACH guard controls the dynamic filter. Static selection uses the static
-switches. nginx's gzip request rules still apply to negotiated `.gz` files. In an AC-53 automatic location, replacing
-an unset `gzip_proxied` default also affects `.gz` selection for requests with `Via`. Explicit
+switches. With `gzip_static on`, the selector checks nginx's gzip request rules for `.gz` files. With
+`gzip_static always`, it skips that check even when the client accepts gzip. In an AC-53 automatic location,
+replacing an unset `gzip_proxied` default can affect `gzip_static on` for requests with `Via`. Explicit
 `gzip_proxied` settings still apply. [nginx gzip proxy policy](https://nginx.org/en/docs/http/ngx_http_gzip_module.html#gzip_proxied)
 
 The zstd check reads the header of the first data frame after at most four skippable frames. It skips a file
