@@ -261,6 +261,48 @@ the [RFC 1950 zlib format](https://www.rfc-editor.org/rfc/rfc1950). An explicit 
 for `identity` above the best coding returns the plain body. For the header syntax,
 see [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3).
 
+#### An upstream that compresses by itself
+
+With `autocompress on`, the upstream still receives the client's
+`Accept-Encoding` unchanged. The module passes an already encoded response
+through as received and logs `header` as `$autocompress_reason`. Adaptive
+compression remains off by default.
+
+To let the module choose the coding, disable compression at the upstream or
+explicitly omit the header from the upstream request. Enable `autocompress on;`
+in this location or an enclosing block.
+
+```nginx
+location / {
+    proxy_set_header Host $host;
+    proxy_set_header Accept-Encoding "";
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+A block with any `proxy_set_header` of its own does not inherit the enclosing
+block's `proxy_set_header` directives. Include the other headers the upstream
+needs in the same block. Use `fastcgi_param HTTP_ACCEPT_ENCODING "";` for
+FastCGI. Use `uwsgi_param` or `scgi_param` with the same name and value for
+uwsgi or SCGI. Each of these directives also replaces its inherited parameter
+list. Include or repeat the required parameters in the block where you set
+`HTTP_ACCEPT_ENCODING`.
+
+With `proxy_cache`, new plain responses can be compressed for each client as
+they leave the cache. Existing encoded entries can still be served until they
+expire or are purged.
+
+Keep forwarding the header in these cases.
+
+- Clients sign `Accept-Encoding`, as they can for S3 requests. Omitting it can
+  cause signature validation to fail.
+- Bandwidth to the upstream matters. Fetching the plain body can send more bytes
+  over that link.
+- The upstream serves precompressed files. Omitting the header can replace
+  those files with on-the-fly compression.
+- The upstream compresses responses this module leaves plain, such as a
+  response with `Cache-Control: no-transform`.
+
 ### Variables
 
 These work in your access log, with `gzip on` as well as with `autocompress on`:
