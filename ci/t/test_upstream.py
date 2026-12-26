@@ -13,6 +13,7 @@ import socket
 import struct
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 from codings import unpack
 from harness import Nginx, fetch, wait_for, web_root
@@ -31,10 +32,22 @@ class Application:
 
     def __init__(self, protocol, add_cleanup):
         self.answer = getattr(self, protocol)
+        self.worker = threading.Thread(target=self.serve, daemon=True)
         self.listener = socket.create_server(("127.0.0.1", 0))
-        add_cleanup(self.listener.close)
+        add_cleanup(self.close)
         self.port = self.listener.getsockname()[1]
-        threading.Thread(target=self.serve, daemon=True).start()
+        self.worker.start()
+
+    def close(self):
+        try:
+            # Closing the descriptor alone does not wake a blocked accept on Linux.
+            self.listener.shutdown(socket.SHUT_RDWR)
+        finally:
+            self.listener.close()
+            if self.worker.ident is not None:
+                self.worker.join(timeout=5)
+                if self.worker.is_alive():
+                    raise TimeoutError("upstream fixture worker did not stop")
 
     def serve(self):
         while True:
@@ -99,6 +112,20 @@ class Application:
             size += c
         words = stream.read(int(size)).split(b"\0")[:-1]
         sock.sendall(self.page(dict(zip(words[::2], words[1::2], strict=True))))
+
+
+class ApplicationCleanup(unittest.TestCase):
+    def test_cleanup_releases_the_listener_and_joins_the_worker(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            tracked_listener = Mock(wraps=listener)
+            with patch.object(socket, "create_server", return_value=tracked_listener):
+                app = Application("scgi", self.addCleanup)
+            with patch.object(app.worker, "join", wraps=app.worker.join) as join:
+                self.doCleanups()
+            tracked_listener.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            join.assert_called_once_with(timeout=5)
+            self.assertEqual(listener.fileno(), -1)
+            self.assertFalse(app.worker.is_alive())
 
 
 class Upstreams(unittest.TestCase):
