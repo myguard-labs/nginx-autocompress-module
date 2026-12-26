@@ -432,6 +432,27 @@ docs_ 0 "lint-docs" src/lib.rs 's|$|\n// directive(ngx_string!("old_one"), 0);|'
     "a directive in a comment"
 docs_ 0 "lint-docs" src/lib.rs 's|$|\n/* directive(\n ngx_string!("old_one"), 0); */|' \
     "a directive in a block of comment"
+docs_ 0 "lint-docs" src/lib.rs \
+    's|$|\n/* a /* b */ /**/ directive(\n ngx_string!("old_one"), 0); */|' \
+    "a directive in a nested block of comment"
+docs_ 1 "does not name the directive new_one" src/lib.rs \
+    's|$|\n/* /* */ */ directive(ngx_string!("new_one"), 0); /* */|' \
+    "a directive after a nested block of comment"
+docs_ 1 "does not name the directive joined_real" src/lib.rs \
+    's|$|\nfn nested_comment_adjacent_directive() -> ngx_command_t {\n    return/* outer /* inner */ */directive(ngx_string!("joined_real"), BLOCKS, set_autocompress, 0);\n}|' \
+    "a nested block comment separating a directive from a keyword"
+docs_ 1 "does not name the directive between_tokens" src/lib.rs \
+    's|$|\nfn directive_with_comment_separators() -> ngx_command_t {\n    directive/* comment */(ngx_string/* comment */!/* comment */("between_tokens"/* comment */), BLOCKS, set_autocompress, 0)\n}|' \
+    "a directive with block comments between tokens"
+docs_ 0 "lint-docs" src/lib.rs \
+    's|$|\nconst EXAMPLE: \&str = r#"directive (ngx_string!("example_only"), 0)"#;|' \
+    "a directive example in a raw string"
+docs_ 0 "lint-docs" src/lib.rs \
+    's|$|\nconst BYTE_EXAMPLE: \&[u8] = br#"directive (ngx_string!("byte_example_only"), 0)"#;|' \
+    "a directive example in a byte-raw string"
+docs_ 0 "lint-docs" src/lib.rs \
+    's|$|\nfn unicode_identifier_example() {\n    fn \xC3\xA9directive(_: ngx_str_t, _: u32) {}\n    \xC3\xA9directive (ngx_string!("long_identifier_only"), 0);\n}|' \
+    "a call to a longer Unicode identifier ending in directive"
 docs_ 1 "does not name the directive new_one" src/lib.rs \
     's|$|\nconst A: \&str = "text/*"; directive(ngx_string!("new_one"), 0); /* */|' \
     "a directive after a string that looks like a comment"

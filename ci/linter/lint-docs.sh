@@ -36,12 +36,20 @@ base() { grep -E "$1" <<<"$tracked" | sed 's|.*/||' || true; }
 mapfile -t names <<<"$source_files"
 required "source file" "${names[@]}"
 # Commented out code is not there, but "text/*" does not start a comment.
+# Rust block comments can nest and separate tokens.
 # \x27 is a single quote: a character in Rust can be a double one. perl only
 # warns about a file that it cannot open.
 directives="$(grep '\.rs$' <<<"$source_files" | tr '\n' '\0' | xargs -0 perl -0ne '
+    use open qw(:std :encoding(UTF-8));
     BEGIN { $SIG{__WARN__} = sub { die @_ } }
-    s{(\x27\\?"\x27|r(#*)".*?"\2|"(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/}{$1 // ""}gse;
-    print "$1\n" while /\bdirective\(\s*ngx_string!\("(\w+)"\)/g')" ||
+    my $literal = qr{\x27\\?"\x27|r(?<hashes>#*)".*?"\k<hashes>|"(?:\\.|[^"\\])*"}s;
+    s{(?<literal>$literal)|//[^\n]*|(?<block>/\*(?>(?&block)|[^*/]++|(?!\*/|/\*)[*/])*\*/)}
+     {$+{literal} // (defined $+{block} ? " " : "")}ge;
+    # Ignore directive examples inside literals. A real call consumes its own name.
+    print "$+{name}\n" while /
+        $literal (*SKIP)(*F)
+        | (?<!\p{XID_Continue})directive\s*\(\s*ngx_string\s*!\s*\(\s*"(?<name>\w+)"\s*\)
+    /gx;')" ||
     die "cannot read the source files"
 mapfile -t names <<<"$directives"
 [ -n "$directives" ] || names=()
