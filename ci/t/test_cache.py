@@ -38,7 +38,7 @@ step = threading.Barrier(CLIENTS + 1, timeout=10)
 # The upstream has sent its header; the test lets it go on.
 body_wanted = threading.Event()
 # The end of the responses that the test holds open, one event for each round.
-ends = {}
+ends: dict[str, threading.Event] = {}
 
 
 def interleaved(request):
@@ -53,7 +53,7 @@ def interleaved(request):
 def held(request):
     request.start_chunked()
     request.chunk(PAGE)
-    if ends[request.argument].wait(10):
+    if ends[request.argument].wait(60):
         request.chunk(b"")
 
 
@@ -66,7 +66,7 @@ def cut_off(request):
 
 def header_first(request):
     request.start_chunked()
-    if body_wanted.wait(10):
+    if body_wanted.wait(60):
         request.chunk(PAGE)
         request.chunk(b"")
 

@@ -77,7 +77,7 @@ measured. The repository has a [comparison harness](#performance-evidence) for t
 | gzip replacement using nginx's existing gzip directives | In the master baseline |
 | Four dynamic codings and static `.br` and `.zst` serving | In the master baseline, with the configuration and fixed selection of that revision |
 | Load- and size-aware selection, `autocompress_prefer`, legacy Brotli and zstd filter directives | In the AC-53 candidate |
-| Dictionary configuration | Compatibility syntax in AC-53. Actual dictionary compression is pending |
+| Dictionary configuration | Compatibility syntax in AC-53. AC-80 adds dynamic dictionary compression |
 | Dynamic 304 metadata parity | Supported for locally generated responses |
 | General response decompression | Separate work |
 
@@ -147,6 +147,13 @@ An upstream 304 carries the metadata supplied by the upstream. Body transforms
 such as SSI and sub_filter can change the length of a 200 or remove its
 validators. The 304 uses the length available before those transforms. A charset
 added by a later filter can also affect a content-type-based bypass on the 200.
+
+A bypass condition on a 304 is evaluated with the state that nginx's headers
+filter leaves for the 200, for example the captures of a map in `add_header`.
+That needs this module's two filters directly next to the headers filter. If the
+filter of another module is between them, the bypass still reads the state from
+before that filter and the headers filter, so it can decide otherwise than for
+the 200.
 
 A plan reserves encoder memory where required before the headers promise a coding. The encoder is opened or
 reused when the body filter first needs it. A response waiting on its upstream can therefore have a reservation
@@ -410,8 +417,8 @@ Here are the compatibility directives and the parts of their behavior that matte
 | `zstd`, `zstd_types`, `zstd_min_length`, `zstd_max_length`, `zstd_bypass`, `zstd_bypass_vary` | Enable and define eligibility and client-dependent bypass for legacy zstd. |
 | `zstd_comp_level`, `zstd_window_log`, `zstd_long`, `zstd_target_cblock_size` | For legacy zstd, level 0 means the default level 3. Parsed values can be wider than runtime values. Runtime clamps levels to -7 through 19 and window size to 8 MiB. The long-distance and target block options have no effect. |
 | `zstd_buffers`, `zstd_buffers_unsafe`, `zstd_max_cctx_memory` | Buffer settings and a context limit for legacy zstd. The budget can force a lower level or another coding. |
-| `zstd_dict_file`, `zstd_dict_file_unsafe`, `zstd_dict_strict_path`, `zstd_dcz_dict_file`, `zstd_dcz_dict_trust_hashes`, `zstd_dcz_assume_secure_transport` | Compatibility syntax. A configured dictionary file triggers a startup notice and responses use ordinary compression. |
-| `zstd_static_dict_bypass` | Unsupported by this module. The legacy zstd static module must own this directive if the configuration uses it. |
+| `zstd_dict_file`, `zstd_dict_file_unsafe`, `zstd_dict_strict_path`, `zstd_dcz_dict_file`, `zstd_dcz_dict_trust_hashes`, `zstd_dcz_assume_secure_transport` | Syntax only in AC-53: a startup notice, and ordinary compression. AC-80 compresses with these files, see the [dictionary guide](../README.md#dictionaries). |
+| `zstd_static_dict_bypass` | Unsupported in AC-53. With AC-80 this module owns it: a request that gets a dictionary response skips the zstd and Brotli sidecars. A `gzip_static` sidecar keeps its stock rules. |
 
 Explicit tuning settings from the recognized list are ignored in automatic mode and reported together at
 startup. Some names such as `gzip_vary` and `brotli_buffers` have their own compatibility semantics.
@@ -426,7 +433,10 @@ AC-53 adds `$autocompress_step`. In that build, log the coding, actual level and
 a response from the worker-wide observations. A plain response can have a `reason` such as `client`, `bypass`, `guard` or
 `memory`. A bodyless `HEAD` can advertise compression headers without reporting encoder facts. The AC-53 legacy
 variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and `$zstd_bytes_out`.
-The dictionary variables `$zstd_dcz_dicts_hashed` and `$zstd_dcz_dict_hit` have no value in the candidate.
+The dictionary variables `$zstd_dcz_dicts_hashed` and `$zstd_dcz_dict_hit` have no value in AC-53.
+
+The subsequent dynamic dictionary implementation is described in the [dictionary guide](../README.md#dictionaries).
+Its request tests exercise admission, cache variants, reloads and TLS.
 
 The guard defaults to off on master. AC-53 enables it by default in adaptive mode. It mitigates a particular compression side channel. When enabled, it suppresses dynamic compression
 for a request with `Cookie` or `Authorization` unless exactly one `Sec-Fetch-Site` field has the exact
@@ -471,6 +481,7 @@ establishes a particular behavior.
 | Configuration parsing and coexistence with stock gzip | `test_config.py`, `test_coexist.py` |
 | Packaged configuration recipes and virtual host routing | `test_readme.py` |
 | AC-53 legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
+| Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
@@ -520,7 +531,7 @@ The GitHub workflows specify the toolchain, server matrix, permissions and dispa
 ### Rules that must hold
 
 Use the rule next to the code you are changing, then run the checks that can expose a regression. Candidate-only
-paths in the tables are relative to the AC-53 snapshot identified above.
+paths in the tables are relative to the root of this source tree.
 
 | Rule | Where to verify | Checks |
 | --- | --- | --- |
@@ -539,7 +550,8 @@ paths in the tables are relative to the AC-53 snapshot identified above.
 | Area | Start with |
 | --- | --- |
 | nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables |
-| Compatibility | `src/legacy.rs` for legacy directives, variables, startup notices and dictionary placeholders, `src/legacy/values.rs` for ranges and inheritance |
+| Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance |
+| Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
 | Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |

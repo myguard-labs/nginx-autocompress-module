@@ -24,9 +24,8 @@ This source supports two ways to configure dynamic compression:
 The module is in development. Build it from source and try it on a test server.
 See [GitHub Releases](https://github.com/myguard-labs/nginx-autocompress-module/releases)
 for publication status. This source includes AC-53 adaptive selection, legacy Brotli and
-zstd filter directives, and `$autocompress_step`.
-Compression dictionary support and distribution packages for the module are separate
-pending work.
+zstd filter directives, `$autocompress_step`, and dynamic zstd dictionary compression.
+Distribution packages for the module are pending.
 
 The module supersedes
 [nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module).
@@ -243,7 +242,7 @@ What else counts with `autocompress on`:
 | `gzip_min_length`, `brotli_min_length`, `zstd_min_length`, `zstd_max_length` | The shortest explicit minimum replaces 256 bytes. The zstd maximum only limits zstd. |
 | `zstd_bypass`, `zstd_bypass_vary` | Bypass all adaptive codings. In legacy mode the bypass applies to zstd. Use `zstd_bypass_vary` to name the request header that controls a bypass. |
 | `gzip_breach_guard` | Defaults to on here and off in legacy modes. It can leave credentialed requests plain across all dynamic codings this module handles. |
-| Legacy level, window and buffer settings | Adaptive mode chooses its own parameters and logs explicitly configured tuning it ignores. |
+| Legacy level, window and buffer settings, `zstd_long`, `zstd_target_cblock_size`, `zstd_max_cctx_memory` | Adaptive mode chooses its own parameters and logs explicitly configured tuning it ignores. `autocompress_memory` is the only memory limit there. |
 
 - nginx's own gzip does nothing there, also with `gzip on`.
 - `Vary: Accept-Encoding` is sent with every response that some client could get compressed, also with
@@ -303,19 +302,72 @@ Keep forwarding the header in these cases.
 - The upstream compresses responses this module leaves plain, such as a
   response with `Cache-Control: no-transform`.
 
+### Dictionaries
+
+A dictionary is a file that both sides have, so that the server can send what is new in a page and refer to the
+dictionary for the rest. The next version of a script is often a few percent of the size of the old one this way.
+
+**With `dcz`** ([RFC 9842](https://www.rfc-editor.org/rfc/rfc9842)) the browser says which dictionary it has,
+and the module uses it only if that is one of yours:
+
+```nginx
+location /static/ {
+    autocompress on;
+    zstd_dcz_dict_file /etc/nginx/dictionaries/app-v1.js;
+    zstd_dcz_dict_file /etc/nginx/dictionaries/app-v2.js;
+}
+```
+
+A response is `dcz` only if all of this is true: the client takes `dcz` and weighs no other coding of the
+location higher; it sends one `Available-Dictionary` header with the SHA-256 of one of these files; the
+connection has TLS, or `zstd_dcz_assume_secure_transport on` says that a proxy before nginx has it; there is no
+`Sec-Fetch-Site` header, or it says `same-origin` or `none`; and the request is not a subrequest. In every other
+case the answer is the ordinary one. Each of these answers, also the plain one, has
+`Vary: Available-Dictionary, Sec-Fetch-Site` next to `Vary: Accept-Encoding`, so a cache gives a body with a
+dictionary only to a client that asks for the same one. If your cache key selects variants explicitly,
+include `$http_accept_encoding`, `$http_available_dictionary` and `$http_sec_fetch_site`.
+
+The module does not tell the browser to keep a file as a dictionary: send the `Use-As-Dictionary` header
+yourself, for example with `add_header`.
+
+**With `zstd_dict_file`** plain `zstd` bodies are compressed with a dictionary that nobody asks for. Only a
+client that has that file already can read them, so it is for your own programs, not for browsers. It needs
+`zstd_dict_file_unsafe on`, goes in `http`, and counts only where `zstd on` holds.
+
+The other directives: `zstd_dict_strict_path on` refuses a file that somebody else than root and the user that
+starts nginx could change, and `zstd_dcz_dict_trust_hashes on` takes a SHA-256 that you give after the file
+name without reading it again. Both go in `http`, before the dictionaries. A file is read once, when nginx
+reads its configuration, and a reload reads it again. A response that is under way keeps the old one. A block with
+`zstd_dcz_dict_file` lines of its own does not get those of the block around it.
+
+Rules for safety:
+
+- **Use only your own files.** A dictionary is never fetched from a client or an upstream.
+- **Put no secrets in a dictionary**: no tokens, names or other data of a visitor. Anyone who can ask for a
+  `dcz` body can learn what is in the dictionary.
+- **Serve dictionaries over TLS only**, to the same origin. Set `zstd_dcz_assume_secure_transport` only if
+  every way to nginx has TLS up to the proxy.
+- **Keep `zstd_dict_file` private.** The file goes to your own programs, not to the public.
+- With a secret in the page, see [Secrets in compressed pages](#secrets-in-compressed-pages): a dictionary is
+  one more text to compare with.
+
+A dictionary takes memory once for all requests, and a response with one takes more than one without. When
+`autocompress_memory` runs short it goes out without the dictionary. Prepared dictionaries for `dcz` are limited
+to 64 MiB, and a file to 10 MiB.
+
 ### Variables
 
 These work in your access log, with `gzip on` as well as with `autocompress on`:
 
 | Variable | Value |
 | --- | --- |
-| `$autocompress_coding` | `zstd`, `br`, `gzip` or `deflate` |
+| `$autocompress_coding` | `zstd`, `br`, `gzip`, `deflate` or `dcz` |
 | `$autocompress_level` | The level that the compressor ran at |
 | `$autocompress_step` | The worker load step used for an adaptive choice |
 | `$autocompress_ratio` | How many times smaller the body became, such as `3.25` |
 | `$autocompress_bytes_in`, `$autocompress_bytes_out` | The size of the body before and after |
 | `$autocompress_reason` | Why the body is plain, in one word |
-| `$autocompress_accept` | The codings that the client accepts, always in the order `zstd,br,gzip,deflate`, also those that you do not offer |
+| `$autocompress_accept` | The codings that the client accepts, always in the order `zstd,br,gzip,deflate`, also those that you do not offer. `dcz` is not in it |
 
 A variable without a value is `-` in the log. So `$autocompress_reason` is `-` for a compressed response, and
 the others are `-` for a plain one, except `$autocompress_accept`. The sizes and the ratio are there at the
@@ -370,6 +422,14 @@ Eligible sidecars are tried by client weight. Equal weights prefer zstd, then Br
 then gzip. Add `gzip_static on;` only when your server was built with the optional
 [nginx gzip static module](https://nginx.org/en/docs/http/ngx_http_gzip_static_module.html).
 If no eligible sidecar is available, the plain file remains available to the dynamic filter.
+
+Set `zstd_static_dict_bypass on;` to skip combined sidecar selection on a main request
+that qualifies for a configured `dcz` dictionary. A usable gzip sidecar still follows
+`gzip_static on` or `gzip_static always` and uses the stock gzip ETag. Otherwise
+the dynamic filter can compress the plain response with the dictionary. A page that
+the filter then declines, for example because of its type or length, goes out without
+its sidecar. Responses that can take this path also vary on `Available-Dictionary` and
+`Sec-Fetch-Site`. The directive defaults to `off` and can be set in `http`, `server` or `location`.
 
 Use `always` only when you can serve that coding to clients that did not advertise it.
 A single sidecar served to every client by `always` needs no `Vary: Accept-Encoding`.

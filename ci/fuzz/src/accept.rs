@@ -1,18 +1,25 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Any bytes as Accept-Encoding lines, one per line of the input, through src/accept.rs.
+//! Any bytes as Accept-Encoding lines, one per line of the input, through src/accept.rs, and
+//! each line as Available-Dictionary through src/dcz.rs.
 //!
-//! What a header must give is in ci/unit/tests/accept.rs. Here two headers that mean the
+//! What a header must give is in ci/unit/tests/accept.rs and dcz.rs. Here two headers that mean the
 //! same must give the same, whatever is in them.
 
 #![no_main]
 
 use accept::{HIGHEST, Weights, weights};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use dcz::available_dictionary;
 use libfuzzer_sys::fuzz_target;
 
 #[path = "../../../src/accept.rs"]
 mod accept;
+#[path = "../../../src/dcz.rs"]
+#[expect(dead_code, reason = "the unit tests go through every kind of request")]
+mod dcz;
 
 fuzz_target!(|data: &[u8]| {
     let lines = || data.split(|byte| *byte == b'\n');
@@ -22,9 +29,10 @@ fuzz_target!(|data: &[u8]| {
         deflate,
         zstd,
         br,
+        dcz,
         identity,
     } = result;
-    for weight in [gzip, deflate, zstd, br, identity] {
+    for weight in [gzip, deflate, zstd, br, dcz, identity] {
         assert!(weight <= HIGHEST, "{result:?}");
     }
 
@@ -54,4 +62,17 @@ fuzz_target!(|data: &[u8]| {
         },
         "after another gzip"
     );
+
+    for line in lines() {
+        let Some(hash) = available_dictionary([line]) else {
+            continue;
+        };
+        // The way back gives the same text, apart from its end.
+        let mut text = [0; 44];
+        let written = BASE64_STANDARD.encode_slice(hash, &mut text);
+        assert_eq!(written, Ok(44));
+        assert_eq!(line[1..43], text[..42], "{line:?}");
+        assert!(matches!(line.len(), 45 | 46), "{line:?}");
+        assert_eq!(available_dictionary([line, line]), None);
+    }
 });

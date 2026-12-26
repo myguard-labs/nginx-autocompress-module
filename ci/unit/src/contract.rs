@@ -59,6 +59,7 @@ type Plan<'a> = &'a [(&'a [u8], Op)];
 fn go_through(
     codec: &mut impl Codec,
     unpack: impl Fn(&[u8]) -> (Vec<u8>, bool),
+    prologue: usize,
     plan: Plan,
     room: impl Fn(usize) -> usize,
 ) -> Vec<(usize, usize)> {
@@ -78,8 +79,9 @@ fn go_through(
             );
         }
         if op == Op::Flush && flushed && input.is_empty() {
+            let first = if before == 0 { prologue } else { 0 };
             assert!(
-                written < EMPTY_FLUSH,
+                written < first + EMPTY_FLUSH,
                 "an empty flush wrote {written} bytes"
             );
         }
@@ -91,6 +93,15 @@ fn go_through(
 
 /// Fails if the compressors that `new` makes break a rule.
 pub fn check<C: Codec>(new: impl Fn() -> C, unpack: impl Fn(&[u8]) -> (Vec<u8>, bool)) {
+    check_behind(0, new, unpack);
+}
+
+/// The same for a compressor that starts with a prologue of this many bytes.
+pub fn check_behind<C: Codec>(
+    prologue: usize,
+    new: impl Fn() -> C,
+    unpack: impl Fn(&[u8]) -> (Vec<u8>, bool),
+) {
     let (text, noise) = (text(), noise(5000));
     for body in [&text[..0], &text[..1], &text[..5000], &noise] {
         let (first, rest) = body.split_at(body.len() / 3);
@@ -116,16 +127,16 @@ pub fn check<C: Codec>(new: impl Fn() -> C, unpack: impl Fn(&[u8]) -> (Vec<u8>, 
             ],
         ];
         for plan in plans {
-            let ample = go_through(&mut new(), &unpack, plan, |_| AMPLE);
+            let ample = go_through(&mut new(), &unpack, prologue, plan, |_| AMPLE);
             for room in [1, 7] {
-                go_through(&mut new(), &unpack, plan, |_| room);
+                go_through(&mut new(), &unpack, prologue, plan, |_| room);
             }
             // Every buffer as large as the output that goes into it. With less room than
             // before, libzstd can write a few bytes more: then another round.
             let last = plan.len() - 1;
             let mut sizes = ample;
             let (size, steps) = loop {
-                let exact = go_through(&mut new(), &unpack, plan, |n| sizes[n].0.max(1));
+                let exact = go_through(&mut new(), &unpack, prologue, plan, |n| sizes[n].0.max(1));
                 if exact[last].0 <= sizes[last].0 {
                     break exact[last];
                 }
@@ -194,7 +205,7 @@ fn a_reset_forgets_an_unfinished_flush() {
     assert!(!step.done);
     encoder.reset();
     let mut codec = |input: &[u8], out: &mut [u8], op| encoder.step(input, out, op);
-    go_through(&mut codec, gunzip_so_far, &[(plain, Op::End)], |_| AMPLE);
+    go_through(&mut codec, gunzip_so_far, 0, &[(plain, Op::End)], |_| AMPLE);
 }
 
 /// Writes one byte at every step, and says no more about it.

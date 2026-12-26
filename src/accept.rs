@@ -23,6 +23,9 @@ pub struct Weights {
     pub deflate: u16,
     pub zstd: u16,
     pub br: u16,
+    /// zstd with a dictionary that the client has (RFC 9842). `*` does not mean this one:
+    /// only a client that names it can unpack it.
+    pub dcz: u16,
     /// The plain body. A client that does not mention it accepts it, but has not asked for
     /// it. That is `LOWEST` here, so that no accepted coding weighs less.
     pub identity: u16,
@@ -31,14 +34,14 @@ pub struct Weights {
 /// Reads the values of all Accept-Encoding lines of a request, which count as one list.
 ///
 /// Of a coding that is named twice, the first entry counts; `x-gzip` is another name for
-/// `gzip`. `*` is for every coding without an entry. An entry with anything but a valid
+/// `gzip`. `*` is for every coding without an entry, except dcz. An entry with anything but a valid
 /// weight after its name has weight 0.
 ///
 /// Without a header the client accepts no coding here, as in nginx. RFC 9110 allows any
 /// coding then, but such clients often cannot decode one.
 pub fn weights<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Weights {
     let (mut gzip, mut deflate, mut zstd, mut br) = (None, None, None, None);
-    let (mut identity, mut others) = (None, None);
+    let (mut dcz, mut identity, mut others) = (None, None, None);
     let entries = lines
         .into_iter()
         .flat_map(|line| line.split(|byte| *byte == b','));
@@ -54,6 +57,8 @@ pub fn weights<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Weights {
             &mut br
         } else if is("zstd") {
             &mut zstd
+        } else if is("dcz") {
+            &mut dcz
         } else if is("identity") {
             &mut identity
         } else if is("*") {
@@ -69,6 +74,7 @@ pub fn weights<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Weights {
         deflate: weight_of(deflate),
         zstd: weight_of(zstd),
         br: weight_of(br),
+        dcz: dcz.unwrap_or(0),
         identity: identity.or(others).unwrap_or(LOWEST),
     }
 }

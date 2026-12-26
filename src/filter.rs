@@ -41,8 +41,9 @@ use ngx::{ngx_log_error, ngx_string};
 use crate::accept::{LOWEST, Weights, weights};
 use crate::cache::{self, Compressor, Share};
 use crate::choose::{Choice, Coding, STEPS};
-use crate::codec::{Codec, CodecError, Kind, Op, Step, Wrapper};
+use crate::codec::{Codec, CodecError, Kind, Op, PROLOGUE, Step, Wrapper};
 use crate::legacy::Settings;
+use crate::offer::Offer;
 use crate::{BUFFERS, LocConf, Mode, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module};
 use crate::{not_modified, types, worker};
 
@@ -62,6 +63,9 @@ const SMALL_BODY: usize = 1024;
 /// they never look at it. A step comes to its end first: up to 64 KiB of the body.
 const SLICE: Duration = Duration::from_millis(1);
 const UNTIMED: usize = 16 * 1024;
+
+/// The least window for a body with a dictionary, as a power of two: libzstd's.
+const LEAST_WINDOW: u8 = 10;
 
 /// The time between two warnings that the memory is used up, in milliseconds.
 const WARN_EVERY: ngx_msec_t = 60_000;
@@ -266,18 +270,29 @@ unsafe fn choose(
         // From here on the answer depends on the client, so nginx sends Vary, even if this
         // client gets the plain body.
         let length = u64::try_from((*r).headers_out.content_length_n).ok();
-        let (choice, levels) = match conf.mode {
+        let (choice, levels, dictionary) = match conf.mode {
             Mode::On => {
                 autocompress_vary(r);
                 bypass_vary(r, conf)?;
+                conf.dictionaries.vary(r).ok_or(Failed)?;
                 let client = client_of(r, conf);
                 let step = match conf.forced().step {
                     Some(step) => step.into(),
                     None => worker::step(ngx_current_msec, (*(*r).connection).log),
                 };
-                let choice = conf.table().choose(&client, length, step);
+                let table = conf.table();
+                let dcz = dcz(r, conf, &client);
+                let choice = match dcz {
+                    // The client has part of the body already, which no level makes up for.
+                    Some(_) => table.level(Coding::Zstd, length, step).map(|level| Choice {
+                        coding: Coding::Zstd,
+                        level,
+                    }),
+                    None => table.choose(&client, length, step),
+                };
                 let choice = choice.filter(|_| autocompress_allowed(r) != 0);
-                (choice, Levels::Chosen(step))
+                let dictionary = dcz.or_else(|| conf.dictionaries.plain());
+                (choice, Levels::Chosen(step), dictionary)
             }
             _ => {
                 let small = length.is_some_and(|length| length <= SMALL_BODY as u64);
@@ -286,7 +301,7 @@ unsafe fn choose(
                     level: if small { conf.small_level } else { conf.level },
                 };
                 let choice = (autocompress_accepted(r) != 0).then_some(choice);
-                (choice, Levels::Small(conf.small_level))
+                (choice, Levels::Small(conf.small_level), None)
             }
         };
         let Some(choice) = choice else {
@@ -304,7 +319,7 @@ unsafe fn choose(
         if conf.breach_guard && may_leak(r) {
             return Ok(Err(Reason::Guard));
         }
-        let mut plan = Plan::new(r, conf, choice, levels);
+        let mut plan = Plan::new(r, conf, choice, levels, dictionary);
         // The last test, because it takes the memory. The answer to HEAD needs none.
         if conf.mode == Mode::On && (*r).method != NGX_HTTP_HEAD {
             if cache::in_use().saturating_add(plan.memory()) > conf.memory / 4 * 3 {
@@ -316,7 +331,7 @@ unsafe fn choose(
                     return Ok(Err(Reason::Memory));
                 }
             } else {
-                let Some(share) = cache::reserve(memory, conf.memory) else {
+                let Some(share) = plan.reserve(conf.memory) else {
                     warn_of_memory((*(*r).connection).log);
                     return Ok(Err(Reason::Memory));
                 };
@@ -418,9 +433,45 @@ unsafe fn client_of(r: *mut ngx_http_request_t, conf: &LocConf) -> Weights {
         let length = u64::try_from((*r).headers_out.content_length_n).ok();
         if length.is_some_and(|length| length > conf.old().zstd.max_length.value) {
             client.zstd = 0;
+            client.dcz = 0;
         }
         client
     }
+}
+
+/// The dictionary for a dcz body, if the client has one of this location, may have the body
+/// with it, and likes no other coding of the location better.
+///
+/// # Safety
+/// `r` must be a live request.
+pub(super) unsafe fn dcz(
+    r: *mut ngx_http_request_t,
+    conf: &LocConf,
+    client: &Weights,
+) -> Option<Offer> {
+    // First, because it is 0 for almost every request.
+    let weight = client.dcz;
+    if weight == 0 || !conf.dictionaries.has_dcz() {
+        return None;
+    }
+    let highest = match conf.mode {
+        Mode::On => conf.table().is_highest(weight, client),
+        Mode::Old => {
+            let Settings { brotli, zstd, .. } = conf.old();
+            [
+                (zstd.on.value, client.zstd),
+                (brotli.on.value, client.br),
+                (conf.gzip_on, client.gzip),
+            ]
+            .into_iter()
+            .all(|(on, other)| !on || weight >= other)
+        }
+        Mode::Gzip | Mode::Off => false,
+    };
+    // SAFETY: r is live, and conf is that of its location.
+    highest
+        .then(|| unsafe { conf.dictionaries.dcz(r, weight) })
+        .flatten()
 }
 
 /// `choose()` for `brotli on` and `zstd on`: each coding has its own rules, those of the
@@ -489,12 +540,19 @@ unsafe fn choose_old(
         // nginx compresses only a whole page, not the parts that SSI includes.
         let whole = ptr::eq((*r).main, r);
         let mut zstd_weight = 0;
+        let mut dcz = None;
         let mut out_by_condition = false;
         if fits(zstd_fits) {
             bypass_vary(r, conf)?;
-            if whole && client.zstd != 0 {
+            conf.dictionaries.vary(r).ok_or(Failed)?;
+            dcz = conf.dictionaries.dcz(r, client.dcz);
+            if whole && (client.zstd != 0 || dcz.is_some()) {
                 out_by_condition = bypassed(r, &[zstd.bypass.value], admission)?;
-                zstd_weight = if out_by_condition { 0 } else { client.zstd };
+                if out_by_condition {
+                    dcz = None;
+                } else {
+                    zstd_weight = client.zstd;
+                }
             }
         }
         let brotli_weight = if fits(brotli_fits) && whole {
@@ -509,11 +567,15 @@ unsafe fn choose_old(
             0
         };
 
-        // In the order of the old filters. The sort keeps it for equal weights.
+        // In the order of the old filters. The sort keeps it for equal weights. A body that
+        // has no memory with a dictionary can still have it without.
+        let plain = conf.dictionaries.plain();
         let mut codings = [
-            (zstd_weight, Coding::Zstd, conf.zstd_level),
-            (brotli_weight, Coding::Br, conf.brotli_level),
-            (gzip_weight, Coding::Gzip, conf.level),
+            (dcz.map_or(0, |_| client.dcz), Coding::Zstd, dcz),
+            (plain.map_or(0, |_| zstd_weight), Coding::Zstd, plain),
+            (zstd_weight, Coding::Zstd, None),
+            (brotli_weight, Coding::Br, None),
+            (gzip_weight, Coding::Gzip, None),
         ];
         codings.sort_by_key(|(weight, ..)| Reverse(*weight));
         if codings[0].0 == 0 {
@@ -527,14 +589,15 @@ unsafe fn choose_old(
             return Ok(Err(Reason::Guard));
         }
 
-        for (_, coding, level) in codings.into_iter().filter(|(weight, ..)| *weight != 0) {
+        for (_, coding, dictionary) in codings.into_iter().filter(|(weight, ..)| *weight != 0) {
             let small = u64::try_from(length).is_ok_and(|length| length <= SMALL_BODY as u64);
             let (level, levels) = match coding {
                 Coding::Gzip if small => (conf.small_level, Levels::Small(conf.small_level)),
-                Coding::Gzip => (level, Levels::Small(conf.small_level)),
-                _ => (level, Levels::Set(level)),
+                Coding::Gzip => (conf.level, Levels::Small(conf.small_level)),
+                Coding::Zstd => (conf.zstd_level, Levels::Set(conf.zstd_level)),
+                _ => (conf.brotli_level, Levels::Set(conf.brotli_level)),
             };
-            let mut plan = Plan::new(r, conf, Choice { coding, level }, levels);
+            let mut plan = Plan::new(r, conf, Choice { coding, level }, levels, dictionary);
             // As with "gzip on" alone, gzip always goes on.
             if coding == Coding::Gzip {
                 return Ok(Ok(plan));
@@ -564,7 +627,7 @@ unsafe fn choose_old(
             if admission == Admission::Check {
                 return Ok(Ok(plan));
             }
-            if let Some(share) = cache::reserve(plan.memory(), conf.memory) {
+            if let Some(share) = plan.reserve(conf.memory) {
                 plan.share = share;
                 return Ok(Ok(plan));
             }
@@ -581,6 +644,8 @@ struct Plan {
     coding: Coding,
     kind: Kind,
     levels: Levels,
+    /// What a zstd body is compressed with, if it is one with a dictionary.
+    dictionary: Option<Offer>,
     /// The most output buffers, and their size.
     buffers: ngx_bufs_t,
     /// `gzip_no_buffer`.
@@ -610,24 +675,33 @@ enum Levels {
 }
 
 impl Plan {
-    /// The length of the response must still be there.
+    /// The length of the response must still be there. The dictionary is only for zstd: the
+    /// other codings leave it.
     unsafe fn new(
         r: *mut ngx_http_request_t,
         conf: &LocConf,
         choice: Choice,
         levels: Levels,
+        dictionary: Option<Offer>,
     ) -> Self {
+        let dictionary = dictionary.filter(|_| choice.coding == Coding::Zstd);
         // SAFETY: r is live, see the module comment.
         let length = unsafe { (*r).headers_out.content_length_n };
         let (codec, wrapper) = match choice.coding {
             Coding::Gzip => (Codec::Gzip, Wrapper::Gzip),
             Coding::Deflate => (Codec::Gzip, Wrapper::Zlib),
-            Coding::Zstd => (Codec::Zstd, Wrapper::None),
+            Coding::Zstd => match dictionary {
+                Some(dictionary) => (Codec::ZstdDictionary, dictionary.wrapper()),
+                None => (Codec::Zstd, Wrapper::None),
+            },
             Coding::Br => (Codec::Brotli, Wrapper::None),
         };
         let window = match codec {
             Codec::Gzip => conf.window,
             Codec::Zstd => conf.zstd_window,
+            Codec::ZstdDictionary => {
+                dictionary.map_or(WINDOW, |dictionary| dictionary.window(None))
+            }
             Codec::Brotli => conf.brotli_window,
         };
         let mut plan = Self {
@@ -639,6 +713,7 @@ impl Plan {
                 window,
             },
             levels,
+            dictionary,
             buffers: conf.buffers,
             no_buffer: conf.no_buffer != 0,
             length: None,
@@ -652,20 +727,54 @@ impl Plan {
             // length ends a body of zstd.
             // SAFETY: r is live.
             let certain = unsafe { autocompress_rewritten(r) } == 0;
-            plan.kind.fit(&mut plan.length, length, certain);
+            fit(
+                &mut plan.kind,
+                &mut plan.length,
+                dictionary,
+                length,
+                certain,
+            );
         }
         plan
     }
 
     fn memory(&self) -> usize {
-        self.kind.most_memory(self.length)
+        most_memory(self.kind, self.length, self.dictionary)
+    }
+
+    /// Counts the response, None if its memory does not fit in what is left of the budget. With
+    /// a dictionary it can count for a little more until its first step, but only while no
+    /// response has to do with less.
+    fn reserve(&self, budget: usize) -> Option<Share> {
+        let mut memory = self.memory();
+        if let (Some(offer), None) = (self.dictionary, self.length) {
+            let more = self
+                .kind
+                .reserve_with(|kind, length| offer.memory(kind, length), WINDOW);
+            let used = cache::in_use().saturating_add(more);
+            if more <= self.reuse_limit && used <= budget / 4 * 3 {
+                memory = more;
+            }
+        }
+        cache::reserve(memory, budget)
     }
 
     /// Takes a smaller window and then a lower level, until this is all the memory that it
-    /// needs. False if the lowest one needs more.
+    /// needs. False if the lowest one needs more. A dictionary is only prepared for the levels of
+    /// the configuration, so with one the level stays.
     fn shrink(&mut self, memory: usize) -> bool {
         if self.memory() <= memory {
             return true;
+        }
+        if self.dictionary.is_some() {
+            while self.memory() > memory && self.kind.window > LEAST_WINDOW {
+                self.kind.window -= 1;
+            }
+            let window = self.kind.window;
+            self.dictionary = self
+                .dictionary
+                .map(|dictionary| dictionary.with_window(window));
+            return self.memory() <= memory;
         }
         // Up to this window it is the length of a page that counts.
         self.kind.window = self.kind.window.min(WINDOW);
@@ -677,6 +786,7 @@ impl Plan {
 
     /// This one, or the one that takes the least memory, of the codings that the client likes
     /// as much. For when little memory is left: it is as if the worker were at the last step.
+    /// And without a dictionary, which makes a compressor larger.
     #[cold]
     unsafe fn or_lightest(self, r: *mut ngx_http_request_t, conf: &LocConf) -> Self {
         const LAST: usize = STEPS - 1;
@@ -688,7 +798,7 @@ impl Plan {
             for coding in conf.table().options(&client) {
                 if let Some(level) = conf.table().level(coding, length, LAST) {
                     let choice = Choice { coding, level };
-                    let plan = Self::new(r, conf, choice, Levels::Chosen(LAST));
+                    let plan = Self::new(r, conf, choice, Levels::Chosen(LAST), None);
                     if plan.memory() < lightest.memory() {
                         lightest = plan;
                     }
@@ -699,12 +809,47 @@ impl Plan {
     }
 }
 
-/// Logs that a response stays plain for want of memory, if the last such line is old enough.
+/// The memory for a compressor of this kind and a body of this length, None if that is unknown.
+fn most_memory(kind: Kind, length: Option<u64>, dictionary: Option<Offer>) -> usize {
+    match dictionary {
+        Some(dictionary) => dictionary.memory(kind, length),
+        None => kind.most_memory(length),
+    }
+}
+
+/// Makes the compressor of a body smaller that has this length, and probably no more. `certain`
+/// is whether that is sure. If it is wrong the output is only larger.
+fn fit(
+    kind: &mut Kind,
+    known: &mut Option<u64>,
+    dictionary: Option<Offer>,
+    length: usize,
+    certain: bool,
+) {
+    if let Some(dictionary) = dictionary {
+        // It is only of use as long as the window holds it next to the body.
+        kind.window = dictionary.window(Some(length as u64));
+        if certain {
+            *known = Some(length as u64);
+        }
+        return;
+    }
+    kind.fit(known, length, certain);
+}
+
+/// Logs that a response stays plain for want of memory, if the last such line of this
+/// worker is old enough. The log is that of the request's location, so one that drops
+/// warnings does not start the quiet minute.
 ///
 /// # Safety
 /// `log` must be live.
 #[cold]
 unsafe fn warn_of_memory(log: *mut ngx_log_t) {
+    // The test of log_line!.
+    // SAFETY: log is live, see above.
+    if unsafe { (*log).log_level } < NGX_LOG_WARN as ngx_uint_t {
+        return;
+    }
     thread_local! {
         static LAST: Cell<Option<ngx_msec_t>> = const { Cell::new(None) };
     }
@@ -730,6 +875,9 @@ unsafe fn warn_of_memory(log: *mut ngx_log_t) {
 }
 
 /// What the client's Accept-Encoding lines say; `first` is null without one.
+///
+/// # Safety
+/// `first` must be null, or the first of these lines in a live request.
 pub unsafe fn client_weights(first: *const ngx_table_elt_t) -> Weights {
     // SAFETY: nginx links the lines of one name, and they live as long as the request.
     unsafe {
@@ -739,7 +887,10 @@ pub unsafe fn client_weights(first: *const ngx_table_elt_t) -> Weights {
 }
 
 /// The module's configuration for the location of the request.
-unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
+///
+/// # Safety
+/// `r` must be a live request.
+pub(super) unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
     // SAFETY: r is live, and create_loc_conf made this module's entry.
     unsafe {
         (*(*r)
@@ -827,19 +978,31 @@ unsafe fn fixed(r: *mut ngx_http_request_t, admission: Admission) -> bool {
             Admission::Reserve => None,
         };
         page_policy == Some(true)
-            || any_header(r, |name, value| {
+            || has_response_header(r, |header| {
+                let name = header.key.as_bytes();
                 (page_policy.is_none() || !name.eq_ignore_ascii_case(b"Cache-Control"))
-                    && fixes(name, value)
+                    && fixes(name, header.value.as_bytes())
             })
     }
 }
 
 pub(crate) unsafe extern "C" fn has_no_transform(r: *mut ngx_http_request_t) -> ngx_uint_t {
     // SAFETY: the headers probe calls this with live header storage.
-    unsafe { any_header(r, cache_control_fixes) as ngx_uint_t }
+    unsafe {
+        has_response_header(r, |header| {
+            cache_control_fixes(header.key.as_bytes(), header.value.as_bytes())
+        }) as ngx_uint_t
+    }
 }
 
-unsafe fn any_header(r: *mut ngx_http_request_t, test: impl Fn(&[u8], &[u8]) -> bool) -> bool {
+/// Whether a header that nginx will send satisfies the predicate.
+///
+/// # Safety
+/// `r` must be a live request.
+pub(super) unsafe fn has_response_header(
+    r: *mut ngx_http_request_t,
+    matches: impl Fn(&ngx_table_elt_t) -> bool,
+) -> bool {
     // SAFETY: r is live. Every part of nginx's list has nelts headers.
     unsafe {
         let mut part = &raw const (*r).headers_out.headers.part;
@@ -848,7 +1011,7 @@ unsafe fn any_header(r: *mut ngx_http_request_t, test: impl Fn(&[u8], &[u8]) -> 
             for i in 0..(*part).nelts {
                 let header = &*headers.add(i);
                 // nginx does not send a header with hash 0.
-                if header.hash != 0 && test(header.key.as_bytes(), header.value.as_bytes()) {
+                if header.hash != 0 && matches(header) {
                     return true;
                 }
             }
@@ -962,7 +1125,7 @@ unsafe fn pass_unchanged(r: *mut ngx_http_request_t) -> Result<ngx_int_t, Failed
 
 /// Sets up the compression and marks the response with the coding.
 unsafe fn start(r: *mut ngx_http_request_t, plan: Plan) -> Result<(), Failed> {
-    let coding = plan.coding;
+    let name = coding_name(plan.coding, plan.kind.wrapper == Wrapper::Dcz);
     // SAFETY: r is live; ngx_list_push returns room for one header or null. nginx only
     // reads the name of the coding.
     unsafe {
@@ -972,8 +1135,8 @@ unsafe fn start(r: *mut ngx_http_request_t, plan: Plan) -> Result<(), Failed> {
         }
 
         let name = ngx_str_t {
-            len: coding.name().len(),
-            data: coding.name().as_ptr().cast_mut(),
+            len: name.len(),
+            data: name.as_ptr().cast_mut(),
         };
         let out = &raw mut (*r).headers_out;
         let header = allocated(ngx_list_push(&raw mut (*out).headers))?.cast();
@@ -983,6 +1146,11 @@ unsafe fn start(r: *mut ngx_http_request_t, plan: Plan) -> Result<(), Failed> {
         autocompress_mark_compressed(r);
     }
     Ok(())
+}
+
+/// The name of a coding in HTTP: with a dictionary that the client named, zstd has another one.
+fn coding_name(coding: Coding, dcz: bool) -> &'static str {
+    if dcz { "dcz" } else { coding.name() }
 }
 
 /// What a variable of this module shows.
@@ -1041,7 +1209,7 @@ unsafe extern "C" fn variable(
         let facts = facts(r);
         let sizes = facts.map(|facts| facts.sizes).filter(|sizes| sizes.1 != 0);
         match VARIABLES[place].1 {
-            Variable::Coding => answer(r, v, facts.map(|facts| facts.coding.name())),
+            Variable::Coding => answer(r, v, facts.map(Facts::name)),
             Variable::Level => answer(r, v, facts.and_then(|facts| facts.level)),
             Variable::Step => answer(r, v, facts.and_then(|facts| facts.step)),
             Variable::Ratio => answer(r, v, sizes.map(Ratio)),
@@ -1099,14 +1267,37 @@ pub unsafe extern "C" fn old_variable(
     // SAFETY: as in `variable()`.
     unsafe {
         let sizes = facts(r)
-            .filter(|facts| facts.coding == coding && facts.sizes.1 != 0)
-            .map(|facts| facts.sizes);
+            .filter(|facts| facts.coding == coding)
+            .map(|facts| {
+                // The zstd module does not count what goes before a dcz body.
+                let before = if facts.dcz { PROLOGUE as u64 } else { 0 };
+                (facts.sizes.0, facts.sizes.1.saturating_sub(before))
+            })
+            // The ratios divide by it.
+            .filter(|sizes| sizes.1 != 0);
         match shown {
             BROTLI_RATIO => answer(r, v, sizes.map(Ratio)),
             ZSTD_RATIO => answer(r, v, sizes.map(LongRatio)),
             ZSTD_BYTES_IN => answer(r, v, sizes.map(|sizes| sizes.0)),
             _ => answer(r, v, sizes.map(|sizes| sizes.1)),
         }
+    }
+}
+
+/// `$zstd_dcz_dict_hit`: 1 if the request would get dcz in this location, as far as the request
+/// decides that.
+pub unsafe extern "C" fn dictionary_hit(
+    r: *mut ngx_http_request_t,
+    v: *mut ngx_http_variable_value_t,
+    _data: usize,
+) -> ngx_int_t {
+    // SAFETY: r is live, and v is the variable to fill in.
+    unsafe {
+        let conf = &*loc_conf(r);
+        let client = client_weights((*r).headers_in.accept_encoding);
+        let hit = dcz(r, conf, &client).is_some()
+            && (conf.mode != Mode::On || autocompress_allowed(r) != 0);
+        answer(r, v, hit.then_some(1))
     }
 }
 
@@ -1175,7 +1366,10 @@ pub(crate) unsafe fn variable_not_found(value: *mut ngx_http_variable_value_t) -
 }
 
 /// Fills in a variable: with the value, or with "not found", which a log shows as "-".
-unsafe fn answer(
+///
+/// # Safety
+/// `r` must be a live request, and `v` must be aligned and writable.
+pub unsafe fn answer(
     r: *mut ngx_http_request_t,
     v: *mut ngx_http_variable_value_t,
     value: Option<impl fmt::Display>,
@@ -1218,12 +1412,20 @@ struct Shared {
 #[derive(Clone, Copy)]
 struct Facts {
     coding: Coding,
+    /// With a dictionary that the client named.
+    dcz: bool,
     /// The level of the compressor, once there is one.
     level: Option<i32>,
     /// The step of the load at which it was chosen, with `autocompress on`.
     step: Option<usize>,
     /// The size of the whole body before and after compression, once it is done.
     sizes: (u64, u64),
+}
+
+impl Facts {
+    fn name(self) -> &'static str {
+        coding_name(self.coding, self.dcz)
+    }
 }
 
 /// The facts of a request, if its response is compressed.
@@ -1249,6 +1451,8 @@ struct Ctx {
     kind: Kind,
     /// The level that `first_size()` can make of it, if the whole body is here.
     levels: Levels,
+    /// For that compressor.
+    dictionary: Option<Offer>,
     /// The time in the compressor counts for the load controller.
     timed: bool,
     /// The length of the body, if it is certain before the compressor is taken.
@@ -1468,6 +1672,7 @@ impl Ctx {
                 compressor: None,
                 kind: plan.kind,
                 levels: plan.levels,
+                dictionary: plan.dictionary,
                 timed: step.is_some_and(|step| step != 0),
                 length: plan.length,
                 share: plan.share,
@@ -1497,6 +1702,7 @@ impl Ctx {
             };
             let facts = Facts {
                 coding: plan.coding,
+                dcz: plan.kind.wrapper == Wrapper::Dcz,
                 level: None,
                 step,
                 sizes: (0, 0),
@@ -1516,6 +1722,9 @@ impl Ctx {
         let taken = cache::take(self.kind, self.reuse_limit).and_then(|(mut compressor, used)| {
             if let Some(length) = self.length {
                 compressor.encoder.set_length(length)?;
+            }
+            if let Some(dictionary) = self.dictionary {
+                dictionary.attach(&mut compressor.encoder)?;
             }
             Ok((compressor, used))
         });
@@ -1748,6 +1957,16 @@ impl Ctx {
                     if self.kind.codec == Codec::Gzip {
                         // Every level takes the same memory.
                         self.kind.level = level.map_or(self.kind.level, i32::from);
+                    } else if let Some(offer) = self.dictionary {
+                        let most = self.share.get();
+                        self.kind.settle_with(
+                            offer.window(Some(waiting as u64)),
+                            |kind, length| offer.memory(kind, length),
+                            &mut self.length,
+                            level,
+                            ended.then_some(waiting as u64),
+                            most,
+                        );
                     } else {
                         let most = self.share.get();
                         self.kind

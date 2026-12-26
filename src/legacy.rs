@@ -46,7 +46,8 @@ use nginx_sys::{
 use ngx::core::NGX_CONF_ERROR;
 use ngx::{ngx_conf_log_error, ngx_string};
 
-use crate::filter::{OldVariable, old_variable, variable_not_found};
+use crate::filter::{OldVariable, answer, dictionary_hit, old_variable};
+use crate::offer::{List, Location, Rules, Store, WINDOW};
 use crate::{
     BLOCKS, DUPLICATE, Handler, MIN_BUFFER_SIZE, UNSET_LIST, arguments, current_conf, directive,
     ngx_http_gzip_filter_module, refuse, setting,
@@ -156,9 +157,10 @@ impl Types {
     }
 }
 
-/// The dictionaries of `zstd_dcz_dict_file`, in the order of the configuration.
+/// The dictionaries of `zstd_dcz_dict_file`: the lines in the order of the configuration, and
+/// what was read.
 #[derive(Clone, Copy)]
-pub struct Dictionaries(*mut ngx_array_t);
+pub struct Dictionaries(*mut ngx_array_t, *mut List);
 
 impl Dictionaries {
     /// # Safety
@@ -180,28 +182,69 @@ pub struct DictionaryFile {
 
 /// A directive for the dictionaries. Their order matters: the first two hold for the files
 /// after them.
-#[allow(dead_code, reason = "nothing reads the dictionaries yet")]
-enum DictionaryLine<'a> {
+pub enum DictionaryLine<'a> {
     /// `zstd_dict_strict_path on`.
     StrictPath,
     /// `zstd_dcz_dict_trust_hashes on`.
     TrustHashes,
-    /// `zstd_dcz_dict_file`.
-    File(&'a DictionaryFile),
+    /// `zstd_dcz_dict_file`, and the list of its block, null before the first one.
+    #[cfg_attr(not(feature = "zstd"), expect(dead_code, reason = "src/no_offer.rs"))]
+    File(&'a DictionaryFile, &'a mut *mut List),
 }
 
-/// **The place to connect what reads the dictionaries.** It gets every directive for them,
-/// in the order of the configuration, while nginx reads that line. An error stops nginx,
-/// with the file and the line.
-///
-/// What is wrong with a hash, or with a line that comes too late, is for that reader to
-/// say. `Settings` has the files of each block, and `zstd_dict_file`, which only a block
-/// with `zstd on` needs.
+/// Reads the dictionaries: it gets every directive for them, in the order of the
+/// configuration, while nginx reads that line. An error stops nginx, with the file and the
+/// line. `zstd_dict_file` is not here, because only a block with `zstd on` needs it.
 ///
 /// # Safety
-/// `cf` must be that of the directive's handler.
-unsafe fn read_dictionary(_: *mut ngx_conf_t, _: DictionaryLine<'_>) -> Result<(), String> {
-    Ok(())
+/// `cf` must be that of the directive's handler, and `line` of its block.
+unsafe fn read_dictionary(cf: *mut ngx_conf_t, line: DictionaryLine<'_>) -> Result<(), String> {
+    // SAFETY: see above. Nothing else uses the MainConf now, and its Store is of this pool.
+    unsafe { Store::read(&mut (*main_conf(cf)).store, cf, line) }
+}
+
+/// Prepares the dictionaries of the block that nginx is merging now, in which responses can
+/// get zstd at these levels. None if that is wrong, which is logged. `automatic` is whether
+/// `autocompress on` holds.
+///
+/// `zstd_dict_file` counts only where `zstd on` does, as in the zstd module: a client without the
+/// dictionary cannot read such a body, so `autocompress on` must not bring it to more pages.
+///
+/// # Safety
+/// As for `settings()`.
+pub unsafe fn dictionaries(
+    cf: *mut ngx_conf_t,
+    levels: &[i8],
+    window: Option<u8>,
+    automatic: bool,
+) -> Option<Location> {
+    const NONE: ngx_str_t = ngx_str_t::empty();
+    // SAFETY: as in ignore_tuning(). The list is from read_dictionary().
+    unsafe {
+        let zstd = &settings(cf).zstd;
+        let main = &mut *main_conf(cf);
+        if automatic && !zstd.on.value && !levels.is_empty() && !zstd.dictionary.is_empty() {
+            main.dictionary_left_out = true;
+        }
+        let rules = Rules {
+            list: zstd.dictionaries.value.1,
+            plain: if zstd.on.value {
+                &zstd.dictionary
+            } else {
+                &NONE
+            },
+            levels,
+            window: window.unwrap_or(WINDOW).min(WINDOW),
+            assume_tls: zstd.assume_secure.value,
+        };
+        match Store::prepare(&mut main.store, cf, rules) {
+            Ok(location) => Some(location),
+            Err(problem) => {
+                refuse(cf, format_args!("{problem}"));
+                None
+            }
+        }
+    }
 }
 
 impl Settings {
@@ -248,7 +291,7 @@ impl Settings {
                 types,
                 types_hash: every_type,
                 dictionary: empty,
-                dictionaries: Set::default(Dictionaries(ptr::null_mut())),
+                dictionaries: Set::default(Dictionaries(ptr::null_mut(), ptr::null_mut())),
                 assume_secure: Set::default(false),
             },
             tuning: Tuning::NONE,
@@ -325,7 +368,8 @@ impl Settings {
                     .inside(Some(lines.zstd_bypass_vary).filter(|header| !header.is_empty())),
                 types: zstd.types.inside(types(lines.zstd_types)),
                 dictionaries: zstd.dictionaries.inside(
-                    Some(Dictionaries(lines.zstd_dictionaries)).filter(|list| !list.0.is_null()),
+                    Some(Dictionaries(lines.zstd_dictionaries, lines.zstd_read))
+                        .filter(|list| !list.0.is_null()),
                 ),
                 assume_secure: zstd.assume_secure.inside(flag(lines.zstd_assume_secure)),
                 ..*zstd
@@ -433,17 +477,25 @@ fn size(value: isize) -> Option<u64> {
 }
 
 /// Tells which directives do nothing because of `autocompress on`, which do something else than
-/// they say, and which wait for dictionaries: one line each for all blocks.
+/// they say, and where a configured plain dictionary has no effect.
 unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
     // SAFETY: this is the postconfiguration callback, with a live configuration.
     unsafe {
         let MainConf {
             ignored,
             limited,
-            dictionary,
-            dcz,
+            dictionary_left_out,
             ..
         } = &*main_conf(cf);
+        if *dictionary_left_out {
+            ngx_conf_log_error!(
+                NGX_LOG_NOTICE,
+                cf,
+                "autocompress: \"zstd_dict_file\" is only for the places with \"zstd on\": where \
+                 there is \"autocompress on\" alone, zstd goes without it, because most clients \
+                 do not have it"
+            );
+        }
         if *ignored != Tuning::NONE {
             ngx_conf_log_error!(
                 NGX_LOG_NOTICE,
@@ -461,18 +513,6 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
                  \"zstd_long\" and \"zstd_target_cblock_size\" do nothing"
             );
         }
-        let dictionaries = match (dictionary.is_empty(), dcz) {
-            (true, false) => return NGX_OK as ngx_int_t,
-            (false, false) => "zstd_dict_file",
-            (true, true) => "zstd_dcz_dict_file",
-            (false, true) => "zstd_dict_file, zstd_dcz_dict_file",
-        };
-        ngx_conf_log_error!(
-            NGX_LOG_NOTICE,
-            cf,
-            "autocompress: dictionaries are not used yet, so this does nothing: {dictionaries}. \
-             The pages are compressed without"
-        );
     }
     NGX_OK as ngx_int_t
 }
@@ -536,10 +576,12 @@ pub unsafe fn zstd_limits(cf: *mut ngx_conf_t) -> (i8, u8) {
 struct MainConf {
     dictionary: ngx_str_t,
     dictionary_unsafe: ngx_flag_t,
+    /// All dictionaries, null before there is one.
+    store: *mut Store,
+    /// Whether some place could use `zstd_dict_file`, but does not.
+    dictionary_left_out: bool,
     strict_path: ngx_flag_t,
     trust_hashes: ngx_flag_t,
-    /// Whether some block has `zstd_dcz_dict_file`.
-    dcz: bool,
     /// The coding of an old module that has the directives itself.
     brotli_elsewhere: bool,
     zstd_elsewhere: bool,
@@ -571,6 +613,8 @@ struct Lines {
     zstd_bypass_vary: ngx_str_t,
     zstd_types: *mut ngx_array_t,
     zstd_dictionaries: *mut ngx_array_t,
+    /// The same dictionaries, but read.
+    zstd_read: *mut List,
     zstd_assume_secure: ngx_flag_t,
 }
 
@@ -598,6 +642,7 @@ const NOTHING: Lines = Lines {
     zstd_bypass_vary: ngx_str_t::empty(),
     zstd_types: ptr::null_mut(),
     zstd_dictionaries: ptr::null_mut(),
+    zstd_read: ptr::null_mut(),
     zstd_assume_secure: NGX_CONF_UNSET,
 };
 
@@ -863,20 +908,40 @@ const ZSTD: [ngx_command_t; 19] = [
     ),
 ];
 
-/// A variable, and what it shows. None if there is no such data.
-type Name = (ngx_str_t, Option<OldVariable>);
+/// A variable.
+type Name = (ngx_str_t, Shown);
+
+/// What a variable shows.
+#[derive(Clone, Copy)]
+enum Shown {
+    Response(OldVariable),
+    DictionariesHashed,
+    DictionaryHit,
+}
 
 /// The variables of each coding.
-const BROTLI_VARIABLES: [Name; 1] = [(ngx_string!("brotli_ratio"), Some(OldVariable::BrotliRatio))];
+const BROTLI_VARIABLES: [Name; 1] = [(
+    ngx_string!("brotli_ratio"),
+    Shown::Response(OldVariable::BrotliRatio),
+)];
 const ZSTD_VARIABLES: [Name; 5] = [
-    (ngx_string!("zstd_ratio"), Some(OldVariable::ZstdRatio)),
-    (ngx_string!("zstd_bytes_in"), Some(OldVariable::ZstdBytesIn)),
+    (
+        ngx_string!("zstd_ratio"),
+        Shown::Response(OldVariable::ZstdRatio),
+    ),
+    (
+        ngx_string!("zstd_bytes_in"),
+        Shown::Response(OldVariable::ZstdBytesIn),
+    ),
     (
         ngx_string!("zstd_bytes_out"),
-        Some(OldVariable::ZstdBytesOut),
+        Shown::Response(OldVariable::ZstdBytesOut),
     ),
-    (ngx_string!("zstd_dcz_dicts_hashed"), None),
-    (ngx_string!("zstd_dcz_dict_hit"), None),
+    (
+        ngx_string!("zstd_dcz_dicts_hashed"),
+        Shown::DictionariesHashed,
+    ),
+    (ngx_string!("zstd_dcz_dict_hit"), Shown::DictionaryHit),
 ];
 
 /// What nginx looks through: the directives of the codings that no old module has.
@@ -1008,11 +1073,12 @@ unsafe extern "C" fn set_zstd_buffers(
             return rc;
         }
         let buffers = &mut (*conf.cast::<LocConf>()).lines.zstd_buffers;
-        buffers.size = buffers.size.max(MIN_BUFFER_SIZE);
+        // The error below shows the size as it is in the configuration.
         let ngx_bufs_t { num, size } = *buffers;
+        buffers.size = size.max(MIN_BUFFER_SIZE);
         // The merge looks at the other limits: it knows zstd_buffers_unsafe, and sees a
         // value that comes from above too.
-        if Buffers::new(num as usize, size) == Buffers::Impossible {
+        if Buffers::new(num as usize, buffers.size) == Buffers::Impossible {
             return refuse(
                 cf,
                 format_args!(
@@ -1079,7 +1145,8 @@ unsafe extern "C" fn set_dictionary(
     // SAFETY: as in set_zstd_level(), with one argument or two. The list and the arguments
     // live as long as the configuration.
     unsafe {
-        let list = &mut (*conf.cast::<LocConf>()).lines.zstd_dictionaries;
+        let lines = &mut (*conf.cast::<LocConf>()).lines;
+        let list = &mut lines.zstd_dictionaries;
         let arguments = arguments(cf);
         let mut file = DictionaryFile {
             path: arguments[0],
@@ -1091,7 +1158,8 @@ unsafe extern "C" fn set_dictionary(
         if ngx_conf_full_name((*cf).cycle, &mut file.path, 1) != NGX_OK as ngx_int_t {
             return NGX_CONF_ERROR;
         }
-        if let Err(problem) = read_dictionary(cf, DictionaryLine::File(&file)) {
+        if let Err(problem) = read_dictionary(cf, DictionaryLine::File(&file, &mut lines.zstd_read))
+        {
             return refuse(cf, format_args!("{problem}"));
         }
         if list.is_null() {
@@ -1105,7 +1173,6 @@ unsafe extern "C" fn set_dictionary(
             return NGX_CONF_ERROR;
         }
         place.write(file);
-        (*main_conf(cf)).dcz = true;
     }
     ptr::null_mut()
 }
@@ -1134,7 +1201,8 @@ static CTX: ngx_http_module_t = ngx_http_module_t {
 /// # Safety
 /// `cf` must be live.
 unsafe fn store<T>(cf: *mut ngx_conf_t, value: T) -> *mut c_void {
-    // SAFETY: see above. nginx aligns for a pointer, and T has nothing larger.
+    const { assert!(align_of::<T>() <= align_of::<usize>()) }
+    // SAFETY: see above. nginx aligns for a pointer, which is enough for T.
     unsafe {
         let place: *mut T = ngx_palloc((*cf).pool, size_of::<T>()).cast();
         if !place.is_null() {
@@ -1148,9 +1216,10 @@ unsafe extern "C" fn create_main_conf(cf: *mut ngx_conf_t) -> *mut c_void {
     let conf = MainConf {
         dictionary: ngx_str_t::empty(),
         dictionary_unsafe: NGX_CONF_UNSET,
+        store: ptr::null_mut(),
+        dictionary_left_out: false,
         strict_path: NGX_CONF_UNSET,
         trust_hashes: NGX_CONF_UNSET,
-        dcz: false,
         brotli_elsewhere: false,
         zstd_elsewhere: false,
         ignored: Tuning::NONE,
@@ -1316,8 +1385,14 @@ unsafe fn take_names(cf: *mut ngx_conf_t) -> Option<()> {
             for (mut name, shown) in variables.iter().copied() {
                 let variable =
                     ngx_http_add_variable(cf, &mut name, NGX_HTTP_VAR_NOCACHEABLE).as_mut()?;
-                variable.get_handler = Some(shown.map_or(no_data, |_| old_variable));
-                variable.data = shown.map_or(0, |shown| shown as usize);
+                match shown {
+                    Shown::Response(shown) => {
+                        variable.get_handler = Some(old_variable);
+                        variable.data = shown as usize;
+                    }
+                    Shown::DictionariesHashed => variable.get_handler = Some(dictionaries_hashed),
+                    Shown::DictionaryHit => variable.get_handler = Some(dictionary_hit),
+                }
             }
         }
         if !notice.is_empty() {
@@ -1350,14 +1425,20 @@ unsafe extern "C" fn preconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
     }
 }
 
-/// The value of a variable for a response that has no such data: none, "-" in a log.
-unsafe extern "C" fn no_data(
-    _: *mut ngx_http_request_t,
+/// `$zstd_dcz_dicts_hashed`: of the configuration that the request has.
+unsafe extern "C" fn dictionaries_hashed(
+    r: *mut ngx_http_request_t,
     value: *mut ngx_http_variable_value_t,
     _: usize,
 ) -> ngx_int_t {
-    // SAFETY: nginx passes the variable to fill in.
-    unsafe { variable_not_found(value) }
+    // SAFETY: nginx passes a live request and the variable to fill in. Every http block has
+    // this module's MainConf, and nothing changes its Store once requests come.
+    unsafe {
+        let place = (*ptr::addr_of!(ngx_http_autocompress_legacy_module)).ctx_index;
+        let main: *const MainConf = (*(*r).main_conf.add(place)).cast();
+        let hashed = (*main).store.as_ref().map_or(0, Store::hashed);
+        answer(r, value, Some(hashed))
+    }
 }
 
 /// Runs when nginx has read the http block, just before it merges the blocks in it.

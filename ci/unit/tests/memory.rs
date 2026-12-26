@@ -30,6 +30,9 @@ fn private_memory() -> usize {
 fn a_new_compressor_takes_its_size() {
     const COUNT: usize = 99;
     let mut compressors = Vec::with_capacity(7 * COUNT);
+    // Room for the small block of each one, about 112 bytes, which `size` does not count.
+    // Otherwise it depends on what the program did before whether they need new pages.
+    drop(Vec::<u8>::with_capacity(7 * COUNT * 128));
     for window in 9..=15 {
         let before = private_memory();
         // Every level the same number of times.

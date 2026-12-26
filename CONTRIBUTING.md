@@ -111,7 +111,9 @@ kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetche
 the tests for them. The module has gzip and deflate from zlib-ng, and two more that are cargo
 features, both on by default:
 
-- `zstd`: libzstd through the crate `zstd-safe`, both with a BSD licence.
+- `zstd`: libzstd through the crate `zstd-safe`, both with a BSD licence. The feature also
+  has the dictionaries for it: `src/dcz.rs` and `src/dictionaries.rs`, with the crates
+  `base64`, `rustix` and `sha2`, all under the MIT licence or Apache 2.0.
 - `brotli`: Google's encoder through the crate `brotlic`, both with the MIT licence.
 
 `licenses/` has the licence texts of the three C libraries. When a new version of one changes
@@ -151,10 +153,10 @@ ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py; compare-modes.py,
                         which compares configurations under the same traffic (--help)
 ci/unit/                unit tests of what needs no nginx: src/cache.rs, src/codec/,
-                        src/accept.rs, src/choose.rs, src/load.rs,
-                        src/types.rs, src/legacy/values.rs
-ci/fuzz/                fuzzers of src/cache.rs with src/codec/, and of src/accept.rs;
-                        regressions/ has inputs that failed
+                        src/accept.rs, src/choose.rs, src/dcz.rs, src/dictionaries.rs,
+                        src/load.rs, src/types.rs, src/legacy/values.rs
+ci/fuzz/                fuzzers of src/cache.rs with src/codec/, and of src/accept.rs with
+                        src/dcz.rs; regressions/ has inputs that failed
 ci/tools/               builds nginx, installs tools, checks memory, bumps versions,
                         makes the cost table
 ci/linter/              the linters, see its README

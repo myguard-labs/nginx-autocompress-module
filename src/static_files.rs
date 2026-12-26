@@ -28,24 +28,26 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
 
 use nginx_sys::{
-    NGX_CONF_TAKE1, NGX_CONF_UNSET_UINT, NGX_DECLINED, NGX_EACCES, NGX_ELOOP, NGX_EMLINK,
-    NGX_ENAMETOOLONG, NGX_ENOENT, NGX_ENOTDIR, NGX_ERROR, NGX_HTTP_GET, NGX_HTTP_HEAD,
-    NGX_HTTP_INTERNAL_SERVER_ERROR, NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MODULE, NGX_HTTP_NOT_FOUND,
-    NGX_HTTP_OK, NGX_LOG_CRIT, NGX_LOG_ERR, NGX_OK, ngx_array_push, ngx_buf_t, ngx_chain_t,
-    ngx_command_t, ngx_conf_enum_t, ngx_conf_set_enum_slot, ngx_conf_t, ngx_err_t, ngx_file_t,
-    ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
-    ngx_http_discard_request_body, ngx_http_handler_pt, ngx_http_map_uri_to_path,
-    ngx_http_module_t, ngx_http_output_filter, ngx_http_phases_NGX_HTTP_CONTENT_PHASE,
-    ngx_http_request_t, ngx_http_send_header, ngx_http_set_content_type,
-    ngx_http_set_disable_symlinks, ngx_http_set_etag, ngx_int_t, ngx_list_push, ngx_module_t,
-    ngx_open_cached_file, ngx_open_file_info_t, ngx_pcalloc, ngx_pmemalign, ngx_pnalloc,
-    ngx_pool_cleanup_t, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
+    NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_UNSET, NGX_CONF_UNSET_UINT, NGX_DECLINED, NGX_EACCES,
+    NGX_ELOOP, NGX_EMLINK, NGX_ENAMETOOLONG, NGX_ENOENT, NGX_ENOTDIR, NGX_ERROR, NGX_HTTP_GET,
+    NGX_HTTP_HEAD, NGX_HTTP_INTERNAL_SERVER_ERROR, NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MODULE,
+    NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_LOG_CRIT, NGX_LOG_ERR, NGX_OK, ngx_array_push, ngx_buf_t,
+    ngx_chain_t, ngx_command_t, ngx_conf_enum_t, ngx_conf_set_enum_slot, ngx_conf_set_flag_slot,
+    ngx_conf_t, ngx_err_t, ngx_file_t, ngx_flag_t, ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t,
+    ngx_http_core_main_conf_t, ngx_http_core_module, ngx_http_discard_request_body,
+    ngx_http_gzip_ok, ngx_http_handler_pt, ngx_http_map_uri_to_path, ngx_http_module_t,
+    ngx_http_output_filter, ngx_http_phases_NGX_HTTP_CONTENT_PHASE, ngx_http_request_t,
+    ngx_http_send_header, ngx_http_set_content_type, ngx_http_set_disable_symlinks,
+    ngx_http_set_etag, ngx_int_t, ngx_list_push, ngx_module_t, ngx_open_cached_file,
+    ngx_open_file_info_t, ngx_pcalloc, ngx_pmemalign, ngx_pnalloc, ngx_pool_cleanup_t, ngx_str_t,
+    ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::log::{LOG_BUFFER_SIZE, write_fmt};
 use ngx::ngx_string;
 
-use crate::filter::client_weights;
-use crate::{BLOCKS, Handler, current_conf, directive};
+use crate::accept::Weights;
+use crate::filter::{client_weights, dcz, loc_conf};
+use crate::{BLOCKS, Handler, current_conf, directive, ngx_http_autocompress_filter_module};
 use zstd_frame::{HEADER, Problem};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
@@ -99,6 +101,8 @@ struct LocConf {
     gzip: ngx_uint_t,
     /// Whether two clients can get another answer.
     varies: bool,
+    /// Let a matching client reach the dynamic dictionary filter.
+    dict_bypass: ngx_flag_t,
 }
 
 static mut VALUES: [ngx_conf_enum_t; 4] = [
@@ -112,7 +116,7 @@ const fn value(name: ngx_str_t, value: ngx_uint_t) -> ngx_conf_enum_t {
     ngx_conf_enum_t { name, value }
 }
 
-static mut COMMANDS: [ngx_command_t; 3] = [
+static mut COMMANDS: [ngx_command_t; 4] = [
     ngx_command_t {
         post: (&raw mut VALUES).cast(),
         ..directive(
@@ -131,6 +135,12 @@ static mut COMMANDS: [ngx_command_t; 3] = [
             offset_of!(LocConf, zstd),
         )
     },
+    directive(
+        ngx_string!("zstd_static_dict_bypass"),
+        BLOCKS | NGX_CONF_FLAG,
+        ngx_conf_set_flag_slot,
+        offset_of!(LocConf, dict_bypass),
+    ),
     ngx_command_t::empty(),
 ];
 
@@ -166,6 +176,7 @@ unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
         if let Some(conf) = conf.as_mut() {
             conf.zstd = NGX_CONF_UNSET_UINT;
             conf.brotli = NGX_CONF_UNSET_UINT;
+            conf.dict_bypass = NGX_CONF_UNSET;
         }
         conf.cast()
     }
@@ -199,10 +210,13 @@ unsafe extern "C" fn merge_loc_conf(
     // pass the same one twice, so there is only ever one reference.
     unsafe {
         let parent: *mut LocConf = parent.cast();
-        let (zstd, brotli) = ((*parent).zstd, (*parent).brotli);
+        let (zstd, brotli, dict_bypass) = ((*parent).zstd, (*parent).brotli, (*parent).dict_bypass);
         let conf = &mut *child.cast::<LocConf>();
         conf.zstd = inherited(conf.zstd, zstd);
         conf.brotli = inherited(conf.brotli, brotli);
+        if conf.dict_bypass == NGX_CONF_UNSET {
+            conf.dict_bypass = ngx_flag_t::from(dict_bypass == 1);
+        }
         if (conf.zstd, conf.brotli) == (OFF, OFF) {
             return ptr::null_mut();
         }
@@ -210,7 +224,10 @@ unsafe extern "C" fn merge_loc_conf(
         let values = [conf.zstd, conf.brotli, conf.gzip];
         conf.varies =
             values.contains(&ON) || values.iter().filter(|value| **value != OFF).count() > 1;
-        if conf.varies {
+        // The dynamic filter module has already merged this location.
+        let dynamic: *const crate::LocConf =
+            current_conf(cf, &raw const ngx_http_autocompress_filter_module).cast();
+        if conf.varies || (conf.dict_bypass == 1 && (*dynamic).dictionaries.has_dcz()) {
             // nginx sends Vary only if gzip_vary is on, and the core module's own merge is
             // done.
             let core = current_conf(cf, &raw const ngx_http_core_module);
@@ -339,6 +356,19 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
             return Ok(DECLINED);
         }
 
+        let client = client_weights((*r).headers_in.accept_encoding);
+        if conf.dict_bypass == 1 && ptr::eq(r, (*r).main) {
+            let dynamic = &*loc_conf(r);
+            if dynamic.dictionaries.has_dcz() {
+                // Include misses and pre-encoded sidecars in the same Vary contract.
+                autocompress_vary(r);
+                dynamic.dictionaries.vary(r).ok_or(NO_MEMORY)?;
+                if dcz(r, dynamic, &client).is_some() {
+                    return stock_gzip(r, conf.gzip);
+                }
+            }
+        }
+
         let mut path = ngx_str_t::empty();
         let mut root = 0;
         let end = ngx_http_map_uri_to_path(r, &mut path, &mut root, LONGEST_SUFFIX);
@@ -349,7 +379,7 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
 
         let mut preferred = None;
         let mut varies = false;
-        for (coding, rank) in ranked(r, conf).into_iter().flatten() {
+        for (coding, rank) in ranked(r, conf, &client).into_iter().flatten() {
             if preferred.is_some() && !rank.sends_alone() {
                 continue;
             }
@@ -383,13 +413,41 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
                 autocompress_vary(r);
             }
             probe.keep_for_response();
-            return send(r, coding, path, &mut info, conf.gzip);
+            return send(r, coding, path, &mut info, conf.gzip, true);
         }
         if varies {
             autocompress_vary(r);
         }
     }
     Ok(DECLINED)
+}
+
+/// Serve a gzip sidecar with the stock admission and validator on a dictionary hit.
+/// The stock location slot stays off. A clone can inherit it while output filters run.
+unsafe fn stock_gzip(r: *mut ngx_http_request_t, mode: ngx_uint_t) -> Result<ngx_int_t, Stop> {
+    // SAFETY: answer() checks the method, URI and main request before entering here.
+    unsafe {
+        match mode {
+            ON if ngx_http_gzip_ok(r) == OK => {}
+            ALWAYS => {}
+            _ => return Ok(DECLINED),
+        }
+        let mut path = ngx_str_t::empty();
+        let mut root = 0;
+        let end =
+            ngx_http_map_uri_to_path(r, &mut path, &mut root, Coding::Gzip.suffix().count_bytes());
+        if end.is_null() {
+            return Err(NO_MEMORY);
+        }
+        let original = end.offset_from(path.data) as usize;
+        set_suffix(&mut path, end, original, Coding::Gzip);
+        let mut info = zeroed();
+        let Some(probe) = open(r, Coding::Gzip, &mut path, &mut info)? else {
+            return Ok(DECLINED);
+        };
+        probe.keep_for_response();
+        send(r, Coding::Gzip, path, &mut info, mode, false)
+    }
 }
 
 /// # Safety
@@ -419,11 +477,14 @@ impl Rank {
 }
 
 /// The codings that the site has on, ranked best first. For equal ranks: zstd, Brotli, gzip.
-unsafe fn ranked(r: *mut ngx_http_request_t, conf: &LocConf) -> [Option<(Coding, Rank)>; 3] {
+unsafe fn ranked(
+    r: *mut ngx_http_request_t,
+    conf: &LocConf,
+    client: &Weights,
+) -> [Option<(Coding, Rank)>; 3] {
     // SAFETY: r is live, see the module comment.
     unsafe {
         let main = ptr::eq(r, (*r).main);
-        let client = client_weights((*r).headers_in.accept_encoding);
         let has_always = [conf.zstd, conf.brotli, conf.gzip].contains(&ALWAYS);
         let mut files = [
             (Coding::Zstd, conf.zstd, client.zstd),
@@ -683,6 +744,7 @@ unsafe fn send(
     path: ngx_str_t,
     info: &mut ngx_open_file_info_t,
     gzip_mode: ngx_uint_t,
+    coding_etag: bool,
 ) -> Result<ngx_int_t, Stop> {
     // SAFETY: r is live, see the module comment. The header and the body are in its pool, and
     // zeroed memory is a valid buffer and a valid file.
@@ -700,7 +762,11 @@ unsafe fn send(
         (*headers).content_length_n = info.size;
         (*headers).last_modified_time = info.mtime;
         let encoding = coding.name();
-        set_etag(r, encoding)?;
+        if coding_etag {
+            set_etag(r, encoding)?;
+        } else if ngx_http_set_etag(r) != OK {
+            return Err(NO_MEMORY);
+        }
         // The type is that of the name in the request, without the suffix.
         if ngx_http_set_content_type(r) != OK {
             return Err(NO_MEMORY);

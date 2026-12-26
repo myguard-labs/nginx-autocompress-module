@@ -19,6 +19,7 @@ fn parse(lines: &[&str]) -> [u16; 5] {
         zstd,
         br,
         identity,
+        ..
     } = weights(lines.iter().map(|line| line.as_bytes()));
     [gzip, deflate, zstd, br, identity]
 }
@@ -47,6 +48,41 @@ fn without_an_entry_there_is_only_the_plain_body() {
         (&[";q=1"], nothing),
         (&["compress, dcb, *x, gzipx, xgzip, x-br"], nothing),
         (&["zstdx, xzstd, zstd-x, x-zstd, brr, gzip-x"], nothing),
+    ]);
+}
+
+/// Fails if `*` counts for dcz, if one of the two takes the other's weight, or if dcz is not
+/// read as the other codings are.
+#[test]
+fn only_its_own_name_accepts_dcz() {
+    let dcz = |lines: &[&str]| weights(lines.iter().map(|line| line.as_bytes())).dcz;
+    for lines in [
+        &[][..],
+        &["*"],
+        &["*;q=1, zstd"],
+        &["zstd, dcb, xdcz, dczx, dc"],
+        &["*, dcz;q=0"],
+        &["dcz;q=0.000"],
+        &["dcz;q=2"],
+        &["dcz;level=1"],
+        &["dcz;q=0, dcz"],
+        &["dcz;q=0", "dcz;q=1"],
+    ] {
+        assert_eq!(dcz(lines), 0, "{lines:?}");
+    }
+    for (lines, weight) in [
+        (&["dcz"][..], HIGHEST),
+        (&["gzip, deflate, br, zstd, dcb, dcz"], HIGHEST),
+        (&["zstd", "*;q=0", "DCZ ; q=0.5"], 500),
+        (&["\tdcz;q=0.001 ,zstd"], LOWEST),
+        (&["dcz;q=0.2, dcz"], 200),
+    ] {
+        assert_eq!(dcz(lines), weight, "{lines:?}");
+    }
+    check(&[
+        (&["dcz"], [0, 0, 0, 0, LOWEST]),
+        (&["dcz;q=0, zstd;q=0.7"], [0, 0, 700, 0, LOWEST]),
+        (&["dcz;q=0.3, *;q=0.6"], [600; 5]),
     ]);
 }
 

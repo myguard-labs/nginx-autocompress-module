@@ -144,6 +144,7 @@ pub fn take(kind: Kind, reuse_limit: usize) -> Result<(Compressor, bool), CodecE
 /// a compressor that a reset does not clean is freed.
 pub fn put(mut compressor: Compressor, ended: bool, budget: usize) {
     let most = budget / IDLE_PART;
+    compressor.encoder.drop_dictionary();
     compressor.size = compressor.encoder.size();
     if !compressor.encoder.can_reset(ended) || compressor.size > most {
         return;

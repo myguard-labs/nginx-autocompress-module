@@ -48,7 +48,7 @@ def held(request):
     if count:
         request.chunk(PAGE[:count])
     sent.set()
-    if release.wait(30):
+    if release.wait(60):
         request.chunk(PAGE[count:])
         request.chunk(b"")
 

@@ -16,7 +16,7 @@ const LEVELS: core::ops::RangeInclusive<i32> = -7..=19;
 /// but RFC 9659 forbids more than 8 MiB in HTTP, and a client refuses the body then.
 const WINDOWS: core::ops::RangeInclusive<u8> = 10..=23;
 
-pub struct Zstd(CCtx<'static>);
+pub struct Zstd(pub(super) CCtx<'static>);
 
 impl Zstd {
     pub fn new(level: i32, window: u8) -> Result<Self, CodecError> {
@@ -83,11 +83,21 @@ impl Zstd {
 ///
 /// These are measured numbers. ci/unit/tests/allocation.rs compares.
 pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
+    // Tables that the body cannot fill are smaller, but only if libzstd knows the length.
+    let filled = (body != usize::MAX).then(|| window_for(window, body));
+    memory(level, window, body, filled)
+}
+
+/// The window in bytes. What a body cannot fill is not made.
+fn window_for(window: u8, body: usize) -> usize {
+    body.checked_next_power_of_two()
+        .map_or(1 << window, |all| all.clamp(1 << 10, 1 << window))
+}
+
+/// `most_memory()`, with the tables for `filled` bytes, or as large as the level has them.
+pub(super) fn memory(level: i32, window: u8, body: usize, filled: Option<usize>) -> usize {
     const KIB: usize = 1024;
-    // What a body cannot fill is not made.
-    let window = body
-        .checked_next_power_of_two()
-        .map_or(1 << window, |all| all.clamp(1 << 10, 1 << window));
+    let window = window_for(window, body);
     let tables = match level {
         // 0 is another name for 3.
         0 | 3 => 740,
@@ -107,19 +117,14 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
         17 | 18 => 49_200,
         _ => 82_000,
     } * KIB;
-    // For each byte of the window. Tables that the body cannot fill are smaller, but only if
-    // libzstd knows the length.
+    // For each byte that they are for.
     let each = match level {
         ..=4 => 12,
         5..=10 => 10,
         11 | 12 => 16,
         _ => 21,
     };
-    let tables = if body == usize::MAX {
-        tables
-    } else {
-        tables.min(each * window)
-    };
+    let tables = filled.map_or(tables, |filled| tables.min(filled.saturating_mul(each)));
     // Room for the best way through a block, which the high levels look for.
     let ways = if level > 10 { 118 * KIB } else { 0 };
     // The input and output that wait, and the parts found in a block.
@@ -129,6 +134,6 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
 }
 
 #[cold]
-fn error(code: usize) -> CodecError {
+pub(super) fn error(code: usize) -> CodecError {
     CodecError(get_error_name(code))
 }
