@@ -202,9 +202,10 @@ class Choice(Case):
 
 
 # The three modules must do the same here. All files have the same bytes and the same time, so
-# the whole answers must be equal but for the name of the coding.
+# the whole answers must be equal except for the coding name and its ETag suffix.
 SAME = PACKED["zst"]
 SAME_TIME = 1_700_000_000
+SAME_ETAG = f'"{SAME_TIME:x}-{len(SAME):x}"'
 SETTINGS = {
     "plain": "",
     "sendfile": "sendfile on; tcp_nopush on;",
@@ -264,10 +265,19 @@ class LikeGzipStatic(unittest.TestCase):
     def answer(self, server, kind, name, headers, method):
         """The answer and what it left in the error log, without what may differ."""
         start = len(server.log_text())
-        headers = {"Accept-Encoding": KINDS[kind][0], **headers}
+        coding = KINDS[kind][0]
+        headers = {"Accept-Encoding": coding, **headers}
+        if kind != "gz" and headers.get("If-None-Match") == SAME_ETAG:
+            headers["If-None-Match"] = f'{SAME_ETAG[:-1]}-{coding}"'
         response = fetch(server.port, f"/{kind}/{name}", headers, method=method)
         raw = re.sub(rb"\r\nDate: [^\r]*", b"", response.raw)
         raw = re.sub(rb"(\r\nContent-Encoding: )(zstd|br|gzip)\r", rb"\1it\r", raw)
+        if kind != "gz":
+            raw = re.sub(
+                rb'(\r\nETag: (?:W/)?"[0-9a-f]+-[0-9a-f]+)-' + coding.encode() + rb'("\r\n)',
+                rb"\1\2",
+                raw,
+            )
         raw = re.sub(rb"(\r\nLocation: http://[^/]*)/(zst|br|gz)/", rb"\1/it/", raw)
         # The separator of the parts of a range is a counter.
         if found := re.search(rb"boundary=(\d+)", raw):
@@ -292,8 +302,8 @@ class LikeGzipStatic(unittest.TestCase):
         ({"Range": "bytes=-5"}, "HEAD"),
         ({"Range": "bytes=9999999-"}, "GET"),
         ({"Range": "bytes=0-9", "If-Range": '"other"'}, "GET"),
-        ({"If-None-Match": f'"{SAME_TIME:x}-{len(SAME):x}"'}, "GET"),
-        ({"If-None-Match": f'"{SAME_TIME:x}-{len(SAME):x}"'}, "HEAD"),
+        ({"If-None-Match": SAME_ETAG}, "GET"),
+        ({"If-None-Match": SAME_ETAG}, "HEAD"),
         ({"If-Match": '"other"'}, "GET"),
         ({"If-Modified-Since": "Tue, 14 Nov 2023 22:13:20 GMT"}, "GET"),
         ({"If-Unmodified-Since": "Tue, 14 Nov 2000 22:13:20 GMT"}, "GET"),
@@ -391,6 +401,95 @@ for _setting in SETTINGS:
             self.every_file(setting, value)
 
         setattr(LikeGzipStatic, f"test_{_setting}_{_value}", _test)
+
+
+class StaticValidators(unittest.TestCase):
+    URI = "/validator.html"
+    CONTENT = b"Static ETag conformance fixture. A small document shared across normal HTTP co"
+    # Fixed codec output keeps length equality independent of the installed codec versions.
+    SIDECARS = {
+        "br": bytes.fromhex(
+            "8f2680537461746963204554616720636f6e666f726d616e636520666978747572652e20"
+            "4120736d616c6c20646f63756d656e7420736861726564206163726f7373206e6f726d61"
+            "6c204854545020636f03"
+        ),
+        "zstd": bytes.fromhex(
+            "28b52ffd04582d0200e244101690b56d00248689344e68b4eb81811465a0635fd71f736a"
+            "2f08218e0a57f3ccba562fb705e0771e26d372840af9c283dbd481637e9685ab26d57e14"
+            "196ea7ab8d00119cf0f2"
+        ),
+    }
+
+    def start(self, etag):
+        root = web_root(
+            {
+                "validator.html": self.CONTENT,
+                "validator.html.br": self.SIDECARS["br"],
+                "validator.html.zst": self.SIDECARS["zstd"],
+            },
+            self.addCleanup,
+        )
+        for suffix, coding in (("br", "br"), ("zst", "zstd")):
+            sidecar = root / f"validator.html.{suffix}"
+            os.utime(sidecar, (SAME_TIME, SAME_TIME))
+            stat = sidecar.stat()
+            self.assertEqual((stat.st_size, stat.st_mtime), (82, SAME_TIME))
+            self.assertEqual(KINDS[suffix][1](self.SIDECARS[coding]), self.CONTENT)
+        self.assertNotEqual(self.SIDECARS["br"], self.SIDECARS["zstd"])
+        return Nginx(f"brotli_static on; zstd_static on; etag {etag};", root, self.addCleanup)
+
+    def get(self, server, coding, headers=()):
+        return fetch(server.port, self.URI, {**accept(coding), **dict(headers)})
+
+    def check_full(self, response, coding):
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get("content-encoding"), coding)
+        self.assertEqual(response.body, self.SIDECARS[coding])
+
+    def test_validators_by_coding(self):
+        server = self.start("on")
+        tags = {}
+        for coding in self.SIDECARS:
+            response = self.get(server, coding)
+            self.check_full(response, coding)
+            tag = response.headers["etag"]
+            self.assertRegex(tag, r'^"[^"]+"$')
+            tags[coding] = tag
+
+        for coding, tag in tags.items():
+            for previous, validator in tags.items():
+                with self.subTest(header="If-None-Match", coding=coding, previous=previous):
+                    response = self.get(server, coding, {"If-None-Match": validator})
+                    if previous == coding:
+                        self.assertEqual(response.status, 304)
+                        self.assertEqual(response.body, b"")
+                    else:
+                        self.check_full(response, coding)
+                    self.assertEqual(response.headers.get("etag"), tag)
+
+                with self.subTest(header="If-Range", coding=coding, previous=previous):
+                    response = self.get(
+                        server, coding, {"Range": "bytes=0-7", "If-Range": validator}
+                    )
+                    self.assertEqual(response.headers.get("etag"), tag)
+                    if previous == coding:
+                        self.assertEqual(response.status, 206)
+                        self.assertEqual(response.headers.get("content-encoding"), coding)
+                        self.assertEqual(response.headers.get("content-range"), "bytes 0-7/82")
+                        self.assertEqual(response.body, self.SIDECARS[coding][:8])
+                    else:
+                        self.check_full(response, coding)
+                        self.assertNotIn("content-range", response.headers)
+
+        self.assertNotEqual(tags["br"], tags["zstd"])
+
+    def test_etag_off(self):
+        server = self.start("off")
+        for coding in self.SIDECARS:
+            with self.subTest(coding=coding):
+                response = self.get(server, coding)
+                self.check_full(response, coding)
+                self.assertNotIn("etag", response.headers)
 
 
 SKIPPED = struct.pack("<II", 0x184D2A5F, 32) + bytes(32)

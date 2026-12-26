@@ -40,7 +40,7 @@ use nginx_sys::{
     ngx_http_module_t, ngx_http_output_filter, ngx_http_phases_NGX_HTTP_CONTENT_PHASE,
     ngx_http_request_t, ngx_http_send_header, ngx_http_set_content_type,
     ngx_http_set_disable_symlinks, ngx_http_set_etag, ngx_int_t, ngx_list_push, ngx_module_t,
-    ngx_open_cached_file, ngx_open_file_info_t, ngx_pcalloc, ngx_pmemalign, ngx_str_t,
+    ngx_open_cached_file, ngx_open_file_info_t, ngx_pcalloc, ngx_pmemalign, ngx_pnalloc, ngx_str_t,
     ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::log::{LOG_BUFFER_SIZE, write_fmt};
@@ -566,6 +566,36 @@ fn read_at(file: &File, buffer: &mut [u8], place: u64) -> io::Result<usize> {
     }
 }
 
+/// Adds the coding to the core's quoted mtime-and-length tag before the header filters.
+unsafe fn set_etag(r: *mut ngx_http_request_t, coding: ngx_str_t) -> Result<(), Stop> {
+    // SAFETY: r and its pool are live. On success nginx either leaves etag unchanged
+    // (etag off) or adds a new quoted value in that pool. The coding name has static storage.
+    unsafe {
+        let previous = (*r).headers_out.etag;
+        if ngx_http_set_etag(r) != OK {
+            return Err(NO_MEMORY);
+        }
+        let etag = (*r).headers_out.etag;
+        if etag == previous {
+            return Ok(());
+        }
+        let value = (*etag).value;
+        let len = value.len + 1 + coding.len;
+        let data: *mut u8 = ngx_pnalloc((*r).pool, len).cast();
+        if data.is_null() {
+            return Err(NO_MEMORY);
+        }
+        let closing_quote = value.len - 1;
+        data.copy_from_nonoverlapping(value.data, closing_quote);
+        data.add(closing_quote).write(b'-');
+        data.add(value.len)
+            .copy_from_nonoverlapping(coding.data, coding.len);
+        data.add(len - 1).write(b'"');
+        (*etag).value = ngx_str_t { len, data };
+        Ok(())
+    }
+}
+
 /// Sends the file as it is.
 unsafe fn send(
     r: *mut ngx_http_request_t,
@@ -588,8 +618,10 @@ unsafe fn send(
         (*headers).status = NGX_HTTP_OK as ngx_uint_t;
         (*headers).content_length_n = info.size;
         (*headers).last_modified_time = info.mtime;
+        let encoding = coding.name();
+        set_etag(r, encoding)?;
         // The type is that of the name in the request, without the suffix.
-        if ngx_http_set_etag(r) != OK || ngx_http_set_content_type(r) != OK {
+        if ngx_http_set_content_type(r) != OK {
             return Err(NO_MEMORY);
         }
         let header: *mut ngx_table_elt_t = ngx_list_push(&raw mut (*headers).headers).cast();
@@ -599,7 +631,7 @@ unsafe fn send(
         header.write(ngx_table_elt_t {
             hash: 1,
             key: ngx_string!("Content-Encoding"),
-            value: coding.name(),
+            value: encoding,
             lowcase_key: ptr::null_mut(),
             next: ptr::null_mut(),
         });
