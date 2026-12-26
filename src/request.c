@@ -266,14 +266,16 @@ static ngx_int_t prepare_probe_headers(ngx_http_request_t *r,
 }
 
 /* Replay just nginx's headers filter for the 200. Its terminating filter does
- * not send anything. Even allocation failures restore the mutable state. */
+ * not send anything. Even allocation failures restore the mutable state.
+ * It runs on the saved bypass state, if there is one, and leaves there what a 200's
+ * bypass would see: add_header can evaluate a map that sets captures or variables. */
 ngx_int_t autocompress_probe_headers(ngx_http_request_t *r,
     ngx_http_output_header_filter_pt filter, ngx_uint_t (*fixed)(ngx_http_request_t *),
-    ngx_uint_t *no_transform) {
+    ngx_uint_t *no_transform, void *saved) {
     if (filter == NULL) {
         return NGX_ERROR;
     }
-    const autocompress_bypass_state_t *isolated = autocompress_save_bypass_state(r);
+    autocompress_bypass_state_t *isolated = saved ? saved : autocompress_save_bypass_state(r);
     if (isolated == NULL) {
         return NGX_ERROR;
     }
@@ -286,6 +288,7 @@ ngx_int_t autocompress_probe_headers(ngx_http_request_t *r,
         result = filter(r);
         if (result == NGX_OK) {
             *no_transform = fixed(r);
+            *isolated = bypass_state(r);
         }
     }
     r->headers_out = actual;

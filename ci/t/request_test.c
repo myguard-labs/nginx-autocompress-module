@@ -57,14 +57,23 @@ void *ngx_palloc(ngx_pool_t *pool, size_t size) {
 }
 
 ngx_int_t ngx_http_test_predicates(ngx_http_request_t *r, ngx_array_t *predicates) {
-    (void)r;
     (void)predicates;
-    return NGX_ERROR;
+#if (NGX_PCRE)
+    if (r->ncaptures != (r->variables[0].valid ? 0 : 2)) {
+        return NGX_ERROR;
+    }
+#endif
+    return r->variables[0].valid ? NGX_OK : NGX_DECLINED;
 }
 
 static ngx_int_t change_probe_headers(ngx_http_request_t *r) {
     ngx_str_set(&r->headers_out.cache_control->value, "public");
     r->variables[0].valid = 0;
+#if (NGX_PCRE)
+    static int captures[2];
+    r->captures = captures;
+    r->ncaptures = 2;
+#endif
     r->expect_trailers = 1;
     return NGX_OK;
 }
@@ -73,7 +82,9 @@ static ngx_uint_t probe_saw_public(ngx_http_request_t *r) {
     return ngx_strcmp(r->headers_out.cache_control->value.data, "public") == 0;
 }
 
-static int check_headers_probe(void) {
+/* "keep" is for a location with a bypass, which has a saved state: the bypass sees what
+ * the replayed filter changed, or what was saved if the replay fails. */
+static int check_headers_probe(ngx_uint_t keep) {
     ngx_http_request_t probe = {0};
     ngx_http_core_main_conf_t core = {0};
     void *main_conf[] = {&core};
@@ -90,23 +101,33 @@ static int check_headers_probe(void) {
     headers->last = &headers->part;
 
     int faults = 0;
+    ngx_array_t condition = {0};
+    ngx_array_t *const conditions[] = {&condition};
     size_t capacity = sizeof(allocations) / sizeof(*allocations);
-    for (allocation_limit = 0; allocation_limit <= capacity; allocation_limit++) {
+    for (size_t limit = keep ? 2 : 0; limit <= capacity; limit++) {
         ngx_uint_t fixed = 0;
+        allocation_limit = capacity;
+        void *saved = keep ? autocompress_save_bypass_state(&probe) : NULL;
+        allocation_limit = limit;
         ngx_int_t result = autocompress_probe_headers(&probe, change_probe_headers,
-            probe_saw_public, &fixed);
-        ngx_uint_t complete = allocation_limit == capacity;
+            probe_saw_public, &fixed, saved);
+        ngx_uint_t complete = limit == capacity;
+        ngx_int_t seen = keep ? (complete ? NGX_DECLINED : NGX_OK) : NGX_ERROR;
+        faults += autocompress_probe_bypasses(&probe, conditions, 1, saved) != seen;
         faults += result != (complete ? NGX_OK : NGX_ERROR) || fixed != complete;
         faults += probe.headers_out.cache_control != &header || headers->part.elts != &header;
         faults += headers->part.nelts != 1 || headers->last != &headers->part;
         faults += probe.variables != &variable || !variable.valid || probe.expect_trailers;
         faults += ngx_strcmp(header.value.data, "no-transform") != 0;
+#if (NGX_PCRE)
+        faults += probe.captures != NULL || probe.ncaptures != 0;
+#endif
         while (allocated != 0) {
             free(allocations[--allocated]);
         }
     }
     if (faults) {
-        printf("headers probe: %d faults\n", faults);
+        printf("headers probe, keep %d: %d faults\n", (int)keep, faults);
     }
     return faults;
 }
@@ -208,7 +229,8 @@ int main(void) {
     }
     faults += calls != 12 || wrong_header != 0;
     faults += check_pause();
-    faults += check_headers_probe();
+    faults += check_headers_probe(0);
+    faults += check_headers_probe(1);
 
 #if (NGX_HTTP_DEGRADATION)
     answer = NGX_OK;

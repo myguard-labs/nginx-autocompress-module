@@ -25,12 +25,13 @@ use nginx_sys::{
 };
 
 unsafe extern "C" {
-    fn autocompress_save_bypass_state(r: *mut ngx_http_request_t) -> *const c_void;
+    fn autocompress_save_bypass_state(r: *mut ngx_http_request_t) -> *mut c_void;
     fn autocompress_probe_headers(
         r: *mut ngx_http_request_t,
         headers_filter: ngx_http_output_header_filter_pt,
         fixed: unsafe extern "C" fn(*mut ngx_http_request_t) -> ngx_uint_t,
         result: *mut ngx_uint_t,
+        bypass_state: *mut c_void,
     ) -> ngx_int_t;
 }
 
@@ -146,6 +147,7 @@ unsafe extern "C" fn before_headers(r: *mut ngx_http_request_t) -> ngx_int_t {
                     HEADERS,
                     crate::filter::has_no_transform,
                     &mut fixed,
+                    bypass_state(r),
                 );
                 slot.write(ptr::null_mut());
                 if result == NGX_OK as ngx_int_t {
@@ -227,7 +229,7 @@ struct Page {
     length: off_t,
     content_type: ngx_str_t,
     type_len: usize,
-    bypass_state: *const c_void,
+    bypass_state: *mut c_void,
     no_transform: Cell<Option<bool>>,
 }
 
@@ -239,7 +241,7 @@ impl Page {
                 length: (*r).headers_out.content_length_n,
                 content_type: (*r).headers_out.content_type,
                 type_len: (*r).headers_out.content_type_len,
-                bypass_state: ptr::null(),
+                bypass_state: ptr::null_mut(),
                 no_transform: Cell::new(None),
             }
         }
@@ -291,8 +293,10 @@ pub unsafe fn with_page<T>(r: *mut ngx_http_request_t, test: impl FnOnce() -> T)
     }
 }
 
-/// The variable state from before conditional processing, for use within with_page().
-pub unsafe fn bypass_state(r: *mut ngx_http_request_t) -> *const c_void {
+/// The variables and captures for the bypass of the 200, for use within with_page(): from
+/// before conditional processing, and after the probe as nginx's headers filter leaves them.
+/// Null without a bypass, or without the memory for this.
+pub unsafe fn bypass_state(r: *mut ngx_http_request_t) -> *mut c_void {
     // SAFETY: r is live and with_page() uses the snapshot in the synchronous header chain.
     unsafe { (*(*place(r)).cast::<Page>()).bypass_state }
 }

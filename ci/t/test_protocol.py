@@ -427,6 +427,71 @@ class NotModified(unittest.TestCase):
         wait_for(logged, "the conditional access log")
         self.assertEqual(capture_log.read_text().splitlines(), ["conditional"])
 
+    @unittest.skipIf(CODING == "gzip", "a directive of autocompress on")
+    def test_bypass_sees_what_the_headers_filter_changed(self):
+        """A regex map that add_header evaluates sets captures, which are for the 200 what the
+        bypass reads. The 304 needs those of its 200, and keeps its own for itself."""
+        # The location's capture, the map, the condition, whether the 200 is compressed, and
+        # the value of the condition's variable in the 304.
+        cases = {
+            "plain": ("x(0)", "$uri", "~[.](html)$ seen;", "$1", False, "html"),
+            "coded": ("(x)0", "$uri", "~x(0)[.] seen;", "$1", True, "0"),
+            "named": ("x(?<n>0)", "$uri", "~[.](?<n>html)$ seen;", "$n", False, "html"),
+            "plain200": ("x(0)", "$status", "~^(2)00$ page; ~^3(0)4$ none;", "$1", False, "0"),
+            "coded200": ("(x)0", "$status", "~^2(0)0$ page; ~^(3)04$ none;", "$1", True, "3"),
+        }
+        rules = {"own": f"{ON} autocompress_bypass", "zstd": f"{ON} zstd_bypass"}
+        if CODING == "zstd":
+            rules["legacy"] = "autocompress off; zstd on; zstd_bypass"
+        root = web_root({"page.html": PAGE}, self.addCleanup)
+        log = root / "values.log"
+        maps, locations = "", ""
+        for name, (pattern, source, lines, variable, _, _) in cases.items():
+            maps += f'map {source} $probe_{name} {{ {lines} default ""; }}\n'
+            # log_format takes no captures.
+            maps += f"map {variable} $value_{name} {{ default {variable}; }}\n"
+            maps += f'log_format {name} "$http_x_case $value_{name}";\n'
+            for rule, directive in rules.items():
+                locations += f"""
+                    location ~ "^/{rule}/{name}/{pattern}[.]html$" {{
+                        alias {root}/page.html;
+                        add_header X-Probe $probe_{name};
+                        add_header X-Value {variable};
+                        access_log {log} {name};
+                        {directive} {variable};
+                    }}
+                """
+        server = Nginx(locations, root, self.addCleanup, outer=maps)
+        logged = []
+        for name, (*_, coded, value) in cases.items():
+            for rule in rules:
+                path = f"/{rule}/{name}/x0.html"
+                full = fetch(server.port, path, {**ACCEPT, "X-Case": "full"})
+                tag = full.headers["etag"]
+                with self.subTest(path, status=200):
+                    self.assertEqual(full.status, 200)
+                    self.assertEqual(
+                        full.headers.get("content-encoding"), CODING if coded else None
+                    )
+                    self.assertEqual(tag.startswith("W/"), coded)
+                for method in ("GET", "HEAD"):
+                    case = f"{method}{path}"
+                    again = {**ACCEPT, "If-None-Match": tag, "X-Case": case}
+                    response = fetch(server.port, path, again, method=method)
+                    logged.append(f"{case} {value}")
+                    with self.subTest(path, status=304, method=method):
+                        self.assertEqual((response.status, response.wire), (304, b""))
+                        self.assertEqual(response.headers["x-value"], value)
+                        self.assertEqual(response.headers["etag"], tag)
+                        self.assertEqual(response.headers.get("vary"), full.headers.get("vary"))
+
+        def lines_of_304():
+            lines = log.read_text().splitlines()
+            return [line for line in lines if not line.startswith("full ")]
+
+        wait_for(lambda: len(lines_of_304()) == len(logged), "the log of every 304")
+        self.assertEqual(sorted(lines_of_304()), sorted(logged))
+
     @unittest.skipUnless(CODING in ("br", "zstd"), "Brotli and zstd legacy directives")
     def test_legacy(self):
         self.check("/legacy/page.html", ACCEPT, coded=True, varies=True)
