@@ -15,8 +15,9 @@ The verdict is about two figures, each against the best fixed setting for it:
           loopback, plus the time that the bytes of the response take on that link
   full    requests per second
 
-The automatic mode holds if it is worse in neither by more than 5%. Both are the median
-over the rounds of the ratio within one round. There is no conclusion if the rounds
+The automatic mode holds if it is worse in neither by more than 5% relative to the
+fixed setting. Both comparisons use the median of the relative differences within
+each round. There is no conclusion if the rounds
 spread more (their quartiles) than that median is away from the 5% line, or if the
 clients did not keep the worker of the full server busy.
 
@@ -372,8 +373,8 @@ def judge(results, auto):
         sign = -1 if higher else 1
         best = min(fixed, key=lambda name: sign * median(results[name][scenario], key))
         pairs = zip(results[auto][scenario], results[best][scenario], strict=True)
-        # Above 1 is worse.
-        ratios = [(b[key] / a[key]) if higher else (a[key] / b[key]) for a, b in pairs]
+        # Above 1 is worse. Measure throughput loss relative to the fixed setting.
+        ratios = [1 + (b[key] - a[key]) / b[key] if higher else a[key] / b[key] for a, b in pairs]
         low, middle, high = statistics.quantiles(ratios, n=4, method="inclusive")
         busy = min(median(results[name][scenario], "busy") for name in (auto, best))
         if scenario == FULL and busy < BUSY:
