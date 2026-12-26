@@ -94,7 +94,7 @@ higher `identity` weight selects the plain body. The [master recipe](#master-rec
 #### AC-53 module layout
 
 In the pinned AC-53 snapshot, one `load_module` line loads the filter, a configuration module, and a static
-content handler. The configuration module in `AC-53: src/legacy.rs` sees settings before nginx's gzip merge, while it can still distinguish
+content handler. The configuration module in AC-53 `./src/legacy.rs` sees settings before nginx's gzip merge, while it can still distinguish
 an explicit `off` from an unset flag. The filter uses the merged values in `src/lib.rs`. The
 content handler in `src/static_files.rs` handles files compressed in advance.
 
@@ -301,6 +301,7 @@ later data frames in a concatenated file. Prepare and validate the sidecars when
 
 This complete master example enables fixed-selection compression. The child location uses the module's gzip
 replacement at a fixed level. Set the module path for your nginx build and the document root for your site.
+The inline MIME map covers HTML, CSS and JavaScript. Use your site's full MIME map when serving other file types.
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
@@ -309,7 +310,14 @@ pid logs/nginx.pid;
 events {}
 
 http {
+    types {
+        text/html html;
+        text/css css;
+        text/javascript js;
+    }
+
     autocompress on;
+    autocompress_types text/css text/javascript;
     autocompress_codings zstd br gzip deflate;
     autocompress_gzip_level 2;
 
@@ -334,8 +342,8 @@ for the full configuration.
 
 #### AC-53 directives
 
-An AC-53 build uses `autocompress on;` for adaptive selection. Omit the master-specific `autocompress_gzip_level`
-line when using the example with AC-53. The gzip level in the compatibility location still applies there.
+An AC-53 build uses `autocompress on;` for adaptive selection. Omit the master-specific `autocompress_types`
+and `autocompress_gzip_level` lines with AC-53. The gzip level in the compatibility location still applies there.
 
 | Directive | Where and what it changes |
 | --- | --- |
@@ -439,8 +447,8 @@ establishes a particular behavior.
 | Configuration parsing and coexistence with stock gzip | `test_config.py`, `test_coexist.py` |
 | AC-53 legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
-| Header-based guard, cache variants, and sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
-| Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py`, `test_memory.py`, `ci/unit/tests/allocation.rs`, `AC-53: ci/unit/tests/reserve.rs` |
+| Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
+| Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py`, `test_memory.py`, `ci/unit/tests/allocation.rs`, AC-53 `./ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
@@ -451,11 +459,11 @@ load sampling and zstd frame-header limits. The fuzz targets in `ci/fuzz/` exerc
 and use and reuse of partial buffers. Sanitizer and Valgrind workflows exercise the server and its C
 dependencies via `ci/tools/memcheck.py`.
 
-**AC-53 evidence for the inspected content.** The local candidate run reported passing automatic, legacy,
-autocompress, static, coexistence and slice suites with mainline, stable, nginx 1.26.3 and Angie. The
-autocompress suite recorded one skip on each of stable, oldest and Angie. Clippy, unit and lint passed.
-The prior run report lists 19 red controls. The gzip byte-for-byte comparison against master and CI Deep
-checks remain unverified on this candidate. This is local evidence, with review findings still open.
+**AC-53 local test snapshot, 2026-12-26.** The run reported passing automatic, legacy, autocompress,
+static, coexistence and slice suites with mainline, stable, nginx 1.26.3 and Angie. The autocompress suite
+recorded one skip on each of stable, nginx 1.26.3 and Angie. Clippy, unit and lint passed. The run recorded
+19 failing negative controls. The gzip byte-for-byte comparison against master and the complete CI Deep run
+were outside this run's scope.
 
 ### Performance evidence
 
@@ -492,11 +500,11 @@ paths in the tables are relative to the AC-53 snapshot identified above.
 | --- | --- | --- |
 | A complete encoded body decodes to the original. An encoder failure or a stalled operation must take the error path. | `src/filter.rs`, `src/codec/mod.rs` | `ci/t/test_body.py`, `ci/unit/src/contract.rs` |
 | Each encoder has one active owner. A reused encoder must match the plan and be safe to reset. | `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_cache.py`, `ci/fuzz/` |
-| On master, fixed selection breaks equal client weights by site order. AC-53 applies its cost model after selecting the highest eligible coding weight. | `src/accept.rs`, `src/choose.rs`, `src/filter.rs` | `ci/unit/tests/accept.rs`, `ci/unit/tests/choose.rs`, `AC-53: ci/t/test_automatic.py` |
+| On master, fixed selection breaks equal client weights by site order. AC-53 applies its cost model after selecting the highest eligible coding weight. | `src/accept.rs`, `src/choose.rs`, `src/filter.rs` | `ci/unit/tests/accept.rs`, `ci/unit/tests/choose.rs`, AC-53 `./ci/t/test_automatic.py` |
 | Dynamic negotiation sets Vary on the eligible code paths, including a negotiated plain response. Check transformed metadata, conditional responses and static handling separately. | `src/filter.rs`, `src/request.c`, `src/static_files.rs` | `ci/t/test_header.py`, `ci/t/test_proxy_cache.py`, `ci/t/test_static.py` |
 | The dynamic filter bypasses protected bodies. Stock gzip must see the same decision when the module suppresses it. | `src/filter.rs`, `src/request.c` | `ci/t/test_header.py`, `ci/t/test_breach_guard.py` |
-| Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, `AC-53: ci/t/test_legacy.py`, `AC-53: ci/unit/tests/reserve.rs` |
-| For AC-53, preserve the legacy directives that affect eligibility, distinguish explicit and inherited settings, and exercise each runtime limit and startup notice. | `src/lib.rs`, `AC-53: src/legacy.rs`, `AC-53: src/legacy/values.rs` | `AC-53: ci/t/test_legacy.py`, `AC-53: ci/unit/tests/legacy.rs` |
+| Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, AC-53 `./ci/t/test_legacy.py`, AC-53 `./ci/unit/tests/reserve.rs` |
+| For AC-53, preserve the legacy directives that affect eligibility, distinguish explicit and inherited settings, and exercise each runtime limit and startup notice. | `src/lib.rs`, AC-53 `./src/legacy.rs`, AC-53 `./src/legacy/values.rs` | AC-53 `./ci/t/test_legacy.py`, AC-53 `./ci/unit/tests/legacy.rs` |
 | The dynamic zstd encoder stays within an 8 MiB window. The static path rejects disallowed windows and known dictionary IDs in the first data frame. | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/unit/tests/zstd_frame.rs`, `ci/t/test_static.py` |
 | Preserve the build's symbol isolation and allocation failure controls. | `build.rs`, `deny.toml`, `src/lib.rs` | `ci/tools/check-symbols.sh`, `ci/unit/tests/allocation.rs` |
 
@@ -505,9 +513,9 @@ paths in the tables are relative to the AC-53 snapshot identified above.
 | Area | Start with |
 | --- | --- |
 | nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables |
-| Compatibility | `AC-53: src/legacy.rs` for legacy directives, variables, startup notices and dictionary placeholders, `AC-53: src/legacy/values.rs` for ranges and inheritance |
-| Negotiation and policy | `src/accept.rs` for weights, `AC-53: src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, `AC-53: src/forced.rs` for test overrides |
-| Worker state | `AC-53: src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
+| Compatibility | AC-53 `./src/legacy.rs` for legacy directives, variables, startup notices and dictionary placeholders, AC-53 `./src/legacy/values.rs` for ranges and inheritance |
+| Negotiation and policy | `src/accept.rs` for weights, AC-53 `./src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, AC-53 `./src/forced.rs` for test overrides |
+| Worker state | AC-53 `./src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |
 
@@ -518,6 +526,8 @@ next to `ci/t/test_static.py`. A change to a codec should exercise boundary buff
 allocation failures as well as a successful response.
 
 ### CI script map
+
+These scripts are in `ci/tools/`.
 
 | Area | Scripts |
 | --- | --- |
@@ -534,7 +544,7 @@ Run the guide and spelling checks from the repository root.
 ```sh
 ci/linter/lint-docs.sh
 ci/linter/lint-spelling.sh docs/README.md
-git diff --check
+git diff --check "$(git merge-base HEAD origin/master)"
 ```
 
 With a matching test server and module already built, check the complete configuration example in this guide.
