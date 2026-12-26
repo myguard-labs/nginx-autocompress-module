@@ -25,6 +25,11 @@ name = "zstd"
 path = "src/zstd.rs"
 test = false
 
+[[bin]]
+name = "frame"
+path = "src/frame.rs"
+test = false
+
 # As in the module's Cargo.toml, but on.
 [features]
 default = ["brotli", "zstd"]

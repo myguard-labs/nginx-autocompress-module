@@ -24,7 +24,7 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static upstream)
+REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static upstream readme)
 # Those that also run for the other codings, see ci/t/codings.py. deflate only has headers of
 # its own.
 CODED_TESTS=({zstd,br}:{body,slice,header,http2,protocol} deflate:{header,protocol})
@@ -221,10 +221,11 @@ stage_fuzz() {
     fuzz_target compressor .build/corpus ci/fuzz/regressions "$seconds"
     fuzz_target brotli .build/corpus-brotli ci/fuzz/regressions/brotli "$seconds"
     fuzz_target zstd .build/corpus-zstd ci/fuzz/regressions/zstd "$seconds"
-    # A small parser, for which ten minutes is enough. The compressor also reads the files
+    # Small parsers, for which ten minutes is enough. The compressor also reads the files
     # in the subdirectories, which does no harm.
     [ "$seconds" -le 600 ] || seconds=600
     fuzz_target accept .build/corpus-accept ci/fuzz/regressions/accept "$seconds"
+    fuzz_target frame .build/corpus-frame ci/fuzz/regressions/frame "$seconds"
 }
 
 # fuzz_target <program> <corpus> <inputs that failed before> <seconds>

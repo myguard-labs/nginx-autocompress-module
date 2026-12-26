@@ -124,15 +124,14 @@ class Nginx:
                 return
         raise RuntimeError(f"nginx did not start:\n{self.log_text()}")
 
-    def _start(self, http, root, module, listen, outer):
+    def _config(self, http, root, module, listen, outer):
+        """The text of nginx.conf. It must have the port, the log and "daemon off"."""
         temp = "".join(
             f"{name}_temp_path {self.work}/{name};\n"
             for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi")
         )
-        config = self.work / "nginx.conf"
         directives = "\n".join((outer, http))
-        config.write_text(
-            f"""{f"load_module {module_for(directives)};" if module else ""}
+        return f"""{f"load_module {module_for(directives)};" if module else ""}
 daemon off;
 {"user root;" if os.geteuid() == 0 else ""}
 worker_processes 1;
@@ -152,9 +151,12 @@ http {{
     }}
 }}
 """
-        )
+
+    def _start(self, *config):
+        path = self.work / "nginx.conf"
+        path.write_text(self._config(*config))
         self.process = subprocess.Popen(
-            [NGINX_BIN, "-p", self.work, "-c", config, "-e", self.log],
+            [NGINX_BIN, "-p", self.work, "-c", path, "-e", self.log],
             stderr=subprocess.DEVNULL,
             # A group of its own, so that the workers can be killed with the master.
             # A Ctrl-C does not reach it then: atexit stops it.
