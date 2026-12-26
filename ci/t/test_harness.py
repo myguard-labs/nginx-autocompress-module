@@ -389,5 +389,54 @@ class FreeMemory(unittest.TestCase):
         self.assertEqual(self.free("/system.slice/docker-1.scope", {"": 1100}), 1000)
 
 
+class CompareModesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.judge = staticmethod(
+            runpy.run_path(str(Path(__file__).with_name("compare-modes.py")))["judge"]
+        )
+
+    def verdict(self, *, rps=(100,) * 5, link=100, busy=1):
+        results = {
+            "auto": {
+                "quiet": [{"link": link, "busy": 1}] * 5,
+                "full": [{"rps": value, "busy": busy} for value in rps],
+            },
+            "fixed": {
+                "quiet": [{"link": 100, "busy": 1}] * 5,
+                "full": [{"rps": 100, "busy": 1}] * 5,
+            },
+        }
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            status = self.judge(results, "auto")
+        return status, output.getvalue()
+
+    def test_full_throughput_margin(self):
+        for rps, expected, difference in (
+            (95, 0, "5.0% worse"),
+            (94, 1, "6.0% worse"),
+            (106, 0, "6.0% better"),
+        ):
+            with self.subTest(rps=rps):
+                status, output = self.verdict(rps=(rps,) * 5)
+                self.assertEqual(status, expected, output)
+                self.assertIn(f"requests per second: {difference} than fixed", output)
+
+    def test_quiet_latency_margin(self):
+        for link, expected in ((104, 0), (105, 0), (106, 1)):
+            with self.subTest(link=link):
+                status, output = self.verdict(link=link)
+                self.assertEqual(status, expected, output)
+
+    def test_full_inconclusive(self):
+        status, output = self.verdict(busy=0.89)
+        self.assertEqual(status, 2, output)
+        self.assertIn("the worker was only 89% busy", output)
+
+        status, output = self.verdict(rps=(90, 90, 95, 100, 100))
+        self.assertEqual(status, 2, output)
+        self.assertIn("the rounds differ too much", output)
+
+
 if __name__ == "__main__":
     unittest.main()
