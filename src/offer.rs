@@ -99,13 +99,13 @@ impl Store {
                 DictionaryLine::File(file, list) => {
                     if list.is_null() {
                         store.lists.push(Box::default());
-                        *list = store
-                            .lists
-                            .last_mut()
-                            .map_or(ptr::null_mut(), |list| &raw mut **list);
+                        if let Some(new) = store.lists.last_mut() {
+                            *list = &raw mut **new;
+                        }
                     }
                     let hash = (!file.hash.is_empty()).then(|| file.hash.as_bytes());
-                    let added = (**list).add(&mut store.loader, path(&file.path), hash)?;
+                    let list = list.as_mut().ok_or("no memory")?;
+                    let added = list.add(&mut store.loader, path(&file.path), hash)?;
                     if added.exceeds_window() {
                         ngx_conf_log_error!(
                             NGX_LOG_WARN,
