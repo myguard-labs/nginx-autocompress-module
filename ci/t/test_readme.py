@@ -25,7 +25,7 @@ import unittest
 from http.client import HTTPConnection
 from pathlib import Path
 
-from harness import GZIP, MAX_RESPONSE, MODULE_SO, NGINX_BIN, Nginx, free_port, gunzip
+from harness import GZIP, MAX_RESPONSE, MODULE_SO, NGINX_BIN, Nginx, Upstream, free_port, gunzip
 
 ROOT = Path(__file__).resolve().parents[2]
 README = Path(os.environ.get("README", ROOT / "README.md"))
@@ -46,6 +46,7 @@ MODULE_BASENAME = "libngx_http_autocompress_filter_module.so"
 SERVER = re.compile(r"^([ \t]*)server[ \t]*\{", re.MULTILINE)
 EXAMPLE_HOST = "readme-example.test"
 SITE_HOST = "packaged-site.test"
+EXAMPLE_PROXY = re.compile(r"^([ \t]*proxy_pass[ \t]+http://127\.0\.0\.1:)8080(?=[ \t]*;)", re.M)
 
 
 def packaged(distribution):
@@ -189,7 +190,11 @@ class Readme(unittest.TestCase):
                     self.check(distribution, recipe)
 
     def check(self, distribution, recipe):
-        lines = (distribution, recipe.without(distribution), recipe.site)
+        site = recipe.site
+        if EXAMPLE_PROXY.search(site):
+            upstream = Upstream({"": self.reply_without_accept_encoding}, self.addCleanup)
+            site = EXAMPLE_PROXY.sub(rf"\g<1>{upstream.port}", site)
+        lines = (distribution, recipe.without(distribution), site)
         self.assertIsNone(refusal(*lines))
         example = bool(SERVER.search(lines[1]))
         host = EXAMPLE_HOST if example else SITE_HOST
@@ -201,6 +206,13 @@ class Readme(unittest.TestCase):
                 self.check_response(nginx.port, "unknown.test", SITE_HOST, False)
         finally:
             nginx.stop()
+
+    @staticmethod
+    def reply_without_accept_encoding(request):
+        if request.headers.get("Accept-Encoding") is None:
+            request.reply(PAGE)
+        else:
+            request.reply(b"Unexpected Accept-Encoding", status=400)
 
     def check_response(self, port, host, server, compresses):
         connection = HTTPConnection("127.0.0.1", port, timeout=30)
