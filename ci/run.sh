@@ -24,7 +24,7 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress slice static)
+REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static)
 # Those that also run for the other codings, see ci/t/codings.py. deflate only has headers of
 # its own.
 CODED_TESTS=({zstd,br}:{body,slice,header,http2,protocol} deflate:{header,protocol})
@@ -33,7 +33,7 @@ PART_MIB=768
 
 stage_build() {
     ./ci/tools/build-nginx.sh
-    cargo build --locked --release
+    build_module "$MODULE_SO" cargo build --locked --release
     ./ci/tools/check-symbols.sh
 }
 
@@ -41,7 +41,7 @@ stage_clippy() {
     cargo clippy --locked --workspace --all-targets -- -D warnings
     # zstd and Brotli are features: without one or both the module builds too.
     local features
-    for features in "" brotli zstd; do
+    for features in "" brotli zstd brotli,zstd,test-directive; do
         cargo clippy --locked --no-default-features --features "$features" -- -D warnings
     done
     # The oldest Rust that Cargo.toml promises.
@@ -128,9 +128,11 @@ run_parts() {
     trap - EXIT INT TERM
 }
 
-# with_filters <command>...: the zstd and brotli modules, and then the command.
+# with_filters <command>...: the zstd and brotli modules, and then the command. Two parts
+# need them: the second one waits, and finds them built.
 with_filters() {
-    ./ci/tools/build-filter.sh zstd brotli
+    mkdir -p .build
+    flock .build/filters.lock ./ci/tools/build-filter.sh zstd brotli
     "$@"
 }
 
@@ -142,8 +144,8 @@ stage_test() {
     # The request tests first: all but one are short, so the builds start soon.
     local variants variant name jobs compile parts=()
     for name in "${REQUEST_TESTS[@]}"; do
-        # Only coexist loads the other modules, so only it waits for their build.
-        if [ "$name" = coexist ]; then
+        # Only these load the other modules, so only they wait for their build.
+        if [[ $name =~ ^(coexist|legacy)$ ]]; then
             parts+=("with_filters python3 ci/t/test_$name.py")
         else
             parts+=("python3 ci/t/test_$name.py")
@@ -195,12 +197,12 @@ stage_valgrind() {
 stage_asan() {
     ./ci/tools/build-nginx.sh plain asan
     ./ci/tools/build-filter.sh zstd brotli
+    local module="$ROOT/target/asan/$TARGET/release/${MODULE_SO##*/}"
     NGINX_BUILD_DIR="$NGINX_DIR-asan/objs" CARGO_TARGET_DIR="$ROOT/target/asan" \
         CC=clang CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g" \
         RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 \
-        cargo "+$RUST_NIGHTLY" build --locked --release --target "$TARGET"
-    NGINX_BIN="$NGINX_DIR-asan/objs/${NGINX_BIN##*/}" \
-        MODULE_SO="$ROOT/target/asan/$TARGET/release/${MODULE_SO##*/}" \
+        build_module "$module" cargo "+$RUST_NIGHTLY" build --locked --release --target "$TARGET"
+    NGINX_BIN="$NGINX_DIR-asan/objs/${NGINX_BIN##*/}" MODULE_SO="$module" \
         python3 ci/tools/memcheck.py asan
 }
 
@@ -251,16 +253,17 @@ stage_coverage() {
     local dir="$ROOT/target/coverage" tools
     tools="$(rustc --print target-libdir)/../bin"
     export LLVM_PROFILE_FILE="$dir/profiles/%p-%m.profraw"
-    CARGO_TARGET_DIR="$dir" RUSTFLAGS=-Cinstrument-coverage cargo build --locked --release
+    local MODULE_SO="$dir/release/${MODULE_SO##*/}"
+    CARGO_TARGET_DIR="$dir" RUSTFLAGS=-Cinstrument-coverage \
+        build_module "$MODULE_SO" cargo build --locked --release
     # The build scripts wrote profiles too.
     rm -rf "$dir/profiles"
-    local MODULE_SO="$dir/release/${MODULE_SO##*/}"
     ./ci/tools/build-filter.sh zstd brotli
     request_tests
     "$tools/llvm-profdata" merge -sparse "$dir"/profiles/*.profraw -o "$dir/all.profdata"
-    "$tools/llvm-cov" report "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT/src" |
+    "$tools/llvm-cov" report "$MODULE_SO" -object="${MODULE_SO%/*}/testing/${MODULE_SO##*/}" -instr-profile="$dir/all.profdata" "$ROOT/src" |
         tee "$dir/report.txt"
-    "$tools/llvm-cov" show "$MODULE_SO" -instr-profile="$dir/all.profdata" "$ROOT/src" \
+    "$tools/llvm-cov" show "$MODULE_SO" -object="${MODULE_SO%/*}/testing/${MODULE_SO##*/}" -instr-profile="$dir/all.profdata" "$ROOT/src" \
         >"$dir/lines.txt"
 }
 

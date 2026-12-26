@@ -21,6 +21,7 @@ from harness import (
     Upstream,
     connect,
     fetch,
+    module_for,
     read_all,
     wait_for,
     web_root,
@@ -33,7 +34,7 @@ NOISE = random.Random(1).randbytes(100_000)
 # A client without gzip: nginx's function with its other rules always says no to this header.
 DEFLATE = {"Accept-Encoding": "deflate"}
 README = Path(__file__).resolve().parents[2] / "README.md"
-VARIABLES = ("coding", "level", "ratio", "bytes_in", "bytes_out", "reason", "accept")
+VARIABLES = ("coding", "level", "step", "ratio", "bytes_in", "bytes_out", "reason", "accept")
 
 
 def packed(request):
@@ -62,7 +63,7 @@ class Case(unittest.TestCase):
     @classmethod
     def files(cls):
         pages = {f"page.{suffix}": PAGE for suffix in ("html", "txt", "bin")}
-        return pages | {f"{size}.html": PAGE[:size] for size in (19, 20, 99, 100, 200, 201, 1024)}
+        return pages | {f"{size}.html": PAGE[:size] for size in (19, 20, 99, 100, 255, 256, 1024)}
 
     @classmethod
     def start(cls, http, outer=""):
@@ -110,6 +111,28 @@ class Case(unittest.TestCase):
         self.parts = [dict(re.findall(r"(\w+)=(\S+)", line)) for line in lines]
         return self.parts.pop()
 
+    def hold(self, path, headers):
+        """A response of which the client reads nothing yet."""
+        start = len(self.nginx.module_log())
+        sock = connect(self.nginx.port, path, headers, receive_buffer=4096)
+        self.addCleanup(sock.close)
+        wait_for(
+            lambda: re.search(
+                "compressor (created|reused)", "\n".join(self.nginx.module_log(start))
+            ),
+            "the compressor",
+        )
+        return sock
+
+    def given_back(self, start):
+        """Waits for a release since then that leaves nothing counted."""
+
+        def left():
+            log = "\n".join(self.nginx.module_log(start))
+            return re.findall(r"other responses take (\d+)", log)[-1:]
+
+        wait_for(lambda: left() == ["0"], "the memory")
+
 
 class Rules(Case):
     """nginx's own rules hold for every coding, without its test for gzip in the header."""
@@ -130,7 +153,8 @@ class Rules(Case):
             location /on/ {{ ROOT log_subrequest on; }}
             location /off/ {{ ROOT autocompress off; }}
             location /http10/ {{ ROOT gzip_http_version 1.0; }}
-            location /via/ {{ ROOT gzip_proxied any; }}
+            location /via_off/ {{ ROOT gzip_proxied off; }}
+            location /via_no_etag/ {{ ROOT gzip_proxied no_etag; }}
             location /up/ {{ {up} }}
             location /up_private/ {{ {up} gzip_proxied private; }}
             location /up_no_store/ {{ {up} gzip_proxied no-store auth; }}
@@ -153,13 +177,16 @@ class Rules(Case):
         self.assertEqual(self.get("/http10/page.html", DEFLATE, version="1.0"), "deflate")
 
     def test_proxied(self):
+        """Any, unless the site sets gzip_proxied itself, also to nginx's default "off"."""
         via = {**DEFLATE, "Via": "1.1 proxy"}
-        password = {**via, "Authorization": "Basic dTpw"}
+        password = {**via, "Authorization": "Basic dTpw", "Sec-Fetch-Site": "none"}
         for path, headers, expected in (
-            ("/on/page.html", via, None),
-            ("/via/page.html", via, "deflate"),
+            ("/on/page.html", via, "deflate"),
+            ("/via_off/page.html", via, None),
+            # The page has one.
+            ("/via_no_etag/page.html", via, None),
             # These look at the response, which is private.
-            ("/up/page", via, None),
+            ("/up/page", via, "deflate"),
             ("/up_private/page", via, "deflate"),
             ("/up_no_store/page", via, None),
             ("/up_no_store/page", password, "deflate"),
@@ -270,9 +297,9 @@ class Accept(Case):
 
 
 class Offer(Case):
-    """All four codings. The client's weights go first, and the order of the site decides only
-    between codings of the same weight. But of gzip and deflate at the same weight it is gzip,
-    whatever the order."""
+    """All four codings. The client's weights go first, and between codings of the same weight
+    the cheapest one wins, or the first one of the site if they cost about the same. But of
+    gzip and deflate at the same weight it is gzip, whatever the order."""
 
     ALL = ("zstd", "br", "gzip", "deflate")
 
@@ -287,15 +314,13 @@ class Offer(Case):
             location /default/ { ROOT }
             location /reverse/ { ROOT autocompress_codings deflate gzip br zstd; }
             location /two/ { ROOT autocompress_codings br gzip; }
-            location /set/ {
-                ROOT
-                autocompress_zstd_level -5;
-                autocompress_br_level 2;
-                autocompress_zstd_window 1k;
-                autocompress_br_window 1k;
-            }
+            location /smaller/ { ROOT autocompress_prefer smaller; }
+            location /faster/ { ROOT autocompress_prefer faster; }
+            location /set/ { ROOT autocompress_test level=-5 window=10; }
+            location /set_br/ { ROOT autocompress_test level=2 window=10; }
             """,
-            "autocompress on;",
+            # A busy machine must not change the choice.
+            "autocompress on; autocompress_test step=0;",
         )
 
     def check(self, value, **expected):
@@ -305,12 +330,22 @@ class Offer(Case):
                 self.assertEqual(self.get(path, {"Accept-Encoding": value}), coding)
 
     def test_same_weight(self):
+        """What costs least for this page, see src/choose.rs. The order changes near-ties."""
         self.check("gzip, deflate, br, zstd", default="zstd", reverse="gzip", two="br")
-        self.check("gzip, deflate, br", default="br", reverse="gzip", two="br")
-        self.check("zstd;q=0.7, br;q=0.7", default="zstd", reverse="br", two="br")
         self.check("*", default="zstd", reverse="gzip", two="br")
-        self.check("*;q=0.5, zstd;q=0", default="br", reverse="gzip", two="br")
         self.check("identity, br, zstd", default="zstd", reverse="br", two="br")
+        self.check("zstd;q=0.7, br;q=0.7", default="zstd", smaller="br", faster="zstd")
+
+    def test_prefer(self):
+        """More CPU time for fewer bytes, or the other way round."""
+        sizes, levels = [], []
+        for location in ("smaller", "default", "faster"):
+            facts = self.facts(f"/{location}/large.html", {"Accept-Encoding": "zstd"})
+            levels.append(int(facts["level"]))
+            sizes.append(int(facts["bytes_out"]))
+        self.assertEqual(levels, sorted(levels, reverse=True))
+        self.assertGreater(levels[0], levels[-1])
+        self.assertLess(sizes[0], sizes[-1])
 
     def test_weights_go_first(self):
         for coding in self.ALL:
@@ -331,8 +366,10 @@ class Offer(Case):
             self.check(f"{coding};q=0", default=None, reverse=None, two=None)
             others = [name for name in self.ALL if name != coding]
             left = ", ".join([f"{coding};q=0", *others])
-            self.check(left, default=others[0], reverse="gzip" if coding != "gzip" else "deflate")
-            self.check(f"{coding};q=0, *;q=0.1", default=others[0])
+            for location in ("default", "reverse"):
+                path = f"/{location}/page.html"
+                self.assertIn(self.get(path, {"Accept-Encoding": left}), others)
+                self.assertIn(self.get(path, {"Accept-Encoding": f"{coding};q=0, *;q=0.1"}), others)
 
     def test_site_does_not_offer_it(self):
         self.check("zstd", two=None)
@@ -343,14 +380,16 @@ class Offer(Case):
         """The level in the log, the window in the first bytes of the body."""
         body = PAGE * 200
         for path, coding, level, window in (
-            ("/default/large.html", "zstd", "3", 19),
+            ("/default/large.html", "zstd", None, 19),
             ("/set/large.html", "zstd", "-5", 10),
-            ("/default/large.html", "br", "4", 19),
-            ("/set/large.html", "br", "2", 10),
+            ("/default/large.html", "br", None, 19),
+            ("/set_br/large.html", "br", "2", 10),
         ):
             with self.subTest(path=path, coding=coding):
                 facts = self.facts(path, {"Accept-Encoding": coding})
-                self.assertEqual((facts["coding"], facts["level"]), (coding, level))
+                self.assertEqual(facts["coding"], coding)
+                if level:
+                    self.assertEqual(facts["level"], level)
                 data = self.response.body
                 self.assertTrue(unpack(data, coding) == body)
                 if coding == "zstd":
@@ -379,24 +418,11 @@ class Memory(Case):
         # Two zstd compressors with a window of 512 KiB need a little more than 4 MiB.
         self.start(
             """
-            location /on/ { ROOT autocompress on; }
+            location /on/ { ROOT autocompress on; autocompress_test level=3; }
             location /gzip/ { ROOT gzip on; }
             """,
             "autocompress_memory 4m;",
         )
-
-    def hold(self, path, headers):
-        """A response of which the client reads nothing yet."""
-        start = len(self.nginx.module_log())
-        sock = connect(self.nginx.port, path, headers, receive_buffer=4096)
-        self.addCleanup(sock.close)
-        wait_for(
-            lambda: re.search(
-                "compressor (created|reused)", "\n".join(self.nginx.module_log(start))
-            ),
-            "the compressor",
-        )
-        return sock
 
     def test_plain_while_others_hold_it(self):
         sock = self.hold("/on/large.html", self.ZSTD)
@@ -408,15 +434,21 @@ class Memory(Case):
         self.assertEqual(int(self.response.headers["content-length"]), len(self.LARGE))
         # Not a line for each of them.
         self.assertEqual(self.nginx.log_text().count(self.WARNING), 1)
-        # There is room for less.
+        # There is room for less, and for another coding if the client likes that as much.
         self.assertEqual(self.get("/on/page.html", self.ZSTD), "zstd")
+        both = {"Accept-Encoding": "gzip, zstd"}
+        self.assertEqual(self.get("/on/large.html", both, body=self.LARGE), "gzip")
+        self.assertEqual(self.facts("/on/large.html", both)["step"], "5")
+        rather = {"Accept-Encoding": "gzip;q=0.9, zstd"}
+        self.assertIsNone(self.get("/on/large.html", rather, body=self.LARGE))
         # HEAD needs no compressor.
         head = fetch(self.nginx.port, "/on/large.html", self.ZSTD, method="HEAD")
         self.assertEqual(head.headers["content-encoding"], "zstd")
 
         start = len(self.nginx.module_log())
         self.assertTrue(unpack(Response(read_all(sock)).body, "zstd") == self.LARGE)
-        self.assertEqual(self.get("/on/large.html", self.ZSTD, body=self.LARGE), "zstd")
+        for headers in (self.ZSTD, both):
+            self.assertEqual(self.get("/on/large.html", headers, body=self.LARGE), "zstd")
         self.given_back(start)
 
     def test_client_that_leaves_gives_it_back(self):
@@ -438,15 +470,6 @@ class Memory(Case):
         self.given_back(start)
         self.assertEqual(self.get("/on/page.html", GZIP), "gzip")
 
-    def given_back(self, start):
-        """Waits for a release since then that leaves nothing counted."""
-
-        def left():
-            log = "\n".join(self.nginx.module_log(start))
-            return re.findall(r"other responses take (\d+)", log)[-1:]
-
-        wait_for(lambda: left() == ["0"], "the memory")
-
 
 class Deflate(Case):
     """The second coding: the format of RFC 1950, only for a client that likes it better."""
@@ -460,19 +483,20 @@ class Deflate(Case):
         upstream = Upstream({"packed": packed, "chunked": chunked}, cls.addClassCleanup)
         up = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
         levels = "".join(
-            f"location /level{n}/ {{ ROOT autocompress_gzip_level {n}; }}" for n in range(1, 10)
+            f"location /level{n}/ {{ ROOT autocompress_test level={n}; }}" for n in range(1, 10)
         )
         cls.start(
             f"""
             autocompress on;
+            gzip_min_length 0;
             {levels}
             location /default/ {{ ROOT }}
             location /deflate_first/ {{ ROOT autocompress_codings deflate gzip; }}
             location /only_deflate/ {{ ROOT autocompress_codings deflate; }}
             location /only_gzip/ {{ ROOT autocompress_codings gzip; }}
             location /gzip_on/ {{ ROOT autocompress off; gzip on; }}
-            location /small_window/ {{ ROOT gzip_window 1k; }}
-            location /small_buffers/ {{ ROOT gzip_buffers 2 1k; }}
+            location /small_window/ {{ ROOT autocompress_test window=10; }}
+            location /small_buffers/ {{ ROOT autocompress_test gzip_buffers; gzip_buffers 2 1k; }}
             location /up/ {{ {up} gunzip on; }}
             """,
             "autocompress_codings gzip deflate;",
@@ -555,138 +579,183 @@ class Deflate(Case):
 
 
 class Directives(Case):
-    """Defaults, inheritance and override. /level<n>/ is gzip at that level."""
+    """What the gzip directives of the site do with "autocompress on", defaults and
+    inheritance."""
 
-    LEVELS = "".join(
-        f"location /level{n}/ {{ ROOT gzip on; autocompress off; gzip_comp_level {n}; }}"
-        for n in range(2, 10)
-    )
+    @classmethod
+    def files(cls):
+        return super().files() | {"large.html": PAGE * 40}
 
-    def packed(self, path):
-        self.assertEqual(self.get(path), "gzip")
-        return self.response.body
-
-    def check_level(self, location, level):
-        """That level, for a large body and for a small one."""
-        self.assertEqual(self.facts(f"{location}/page.html")["level"], str(level))
-        self.assertEqual(self.facts(f"{location}/1024.html")["level"], str(level))
-        if level > 1:
-            packed = self.packed(f"{location}/page.html")
-            self.assertTrue(packed == self.packed(f"/level{level}/page.html"))
-
-    def check_lengths(self, location, shortest, longest=None):
-        sizes = (19, 20, 99, 100, 200, 201, 1024)
-        for size in sizes:
+    def check_lengths(self, location, shortest):
+        for size in (19, 20, 99, 100, 255, 256, 1024):
             with self.subTest(location=location, size=size):
-                wanted = size >= shortest and (longest is None or size <= longest)
+                wanted = size >= shortest
                 coding = self.get(f"{location}/{size}.html", body=PAGE[:size], vary=wanted)
                 self.assertEqual(coding, "gzip" if wanted else None)
 
     def check_types(self, location, *types):
-        """The types besides text/html, which is always there."""
         for suffix in ("html", "txt", "bin"):
             with self.subTest(location=location, type=suffix):
-                wanted = suffix in types or suffix == "html"
+                wanted = suffix in types
                 coding = self.get(f"{location}/page.{suffix}", vary=wanted)
                 self.assertEqual(coding, "gzip" if wanted else None)
 
-    def test_gzip_directives_are_the_defaults(self):
+    def test_gzip_directives_that_count(self):
+        """Those that say which responses, also with a value that is nginx's default."""
         self.start(
-            f"""
-            {self.LEVELS}
-            location /default/ {{ ROOT autocompress on; }}
-            location /gzip/ {{
+            """
+            location /default/ { ROOT }
+            location /same/ { ROOT gzip_min_length 20; gzip_types text/html; }
+            location /longer/ { ROOT gzip_min_length 1000; }
+            location /shorter/ { ROOT gzip_min_length 100; }
+            location /all/ { ROOT gzip_min_length 0; gzip_types *; }
+            location /added/ {
                 ROOT
-                autocompress on;
-                gzip_comp_level 5;
-                gzip_min_length 100;
-                gzip_types text/plain;
-            }}
-            """
+                gzip_types application/octet-stream;
+                location /added/inner/ { ROOT }
+            }
+            location /gzip/ { ROOT autocompress off; gzip on; }
+            """,
+            "autocompress on;",
         )
-        # As with "gzip on": level 1 is for small bodies only.
-        self.assertEqual(self.facts("/default/page.html")["level"], "2")
-        self.assertEqual(self.facts("/default/1024.html")["level"], "1")
-        self.check_lengths("/default", 20)
-        self.check_types("/default")
-        self.check_level("/gzip", 5)
-        self.check_lengths("/gzip", 100)
-        self.check_types("/gzip", "txt")
+        for location, shortest, types in (
+            ("/default", 256, ("html", "txt")),
+            ("/same", 20, ("html", "txt")),
+            ("/longer", 1000, ("html", "txt")),
+            ("/shorter", 100, ("html", "txt")),
+            ("/all", 0, ("html", "txt", "bin")),
+            ("/added", 256, ("html", "txt", "bin")),
+            ("/added/inner", 256, ("html", "txt", "bin")),
+            # None of ours for "gzip on".
+            ("/gzip", 20, ("html",)),
+        ):
+            self.check_lengths(location, shortest)
+            self.check_types(location, *types)
 
-    def test_own_directives_go_first(self):
+    def test_the_level_stays_within_the_reservation(self):
+        """A body of which the length comes only with its end gets the level for that length,
+        unless this takes more memory than the response counts for: zstd's level 5 for a body
+        of this size takes twice as much as level 3, which any length gets."""
         self.start(
-            f"""
-            {self.LEVELS}
-            location /on/ {{ ROOT }}
-            location /one/ {{ ROOT autocompress_gzip_level 1; }}
-            location /unlimited/ {{ ROOT autocompress_max_length 0; }}
-            location /every/ {{ ROOT autocompress_types *; }}
-            location /not_on/ {{ ROOT gzip on; autocompress off; }}
-            """,
             """
-            autocompress on;
-            autocompress_gzip_level 7;
-            autocompress_min_length 100;
-            autocompress_max_length 200;
-            autocompress_types application/octet-stream;
-            autocompress_codings gzip;
-            gzip_comp_level 3;
-            gzip_min_length 201;
-            gzip_types text/plain;
+            location /known/ { ROOT }
+            location /late/ { ROOT ssi on; output_buffers 1 512k; }
             """,
+            "autocompress on; autocompress_test step=1;",
         )
-        for location in ("/on", "/one", "/every"):
-            self.check_lengths(location, 100, 200)
-        self.check_lengths("/unlimited", 100)
-        # /on/ has a longest length, which page.html is over.
-        self.check_types("/unlimited", "bin")
-        self.check_level("/unlimited", 7)
-        self.assertEqual(self.facts("/one/200.html")["level"], "1")
-        # None of them counts for "gzip on".
-        self.check_lengths("/not_on", 201)
-        self.check_types("/not_on", "txt")
-        self.check_level("/not_on", 3)
+        for path, level in (
+            ("/known/large.html", 5),
+            ("/late/large.html", 3),
+            ("/known/page.html", 5),
+            ("/late/page.html", 5),
+        ):
+            with self.subTest(path):
+                facts = self.facts(path, {"Accept-Encoding": "zstd"})
+                self.assertEqual((facts["coding"], facts["level"]), ("zstd", str(level)))
+
+    def test_gzip_directives_that_tune(self):
+        """They change nothing: neither the bytes nor the compressor."""
+        self.start(
+            """
+            location /default/ { ROOT }
+            location /tuned/ {
+                ROOT
+                gzip on;
+                gzip_comp_level 9;
+                gzip_window 1k;
+                gzip_hash 1k;
+                gzip_buffers 2 1k;
+                gzip_no_buffer on;
+                postpone_gzipping 1000;
+                gzip_vary off;
+            }
+            """,
+            "autocompress on; autocompress_test step=0;",
+        )
+        for value in ("gzip", "deflate", "br", "zstd", "gzip, br, zstd"):
+            headers = {"Accept-Encoding": value}
+            bodies, levels, buffers = [], [], []
+            for location in ("default", "tuned"):
+                start = len(self.nginx.module_log())
+                self.assertIsNotNone(self.get(f"/{location}/page.html", headers))
+                bodies.append(self.response.body)
+                buffers.append(self.nginx.output_buffers(start))
+                levels.append(self.facts(f"/{location}/page.html", headers)["level"])
+            with self.subTest(value):
+                self.assertEqual(levels[0], levels[1])
+                self.assertEqual(buffers[0], buffers[1])
+                self.assertTrue(bodies[0] == bodies[1])
 
     def test_inheritance(self):
         """Every directive from the http block, the server, a location and one in it."""
         self.start(
-            f"""
-            {self.LEVELS}
-            autocompress_gzip_level 4;
-            location /server/ {{ ROOT }}
-            location /outer/ {{
+            """
+            autocompress_codings br gzip;
+            location /server/ { ROOT }
+            location /outer/ {
                 ROOT
-                autocompress_gzip_level 6;
-                autocompress_types *;
-                location /outer/inner/ {{ ROOT }}
-                location /outer/own/ {{ ROOT
-                    autocompress_types application/octet-stream;
-                    autocompress_min_length 201;
-                }}
-                location /outer/off/ {{
+                autocompress_codings gzip;
+                autocompress_bypass $arg_outer;
+                gzip_breach_guard on;
+                location /outer/inner/ { ROOT }
+                location /outer/own/ {
+                    ROOT
+                    autocompress_codings br;
+                    autocompress_bypass $arg_own;
+                    autocompress_prefer faster;
+                    gzip_breach_guard off;
+                }
+                location /outer/smaller/ {
+                    ROOT
+                    autocompress_codings br;
+                    autocompress_prefer smaller;
+                }
+                location /outer/default/ {
+                    ROOT
+                    autocompress_codings br;
+                    autocompress_prefer balanced;
+                }
+                location /outer/off/ {
                     ROOT
                     autocompress off;
-                    location /outer/off/on/ {{ ROOT autocompress on; }}
-                }}
-            }}
+                    location /outer/off/on/ { ROOT autocompress on; }
+                }
+            }
             """,
             """
             autocompress on;
-            autocompress_gzip_level 9;
-            autocompress_min_length 100;
-            autocompress_types text/plain;
+            autocompress_codings zstd;
+            autocompress_bypass $arg_http;
+            autocompress_prefer smaller;
+            autocompress_test step=0;
+            gzip_breach_guard off;
             """,
         )
-        self.check_level("/server", 4)
-        self.check_types("/server", "txt")
-        self.check_lengths("/server", 100)
-        for location in ("/outer", "/outer/inner", "/outer/off/on"):
-            self.check_level(location, 6)
-            self.check_types(location, "txt", "bin")
-            self.check_lengths(location, 100)
-        self.check_types("/outer/own", "bin")
-        self.check_lengths("/outer/own", 201)
+        everything = {"Accept-Encoding": "zstd, br, gzip"}
+        cookie = {**everything, "Cookie": "a=1"}
+        for location, codings, bypass, guarded in (
+            ("/server", ("br", "gzip"), "http", False),
+            ("/outer", ("gzip",), "outer", True),
+            ("/outer/inner", ("gzip",), "outer", True),
+            ("/outer/own", ("br",), "own", False),
+            ("/outer/off/on", ("gzip",), "outer", True),
+        ):
+            with self.subTest(location):
+                self.assertIn(self.get(f"{location}/page.html", everything), codings)
+                for name in ("http", "outer", "own"):
+                    coding = self.get(f"{location}/page.html?{name}=1", everything)
+                    self.assertEqual(coding is None, name == bypass)
+                coding = self.get(f"{location}/page.html", cookie)
+                self.assertEqual(coding is None, guarded)
         self.assertIsNone(self.get("/outer/off/page.html", vary=False))
+        br = {"Accept-Encoding": "br"}
+        above, smaller, default, faster = (
+            int(self.facts(f"{location}/page.html", br)["level"])
+            for location in ("/server", "/outer/smaller", "/outer/default", "/outer/own")
+        )
+        self.assertEqual(above, smaller)
+        self.assertGreater(smaller, default)
+        self.assertGreater(default, faster)
 
     def test_if(self):
         self.start(
@@ -700,20 +769,21 @@ class Directives(Case):
         self.assertEqual(self.get("/on/page.html"), "gzip")
         self.assertIsNone(self.get("/on/page.html?x=1", vary=False))
 
-    def test_both_off(self):
-        """The README's advice for secret pages: one of the two alone is not enough."""
+    def test_off(self):
+        """The README's advice for secret pages: "gzip off" is enough, "autocompress off" is
+        not, because it only hands the page back to "gzip on"."""
         self.start(
             """
             gzip on;
             autocompress on;
             location /gzip/ { ROOT gzip off; }
             location /autocompress/ { ROOT autocompress off; }
-            location /both/ { ROOT gzip off; autocompress off; }
             """
         )
-        self.assertEqual(self.get("/gzip/page.html"), "gzip")
+        self.assertIsNone(self.get("/gzip/page.html", vary=False))
+        self.assertEqual(self.facts("/gzip/page.html")["reason"], "off")
         self.assertEqual(self.get("/autocompress/page.html"), "gzip")
-        self.assertIsNone(self.get("/both/page.html", vary=False))
+        self.assertEqual(self.facts("/autocompress/page.html")["step"], "-")
 
     def test_bypass(self):
         """nginx's own gzip, which is on in one location, does not step in."""
@@ -745,14 +815,14 @@ class Directives(Case):
         self.assertEqual(self.get("/not_on/page.html?a=1"), "gzip")
 
     def test_breach_guard(self):
-        """It covers every coding."""
+        """It covers every coding, and it is on without a directive."""
         self.start(
             """
             autocompress on;
-            gzip_breach_guard on;
             location /on/ { ROOT }
             location /gzip/ { ROOT gzip on; }
             location /off/ { ROOT gzip_breach_guard off; }
+            location /only_gzip/ { ROOT autocompress off; gzip on; }
             """
         )
         cookie = {**GZIP, "Cookie": "a=1"}
@@ -766,6 +836,7 @@ class Directives(Case):
                 self.assertEqual(self.get(path, same | DEFLATE), "deflate")
         self.assertEqual(self.get("/off/page.html", cookie), "gzip")
         self.assertEqual(self.get("/off/page.html", cookie | DEFLATE), "deflate")
+        self.assertEqual(self.get("/only_gzip/page.html", cookie), "gzip")
 
 
 class Refused(unittest.TestCase):
@@ -780,7 +851,7 @@ class Refused(unittest.TestCase):
                 for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi")
             )
             config.write_text(
-                f"load_module {MODULE_SO}; pid nginx.pid; events {{}}\n"
+                f"load_module {module_for(directives)}; pid nginx.pid; events {{}}\n"
                 f"http {{ access_log off; {temp}\n{directives}\n}}\n"
             )
             result = subprocess.run(
@@ -805,38 +876,43 @@ class Refused(unittest.TestCase):
             "autocompress_codings gzip;",
             "autocompress_codings Deflate gzip;",
             "autocompress_codings zstd br gzip deflate;",
-            "autocompress_types *;",
-            "autocompress_types text/css text/plain;",
-            "autocompress_min_length 0; autocompress_max_length 1g;",
+            "autocompress_prefer smaller;",
+            "autocompress_prefer Balanced;",
+            "autocompress_prefer faster;",
             "autocompress_bypass $arg_a $http_x 1;",
-            "autocompress_gzip_level 1;",
-            "autocompress_gzip_level 9;",
-            "autocompress_zstd_level -7; autocompress_br_level 0;",
-            "autocompress_zstd_level 19; autocompress_br_level 11;",
-            "autocompress_zstd_window 1k; autocompress_br_window 1k;",
-            "autocompress_zstd_window 8m; autocompress_br_window 16m;",
+            "autocompress_test step=5 level=-7 window=10 gzip_buffers;",
             "autocompress_memory 1m;",
         ):
             with self.subTest(directives):
                 self.assertIsNone(self.message(directives))
 
     def test_readme(self):
-        """The examples of the README, without the lines that message() has itself."""
+        """Check the published gzip recipe, its adaptive settings, and logging."""
         blocks = re.findall(r"^```nginx\n(.*?)^```$", README.read_text(), re.MULTILINE | re.DOTALL)
-        blocks = [re.sub(r"\s+", " ", block) for block in blocks if "autocompress" in block]
-        examples = [block for block in blocks if "load_module" not in block]
-        self.assertEqual(len(examples), 2)
-        for example in examples:
-            with self.subTest(example):
-                self.assertIsNone(self.message(re.sub(r"^http \{(.*)\} $", r"\1", example)))
+        (gzip,) = [block for block in blocks if "load_module" in block and "gzip on;" in block]
+        (adaptive,) = [block for block in blocks if "autocompress on;" in block]
+        (logging,) = [block for block in blocks if "log_format compression" in block]
+        gzip = gzip.split("http {", 1)[1].rsplit("}", 1)[0]
+        adaptive = adaptive.split("http {", 1)[1].rsplit("}", 1)[0]
+
+        # The guide tells readers to configure gzip_proxied just once when merging the settings.
+        self.assertEqual(gzip.count("gzip_proxied any;"), 1)
+        self.assertEqual(adaptive.count("gzip_proxied any;"), 1)
+        merged = gzip + adaptive.replace("gzip_proxied any;", "")
+        for name, example in (("gzip", gzip), ("adaptive", merged), ("log", logging)):
+            with self.subTest(name):
+                self.assertIsNone(self.message(example))
+        self.assertIn(
+            'invalid value "onn"',
+            self.message(merged.replace("autocompress on;", "autocompress onn;")),
+        )
 
     def test_refused(self):
-        level = 'in "autocompress_gzip_level", it must be 1 to 9'
         codings = 'in "autocompress_codings"'
         for directives, expected in (
             (
                 "autocompress auto;",
-                '"autocompress auto" is not available yet, use "autocompress on"',
+                'invalid value "auto" in "autocompress", it must be "on" or "off"',
             ),
             (
                 "autocompress yes;",
@@ -855,46 +931,57 @@ class Refused(unittest.TestCase):
                 "autocompress_codings gzip; autocompress_codings gzip;",
                 '"autocompress_codings" directive is duplicate',
             ),
-            ("autocompress_gzip_level 0;", f'invalid level "0" {level}'),
-            ("autocompress_gzip_level 10;", f'invalid level "10" {level}'),
-            ("autocompress_gzip_level x;", f'invalid level "x" {level}'),
             (
-                "autocompress_zstd_level 20;",
-                'invalid level "20" in "autocompress_zstd_level", it must be -7 to 19',
+                "autocompress_prefer small;",
+                'invalid value "small" in "autocompress_prefer", '
+                'it must be "smaller", "balanced" or "faster"',
             ),
             (
-                "autocompress_br_level -1;",
-                'invalid level "-1" in "autocompress_br_level", it must be 0 to 11',
+                "autocompress_prefer faster; autocompress_prefer faster;",
+                '"autocompress_prefer" directive is duplicate',
             ),
-            (
-                "autocompress_zstd_window 16m;",
-                'invalid window "16m" in "autocompress_zstd_window", '
-                "it must be a power of two from 1k to 8m",
-            ),
-            (
-                "autocompress_br_window 3k;",
-                'invalid window "3k" in "autocompress_br_window", '
-                "it must be a power of two from 1k to 16m",
-            ),
+            ("autocompress_test step=6;", '"autocompress_test" knows no "step=6"'),
             (
                 "autocompress_memory 1023k;",
                 'invalid size "1023k" in "autocompress_memory", it must be 1m or more',
             ),
-            (
-                "autocompress_gzip_level 1 6;",
-                '"autocompress_gzip_level" takes one level: a range is for "autocompress auto", '
-                "which is not available yet",
-            ),
-            (
-                "autocompress_gzip_level 1; autocompress_gzip_level 1;",
-                '"autocompress_gzip_level" directive is duplicate',
-            ),
-            ("autocompress_min_length -1;", '"autocompress_min_length" directive invalid value'),
-            ("autocompress_max_length x;", '"autocompress_max_length" directive invalid value'),
             ("autocompress_bypass $nope;", 'unknown "nope" variable'),
         ):
             with self.subTest(directives):
                 self.assertEqual(self.message(directives), expected)
+
+    def test_the_directive_of_the_tests_is_not_for_users(self):
+        """Fails if the module that people build has it."""
+        name = "autocompress_test"
+        # A control: the same way of asking, with a directive that everybody has.
+        self.assertIsNone(self.message('server { set $x ""; }'))
+        # In a file of its own, or module_for() would see it and take the other module.
+        with tempfile.NamedTemporaryFile("w", suffix=".conf") as file:
+            file.write(f"{name} step=1;")
+            file.flush()
+            message = self.message(f"include {file.name};")
+        self.assertRegex(message, f'^unknown directive "{name}"')
+
+    def test_test_module_selection(self):
+        release = Path(MODULE_SO)
+        testing = release.parent / "testing" / release.name
+        for config in (
+            "# autocompress_test step=1;\ngzip on;",
+            'set $value "text; autocompress_test step=1;";',
+            "set $value ${arg_name}-autocompress_test;",
+            "server { location / { set $value marker}autocompress_test; } }",
+        ):
+            with self.subTest(config):
+                self.assertEqual(Path(module_for(config)), release)
+        for config in (
+            "gzip on; autocompress_test step=1;",
+            "location / { # A test fixture\n autocompress_test step=1; }",
+            "server {} autocompress_test step=1;",
+            "add_header X-A don't; autocompress_test step=1; add_header X-B won't;",
+            '"autocompress_test" step=1;',
+        ):
+            with self.subTest(config):
+                self.assertEqual(Path(module_for(config)), testing)
 
 
 class Variables(Case):
@@ -910,8 +997,7 @@ class Variables(Case):
                 ROOT
                 autocompress on;
                 autocompress_bypass $arg_bypass;
-                autocompress_max_length 7000;
-                gzip_breach_guard on;
+                gzip_disable Old;
             }}
             location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; autocompress on; }}
             location = /on/500 {{ autocompress on; return 500; }}
@@ -919,7 +1005,8 @@ class Variables(Case):
             """
         )
 
-    def compressed(self, path, coding, level, **options):
+    def compressed(self, path, coding, automatic=True, **options):
+        start = len(self.nginx.module_log())
         facts = self.facts(path, **options)
         body = self.response.body
         self.assertEqual(self.response.headers["content-encoding"], coding)
@@ -927,11 +1014,17 @@ class Variables(Case):
         ratio = float(facts["ratio"])
         self.assertAlmostEqual(ratio, plain / packed, delta=0.011)
         self.assertEqual(facts["gzip_ratio"], facts["ratio"] if coding == "gzip" else "-")
+        # What the compressor says about itself.
+        log = "\n".join(self.nginx.module_log(start))
+        levels = re.findall(r"compressor \w+, level (\S+)", log)
+        self.assertTrue(levels, log)
+        level = levels[-1]
+        self.assertRegex(facts["step"], "^[0-5]$" if automatic else "^-$")
         self.assertEqual(
             {name: facts[name] for name in ("coding", "level", "bytes_in", "bytes_out", "reason")},
             {
                 "coding": coding,
-                "level": str(level),
+                "level": level,
                 "bytes_in": str(plain),
                 "bytes_out": str(packed),
                 "reason": "-",
@@ -939,14 +1032,14 @@ class Variables(Case):
         )
 
     def test_compressed(self):
-        for path in ("/on/page.html", "/gzip/page.html", "/up/chunked"):
+        for path in ("/on/page.html", "/up/chunked"):
             with self.subTest(path):
-                self.compressed(path, "gzip", 2)
-        self.compressed("/on/page.html", "deflate", 2, headers=DEFLATE)
-        for coding, level in (("zstd", 3), ("br", 4)):
-            self.compressed("/on/page.html", coding, level, headers={"Accept-Encoding": coding})
+                self.compressed(path, "gzip")
+        self.compressed("/gzip/page.html", "gzip", automatic=False)
+        for coding in ("deflate", "zstd", "br"):
+            self.compressed("/on/page.html", coding, headers={"Accept-Encoding": coding})
         # Asked for before there is an answer, and right in the log all the same.
-        self.compressed("/early/page.html", "gzip", 2)
+        self.compressed("/early/page.html", "gzip")
         self.assertNotIn("x-early", self.response.headers)
 
     def test_plain(self):
@@ -958,9 +1051,10 @@ class Variables(Case):
             ("/up/digest", GZIP, "header"),
             ("/on/19.html", GZIP, "length"),
             ("/on/page.html", GZIP, None),
-            ("/on/page.txt", GZIP, "type"),
+            ("/on/page.bin", GZIP, "type"),
             ("/on/page.html", {}, "client"),
-            ("/on/page.html", {**GZIP, "Via": "1.1 proxy"}, "client"),
+            ("/on/page.html", {**GZIP, "User-Agent": "Old"}, "client"),
+            ("/gzip/page.html", {**GZIP, "Via": "1.1 proxy"}, "client"),
             ("/on/page.html?bypass=1", GZIP, "bypass"),
             ("/on/page.html", cookie, "guard"),
             ("/gzip/page.html", {}, "client"),
@@ -971,7 +1065,7 @@ class Variables(Case):
                 self.assertEqual(facts["reason"], reason or "-")
                 if reason:
                     self.assertNotEqual(self.response.headers.get("content-encoding"), "gzip")
-                    for name in ("coding", "level", "ratio", "bytes_in", "bytes_out"):
+                    for name in ("coding", "level", "step", "ratio", "bytes_in", "bytes_out"):
                         self.assertEqual(facts[name], "-", name)
 
     def test_head(self):

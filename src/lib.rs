@@ -4,33 +4,46 @@
 //! nginx dynamic module for adaptive, resource-aware HTTP compression. It has four codings:
 //! zstd, Brotli, and with zlib-ng gzip and deflate.
 //!
-//! With `gzip on` it does what nginx's gzip directives say. `autocompress on` replaces
-//! that by the module's own directives, for which the gzip directives are the defaults.
+//! With `gzip on` it does what nginx's gzip directives say, and with `brotli on` or `zstd on`
+//! what those of the modules that it replaces say, see src/legacy.rs. With `autocompress on`
+//! it chooses by itself, for each response: src/choose.rs says how.
 
 mod accept;
 mod cache;
+mod choose;
 mod codec;
 mod filter;
+mod forced;
+mod legacy;
+mod load;
 mod static_files;
+mod types;
+mod worker;
 
 use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
+use core::ptr::NonNull;
 use core::{fmt, ptr};
 
 use nginx_sys::{
-    NGX_CONF_1MORE, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_TAKE12, NGX_CONF_UNSET, NGX_ERROR,
-    NGX_HTTP_LIF_CONF, NGX_HTTP_LOC_CONF, NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF,
-    NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE, NGX_HTTP_SRV_CONF, NGX_LOG_EMERG, NGX_OK,
-    ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot,
-    ngx_conf_set_num_slot, ngx_conf_set_off_slot, ngx_conf_set_size_slot, ngx_conf_t, ngx_cycle_t,
-    ngx_flag_t, ngx_hash_key_t, ngx_hash_t, ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t,
-    ngx_http_core_main_conf_t, ngx_http_core_module, ngx_http_html_default_types,
-    ngx_http_merge_types, ngx_http_module_t, ngx_http_set_predicate_slot, ngx_http_types_slot,
-    ngx_http_variable_t, ngx_int_t, ngx_module_t, ngx_parse_size, ngx_pcalloc, ngx_str_t,
-    ngx_uint_t,
+    NGX_CONF_1MORE, NGX_CONF_BITMASK_SET, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_UNSET, NGX_ERROR,
+    NGX_HTTP_GZIP_PROXIED_ANY, NGX_HTTP_GZIP_PROXIED_OFF, NGX_HTTP_LIF_CONF, NGX_HTTP_LOC_CONF,
+    NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE,
+    NGX_HTTP_SRV_CONF, NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_bufs_t, ngx_command_t,
+    ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot, ngx_conf_set_size_slot,
+    ngx_conf_t, ngx_current_msec, ngx_cycle_t, ngx_flag_t, ngx_hash_key_t, ngx_hash_t,
+    ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
+    ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module, ngx_http_module_t,
+    ngx_http_set_predicate_slot, ngx_http_types_slot, ngx_http_variable_t, ngx_int_t, ngx_module_t,
+    ngx_palloc, ngx_parse_size, ngx_pcalloc, ngx_pool_t, ngx_str_t, ngx_uint_t,
 };
 use ngx::core::NGX_CONF_ERROR;
 use ngx::{ngx_conf_log_error, ngx_string};
+
+use choose::{Coding, Prefer, Table};
+use forced::Forced;
+use legacy::Settings;
+use legacy::values::taken_out;
 
 const _: () = assert!(
     nginx_sys::nginx_version >= 1_026_003,
@@ -41,18 +54,28 @@ const _: () = assert!(
 /// configuration. zlib-ng's level 1 would make the output 21 to 28% larger, so it
 /// is only for bodies of at most `filter::SMALL_BODY` bytes: they usually fit in one
 /// packet all the same.
-const MIN_LEVEL: i32 = 2;
+const MIN_LEVEL: i8 = 2;
 const MIN_BUFFER_SIZE: usize = 1024;
 
-/// What zstd and Brotli run with if there is no directive.
-const ZSTD: Settings = Settings {
-    level: 3,
-    window: 19,
+/// What `autocompress on` takes where nginx has another default, or a directive that is only
+/// for tuning.
+///
+/// The largest window, as a power of two; a short body gets a smaller one. With more, zstd
+/// saves 0.4% of a page of 4 MiB and Brotli nothing.
+const WINDOW: u8 = 19;
+/// The largest that zlib-ng has.
+const GZIP_WINDOW: u8 = 15;
+/// Under this length a response fits in one packet, compressed or not.
+const MIN_LENGTH: i64 = 256;
+/// Those that nginx takes by default where a page of memory has 4 KiB.
+const BUFFERS: ngx_bufs_t = ngx_bufs_t {
+    num: 32,
+    size: 4096,
 };
-const BR: Settings = Settings {
-    level: 4,
-    window: 19,
-};
+/// nginx's own default for `gzip_proxied`. A directive sets the bits of its words only, so this is never
+/// one, not even "off".
+const NGINX_PROXIED: ngx_uint_t = NGX_CONF_BITMASK_SET | NGX_HTTP_GZIP_PROXIED_OFF;
+
 /// `autocompress_memory`, if there is no directive, and the least that it takes.
 const MEMORY: usize = 64 << 20;
 const MIN_MEMORY: usize = 1 << 20;
@@ -62,42 +85,16 @@ unsafe extern "C" {
     static mut ngx_http_gzip_filter_module: ngx_module_t;
 }
 
-/// A content coding that this module can make.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum Coding {
-    Zstd,
-    Br,
-    Gzip,
-    /// The zlib format of RFC 1950, never the bare data that its name suggests.
-    Deflate,
-}
-
-impl Coding {
-    /// The default of `autocompress_codings`, in its order, but for what is not built in.
-    const ALL: [Self; 4] = [Self::Zstd, Self::Br, Self::Gzip, Self::Deflate];
-
-    /// The name in HTTP and in the configuration.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Zstd => "zstd",
-            Self::Br => "br",
-            Self::Gzip => "gzip",
-            Self::Deflate => "deflate",
-        }
-    }
-
-    fn built_in(self) -> bool {
-        match self {
-            Self::Zstd => cfg!(feature = "zstd"),
-            Self::Br => cfg!(feature = "brotli"),
-            Self::Gzip | Self::Deflate => true,
-        }
+fn built_in(coding: Coding) -> bool {
+    match coding {
+        Coding::Zstd => cfg!(feature = "zstd"),
+        Coding::Br => cfg!(feature = "brotli"),
+        Coding::Gzip | Coding::Deflate => true,
     }
 }
 
 /// The codings of a location, the preferred one first. Zeroed memory is an empty list.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Codings {
     list: [Coding; Coding::ALL.len()],
     len: usize,
@@ -122,7 +119,11 @@ enum Mode {
     Off,
     /// `gzip on` without `autocompress on`: the rules are those of nginx's gzip.
     Gzip,
-    /// `autocompress on`, with `gzip on` or without.
+    /// `brotli on` or `zstd on` without `autocompress on`, with `gzip on` or without: each
+    /// coding has the rules of its own directives.
+    Old,
+    /// `autocompress on`, with `gzip on` or without: coding and level are chosen for each
+    /// response.
     On,
 }
 
@@ -133,39 +134,32 @@ struct Directives {
     breach_guard: ngx_flag_t,
     /// Empty if there is no directive.
     codings: Codings,
-    /// `UNSET_LEVEL` if there is no directive.
-    gzip_level: i32,
-    zstd_level: i32,
-    br_level: i32,
-    /// Powers of two; 0 if there is no directive.
-    zstd_window: u8,
-    br_window: u8,
-    /// `NGX_CONF_UNSET` if there is no directive, as in the next one.
-    min_length: isize,
-    max_length: i64,
-    /// Null if there is no directive, -1 for every type.
-    types_keys: *mut ngx_array_t,
-    types: ngx_hash_t,
+    prefer: Option<Prefer>,
+    forced: Forced,
     /// `UNSET_LIST` if there is no directive.
     bypass: *mut ngx_array_t,
+    /// What a `gzip off`, `brotli off` or `zstd off` takes out of `autocompress on`.
+    gzip_out: bool,
+    brotli_out: bool,
+    zstd_out: bool,
 }
 
 /// nginx's `NGX_CONF_UNSET_PTR`.
 const UNSET_LIST: *mut ngx_array_t = ptr::without_provenance_mut(usize::MAX);
-const UNSET_LEVEL: i32 = i32::MIN;
 
 /// What holds for all of a worker.
 struct MainConf {
     /// `autocompress_memory`, 0 if there is no directive.
     memory: usize,
+    /// Every table that a location uses. Null if `autocompress` is on nowhere.
+    tables: *mut Tables,
 }
 
-/// How zstd or Brotli runs, whoever decides that.
-#[derive(Clone, Copy)]
-struct Settings {
-    level: i32,
-    /// The largest window, as a power of two. A short body gets a smaller one.
-    window: u8,
+/// The table for the choices of all locations with the same settings, and the next one.
+struct Tables {
+    settings: (Codings, Prefer, Option<i8>),
+    table: Table,
+    next: *mut Tables,
 }
 
 /// Location configuration: what holds there, from the gzip module's settings for the same
@@ -176,22 +170,66 @@ struct LocConf {
     mode: Mode,
     /// `MainConf::memory`, or its default.
     memory: usize,
-    /// For gzip and deflate. At least `MIN_LEVEL`, except if `autocompress_gzip_level` says 1.
-    level: i32,
-    /// The level for a small body: what the configuration says.
-    small_level: i32,
-    /// `gzip_window`, for which the gzip module stores the power of two: 9 to 15.
+    /// The choices, with `autocompress on` only. It is in nginx's pool for this configuration.
+    table: Option<NonNull<Table>>,
+    /// What the directives of the old modules say here. Null in the blocks that Angie merges
+    /// with themselves, which are off.
+    old: *const Settings,
+    /// Whether `gzip on` holds.
+    gzip_on: bool,
+    /// For `zstd on` and `brotli on`: what is possible of the levels that are set.
+    zstd_level: i8,
+    brotli_level: i8,
+    /// The largest windows for zstd and Brotli, as powers of two.
+    zstd_window: u8,
+    brotli_window: u8,
+    /// For `gzip on`. At least `MIN_LEVEL`.
+    level: i8,
+    /// The level for a small body with `gzip on`: what the configuration says.
+    small_level: i8,
+    /// For gzip and deflate, as a power of two: 9 to 15. The gzip module stores that for
+    /// `gzip_window`.
     window: u8,
-    zstd: Settings,
-    br: Settings,
+    /// `gzip_breach_guard`, or its default.
+    breach_guard: bool,
+    zstd_bypass_wildcard: bool,
     min_length: i64,
-    max_length: i64,
     no_buffer: ngx_flag_t,
     buffers: ngx_bufs_t,
+    /// Those of `gzip_types`. `autocompress on` adds the ones of src/types.rs.
     types: ngx_hash_t,
-    /// Those of `gzip_types`, which a block in this one can inherit.
-    gzip_types: ngx_hash_t,
     own: Directives,
+}
+
+impl LocConf {
+    /// The choices. Only for `Mode::On`, which always has them.
+    fn table(&self) -> &Table {
+        let table = self.table.expect("autocompress is on");
+        // SAFETY: turned on in merge(), with a table that lives as long as this and that
+        // nothing changes.
+        unsafe { table.as_ref() }
+    }
+
+    /// What the directives of the old modules say. Not for `Mode::Off`.
+    fn old(&self) -> &Settings {
+        // SAFETY: merge() has set it for every other mode. It lives as long as this, and
+        // nothing changes it.
+        unsafe { self.old.as_ref() }.expect("the module is on")
+    }
+
+    /// Whether `autocompress_bypass` counts here: only with `autocompress on`.
+    fn has_bypass(&self) -> bool {
+        self.own.autocompress == 1 && self.own.bypass != UNSET_LIST && !self.own.bypass.is_null()
+    }
+
+    /// What the tests fix.
+    fn forced(&self) -> Forced {
+        if cfg!(feature = "test-directive") {
+            self.own.forced
+        } else {
+            Forced::NONE
+        }
+    }
 }
 
 /// Where a directive can be.
@@ -214,7 +252,13 @@ const fn directive(
     }
 }
 
-static mut COMMANDS: [ngx_command_t; 14] = [
+const DIRECTIVES: usize = if cfg!(feature = "test-directive") {
+    7
+} else {
+    6
+};
+
+static mut COMMANDS: [ngx_command_t; DIRECTIVES + 1] = [
     directive(
         ngx_string!("gzip_breach_guard"),
         BLOCKS | NGX_HTTP_LIF_CONF | NGX_CONF_FLAG,
@@ -234,35 +278,10 @@ static mut COMMANDS: [ngx_command_t; 14] = [
         0,
     ),
     directive(
-        ngx_string!("autocompress_gzip_level"),
-        BLOCKS | NGX_CONF_TAKE12,
-        set_level::<1, 9>,
-        offset_of!(LocConf, own.gzip_level),
-    ),
-    directive(
-        ngx_string!("autocompress_zstd_level"),
-        BLOCKS | NGX_CONF_TAKE12,
-        set_level::<-7, 19>,
-        offset_of!(LocConf, own.zstd_level),
-    ),
-    directive(
-        ngx_string!("autocompress_br_level"),
-        BLOCKS | NGX_CONF_TAKE12,
-        set_level::<0, 11>,
-        offset_of!(LocConf, own.br_level),
-    ),
-    directive(
-        ngx_string!("autocompress_zstd_window"),
+        ngx_string!("autocompress_prefer"),
         BLOCKS | NGX_CONF_TAKE1,
-        // RFC 9659 forbids more, and a browser refuses the body then.
-        set_window::<8>,
-        offset_of!(LocConf, own.zstd_window),
-    ),
-    directive(
-        ngx_string!("autocompress_br_window"),
-        BLOCKS | NGX_CONF_TAKE1,
-        set_window::<16>,
-        offset_of!(LocConf, own.br_window),
+        set_prefer,
+        0,
     ),
     ngx_command_t {
         conf: NGX_HTTP_MAIN_CONF_OFFSET,
@@ -273,32 +292,18 @@ static mut COMMANDS: [ngx_command_t; 14] = [
             0,
         )
     },
-    ngx_command_t {
-        post: (&raw mut ngx_http_html_default_types).cast(),
-        ..directive(
-            ngx_string!("autocompress_types"),
-            BLOCKS | NGX_CONF_1MORE,
-            ngx_http_types_slot,
-            offset_of!(LocConf, own.types_keys),
-        )
-    },
-    directive(
-        ngx_string!("autocompress_min_length"),
-        BLOCKS | NGX_CONF_TAKE1,
-        ngx_conf_set_size_slot,
-        offset_of!(LocConf, own.min_length),
-    ),
-    directive(
-        ngx_string!("autocompress_max_length"),
-        BLOCKS | NGX_CONF_TAKE1,
-        ngx_conf_set_off_slot,
-        offset_of!(LocConf, own.max_length),
-    ),
     directive(
         ngx_string!("autocompress_bypass"),
         BLOCKS | NGX_CONF_1MORE,
         ngx_http_set_predicate_slot,
         offset_of!(LocConf, own.bypass),
+    ),
+    #[cfg(feature = "test-directive")]
+    directive(
+        ngx_string!("autocompress_test"),
+        BLOCKS | NGX_CONF_1MORE,
+        set_test,
+        0,
     ),
     ngx_command_t::empty(),
 ];
@@ -324,7 +329,7 @@ unsafe fn refuse(cf: *mut ngx_conf_t, text: fmt::Arguments<'_>) -> *mut c_char {
     NGX_CONF_ERROR
 }
 
-/// `autocompress off | on`.
+/// `autocompress on | off`.
 unsafe extern "C" fn set_autocompress(
     cf: *mut ngx_conf_t,
     _: *mut ngx_command_t,
@@ -342,12 +347,6 @@ unsafe extern "C" fn set_autocompress(
         if is("on") || is("off") {
             own.autocompress = is("on").into();
             return ptr::null_mut();
-        }
-        if is("auto") {
-            return refuse(
-                cf,
-                format_args!("\"autocompress auto\" is not available yet, use \"autocompress on\""),
-            );
         }
         refuse(
             cf,
@@ -373,7 +372,7 @@ unsafe extern "C" fn set_codings(
         for value in arguments(cf) {
             let is = |name: &str| value.as_bytes().eq_ignore_ascii_case(name.as_bytes());
             let problem = match Coding::ALL.into_iter().find(|coding| is(coding.name())) {
-                Some(coding) if !coding.built_in() => "is not built in",
+                Some(coding) if !built_in(coding) => "is not built in",
                 Some(coding) if codings.as_slice().contains(&coding) => "is there twice",
                 Some(coding) => {
                     codings.push(coding);
@@ -390,74 +389,57 @@ unsafe extern "C" fn set_codings(
     ptr::null_mut()
 }
 
-/// `autocompress_gzip_level <level>`, and the same for the other codings: a number from `LOW`
-/// to `HIGH`, for the i32 at the offset of the directive.
-unsafe extern "C" fn set_level<const LOW: i32, const HIGH: i32>(
+/// `autocompress_prefer smaller | balanced | faster`.
+unsafe extern "C" fn set_prefer(
     cf: *mut ngx_conf_t,
-    command: *mut ngx_command_t,
-    conf: *mut c_void,
-) -> *mut c_char {
-    // SAFETY: as in set_autocompress(), with one argument or two.
-    unsafe {
-        let level = &mut *conf.byte_add((*command).offset).cast::<i32>();
-        if *level != UNSET_LEVEL {
-            return DUPLICATE;
-        }
-        let name = (*command).name;
-        let [value] = arguments(cf) else {
-            return refuse(
-                cf,
-                format_args!(
-                    "\"{name}\" takes one level: a range is for \"autocompress auto\", which \
-                     is not available yet"
-                ),
-            );
-        };
-        let number = core::str::from_utf8(value.as_bytes()).ok();
-        // Rust would also take "+1".
-        let number = number.filter(|text| !text.starts_with('+'));
-        match number.and_then(|text| text.parse().ok()) {
-            Some(number) if (LOW..=HIGH).contains(&number) => *level = number,
-            _ => {
-                return refuse(
-                    cf,
-                    format_args!(
-                        "invalid level \"{value}\" in \"{name}\", it must be {LOW} to {HIGH}"
-                    ),
-                );
-            }
-        }
-    }
-    ptr::null_mut()
-}
-
-/// `autocompress_zstd_window <size>` and `autocompress_br_window <size>`: a power of two from
-/// 1 KiB to `MIB` MiB. The u8 at the offset of the directive gets which power.
-unsafe extern "C" fn set_window<const MIB: usize>(
-    cf: *mut ngx_conf_t,
-    command: *mut ngx_command_t,
+    _: *mut ngx_command_t,
     conf: *mut c_void,
 ) -> *mut c_char {
     // SAFETY: as in set_autocompress().
     unsafe {
-        let window = &mut *conf.byte_add((*command).offset).cast::<u8>();
-        if *window != 0 {
+        let prefer = &mut (*conf.cast::<LocConf>()).own.prefer;
+        if prefer.is_some() {
             return DUPLICATE;
         }
         let value = &arguments(cf)[0];
-        let size = ngx_parse_size(ptr::from_ref(value).cast_mut());
-        let size = usize::try_from(size).unwrap_or(0);
-        if !size.is_power_of_two() || !(1 << 10..=MIB << 20).contains(&size) {
-            let name = (*command).name;
+        let is = |word: &str| value.as_bytes().eq_ignore_ascii_case(word.as_bytes());
+        *prefer = Some(if is("smaller") {
+            Prefer::Smaller
+        } else if is("balanced") {
+            Prefer::Balanced
+        } else if is("faster") {
+            Prefer::Faster
+        } else {
             return refuse(
                 cf,
                 format_args!(
-                    "invalid window \"{value}\" in \"{name}\", it must be a power of two from \
-                     1k to {MIB}m"
+                    "invalid value \"{value}\" in \"autocompress_prefer\", it must be \
+                     \"smaller\", \"balanced\" or \"faster\""
                 ),
             );
+        });
+    }
+    ptr::null_mut()
+}
+
+/// `autocompress_test`, see src/forced.rs.
+#[cfg(feature = "test-directive")]
+unsafe extern "C" fn set_test(
+    cf: *mut ngx_conf_t,
+    _: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: as in set_autocompress(), with one argument or more.
+    unsafe {
+        let forced = &mut (*conf.cast::<LocConf>()).own.forced;
+        for value in arguments(cf) {
+            if forced.read(value.as_bytes()).is_none() {
+                return refuse(
+                    cf,
+                    format_args!("\"autocompress_test\" knows no \"{value}\""),
+                );
+            }
         }
-        *window = size.trailing_zeros() as u8;
     }
     ptr::null_mut()
 }
@@ -516,12 +498,9 @@ unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
         if let Some(conf) = conf.as_mut() {
             conf.own.autocompress = NGX_CONF_UNSET;
             conf.own.breach_guard = NGX_CONF_UNSET;
-            conf.own.min_length = NGX_CONF_UNSET;
-            conf.own.max_length = NGX_CONF_UNSET as i64;
             conf.own.bypass = UNSET_LIST;
-            conf.own.gzip_level = UNSET_LEVEL;
-            conf.own.zstd_level = UNSET_LEVEL;
-            conf.own.br_level = UNSET_LEVEL;
+            conf.own.prefer = None;
+            conf.own.forced = Forced::NONE;
         }
         conf.cast()
     }
@@ -536,6 +515,19 @@ unsafe fn current_conf(cf: *mut ngx_conf_t, module: *const ngx_module_t) -> *mut
     unsafe {
         let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
         *(*ctx).loc_conf.add((*module).ctx_index)
+    }
+}
+
+/// This module's `MainConf`.
+///
+/// # Safety
+/// `ctx` must be that of a live http block.
+unsafe fn main_conf(ctx: *const ngx_http_conf_ctx_t) -> *mut c_void {
+    // SAFETY: see above; it has an entry for every http module.
+    unsafe {
+        *(*ctx)
+            .main_conf
+            .add(ngx_http_autocompress_filter_module.ctx_index)
     }
 }
 
@@ -593,103 +585,134 @@ unsafe fn setting<T>(
 impl Directives {
     /// Takes over what this block does not say from the one around it, which can be the
     /// http block: that is never merged, so there too a value can be missing.
-    ///
-    /// # Safety
-    /// `cf` must be live, and both must come from `create_loc_conf()`.
-    unsafe fn inherit(&mut self, cf: *mut ngx_conf_t, parent: &mut Self) -> Option<()> {
+    fn inherit(&mut self, parent: &Self) {
         for (own, parent) in [
             (&mut self.autocompress, parent.autocompress),
             (&mut self.breach_guard, parent.breach_guard),
-            (&mut self.min_length, parent.min_length),
         ] {
             if *own == NGX_CONF_UNSET {
                 *own = parent;
             }
         }
-        if self.max_length == NGX_CONF_UNSET as i64 {
-            self.max_length = parent.max_length;
-        }
         if self.codings.len == 0 {
             self.codings = parent.codings;
-        }
-        for (own, parent) in [
-            (&mut self.gzip_level, parent.gzip_level),
-            (&mut self.zstd_level, parent.zstd_level),
-            (&mut self.br_level, parent.br_level),
-        ] {
-            if *own == UNSET_LEVEL {
-                *own = parent;
-            }
-        }
-        for (own, parent) in [
-            (&mut self.zstd_window, parent.zstd_window),
-            (&mut self.br_window, parent.br_window),
-        ] {
-            if *own == 0 {
-                *own = parent;
-            }
         }
         if self.bypass == UNSET_LIST {
             self.bypass = parent.bypass;
         }
-        if !self.types_keys.is_null() || !parent.types_keys.is_null() {
-            // SAFETY: see above; the lists come from ngx_http_types_slot(), and the hashes
-            // are empty or from an earlier call. One of the lists is there, so nginx
-            // does not need the default types.
-            let rc = unsafe {
-                ngx_http_merge_types(
-                    cf,
-                    &mut self.types_keys,
-                    &mut self.types,
-                    &mut parent.types_keys,
-                    &mut parent.types,
-                    (&raw mut ngx_http_html_default_types).cast(),
-                )
+        self.prefer = self.prefer.or(parent.prefer);
+        if self.forced == Forced::NONE {
+            self.forced = parent.forced;
+        }
+    }
+
+    /// Which `off` counts here. For `gzip off` that is the whole block, which then stays off.
+    ///
+    /// `here` is what `autocompress` in this very block says.
+    fn take_out(&mut self, parent: &Self, here: ngx_flag_t, old: &Settings) {
+        let here = (here != NGX_CONF_UNSET).then_some(here != 0);
+        self.gzip_out = taken_out(parent.gzip_out, here, old.gzip.on.here());
+        self.brotli_out = taken_out(parent.brotli_out, here, old.brotli.on.here());
+        self.zstd_out = taken_out(parent.zstd_out, here, old.zstd.on.here());
+    }
+
+    /// Those of `autocompress_codings`, or all that this build has. Not what an `off` takes
+    /// out, nor the coding of an old module that is still loaded: that does it by itself, and
+    /// its `off` is not known here. It can leave nothing.
+    fn offered(&self, old: &Settings) -> Codings {
+        let list = match self.codings.as_slice() {
+            [] => &Coding::ALL,
+            list => list,
+        };
+        let mut codings = Codings {
+            len: 0,
+            ..self.codings
+        };
+        for &coding in list {
+            let out = match coding {
+                Coding::Zstd => self.zstd_out || old.zstd.elsewhere,
+                Coding::Br => self.brotli_out || old.brotli.elsewhere,
+                Coding::Gzip | Coding::Deflate => false,
             };
-            if !rc.is_null() {
-                return None;
-            }
-            if self.types_keys.is_null() {
-                // The hash is the parent's now, and this says that there is one.
-                self.types_keys = parent.types_keys;
+            if built_in(coding) && !out {
+                codings.push(coding);
             }
         }
-        Some(())
+        codings
+    }
+}
+
+impl MainConf {
+    /// The table for these settings: one that is there, or a new one. None if there is no
+    /// memory.
+    ///
+    /// # Safety
+    /// `pool` must be the live pool of the configuration.
+    unsafe fn table(
+        &mut self,
+        pool: *mut ngx_pool_t,
+        settings: (Codings, Prefer, Option<i8>),
+    ) -> Option<NonNull<Table>> {
+        const { assert!(align_of::<Tables>() <= align_of::<usize>()) }
+        // SAFETY: every entry was made below, in the same pool, and never changes. The new
+        // one has the size and the alignment, see above.
+        unsafe {
+            let mut entry = self.tables;
+            while !entry.is_null() {
+                if (*entry).settings == settings {
+                    return Some(NonNull::from(&(*entry).table));
+                }
+                entry = (*entry).next;
+            }
+            let (codings, prefer, level) = settings;
+            let mut limits = choose::Settings {
+                codings: codings.as_slice(),
+                prefer,
+                ..choose::Settings::default()
+            };
+            if let Some(level) = level {
+                for levels in [&mut limits.gzip, &mut limits.zstd, &mut limits.br] {
+                    *levels = level..=level;
+                }
+            }
+            let new = NonNull::new(ngx_palloc(pool, size_of::<Tables>()))?.cast::<Tables>();
+            new.write(Tables {
+                settings,
+                table: Table::new(&limits),
+                next: self.tables,
+            });
+            self.tables = new.as_ptr();
+            Some(NonNull::from(&new.as_ref().table))
+        }
     }
 }
 
 impl LocConf {
-    /// `autocompress on`: the directives of this module go before those of gzip.
-    fn turn_on(&mut self) {
-        let own = &mut self.own;
+    /// `autocompress on`. What the directives of nginx's gzip and of the old modules say about
+    /// which responses to compress still counts. What they tune does not.
+    fn turn_on(&mut self, core: &mut ngx_http_core_loc_conf_t, old: &Settings) {
+        let forced = self.forced();
         self.mode = Mode::On;
-        if own.codings.len == 0 {
-            for coding in Coding::ALL.into_iter().filter(|coding| coding.built_in()) {
-                own.codings.push(coding);
-            }
+        self.breach_guard = self.own.breach_guard != 0;
+        self.window = GZIP_WINDOW.min(forced.window.unwrap_or(GZIP_WINDOW));
+        if !forced.buffers {
+            (self.buffers, self.no_buffer) = (BUFFERS, 0);
         }
-        if own.gzip_level != UNSET_LEVEL {
-            (self.level, self.small_level) = (own.gzip_level, own.gzip_level);
-        }
-        for (settings, level, window) in [
-            (&mut self.zstd, own.zstd_level, own.zstd_window),
-            (&mut self.br, own.br_level, own.br_window),
-        ] {
-            if level != UNSET_LEVEL {
-                settings.level = level;
-            }
-            if window != 0 {
-                settings.window = window;
-            }
-        }
-        if own.min_length != NGX_CONF_UNSET {
-            self.min_length = own.min_length as i64;
-        }
-        if own.max_length > 0 {
-            self.max_length = own.max_length;
-        }
-        if !own.types_keys.is_null() {
-            self.types = own.types;
+        self.zstd_window = forced.window.unwrap_or(WINDOW);
+        self.brotli_window = self.zstd_window;
+        let lengths = [
+            old.gzip.min_length,
+            old.brotli.min_length,
+            old.zstd.min_length,
+        ];
+        let shortest = lengths.iter().filter_map(|length| length.given()).min();
+        self.min_length = shortest.map_or(MIN_LENGTH, |length| length as i64);
+        // nginx compresses nothing for a request with Via, so that a cache between it and
+        // the client gives no other client a coding that it does not take. That is what Vary
+        // is for, and it is always there.
+        if core.gzip_proxied == NGINX_PROXIED {
+            core.gzip_proxied |= NGX_HTTP_GZIP_PROXIED_ANY;
+            core.gzip_proxied &= !NGX_HTTP_GZIP_PROXIED_OFF;
         }
     }
 }
@@ -716,13 +739,15 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
             return Some(());
         }
         let (prev, conf) = (&mut *prev, &mut *conf);
-        conf.own.inherit(cf, &mut prev.own)?;
+        let old = legacy::settings(cf);
+        conf.old = old;
+        conf.own.take_out(&prev.own, conf.own.autocompress, old);
+        conf.own.inherit(&prev.own);
+        let adaptive_bypass = conf.has_bypass().then_some(conf.own.bypass);
+        conf.zstd_bypass_wildcard = legacy::check_bypass(cf, &old.zstd, adaptive_bypass);
 
-        let main: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
-        let main = *(*main)
-            .main_conf
-            .add(ngx_http_autocompress_filter_module.ctx_index);
-        conf.memory = match (*main.cast::<MainConf>()).memory {
+        let main: *mut MainConf = main_conf((*cf).ctx.cast()).cast();
+        conf.memory = match (*main).memory {
             0 => MEMORY,
             memory => memory,
         };
@@ -732,12 +757,11 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
         let level: ngx_int_t = setting(cf, gzip, "gzip_comp_level", ngx_conf_set_num_slot)?;
         conf.small_level = level.try_into().ok()?;
         conf.level = conf.small_level.max(MIN_LEVEL);
+        conf.breach_guard = conf.own.breach_guard == 1;
         let window: usize = setting(cf, gzip, "gzip_window", ngx_conf_set_size_slot)?;
         conf.window = window.try_into().ok()?;
         let min_length: isize = setting(cf, gzip, "gzip_min_length", ngx_conf_set_size_slot)?;
         conf.min_length = min_length as i64;
-        (conf.zstd, conf.br) = (ZSTD, BR);
-        conf.max_length = i64::MAX;
         conf.no_buffer = setting(cf, gzip, "gzip_no_buffer", ngx_conf_set_flag_slot)?;
         conf.buffers = setting(cf, gzip, "gzip_buffers", ngx_conf_set_bufs_slot)?;
         conf.buffers.size = conf.buffers.size.max(MIN_BUFFER_SIZE);
@@ -746,26 +770,48 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
         let rc = ngx_http_merge_types(
             cf,
             &mut types(gzip)?,
-            &mut conf.gzip_types,
+            &mut conf.types,
             &mut types(prev.gzip)?,
-            &mut prev.gzip_types,
+            &mut prev.types,
             (&raw mut ngx_http_html_default_types).cast(),
         );
         if !rc.is_null() {
             return None;
         }
-        conf.types = conf.gzip_types;
 
+        // The core module's own merge is done.
+        let core = current_conf(cf, &raw const ngx_http_core_module);
+        let core = &mut *core.cast::<ngx_http_core_loc_conf_t>();
+        conf.gzip_on = enable != 0;
         if conf.own.autocompress == 1 {
-            conf.turn_on();
-        } else if enable != 0 {
+            legacy::ignore_tuning(cf);
+            if !conf.own.gzip_out {
+                conf.turn_on(core, old);
+                let prefer = conf.own.prefer.unwrap_or(Prefer::Balanced);
+                let settings = (conf.own.offered(old), prefer, conf.forced().level);
+                conf.table = Some((*main).table((*cf).pool, settings)?);
+            }
+        } else if old.brotli.on.value || old.zstd.on.value {
+            for (on, coding) in [(old.brotli.on, Coding::Br), (old.zstd.on, Coding::Zstd)] {
+                if on.value && !built_in(coding) {
+                    refuse(
+                        cf,
+                        format_args!("coding \"{}\" is not built in", coding.name()),
+                    );
+                    return None;
+                }
+            }
+            conf.mode = Mode::Old;
+            conf.brotli_level = old.brotli.level.value as i8;
+            conf.brotli_window = old.brotli.window.value;
+            (conf.zstd_level, conf.zstd_window) = legacy::zstd_limits(cf);
+        } else if conf.gzip_on {
             conf.mode = Mode::Gzip;
         }
         // nginx sends Vary only if gzip_vary is on. A cache needs it wherever the
-        // client decides, and the core module's own merge is done.
+        // client decides.
         if conf.mode != Mode::Off {
-            let core = current_conf(cf, &raw const ngx_http_core_module);
-            (*core.cast::<ngx_http_core_loc_conf_t>()).gzip_vary = 1;
+            core.gzip_vary = 1;
         }
     }
     Some(())
@@ -812,6 +858,22 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
     NGX_OK as ngx_int_t
 }
 
+/// Runs in each worker, before its first request.
+unsafe extern "C" fn init_process(cycle: *mut ngx_cycle_t) -> ngx_int_t {
+    // SAFETY: nginx passes its live cycle, which has the context of the http block, or null
+    // without one.
+    unsafe {
+        let ctx = *(*cycle).conf_ctx.add(ngx_http_module.index);
+        if !ctx.is_null() {
+            let main: *const MainConf = main_conf(ctx.cast()).cast();
+            if !(*main).tables.is_null() {
+                worker::start(ngx_current_msec, (*cycle).log);
+            }
+        }
+    }
+    NGX_OK as ngx_int_t
+}
+
 /// Without this, a worker that exits still holds its idle compressors.
 unsafe extern "C" fn exit_process(_cycle: *mut ngx_cycle_t) {
     cache::clear();
@@ -822,6 +884,7 @@ pub static mut ngx_http_autocompress_filter_module: ngx_module_t = ngx_module_t 
     ctx: ptr::addr_of!(CTX).cast_mut().cast(),
     commands: (&raw mut COMMANDS).cast(),
     type_: NGX_HTTP_MODULE as _,
+    init_process: Some(init_process),
     exit_process: Some(exit_process),
     ..ngx_module_t::default()
 };
@@ -830,23 +893,28 @@ pub static mut ngx_http_autocompress_filter_module: ngx_module_t = ngx_module_t 
 // because it exports an empty order table.
 
 #[unsafe(no_mangle)]
-pub static mut ngx_modules: [*const ngx_module_t; 3] = [
+pub static mut ngx_modules: [*const ngx_module_t; 4] = [
     &raw const ngx_http_autocompress_filter_module,
+    &raw const legacy::ngx_http_autocompress_legacy_module,
     &raw const static_files::ngx_http_autocompress_static_module,
     ptr::null(),
 ];
 
 #[unsafe(no_mangle)]
-pub static mut ngx_module_names: [*const c_char; 3] = [
+pub static mut ngx_module_names: [*const c_char; 4] = [
     c"ngx_http_autocompress_filter_module".as_ptr(),
+    c"ngx_http_autocompress_legacy_module".as_ptr(),
     c"ngx_http_autocompress_static_module".as_ptr(),
     ptr::null(),
 ];
 
 /// Filters later in this list run before this one on a response: zstd and
 /// brotli win, and SSI, sub_filter, charset and friends see plain text.
+/// The first two are for src/legacy.rs, which has to come before gzip.
 #[unsafe(no_mangle)]
-pub static mut ngx_module_order: [*const c_char; 19] = [
+pub static mut ngx_module_order: [*const c_char; 21] = [
+    c"ngx_http_autocompress_legacy_module".as_ptr(),
+    c"ngx_http_gzip_filter_module".as_ptr(),
     c"ngx_http_autocompress_filter_module".as_ptr(),
     c"ngx_http_zstd_filter_module".as_ptr(),
     c"ngx_http_brotli_filter_module".as_ptr(),

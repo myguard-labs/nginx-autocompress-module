@@ -22,6 +22,24 @@ MODULE_SO="$ROOT/target/release/libngx_http_autocompress_filter_module.so"
 export NGINX_BUILD_DIR="$NGINX_DIR/objs"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
+# build_module <module> cargo [+<toolchain>] build ...: runs that, which makes <module>.
+# First with the directive autocompress_test, for the tests that need it: that one goes to
+# testing/ next to <module>. ci/t/harness.py takes it if a configuration has the directive.
+build_module() {
+    local module="$1" testing="${1%/*}/testing" target artifact
+    target="$(realpath -m -- "${CARGO_TARGET_DIR:-$ROOT/target}")" || return
+    artifact="$(realpath -m -- "${module%/*}")/${module##*/}" || return
+    if [[ $artifact != "$target/"* ]]; then
+        echo "error: module output is outside the Cargo target directory: $module" >&2
+        return 2
+    fi
+    local test_target="$target/test-directive"
+    shift
+    CARGO_TARGET_DIR="$test_target" "$@" --features test-directive || return
+    mkdir -p "$testing" && cp "$test_target/${artifact#"$target"/}" "$testing/" || return
+    "$@"
+}
+
 # built <directory> <stamp>: was it built there with these inputs?
 built() { [ "$(cat "$1/.stamp" 2>/dev/null)" = "$2" ]; }
 

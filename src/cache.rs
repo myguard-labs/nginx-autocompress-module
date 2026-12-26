@@ -74,6 +74,10 @@ thread_local! {
 pub struct Share(usize);
 
 impl Share {
+    pub fn get(&self) -> usize {
+        self.0
+    }
+
     pub fn set(&mut self, bytes: usize) {
         IN_USE.set(IN_USE.get() - self.0 + bytes);
         self.0 = bytes;
@@ -104,13 +108,16 @@ pub fn reserve(bytes: usize, budget: usize) -> Option<Share> {
     Some(share)
 }
 
-/// A compressor at the start of a body, and whether it was used before.
+/// A compressor at the start of a body, and whether it was used before. An idle
+/// compressor with more retained memory than the response allows stays idle.
 /// An error if a new one is needed and there is no memory for it.
-pub fn take(kind: Kind) -> Result<(Compressor, bool), CodecError> {
+pub fn take(kind: Kind, reuse_limit: usize) -> Result<(Compressor, bool), CodecError> {
     let idle = IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
-        let same_kind = |slot: &&mut Option<Compressor>| matches!(slot, Some(c) if c.kind == kind);
-        let found = idle.list.iter_mut().find(same_kind).and_then(Option::take);
+        let fits = |slot: &&mut Option<Compressor>| {
+            matches!(slot, Some(c) if c.kind == kind && c.size <= reuse_limit)
+        };
+        let found = idle.list.iter_mut().find(fits).and_then(Option::take);
         idle.memory -= found.as_ref().map_or(0, |c| c.size);
         found
     });

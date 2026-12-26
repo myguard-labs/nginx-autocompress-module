@@ -1,14 +1,14 @@
 # nginx-autocompress-module
 
 A dynamic HTTP response compression module for nginx and [Angie](https://angie.software/).
-It supports two modes on the default branch:
+This source supports two ways to configure dynamic compression:
 
 - **Replace stock nginx gzip.** Load the module and keep `gzip on;` and your existing
   `gzip_*` settings. The module uses [zlib-ng](https://github.com/zlib-ng/zlib-ng) for gzip.
 - **Negotiate a content coding.** Set [`autocompress on;`](#autocompress) to offer Zstandard,
   Brotli, gzip and deflate in the default build. The client's `Accept-Encoding` weights
-  come first. The configured coding order breaks ties, and deflate is eligible only when
-  its weight exceeds gzip's.
+  come first. Among equally weighted codings, the module accounts for response size and
+  worker load. Deflate is eligible only when its weight exceeds gzip's.
 
 [![CI](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
 [![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
@@ -23,8 +23,8 @@ It supports two modes on the default branch:
 
 The module is in development. Build it from source and try it on a test server.
 See [GitHub Releases](https://github.com/myguard-labs/nginx-autocompress-module/releases)
-for publication status. Adaptive selection by server load and response size, handling
-legacy Brotli and zstd filter directives, and `$autocompress_step` are pending in AC-53.
+for publication status. This source includes AC-53 adaptive selection, legacy Brotli and
+zstd filter directives, and `$autocompress_step`.
 Compression dictionary support and distribution packages for the module are separate
 pending work.
 
@@ -172,7 +172,8 @@ Use `angie` for the server commands when testing Angie.
 See the [nginx gzip documentation][gzip] for the standard directives.
 `gzip_types` adds types to the built-in `text/html` match. `gzip_min_length` applies
 when the length is known, and `gzip_proxied` controls requests with a `Via` header.
-With `gzip_comp_level 1`, the module can use zlib-ng level 1 for small responses.
+With `gzip_comp_level 1`, the module uses zlib-ng level 1 when it knows before starting
+compression that the response body is at most 1 KiB. Otherwise it uses level 2.
 Set `gzip_comp_level 2` to use level 2 consistently. The module sets `Vary` as
 described [below](#vary) and ignores `gzip_hash` and `postpone_gzipping`.
 See [logging variables](#variables) for recording the chosen coding and compression ratio.
@@ -181,17 +182,14 @@ See [logging variables](#variables) for recording the chosen coding and compress
 
 ### autocompress
 
-Set `autocompress on;` for fixed, client-weighted negotiation. Add these settings
+Set `autocompress on;` for adaptive, client-weighted negotiation. Add these settings
 to the existing `http` block in the loopback example. The example repeats
-`gzip_proxied any;`, which should appear only once. Negotiated mode works with
-`gzip off;` too.
+`gzip_proxied any;`, which should appear only once. A child location with an explicit
+`gzip off;` needs its own `autocompress on;` to keep adaptive mode there.
 
 ```nginx
 http {
     autocompress on;
-    autocompress_types text/css text/javascript application/javascript application/json image/svg+xml;
-    autocompress_min_length 256;
-    autocompress_gzip_level 4;
     autocompress_bypass $arg_nocompress;
     gzip_proxied any;
 }
@@ -215,32 +213,49 @@ Expect HTTP 200 and `Vary: Accept-Encoding` on all three responses. The first tw
 `Content-Encoding: br` and `Content-Encoding: zstd`, respectively. The third is plain
 with no `Content-Encoding` header.
 
+When upgrading a fixed-selection configuration, remove the old `autocompress_types`,
+`autocompress_min_length`, `autocompress_max_length` and codec-specific `autocompress_*_level`
+and `autocompress_*_window` directives before testing the configuration. The compatibility
+settings below cover type and minimum length. `zstd_max_length` replaces the maximum
+for zstd only. Larger bodies can still get another coding in adaptive mode. To keep a fixed gzip level,
+set `autocompress off;`, `gzip on;`, `brotli off;` and `zstd off;` in that location, and choose a
+level with `gzip_comp_level`.
+
 | Directive | Default | Meaning |
 | --- | --- | --- |
-| `autocompress on \| off` | `off` | `off` leaves the location to `gzip on` or `gzip off`, as if the directive were not there |
-| `autocompress_codings coding ...` | `zstd br gzip deflate` | The codings on offer, the preferred one first |
-| `autocompress_types type ...` | those of `gzip_types` | The types to compress, next to `text/html`; `*` is every type |
-| `autocompress_min_length length` | that of `gzip_min_length` | Shorter responses stay plain, if the length is known beforehand |
-| `autocompress_max_length length` | `0`, no limit | Longer responses stay plain, if the length is known beforehand |
-| `autocompress_gzip_level level` | that of `gzip_comp_level` | 1 to 9, for bodies of every size, with gzip and with deflate |
+| `autocompress on \| off` | `off` | `off` leaves the location to its independently enabled gzip, Brotli and zstd filters |
+| `autocompress_codings coding ...` | `zstd br gzip deflate` | The codings on offer, with order used for near ties in predicted cost |
+| `autocompress_prefer smaller \| balanced \| faster` | `balanced` | The trade-off between response size and CPU time |
 | `autocompress_bypass string ...` | none | The response stays plain if one of the strings is not empty and not `0` |
 | `autocompress_memory size` | `64m` | The most [memory](#memory) for the compressors of one worker, at least `1m` |
 
 `autocompress_memory` goes in `http`. The others go in `http`, `server` and `location`, and `autocompress` also in `if` in `location`. A block
-takes over what it does not set itself from the block around it. nginx does not start with a coding that
-the module does not have, or with a wrong level.
+takes over what it does not set itself from the block around it. nginx rejects a coding that
+the module does not have or a list that names the same coding twice.
 
 What else counts with `autocompress on`:
 
-- `gzip_http_version`, `gzip_proxied`, `gzip_disable`, `gzip_buffers`, `gzip_no_buffer`, `gzip_window` and
-  `gzip_breach_guard` work as with `gzip on`. So does the default of `gzip_proxied`: nothing is compressed
-  for a request with a `Via` header, unless you say otherwise.
+| Existing settings | Effect in adaptive mode |
+| --- | --- |
+| `gzip_http_version`, `gzip_disable`, `gzip_proxied` | Apply to all offered codings. With no explicit `gzip_proxied`, requests with `Via` are eligible. |
+| Legacy encoding switches | A child `gzip off` disables adaptive compression there. A child `brotli off` or `zstd off` removes only that coding. A same-block `autocompress on` takes precedence. |
+| `gzip_types`, `brotli_types`, `zstd_types` | Add to the built-in compressible types. |
+| `gzip_min_length`, `brotli_min_length`, `zstd_min_length`, `zstd_max_length` | The shortest explicit minimum replaces 256 bytes. The zstd maximum only limits zstd. |
+| `zstd_bypass`, `zstd_bypass_vary` | Bypass all adaptive codings. In legacy mode the bypass applies to zstd. Use `zstd_bypass_vary` to name the request header that controls a bypass. |
+| `gzip_breach_guard` | Defaults to on here and off in legacy modes. It can leave credentialed requests plain across all dynamic codings this module handles. |
+| Legacy level, window and buffer settings | Adaptive mode chooses its own parameters and logs explicitly configured tuning it ignores. |
+
 - nginx's own gzip does nothing there, also with `gzip on`.
 - `Vary: Accept-Encoding` is sent with every response that some client could get compressed, also with
   those that `autocompress_bypass` keeps plain.
 
-Among the offered codings, the highest client weight wins. At equal weight the first
-coding in `autocompress_codings` wins. Deflate is eligible only when its client weight
+When the legacy Vary setting leaves a recognized direct request-header dependency uncovered, the module emits
+`Vary: *` to prevent unvalidated reuse. Set the cache policy for standalone `autocompress_bypass`,
+`map` outputs and other indirect predicates based on the request fields they use.
+See the [technical compatibility guide](docs/README.md#ac-53-compatibility-with-nginx-brotli-and-zstd-settings).
+
+Among eligible codings, the highest client weight wins. At equal weight the selector
+weighs output size against CPU cost. Deflate is eligible only when its client weight
 is greater than gzip's, even if gzip is absent from the configured list. Deflate uses
 the [RFC 1950 zlib format](https://www.rfc-editor.org/rfc/rfc1950). An explicit preference
 for `identity` above the best coding returns the plain body. For the header syntax,
@@ -254,6 +269,7 @@ These work in your access log, with `gzip on` as well as with `autocompress on`:
 | --- | --- |
 | `$autocompress_coding` | `zstd`, `br`, `gzip` or `deflate` |
 | `$autocompress_level` | The level that the compressor ran at |
+| `$autocompress_step` | The worker load step used for an adaptive choice |
 | `$autocompress_ratio` | How many times smaller the body became, such as `3.25` |
 | `$autocompress_bytes_in`, `$autocompress_bytes_out` | The size of the body before and after |
 | `$autocompress_reason` | Why the body is plain, in one word |
@@ -267,13 +283,13 @@ you see one of them:
 
 | Reason | |
 | --- | --- |
-| `off` | Neither `gzip` nor `autocompress` is on |
+| `off` | No dynamic compression mode applies |
 | `status` | The status is not one that is compressed |
 | `header` | It has a `Content-Encoding` already, or one of the headers under [What gets compressed](#what-gets-compressed) |
 | `length` | Too short, or too long |
 | `type` | The type is not in the list |
 | `client` | The client does not want it, or `gzip_http_version`, `gzip_proxied` or `gzip_disable` is against it |
-| `bypass` | `autocompress_bypass` |
+| `bypass` | A predicate in `autocompress_bypass` or `zstd_bypass` |
 | `guard` | `gzip_breach_guard` |
 | `memory` | `autocompress_memory` is used up |
 
@@ -312,7 +328,9 @@ Use `always` only when you can serve that coding to clients that did not adverti
 A single sidecar served to every client by `always` needs no `Vary: Accept-Encoding`.
 When sidecar selection depends on the client, the response varies on `Accept-Encoding`.
 The stock gzip eligibility directives `gzip_http_version`, `gzip_proxied` and
-`gzip_disable` apply to gzip sidecars.
+`gzip_disable` apply to `gzip_static on`. In an adaptive location with no explicit
+`gzip_proxied`, gzip sidecars are eligible for requests with `Via`. Explicit
+`gzip_proxied` still applies. `gzip_static always` skips those eligibility checks.
 
 Browsers refuse a `.zst` file that needs a window over 8 MB, or a dictionary. Such a file is skipped and named
 in the error log; `zstd -t --memory=8MB file.zst` checks it. A file that does not give the number of its
@@ -343,13 +361,14 @@ zlib-ng too. This was tested on amd64 with nginx 1.31.11, Angie 1.12.7 and zlib-
 The rules are nginx's own. A response is compressed if all of this is true, where the
 [`autocompress`](#autocompress) directives take the place of the `gzip` ones if you use them:
 
-- `gzip` or `autocompress` is on for the location.
-- The status is 200, 403 or 404, or on Angie also 207.
+- A dynamic filter is enabled for the location.
+- The status is 200, 403 or 404, or on Angie also 207. Legacy zstd also accepts
+  201 through 203, 207 through 299, and 410.
 - It has no `Content-Encoding` yet.
-- Its length is unknown, or at least `gzip_min_length`.
-- Its type is in `gzip_types`.
-- The client accepts gzip, or with `autocompress on` one of `autocompress_codings`, and `gzip_proxied`, `gzip_http_version` and
-  `gzip_disable` allow it.
+- Its length and type meet the applicable settings. In adaptive mode the built-in
+  minimum is 256 bytes for known lengths, and common text, WebAssembly and uncompressed fonts are eligible.
+- The client accepts an eligible coding. Gzip and adaptive mode also apply
+  `gzip_proxied`, `gzip_http_version` and `gzip_disable`.
 
 Apart from `gzip_breach_guard` (see [Secrets in compressed pages](#secrets-in-compressed-pages)) and the
 `autocompress` directives, there is one rule that nginx does not have. The module leaves a response alone if you or your upstream sent
@@ -371,13 +390,13 @@ module, those go first where they are on, and this module leaves what they compr
 
 Compression can reveal a secret through response length when a page includes both the
 secret and input controlled by the requester. For sensitive pages, mask tokens per
-request or disable compression for the response. Set both `gzip off;` and
-`autocompress off;` in the location that serves the page. Disable compression at the
+request or disable compression for the response. Set `autocompress off;`, `gzip off;`,
+`brotli off;` and `zstd off;` in the location that serves the page. Disable compression at the
 upstream too. If you send `proxy_set_header Accept-Encoding "";` beside `proxy_pass`,
 check the upstream response for `Content-Encoding`. Repeat any required
 `proxy_set_header` settings such as `Host` because those settings are inherited as a group.
 
-`gzip_breach_guard` is an opt-in mitigation for a subset of dynamic responses:
+`gzip_breach_guard` controls a mitigation for a subset of dynamic responses:
 
 ```nginx
 location /account/ {
@@ -385,7 +404,7 @@ location /account/ {
 }
 ```
 
-The syntax is `gzip_breach_guard on | off;`, the default is `off`, and it goes in `http`, `server`,
+The syntax is `gzip_breach_guard on | off;`, the default is `on` in adaptive mode and `off` in legacy modes, and it goes in `http`, `server`,
 `location` and `if` in `location`.
 
 With it on, a response is not compressed, also not by nginx's own gzip, if the request has a `Cookie` or

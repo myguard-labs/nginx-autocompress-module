@@ -151,7 +151,8 @@ ci/run.sh               the stages that CI runs
 ci/t/                   request tests: a real nginx, real sockets; bench.py; compare-modes.py,
                         which compares configurations under the same traffic (--help)
 ci/unit/                unit tests of what needs no nginx: src/cache.rs, src/codec/,
-                        src/accept.rs, src/choose.rs, src/load.rs
+                        src/accept.rs, src/choose.rs, src/load.rs,
+                        src/types.rs, src/legacy/values.rs
 ci/fuzz/                fuzzers of src/cache.rs with src/codec/, and of src/accept.rs;
                         regressions/ has inputs that failed
 ci/tools/               builds nginx, installs tools, checks memory, bumps versions,
@@ -170,6 +171,10 @@ ci/linter/              the linters, see its README
   not name; whether its reasons still hold is for you to check.
 - An input that a fuzzer finds goes into `ci/fuzz/regressions/` as a `.bin` file, one
   for `accept`, `brotli` or `zstd` into the directory of that name there. Text is a `.txt` file.
+- With `autocompress on` the module chooses for itself, so a test cannot set a level. For
+  that there is a second build in `testing/`, with the cargo feature `test-directive`. It
+  has the directive `autocompress_test` (`src/forced.rs`), and `ci/t/harness.py` loads it
+  for a configuration that has it. The build fails if the released module has it too.
 - The cost table in `src/choose.rs` is made from `ci/tools/codec-costs.csv`. After a new
   measurement put it there, with its date and CPU, and run `ci/tools/cost-table.py`. A
   unit test fails if the two differ.

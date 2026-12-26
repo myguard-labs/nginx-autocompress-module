@@ -45,7 +45,7 @@ fn response(plan: &mut Plan) {
         level: i32::from(byte % 9 + 1),
         window: 15 - byte / 9 % 7,
     };
-    let (mut compressor, _) = cache::take(kind).expect("no memory");
+    let (mut compressor, _) = cache::take(kind, usize::MAX).expect("no memory");
     let (mut plain, mut packed) = (Vec::new(), Vec::new());
     let ended = loop {
         let Some(piece) = plan.piece() else {

@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 
+from codings import unpack
 from harness import GZIP, NGINX_BIN, Nginx, Upstream, fetch, free_port, web_root
 
 # Angie is built with it, see ci/tools/build-nginx.sh. nginx does not have it.
@@ -82,10 +83,10 @@ class Acme(unittest.TestCase):
     def test_challenge(self):
         """Fails if merge() in src/lib.rs takes over the settings of the http block for
         the block that answers: they are not merged there, and "not set" counts as on."""
-        for settings in (
-            "gzip_types *;",
-            "gzip on; gzip_types *; gzip_buffers 32 4k;",
-            "autocompress on; autocompress_types *;",
+        for settings, ordinary_coding in (
+            ("gzip_types *;", None),
+            ("gzip on; gzip_types *; gzip_buffers 32 4k;", "gzip"),
+            ("autocompress on; gzip_types *; gzip_min_length 0;", "gzip"),
         ):
             with self.subTest(settings):
                 server = AcmeServer(self.addCleanup)
@@ -103,8 +104,16 @@ class Acme(unittest.TestCase):
                     """,
                 )
                 self.assertTrue(server.ready.wait(30), "Angie did not get to the challenge")
+                # The same short payload can be compressed outside the challenge handler.
+                authorization = server.key_authorization.encode()
+                (root / "ordinary.txt").write_bytes(authorization)
+                ordinary = fetch(angie.port, "/ordinary.txt", GZIP)
+                self.assertEqual(ordinary.status, 200)
+                self.assertEqual(ordinary.headers.get("content-encoding"), ordinary_coding)
+                self.assertEqual(unpack(ordinary.body, ordinary_coding), authorization)
                 response = fetch(port, f"/.well-known/acme-challenge/{TOKEN}", GZIP)
                 self.assertEqual(response.status, 200)
+                self.assertNotIn("content-encoding", response.headers)
                 self.assertEqual(response.body.decode(), server.key_authorization)
                 # Angie frees what it holds for the order when it gives up. A worker that
                 # stops before that leaves it behind, and Valgrind reports it as lost.

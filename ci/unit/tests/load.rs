@@ -345,6 +345,28 @@ fn the_wait_doubles_up_to_ten_minutes() {
     assert_eq!(waits[..expected.len()], expected, "{changes:?}");
 }
 
+/// Fails if the smoothed load alone moves the steps: it falls slowly, so a burst would go on
+/// to the last step after it is over, and with this load it stays there. A neighbour on the
+/// same CPU did that to a worker with a mean load of 55%.
+#[test]
+fn a_burst_moves_the_steps_only_while_it_lasts() {
+    for length in 1..=3 {
+        let samples = Cell::new(0);
+        let changes = drive(60, |_, _| {
+            samples.set(samples.get() + 1);
+            let burst = (40..40 + length).contains(&samples.get());
+            if burst { 1.0 } else { 0.55 }
+        });
+        // The first sample of a burst is not enough for a step.
+        let last = changes.last().unwrap();
+        assert!(last.1 < length, "{length}: {changes:?}");
+    }
+    // One that lasts does reach the last step, in less than two seconds.
+    let changes = drive(60, |_, _| 1.0);
+    let last = changes.last().unwrap();
+    assert!(last.1 == STEPS - 1 && last.0 < 2.0, "{changes:?}");
+}
+
 /// Fails if the wait stays long for ever.
 #[test]
 fn a_step_back_that_lasts_makes_the_wait_shorter() {

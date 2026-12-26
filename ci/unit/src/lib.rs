@@ -35,7 +35,7 @@ fn take(level: i32) -> (Compressor, bool) {
 }
 
 fn take_window(level: i32, window: u8) -> (Compressor, bool) {
-    cache::take(gzip_kind(level, window)).expect("no memory")
+    cache::take(gzip_kind(level, window), usize::MAX).expect("no memory")
 }
 
 fn gzip_kind(level: i32, window: u8) -> Kind {
@@ -155,7 +155,7 @@ fn a_compressor_is_reused_for_its_own_window_only() {
 #[test]
 fn a_compressor_is_reused_for_its_own_wrapper_only() {
     let plain = &text()[..5000];
-    let take = |kind| cache::take(kind).expect("no memory");
+    let take = |kind| cache::take(kind, usize::MAX).expect("no memory");
     for round in 0..2 {
         let (mut gzip, used) = take(gzip_kind(2, 15));
         assert_eq!(used, round == 1, "gzip, round {round}");
@@ -408,6 +408,7 @@ fn a_response_that_does_not_fit_in_the_budget_is_refused() {
     let size = take(2).0.encoder.size();
     let budget = 10 * size;
     let mut first = reserve(4 * size, budget).expect("nothing is in use");
+    assert_eq!(first.get(), 4 * size);
     for level in [3, 4] {
         put(take(level).0, true);
     }

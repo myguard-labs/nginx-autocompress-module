@@ -139,7 +139,8 @@ fn check(costs: &[Cost], codings: &[Coding], levels: [core::ops::RangeInclusive<
                 levels.contains(&choice.level)
             })
             .collect();
-        if set.contains(&Gzip) && codings.contains(&Gzip) {
+        // This client likes gzip as much.
+        if set.contains(&Gzip) {
             options.retain(|choice| choice.coding != Deflate);
         }
         if options.is_empty() {
@@ -171,6 +172,13 @@ fn check(costs: &[Cost], codings: &[Coding], levels: [core::ops::RangeInclusive<
             }
         }
     }
+}
+
+/// Fails if a coding has another name than the registered one, as `Deflate => "zlib"`.
+#[test]
+fn a_coding_has_its_registered_name() {
+    let names = Coding::ALL.map(Coding::name);
+    assert_eq!(names, ["zstd", "br", "gzip", "deflate"]);
 }
 
 /// Fails without the condition on the CPU time in `pick`, or if `NEAR` is larger.
@@ -278,7 +286,9 @@ fn every_accepted_set_has_an_answer() {
         };
         let table = Table::new(&settings);
         for set in sets() {
-            let both = codings.iter().any(|coding| set.contains(coding));
+            // deflate is not for a client that likes gzip as much.
+            let counts = |c: &Coding| set.contains(c) && (*c != Deflate || !set.contains(&Gzip));
+            let both = codings.iter().any(counts);
             for body in BODIES {
                 for step in 0..STEPS {
                     let choice = table.choose(&takes(&set), body, step);
@@ -345,7 +355,49 @@ fn deflate_is_only_for_clients_that_do_not_prefer_gzip() {
     assert_eq!(coding(&both, "deflate;q=0.9, gzip"), Some(Gzip));
     assert_eq!(coding(&both, "deflate, gzip;q=0.9"), Some(Deflate));
     assert_eq!(coding(&both, "deflate"), Some(Deflate));
-    assert_eq!(coding(&[Deflate], "deflate, gzip"), Some(Deflate));
+    // Also if the site has no gzip, or it costs less than what the client gets.
+    assert_eq!(coding(&[Deflate], "deflate, gzip"), None);
+    assert_eq!(coding(&[Deflate], "deflate, gzip;q=0.9"), Some(Deflate));
+    assert_eq!(coding(&[Deflate, Br], "deflate, gzip, br"), Some(Br));
+}
+
+/// Fails if the level for a coding that is fixed already is not that of a client which takes
+/// nothing else, or if the site's choice of codings does not count.
+#[test]
+fn a_known_coding_gets_the_level_for_it_alone() {
+    let table = Table::new(&Settings {
+        codings: &[Br, Gzip, Deflate],
+        ..Settings::default()
+    });
+    for (body, step) in BODIES.iter().flat_map(|b| (0..STEPS).map(move |s| (*b, s))) {
+        for coding in CODINGS {
+            let alone = table.choose(&takes(&[coding]), body, step);
+            let level = table.level(coding, body, step);
+            assert_eq!(level, alone.map(|choice| choice.level));
+            assert_eq!(level.is_some(), coding != Zstd);
+        }
+    }
+}
+
+/// Fails if `options` has a coding that `choose` never gives this client, or misses one.
+#[test]
+fn the_options_are_the_codings_of_the_highest_weight() {
+    let table = Table::new(&Settings {
+        codings: &[Zstd, Br, Gzip, Deflate],
+        ..Settings::default()
+    });
+    for (header, expected) in [
+        ("gzip, br, zstd", &[Zstd, Br, Gzip][..]),
+        ("deflate, gzip", &[Gzip]),
+        ("deflate, gzip;q=0.9", &[Deflate]),
+        ("gzip, br;q=0.9, zstd", &[Zstd, Gzip]),
+        ("deflate;q=0.9, br", &[Br]),
+        ("br;q=0.5, identity", &[]),
+        ("", &[]),
+    ] {
+        let options: Vec<_> = table.options(&client(header)).collect();
+        assert_eq!(options, expected, "{header:?}");
+    }
 }
 
 /// Fails if a size is in another class than the one it was measured for.

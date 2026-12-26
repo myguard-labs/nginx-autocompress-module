@@ -9,8 +9,7 @@
 //! All of that is worked out once per location, into a table of 608 bytes. A response only
 //! compares the client's weights and reads one byte.
 //!
-//! This knows nothing of nginx, so the unit tests can use it. No filter uses it yet, so
-//! src/lib.rs has no `mod` line for it, and it is not in the module.
+//! This knows nothing of nginx, so the unit tests can use it.
 
 use core::ops::RangeInclusive;
 
@@ -29,12 +28,30 @@ const SETS: usize = 1 << 4;
 /// Totals this close to the lowest, in percent, count as equal to it.
 const NEAR: u64 = 3;
 
+/// A content coding that this module can make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Coding {
     Gzip,
+    /// The zlib format of RFC 1950, never the bare data that its name suggests.
     Deflate,
     Zstd,
     Br,
+}
+
+impl Coding {
+    /// In the order for near-ties, if the site gives none.
+    pub const ALL: [Self; 4] = [Zstd, Br, Gzip, Deflate];
+
+    /// The name in HTTP and in the configuration.
+    pub fn name(self) -> &'static str {
+        match self {
+            Gzip => "gzip",
+            Deflate => "deflate",
+            Zstd => "zstd",
+            Br => "br",
+        }
+    }
 }
 
 /// What a response gets.
@@ -67,7 +84,7 @@ pub struct Settings<'a> {
 impl Default for Settings<'_> {
     fn default() -> Self {
         Self {
-            codings: &[Zstd, Br, Gzip, Deflate],
+            codings: &Coding::ALL,
             gzip: 1..=6,
             zstd: -1..=6,
             br: 1..=6,
@@ -158,19 +175,37 @@ impl Table {
     /// The choice for a body of this size, None if that is unknown, at a step under `STEPS`.
     /// Without a choice the client gets the plain body.
     pub fn choose(&self, client: &Weights, size: Option<u64>, step: usize) -> Option<Choice> {
-        let class = match size {
-            Some(size) => SIZES.iter().take_while(|largest| size > **largest).count(),
-            None => SIZES.len() + 1,
-        };
-        unpack(self.picks[self.set(client)][class][step])
+        unpack(self.picks[self.set(client)][class(size)][step])
+    }
+
+    /// The level for a body that has this coding already. None if the site does not allow it.
+    pub fn level(&self, coding: Coding, size: Option<u64>, step: usize) -> Option<i8> {
+        unpack(self.picks[bit(coding) & self.codings][class(size)][step]).map(|pick| pick.level)
+    }
+
+    /// The codings that `choose` chooses from for this client.
+    pub fn options(&self, client: &Weights) -> impl Iterator<Item = Coding> + use<> {
+        let set = self.set(client);
+        let codings = Coding::ALL.into_iter();
+        codings.filter(move |coding| set & bit(*coding) != 0)
     }
 
     /// The codings that the client gives the highest weight, of those that the site allows.
     /// None if it would rather have the plain body.
+    ///
+    /// deflate counts only for a client that likes it better than gzip, which can also mean
+    /// that it takes no gzip. That holds on a site without gzip too: a client that takes both
+    /// as much gets the plain body there. Clients have long disagreed on the format of deflate:
+    /// some take the name for the bare data without zlib's header.
     fn set(&self, client: &Weights) -> usize {
+        let deflate = if client.deflate > client.gzip {
+            client.deflate
+        } else {
+            0
+        };
         let weights = [
             (Gzip, client.gzip),
-            (Deflate, client.deflate),
+            (Deflate, deflate),
             (Zstd, client.zstd),
             (Br, client.br),
         ];
@@ -190,12 +225,19 @@ impl Table {
     }
 }
 
+/// The size class of a body, None if its length is unknown.
+fn class(size: Option<u64>) -> usize {
+    match size {
+        Some(size) => SIZES.iter().take_while(|largest| size > **largest).count(),
+        None => SIZES.len() + 1,
+    }
+}
+
 /// The choice at each step, for these codings and this size class.
 fn pick(settings: &Settings, costs: &[Cost], set: usize, class: usize) -> [u8; STEPS] {
     let order = |coding| settings.codings.iter().position(|c| *c == coding);
-    // deflate is the same data as gzip in a smaller wrapper, so it would always win. But
-    // clients have long disagreed on its format, so it is only for those that do not take
-    // gzip, or like it less.
+    // deflate is the same data as gzip in a smaller wrapper, so it would always win. No
+    // client gets to choose between the two, see `set`; this is for `costs`.
     let set = match set & bit(Gzip) {
         0 => set,
         _ => set & !bit(Deflate),

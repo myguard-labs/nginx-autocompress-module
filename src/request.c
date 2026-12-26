@@ -12,7 +12,25 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
+/* Nanoseconds of CPU time of this thread. 0 if there is no such clock. */
+uint64_t autocompress_cpu_time(void) {
+    struct timespec time;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0) {
+        return 0;
+    }
+    return (uint64_t)time.tv_sec * 1000000000 + (uint64_t)time.tv_nsec;
+}
+
 ngx_uint_t autocompress_header_only(ngx_http_request_t *r) { return r->header_only; }
+
+/* Whether $http_x_forwarded_for reads the dedicated header rather than the generic list. */
+ngx_uint_t autocompress_has_xff_variable(void) {
+#if (NGX_HTTP_X_FORWARDED_FOR)
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 /* Angie's gzip also compresses 207 Multi-Status, and nginx's does not. */
 ngx_uint_t autocompress_angie_status(ngx_uint_t status) {

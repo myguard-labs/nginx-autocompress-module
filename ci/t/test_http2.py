@@ -8,7 +8,7 @@ import struct
 import subprocess
 import unittest
 
-from codings import CODING, ON, decoder, unpack
+from codings import CODING, TUNED, decoder, unpack
 from harness import Flushes, Nginx, Upstream, wait_for, web_root
 
 # Frame types and flags, RFC 9113 section 6.
@@ -149,7 +149,7 @@ def setUpModule():
     nginx = Nginx(
         f"""
         http2 on;
-        {ON}
+        {TUNED}
         gzip_min_length 0;
         location /limited/ {{
             alias {root}/;

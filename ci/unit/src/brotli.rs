@@ -208,7 +208,8 @@ fn a_wrong_length_does_no_harm() {
 /// Google's encoder has no reset. Fails if `can_reset` says that it has.
 #[test]
 fn a_compressor_is_used_once() {
-    let take = || -> (Compressor, bool) { cache::take(kind(5, 19)).expect("no compressor") };
+    let take =
+        || -> (Compressor, bool) { cache::take(kind(5, 19), usize::MAX).expect("no compressor") };
     for ended in [true, false] {
         let (mut compressor, used) = take();
         assert!(!used);

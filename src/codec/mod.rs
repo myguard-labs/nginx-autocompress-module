@@ -117,6 +117,44 @@ impl Kind {
         }
     }
 
+    /// Makes the compressor of a body smaller that has this length, and probably no more.
+    /// `certain` is whether that is sure. If it is wrong the output is only larger.
+    pub fn fit(&mut self, known: &mut Option<u64>, length: usize, certain: bool) {
+        if certain {
+            *known = Some(length as u64);
+            // libzstd does the rest, and one compressor can serve all lengths then.
+            if self.codec == Codec::Zstd {
+                return;
+            }
+        }
+        // A window of Brotli has 16 bytes less than its power of two. 1 KiB is the least.
+        let bits = (length.saturating_add(15) | 1023).ilog2() + 1;
+        self.window = self.window.min(bits as u8);
+    }
+
+    /// As `fit()`, for a body that began with an unknown length and `most` bytes of memory.
+    /// It also gets this level, if that takes no more than those: a short body can have a
+    /// higher level than a long one, and its tables can be larger than its window saves.
+    pub fn settle(
+        &mut self,
+        known: &mut Option<u64>,
+        level: Option<i8>,
+        length: usize,
+        certain: bool,
+        most: usize,
+    ) {
+        self.fit(known, length, certain);
+        if let Some(level) = level {
+            let other = Self {
+                level: level.into(),
+                ..*self
+            };
+            if other.most_memory(*known) <= most {
+                *self = other;
+            }
+        }
+    }
+
     /// The room that a body of this length should need at most.
     pub fn most_output(self, length: usize) -> usize {
         /// For the header and trailer of a body: 18 bytes in gzip, less in the others.

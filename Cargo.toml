@@ -22,6 +22,9 @@ default = ["brotli", "zstd"]
 # Compressors in src/codec/. The configuration of a module without one refuses its name.
 brotli = ["dep:brotlic"]
 zstd = ["dep:zstd-safe"]
+# Only for the tests, never for a server: the directive of src/forced.rs, which fixes what
+# "autocompress on" chooses. ci/tools/check-symbols.sh fails if a module to pass on has it.
+test-directive = []
 
 [dependencies]
 # .cargo/config.toml has a define for this one and for zstd-safe; build.rs stops without them.

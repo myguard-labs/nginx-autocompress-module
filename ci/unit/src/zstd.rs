@@ -25,11 +25,32 @@ fn kind(level: i32, window: u8) -> Kind {
 }
 
 fn take(level: i32, window: u8) -> (Compressor, bool) {
-    cache::take(kind(level, window)).expect("no compressor")
+    cache::take(kind(level, window), usize::MAX).expect("no compressor")
 }
 
 fn encoder(level: i32, window: u8) -> Encoder {
     Encoder::new(kind(level, window)).expect("no compressor")
+}
+
+#[test]
+fn reuse_obeys_the_context_limit() {
+    let kind = kind(3, 19);
+    let (mut warm, reused) = cache::take(kind, usize::MAX).expect("no compressor");
+    assert!(!reused);
+    finish(&mut warm.encoder, &text(), 1024);
+    let retained = warm.encoder.size();
+    put(warm, true);
+
+    let (fresh, reused) = cache::take(kind, retained - 1).expect("no compressor");
+    assert!(!reused);
+    assert!(fresh.encoder.size() < retained);
+    assert_eq!(cache::memory(), retained);
+    drop(fresh);
+
+    let (cached, reused) = cache::take(kind, retained).expect("no compressor");
+    assert!(reused);
+    assert_eq!(cached.encoder.size(), retained);
+    assert_eq!(cache::memory(), 0);
 }
 
 /// Unpacks as much of a frame as there is, as a client that keeps no more than 2 to the

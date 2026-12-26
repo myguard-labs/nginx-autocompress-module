@@ -19,6 +19,34 @@ from pathlib import Path
 NGINX_BIN = os.environ["NGINX_BIN"]
 MODULE_SO = os.environ["MODULE_SO"]
 
+# Quotes start at argument boundaries. Quoted arguments, comments and braced variables
+# can contain directive-like text. A closing brace inside an argument is literal.
+CONFIG_TOKEN = re.compile(
+    r"""(?P<comment>\#[^\r\n]*) | (?P<delimiter>[;{}]) |
+    (?P<word>"[^"\\]*(?:\\.[^"\\]*)*" | '[^'\\]*(?:\\.[^'\\]*)*' |
+        (?!["'])(?:\\.|\$\{\w+\}|[^\s;{\\])+)""",
+    re.VERBOSE | re.DOTALL,
+)
+
+
+def module_for(config):
+    """The module that is for people, or the one with the directive autocompress_test, which
+    ci/tools/env.sh builds next to it, for a configuration that has that."""
+    directive = True
+    for token in CONFIG_TOKEN.finditer(config):
+        if token.lastgroup == "comment":
+            continue
+        if directive and token[0] in (
+            "autocompress_test",
+            '"autocompress_test"',
+            "'autocompress_test'",
+        ):
+            module = Path(MODULE_SO)
+            return module.parent / "testing" / module.name
+        directive = token.lastgroup == "delimiter"
+    return MODULE_SO
+
+
 # A broken filter can send without end. The tests must fail then, not use up the
 # machine's memory: no response, packed or unpacked, may be larger than this.
 MAX_RESPONSE = 64 << 20
@@ -102,8 +130,9 @@ class Nginx:
             for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi")
         )
         config = self.work / "nginx.conf"
+        directives = "\n".join((outer, http))
         config.write_text(
-            f"""{f"load_module {MODULE_SO};" if module else ""}
+            f"""{f"load_module {module_for(directives)};" if module else ""}
 daemon off;
 {"user root;" if os.geteuid() == 0 else ""}
 worker_processes 1;

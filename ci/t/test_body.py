@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 import harness
-from codings import ACCEPT, CODING, ON, decoder, only_gzip, unpack
+from codings import ACCEPT, CODING, TUNED, decoder, only_gzip, unpack
 from harness import (
     Flushes,
     Nginx,
@@ -261,7 +261,7 @@ def setUpModule():
     nginx = Nginx(
         f"""
         {buffers}
-        {ON}
+        {TUNED}
         gzip_min_length 0;
         gzip_http_version 1.0;
         location /sendfile/ {{ alias {root}/; sendfile on; }}
@@ -412,7 +412,7 @@ class SmallBody(unittest.TestCase):
         origin = f"http://127.0.0.1:{upstream.port}"
         self.nginx = Nginx(
             f"""
-            {ON}
+            {TUNED}
             gzip_min_length 0;
             location /file/ {{ alias {root}/; }}
             location /ssi/ {{ alias {root}/; ssi on; }}
@@ -549,7 +549,7 @@ class Flush(unittest.TestCase):
         """What is left goes out when nginx calls the filters again, without data."""
         small_socket = Nginx(
             f"""
-            {ON}
+            {TUNED}
             gzip_http_version 1.0;
             proxy_buffering off;
             proxy_buffer_size 64k;  # a whole piece, so that no other data follows
@@ -616,7 +616,7 @@ class NoBuffer(unittest.TestCase):
         root = web_root({"page.html": page}, self.addCleanup)
         self.nginx = Nginx(
             f"""
-            {ON}
+            {TUNED}
             gzip_http_version 1.0;
             gzip_buffers 1 {HOLDS};
             location /many/ {{
@@ -783,7 +783,7 @@ class PoolMemory(unittest.TestCase):
     def test_long_response(self):
         pages = {"short.html": bytes(self.SHORT), "long.html": bytes(self.LONG)}
         root = web_root(pages, self.addCleanup)
-        server = Nginx(f"{ON} output_buffers 1 {self.READ};", root, self.addCleanup)
+        server = Nginx(f"{TUNED} output_buffers 1 {self.READ};", root, self.addCleanup)
         peaks = []
         for name, plain in pages.items():
             sock = connect(server.port, f"/{name}", ACCEPT)
@@ -823,7 +823,7 @@ class Tls(unittest.TestCase):
             f"""
             ssl_certificate {certificate};
             ssl_certificate_key {key};
-            {ON}
+            {TUNED}
             gzip_min_length 0;
             gzip_http_version 1.0;
             location = /page.html {{ ssi on; gzip_buffers 1 1k; }}
