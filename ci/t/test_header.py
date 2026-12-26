@@ -298,9 +298,12 @@ class Declined(unittest.TestCase):
                 self.assertEqual(self.declined(path).status, status)
 
     def test_not_modified(self):
-        date = fetch(plain.port, "/page.html").headers["last-modified"]
-        response = self.declined("/page.html", {**ACCEPT, "If-Modified-Since": date})
-        self.assertEqual(response.status, 304)
+        """Of a page that stays plain. NotModified in test_protocol.py has the others."""
+        for path in ("/page.bin", f"/{SHORTEST - 1}.html", "/off/page.html"):
+            with self.subTest(path):
+                date = fetch(plain.port, path).headers["last-modified"]
+                response = self.declined(path, {**ACCEPT, "If-Modified-Since": date})
+                self.assertEqual(response.status, 304)
 
     def test_existing_encoding(self):
         self.assertEqual(self.declined("/up/encoded").headers["content-encoding"], OTHER)

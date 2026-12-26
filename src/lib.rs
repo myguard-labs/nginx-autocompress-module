@@ -16,6 +16,7 @@ mod filter;
 mod forced;
 mod legacy;
 mod load;
+mod not_modified;
 mod static_files;
 mod types;
 mod worker;
@@ -893,26 +894,34 @@ pub static mut ngx_http_autocompress_filter_module: ngx_module_t = ngx_module_t 
 // because it exports an empty order table.
 
 #[unsafe(no_mangle)]
-pub static mut ngx_modules: [*const ngx_module_t; 4] = [
+pub static mut ngx_modules: [*const ngx_module_t; 7] = [
     &raw const ngx_http_autocompress_filter_module,
     &raw const legacy::ngx_http_autocompress_legacy_module,
     &raw const static_files::ngx_http_autocompress_static_module,
+    &raw const not_modified::ngx_http_autocompress_not_modified_module,
+    &raw const not_modified::ngx_http_autocompress_before_headers_module,
+    &raw const not_modified::ngx_http_autocompress_after_headers_module,
     ptr::null(),
 ];
 
 #[unsafe(no_mangle)]
-pub static mut ngx_module_names: [*const c_char; 4] = [
+pub static mut ngx_module_names: [*const c_char; 7] = [
     c"ngx_http_autocompress_filter_module".as_ptr(),
     c"ngx_http_autocompress_legacy_module".as_ptr(),
     c"ngx_http_autocompress_static_module".as_ptr(),
+    c"ngx_http_autocompress_not_modified_module".as_ptr(),
+    c"ngx_http_autocompress_before_headers_module".as_ptr(),
+    c"ngx_http_autocompress_after_headers_module".as_ptr(),
     ptr::null(),
 ];
 
 /// Filters later in this list run before this one on a response: zstd and
 /// brotli win, and SSI, sub_filter, charset and friends see plain text.
 /// The first two are for src/legacy.rs, which has to come before gzip.
+/// The snapshot for a 304 runs after the slice filter has made a 200 of its 206
+/// and just before nginx evaluates the conditional headers.
 #[unsafe(no_mangle)]
-pub static mut ngx_module_order: [*const c_char; 21] = [
+pub static mut ngx_module_order: [*const c_char; 25] = [
     c"ngx_http_autocompress_legacy_module".as_ptr(),
     c"ngx_http_gzip_filter_module".as_ptr(),
     c"ngx_http_autocompress_filter_module".as_ptr(),
@@ -928,10 +937,14 @@ pub static mut ngx_module_order: [*const c_char; 21] = [
     c"ngx_http_addition_filter_module".as_ptr(),
     c"ngx_http_gunzip_filter_module".as_ptr(),
     c"ngx_http_userid_filter_module".as_ptr(),
+    c"ngx_http_autocompress_after_headers_module".as_ptr(),
     c"ngx_http_headers_filter_module".as_ptr(),
+    c"ngx_http_autocompress_before_headers_module".as_ptr(),
+    c"ngx_http_client_module".as_ptr(), // Angie
     c"ngx_http_copy_filter_module".as_ptr(),
     c"ngx_http_range_body_filter_module".as_ptr(),
     c"ngx_http_not_modified_filter_module".as_ptr(),
+    c"ngx_http_autocompress_not_modified_module".as_ptr(),
     c"ngx_http_slice_filter_module".as_ptr(),
     ptr::null(),
 ];

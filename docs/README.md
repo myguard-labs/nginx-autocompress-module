@@ -78,7 +78,8 @@ measured. The repository has a [comparison harness](#performance-evidence) for t
 | Four dynamic codings and static `.br` and `.zst` serving | In the master baseline, with the configuration and fixed selection of that revision |
 | Load- and size-aware selection, `autocompress_prefer`, legacy Brotli and zstd filter directives | In the AC-53 candidate |
 | Dictionary configuration | Compatibility syntax in AC-53. Actual dictionary compression is pending |
-| Dynamic 304 metadata parity and general response decompression | Separate work |
+| Dynamic 304 metadata parity | Supported for locally generated responses |
+| General response decompression | Separate work |
 
 ## 2. How it works
 
@@ -131,10 +132,21 @@ in active locations. When a body is selected for dynamic compression, it adverti
 the original length and range support, and weakens an existing ETag. When the module must suppress built-in gzip,
 it supplies a temporary internal `identity` marker while calling the next header filter.
 
-An eligible `HEAD` takes the header path without a compressor or a reservation. Under memory pressure that can
-produce different coding headers from a `GET`, which must pass admission. The candidate’s dynamic 304 path can keep
-the strong ETag and omit the `Vary` that a compressible 200 would receive. Static files follow their own path
-and retain range support.
+An eligible `HEAD` takes the header path without a compressor or a reservation.
+Under memory pressure that can produce different coding headers from a `GET`,
+which must pass admission. For conditional requests, `src/not_modified.rs` saves
+the length and type after the slice filter and before nginx evaluates conditions
+against the original validators. If nginx makes a 304, the compression filter
+temporarily restores those fields and the status to evaluate the same
+negotiation and admission rules. It sets `Vary` and weakens the `ETag` when
+dynamic compression would apply. This check uses the current memory budget and
+leaves the encoder cache alone. Static sidecars keep their own strong ETags and
+range support.
+
+An upstream 304 carries the metadata supplied by the upstream. Body transforms
+such as SSI and sub_filter can change the length of a 200 or remove its
+validators. The 304 uses the length available before those transforms. A charset
+added by a later filter can also affect a content-type-based bypass on the 200.
 
 A plan reserves encoder memory where required before the headers promise a coding. The encoder is opened or
 reused when the body filter first needs it. A response waiting on its upstream can therefore have a reservation

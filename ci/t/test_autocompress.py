@@ -432,6 +432,7 @@ class Memory(Case):
         facts = self.facts("/on/large.html", self.ZSTD)
         self.assertEqual((facts["reason"], facts["coding"]), ("memory", "-"))
         self.assertEqual(int(self.response.headers["content-length"]), len(self.LARGE))
+        plain = self.response
         # Not a line for each of them.
         self.assertEqual(self.nginx.log_text().count(self.WARNING), 1)
         # There is room for less, and for another coding if the client likes that as much.
@@ -444,6 +445,14 @@ class Memory(Case):
         # HEAD needs no compressor.
         head = fetch(self.nginx.port, "/on/large.html", self.ZSTD, method="HEAD")
         self.assertEqual(head.headers["content-encoding"], "zstd")
+
+        for method, full in (("GET", plain), ("HEAD", head)):
+            with self.subTest(method=method):
+                conditional = {**self.ZSTD, "If-None-Match": full.headers["etag"]}
+                again = fetch(self.nginx.port, "/on/large.html", conditional, method=method)
+                self.assertEqual((again.status, again.wire), (304, b""))
+                for field in ("etag", "vary"):
+                    self.assertEqual(again.headers[field], full.headers[field])
 
         start = len(self.nginx.module_log())
         self.assertTrue(unpack(Response(read_all(sock)).body, "zstd") == self.LARGE)

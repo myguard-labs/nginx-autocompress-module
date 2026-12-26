@@ -46,6 +46,10 @@ Changes with nginx-autocompress-module
        plain with "memory" in $autocompress_reason if its compressor cannot
        fit. Idle compressors take a quarter of the budget at most.
 
+    *) Change: a 304 response has the "Vary" that its 200 has, and the weak
+       "ETag" if the client gets that 200 compressed. This is so for "gzip on"
+       too. A 304 of an upstream is passed on as it is.
+
     *) Change: a large body no longer holds up the other connections of its
        worker: after about a millisecond they go first. This is so for
        "gzip on" too. The compressed bytes are the same.

@@ -204,6 +204,34 @@ class Http2(unittest.TestCase):
         self.assertIn(b"vary: accept-encoding", lines)
         self.assertEqual(unpack(body), b"small page " * 100)
 
+    def test_not_modified(self):
+        """The Vary and the ETag of the 200, which nginx writes in another function here."""
+        heads = []
+        condition = "If-None-Match: *"
+        for more in ([], ["-H", condition]):
+            result = subprocess.run(
+                ["curl", "-sS", "--http2-prior-knowledge", "-m", str(PATIENCE), "-I", *more]
+                + ["-H", f"Accept-Encoding: {CODING}", f"http://127.0.0.1:{nginx.port}/small.html"],
+                capture_output=True,
+                check=True,
+            )
+            status, *lines = result.stdout.split(b"\r\n")
+            fields = {}
+            for line in lines:
+                name, separator, value = line.partition(b":")
+                if separator:
+                    fields.setdefault(name.lower(), []).append(value.strip())
+            heads.append((status.lower().split()[:2], fields))
+        (full_status, full), (changed_status, changed) = heads
+        self.assertEqual(full_status, [b"http/2", b"200"])
+        self.assertEqual(changed_status, [b"http/2", b"304"])
+        self.assertEqual([value.lower() for value in full[b"vary"]], [b"accept-encoding"])
+        self.assertEqual(changed[b"vary"], full[b"vary"])
+        self.assertNotIn(b"content-encoding", changed)
+        (etag,) = full[b"etag"]
+        self.assertTrue(etag.startswith(b'W/"'), etag)
+        self.assertEqual(changed[b"etag"], [etag])
+
     def test_limit_rate_reads_the_ratio_in_the_body_filter(self):
         """nginx asks for the ratio while the filter sends its first output.
 
