@@ -27,13 +27,15 @@ fn main() {
     // A module may have undefined symbols, so the linker accepts one without src/request.c
     // or a compressor, which nginx then cannot load.
     let mut symbols = vec!["autocompress_header_only", "zng_deflateInit2"];
-    let compiler = build.get_compiler();
+    // Both bundled codecs get their defines through cc's environment flags.
+    // nginx's defines belong to src/request.c and do not reach those builds.
+    let codec_compiler = cc::Build::new().get_compiler();
     for (feature, symbol, define, why) in CODECS {
         if env::var_os(format!("CARGO_FEATURE_{feature}")).is_none() {
             continue;
         }
         symbols.push(symbol);
-        if !defines_have(compiler.args(), define) {
+        if !defines_have(codec_compiler.args(), define) {
             let target = env::var("TARGET").expect("cargo sets it").replace('-', "_");
             panic!(
                 "the C compiler's options lack -D{define}: without it {why}. Set \
@@ -47,6 +49,7 @@ fn main() {
         println!("cargo::rustc-link-arg-cdylib={}", require(symbol));
     }
 
+    let compiler = build.get_compiler();
     if !has_lto(compiler.args()) {
         return;
     }
@@ -88,8 +91,7 @@ fn main() {
 }
 
 /// For each cargo feature with a compressor: a function that the module needs from it, and the
-/// define that its C code must have. The crates get their options from the same variables as
-/// src/request.c, so its options show whether it has that.
+/// define that its C code must have.
 const CODECS: [(&str, &str, &str, &str); 2] = [
     (
         "BROTLI",
