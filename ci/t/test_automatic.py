@@ -116,10 +116,11 @@ class Page:
         request.chunks([body[at : at + 8192] for at in range(0, len(body), 8192)])
 
     def held(self, request):
-        """The header first, and the body when the test says so."""
+        """The header first, and the body when the test says so. That takes no longer than all
+        that the test waits for before it, together."""
         request.start_chunked()
         request.wfile.flush()
-        if self.go_on.wait(60):
+        if self.go_on.wait(300):
             for at in range(0, len(HELD), 65536):
                 request.chunk(HELD[at : at + 65536])
         request.chunk(b"")
@@ -381,6 +382,7 @@ class Load(Case):
         cls.page = Page()
         upstream = Upstream({"held": cls.page.held}, cls.addClassCleanup)
         up = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
+        up += " proxy_read_timeout 310s;"
         cls.start(f"location /up/ {{ postpone_output 0; {up} }}", ONE_LINE)
 
     def step(self):

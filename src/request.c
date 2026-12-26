@@ -42,6 +42,19 @@ ngx_uint_t autocompress_angie_status(ngx_uint_t status) {
 #endif
 }
 
+/*
+ * Whether the connection that the request came over has TLS. The member is there under the
+ * same condition as in ngx_connection.h.
+ */
+ngx_uint_t autocompress_tls(ngx_http_request_t *r) {
+#if (NGX_SSL || NGX_COMPAT)
+    return r->connection->ssl != NULL;
+#else
+    (void)r;
+    return 0;
+#endif
+}
+
 /* "gzip_disable degradation", if this nginx has it. */
 static ngx_uint_t degraded(ngx_http_request_t *r) {
 #if (NGX_HTTP_DEGRADATION)

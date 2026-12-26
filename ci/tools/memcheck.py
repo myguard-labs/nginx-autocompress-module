@@ -48,6 +48,7 @@ CHECKED = {
             "protocol",
             "acme",
             "slice",
+            "dictionaries",
         )
     },
     "autocompress": [
@@ -81,8 +82,12 @@ UNCHECKED = {
 # The most that one group needs, with room to spare.
 GROUP_MIB = 768
 # Both tools manage the address space themselves, so the limit that makes the
-# compressor allocation fail does not work.
-NATIVE_ONLY = {"test_failed_creation_ends_only_that_request"}
+# compressor allocation fail does not work. A configuration that nginx refuses is never
+# freed, so its test leaves memory behind.
+NATIVE_ONLY = {
+    "test_failed_creation_ends_only_that_request",
+    "test_strict_path_refuses_a_file_that_others_can_change",
+}
 
 
 def run_test(slowdown, path, *args):

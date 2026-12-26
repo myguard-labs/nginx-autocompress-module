@@ -12,11 +12,20 @@ mod accept;
 mod cache;
 mod choose;
 mod codec;
+#[cfg(feature = "zstd")]
+mod dcz;
+#[cfg(feature = "zstd")]
+mod dictionaries;
 mod filter;
 mod forced;
 mod legacy;
 mod load;
 mod not_modified;
+#[cfg(feature = "zstd")]
+mod offer;
+#[cfg(not(feature = "zstd"))]
+#[path = "no_offer.rs"]
+mod offer;
 mod static_files;
 mod types;
 mod worker;
@@ -194,6 +203,8 @@ struct LocConf {
     /// `gzip_breach_guard`, or its default.
     breach_guard: bool,
     zstd_bypass_wildcard: bool,
+    /// Those for zstd that a response can have here.
+    dictionaries: offer::Location,
     min_length: i64,
     no_buffer: ngx_flag_t,
     buffers: ngx_bufs_t,
@@ -791,6 +802,11 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
                 let prefer = conf.own.prefer.unwrap_or(Prefer::Balanced);
                 let settings = (conf.own.offered(old), prefer, conf.forced().level);
                 conf.table = Some((*main).table((*cf).pool, settings)?);
+                let mut levels: Vec<i8> = conf.table().levels(Coding::Zstd).collect();
+                levels.sort_unstable();
+                levels.dedup();
+                let window = conf.forced().window;
+                conf.dictionaries = legacy::dictionaries(cf, &levels, window, true)?;
             }
         } else if old.brotli.on.value || old.zstd.on.value {
             for (on, coding) in [(old.brotli.on, Coding::Br), (old.zstd.on, Coding::Zstd)] {
@@ -806,6 +822,14 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
             conf.brotli_level = old.brotli.level.value as i8;
             conf.brotli_window = old.brotli.window.value;
             (conf.zstd_level, conf.zstd_window) = legacy::zstd_limits(cf);
+            let levels: &[i8] = if old.zstd.on.value {
+                &[conf.zstd_level]
+            } else {
+                &[]
+            };
+            // Without a directive it is that of the dictionary, and not of the level.
+            let window = Some(old.zstd.window.value).filter(|window| *window != 0);
+            conf.dictionaries = legacy::dictionaries(cf, levels, window, false)?;
         } else if conf.gzip_on {
             conf.mode = Mode::Gzip;
         }

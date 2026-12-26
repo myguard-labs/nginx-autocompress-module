@@ -22,8 +22,15 @@ Changes with nginx-autocompress-module
        before, without "autocompress on". Replace their "load_module" lines by
        the one of this module. The client's weights decide between the codings,
        zstd has level 19 and a window of 8 MiB at most, and
-       "autocompress_memory" holds for both. Dictionaries are not used yet, and
-       a notice at the start says so if there is one.
+       "autocompress_memory" holds for both. "zstd_long" and
+       "zstd_target_cblock_size" are accepted but have no effect.
+
+    *) Feature: dictionaries work: "zstd_dcz_dict_file" answers with the
+       coding dcz of RFC 9842, also with "autocompress on", and
+       "zstd_dict_file" compresses plain zstd with a file of yours where
+       "zstd on" holds. Their variables work too, and
+       "$zstd_dcz_dicts_hashed" is 0 without a dictionary. The README has
+       the rules for safety.
 
     *) Feature: next to "autocompress on" the old directives can stay. The types,
        the shortest lengths, "zstd_max_length" and "zstd_bypass" count, and an

@@ -313,8 +313,13 @@ class Directives(unittest.TestCase):
             value = (*good, "a.dict")[0]
             with self.subTest(name):
                 line = f"{name} {value}; "
+                text = error(line * 2)
+                if name == "zstd_dcz_dict_file":
+                    # Another file is fine, but this is the same one.
+                    self.assertIn("has the same hash as", text)
+                    continue
                 expected = None if name in LISTS else f'"{name}" directive is duplicate'
-                self.assertEqual(error(line * 2), expected)
+                self.assertEqual(text, expected)
 
     def test_wrong_place(self):
         for name, (places, good, _) in DIRECTIVES.items():
@@ -337,6 +342,11 @@ class Directives(unittest.TestCase):
         self.assertIsNone(error("zstd_dict_file a.dict; zstd_dict_file_unsafe on;"))
         self.assertIn(UNSAFE, error("zstd_dict_file a.dict; zstd_dict_file_unsafe off;"))
         self.assertIsNone(error("zstd_buffers 257 1m; zstd_buffers_unsafe on;" + LOCATION))
+        # A small size is raised to 1024 bytes. The error has the one that is in the line.
+        self.assertRegex(
+            error("zstd_buffers 20000000000000000 512;") or "",
+            '^"zstd_buffers" asks for 20000000000000000 buffers of 512 bytes, ',
+        )
         # Both count where they are inherited.
         self.assertIn('"zstd_buffers" allows 257 ', error("zstd_buffers 257 1m;" + LOCATION))
 
@@ -692,14 +702,16 @@ class Variables(Server):
         self.assertEqual(coding, accepted)
         self.assertEqual(unpack(response.body, coding), PAGE)
         extra = [name for name in response.headers if name.startswith("x-")]
-        self.assertEqual(extra, ["x-control"])
+        # nginx sends no header without a value: only the number of dictionaries has one.
+        self.assertEqual(extra, ["x-zstd-dcz-dicts-hashed", "x-control"])
+        self.assertEqual(response.headers["x-zstd-dcz-dicts-hashed"], "0")
         wait_for(lambda: log.exists() and log.read_text(), "the log line")
         self.size = len(response.body)
         return dict(zip(self.NAMES, log.read_text().split(), strict=True))
 
     def test_of_the_other_codings(self):
         """Each shows its own coding only, as when each had a module."""
-        nothing = dict.fromkeys(self.NAMES, "-")
+        nothing = dict.fromkeys(self.NAMES, "-") | {"zstd_dcz_dicts_hashed": "0"}
         self.assertEqual(self.log("gzip"), nothing)
         ratio = self.log("br")
         self.assertEqual(ratio, nothing | {"brotli_ratio": f"{len(PAGE) / self.size:.2f}"})
@@ -715,6 +727,7 @@ class Variables(Server):
                 "zstd_ratio": f"{thousandths // 1000}.{thousandths % 1000:03}",
                 "zstd_bytes_in": str(len(PAGE)),
                 "zstd_bytes_out": str(self.size),
+                "zstd_dcz_dicts_hashed": "0",
             },
         )
 
@@ -1279,27 +1292,31 @@ class Notices(unittest.TestCase):
                     self.assertIn(f"not all of this is done as it is set: {names}. ", found[0])
 
     def test_dictionaries(self):
-        """Only a file counts: without one the other directives never did anything."""
+        """Plain dictionaries are limited to locations that enable legacy zstd."""
         common = "zstd_dict_file a.dict; zstd_dict_file_unsafe on;"
         block = "server { listen 127.0.0.1:8080; location / { zstd_dcz_dict_file a.dict; } }"
         flags = (
             "zstd_dict_file_unsafe on; zstd_dict_strict_path on; zstd_dcz_dict_trust_hashes on;"
             "zstd_dcz_assume_secure_transport on;"
         )
-        for lines, names in (
-            (common + LOCATION, "zstd_dict_file"),
-            (block, "zstd_dcz_dict_file"),
-            (f"{common} zstd_dcz_dict_file a.dict; {block}", "zstd_dict_file, zstd_dcz_dict_file"),
-            (flags + LOCATION, None),
+        for lines, plain in (
+            (common + LOCATION, True),
+            (block, False),
+            (f"{common} zstd_dcz_dict_file a.dict; {block}", True),
+            (flags + LOCATION, False),
         ):
             for mode in ("zstd on;", "autocompress on;"):
-                with self.subTest(names, mode=mode):
-                    found = self.notices(mode + lines)
-                    self.assertEqual(len(found), int(names is not None), found)
-                    if names:
+                with self.subTest(lines=lines, mode=mode):
+                    result = messages(mode + lines)
+                    self.assertNotIn("emerg", [level for level, _ in result], result)
+                    notices = [text for level, text in result if level == "notice"]
+                    if plain and mode == "autocompress on;":
+                        (notice,) = notices
                         self.assertIn(
-                            f"not used yet, so this does nothing: {names}. The pages", found[0]
+                            '"zstd_dict_file" is only for the places with "zstd on"', notice
                         )
+                    else:
+                        self.assertEqual(notices, [])
         with self.subTest("a module that has the directives itself"):
             found = messages(f"zstd on; {block}", modules=(OURS, ZSTD_SO))
             self.assertNotIn("emerg", [level for level, _ in found], found)

@@ -198,6 +198,31 @@ impl Table {
     /// as much gets the plain body there. Clients have long disagreed on the format of deflate:
     /// some take the name for the bare data without zlib's header.
     fn set(&self, client: &Weights) -> usize {
+        let highest = self.highest(client);
+        if highest == 0 || client.identity > highest {
+            return 0;
+        }
+        let equal = self
+            .weights(client)
+            .filter(|(_, weight)| *weight == highest);
+        equal.fold(0, |set, (coding, _)| set | bit(coding))
+    }
+
+    /// Whether a client likes a coding with this weight, which is not in the table, at least
+    /// as much as all that the table has for it.
+    pub fn is_highest(&self, weight: u16, client: &Weights) -> bool {
+        weight != 0 && weight >= self.highest(client) && weight >= client.identity
+    }
+
+    fn highest(&self, client: &Weights) -> u16 {
+        self.weights(client)
+            .map(|(_, weight)| weight)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The client's weight for each coding that the site allows, see `set`.
+    fn weights(&self, client: &Weights) -> impl Iterator<Item = (Coding, u16)> + use<> {
         let deflate = if client.deflate > client.gzip {
             client.deflate
         } else {
@@ -209,13 +234,19 @@ impl Table {
             (Zstd, client.zstd),
             (Br, client.br),
         ];
-        let allowed = || weights.iter().filter(|(c, _)| self.codings & bit(*c) != 0);
-        let highest = allowed().map(|(_, weight)| *weight).max().unwrap_or(0);
-        if highest == 0 || client.identity > highest {
-            return 0;
-        }
-        let equal = allowed().filter(|(_, weight)| *weight == highest);
-        equal.fold(0, |set, (coding, _)| set | bit(*coding))
+        let codings = self.codings;
+        weights
+            .into_iter()
+            .filter(move |(coding, _)| codings & bit(*coding) != 0)
+    }
+
+    /// Every level at which a response can get this coding, some more than once.
+    pub fn levels(&self, coding: Coding) -> impl Iterator<Item = i8> {
+        let picks = self.picks.as_flattened().as_flattened();
+        let choices = picks.iter().filter_map(|pick| unpack(*pick));
+        choices
+            .filter(move |choice| choice.coding == coding)
+            .map(|choice| choice.level)
     }
 
     /// The CPU time of an ordinary page at each step, for a client that accepts all that

@@ -135,6 +135,16 @@ def configuration(work, port, distribution, http="", site=""):
     text = re.sub(r"/var/log/(nginx|angie)/", f"{work}/", text)
     text = re.sub(r"/run/(nginx|angie)\.pid", f"{work}/nginx.pid", text)
 
+    # Give the README's dictionary example two distinct files inside this test server.
+    for version in (1, 2):
+        name = f"app-v{version}.js"
+        example = f"/etc/nginx/dictionaries/{name}"
+        if example in site:
+            dictionary = files / "dictionaries" / name
+            dictionary.parent.mkdir(exist_ok=True)
+            dictionary.write_text(f"export const version = {version};\n", encoding="utf-8")
+            site = site.replace(example, str(dictionary))
+
     # The site is where the package looks for it.
     include = re.findall(r"^\s*include\s+(\S+)/\*\S*;", HTTP.search(text)[1], re.M)[-1]
     Path(include).mkdir(exist_ok=True)

@@ -49,6 +49,7 @@ fn takes(codings: &[Coding]) -> Weights {
         deflate: weight(Deflate),
         zstd: weight(Zstd),
         br: weight(Br),
+        dcz: 0,
         identity: LOWEST,
     }
 }
@@ -398,6 +399,58 @@ fn the_options_are_the_codings_of_the_highest_weight() {
         let options: Vec<_> = table.options(&client(header)).collect();
         assert_eq!(options, expected, "{header:?}");
     }
+}
+
+/// Fails if a coding can win below the weight of an available coding or identity.
+#[test]
+fn a_coding_outside_the_table_needs_the_highest_weight() {
+    let every = Table::new(&Settings::default());
+    let no_br = Table::new(&Settings {
+        codings: &[Zstd, Gzip],
+        ..Settings::default()
+    });
+    for (header, with_br, without) in [
+        ("gzip, br, zstd, dcz", true, true),
+        ("gzip, br, zstd;q=0.5, dcz;q=0.9", false, false),
+        ("gzip;q=0.5, br, dcz;q=0.9", false, true),
+        ("dcz;q=0.1", true, true),
+        ("dcz;q=0.1, identity;q=0.2", false, false),
+        ("gzip, zstd", false, false),
+        ("dcz;q=0", false, false),
+        ("", false, false),
+    ] {
+        let client = client(header);
+        assert_eq!(every.is_highest(client.dcz, &client), with_br, "{header}");
+        assert_eq!(no_br.is_highest(client.dcz, &client), without, "{header}");
+    }
+}
+
+/// Fails if a response can get a level that is not in the list: no dictionary is prepared for it.
+#[test]
+fn every_level_of_a_table_is_known() {
+    for prefer in [Prefer::Smaller, Prefer::Balanced, Prefer::Faster] {
+        let table = Table::new(&Settings {
+            prefer,
+            ..Settings::default()
+        });
+        for coding in Coding::ALL {
+            let levels: Vec<i8> = table.levels(coding).collect();
+            for set in sets() {
+                for (body, step) in BODIES.iter().flat_map(|b| (0..STEPS).map(move |s| (*b, s))) {
+                    if let Some(choice) = table.choose(&takes(&set), body, step) {
+                        assert!(choice.coding != coding || levels.contains(&choice.level));
+                    }
+                    let alone = table.level(coding, body, step).expect("no level");
+                    assert!(levels.contains(&alone));
+                }
+            }
+        }
+    }
+    let table = Table::new(&Settings {
+        codings: &[Br, Gzip],
+        ..Settings::default()
+    });
+    assert_eq!(table.levels(Zstd).count(), 0);
 }
 
 /// Fails if a size is in another class than the one it was measured for.

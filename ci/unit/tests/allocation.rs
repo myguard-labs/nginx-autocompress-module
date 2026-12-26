@@ -17,6 +17,7 @@ use core::ffi::c_void;
 use std::io::Read;
 use std::panic::catch_unwind;
 
+use codec::dictionary::Dictionary;
 use codec::{Codec, Encoder, Kind, Op, Wrapper};
 
 unsafe extern "C" {
@@ -217,6 +218,101 @@ fn zstd_takes_its_size() {
     }
 }
 
+/// The same with a dictionary, prepared or not. What was prepared is not part of the size.
+#[test]
+fn zstd_with_a_dictionary_takes_its_size() {
+    let plain = text(1 << 20);
+    for (level, is_prepared) in [(1, true), (3, false), (3, true), (6, true), (12, true)] {
+        let dictionary = Dictionary::dcz(plain[..300_000].to_vec(), [0; 32]);
+        if is_prepared {
+            dictionary.prepare(level, usize::MAX).unwrap().unwrap();
+        }
+        start(None);
+        let kind = Kind {
+            codec: Codec::ZstdDictionary,
+            wrapper: Wrapper::Dcz,
+            ..zstd(level, 20)
+        };
+        let mut encoder = watch(|| Encoder::new(kind)).expect("no compressor");
+        for length in [4096, 1 << 20, 65_536] {
+            encoder.set_length(length as u64).unwrap();
+            watch(|| encoder.set_dictionary(&dictionary)).unwrap();
+            compress(&mut encoder, &plain[..length], PIECE).unwrap();
+            let (size, taken) = (encoder.size(), SEEN.get().now as usize);
+            assert!(
+                (size..size + 8192).contains(&taken),
+                "level {level}, {is_prepared}, {length} bytes: {taken} bytes, not {size}"
+            );
+            watch(|| encoder.reset());
+        }
+
+        // Fails if a reset keeps the dictionary: this one is gone from the configuration.
+        let last = watch(|| {
+            let dictionary = Dictionary::dcz(plain[..300_000].to_vec(), [0; 32]);
+            if is_prepared {
+                dictionary.prepare(level, usize::MAX).unwrap().unwrap();
+            }
+            encoder.set_dictionary(&dictionary).unwrap();
+            dictionary
+        });
+        watch(|| drop(last));
+        let size = encoder.size();
+        assert!(SEEN.get().now as usize > size + 300_000, "not in use");
+        watch(|| encoder.reset());
+        let taken = SEEN.get().now as usize;
+        assert!(
+            (size..size + 8192).contains(&taken),
+            "{taken} bytes, not {size}"
+        );
+        watch(|| drop(encoder));
+        assert_eq!(SEEN.get().now, 0, "not all is given back");
+    }
+}
+
+/// Fails if `Dictionary::most_memory` is less than a new compressor takes for a first body:
+/// responses with a dictionary could use more than the budget of the worker.
+#[test]
+fn a_dictionary_takes_no_more_than_was_foreseen() {
+    let plain = text(1 << 20);
+    for level in [-1, 1, 3, 5, 6, 9, 10, 12, 15, 19] {
+        for size in [2_000, 15_000, 110_000, 300_000, 1 << 20] {
+            for is_prepared in [false, true] {
+                let dictionary = Dictionary::dcz(plain[..size].to_vec(), [0; 32]);
+                if is_prepared {
+                    dictionary.prepare(level, usize::MAX).unwrap().unwrap();
+                }
+                for (length, known) in [
+                    (1000, true),
+                    (60_000, true),
+                    (1 << 20, true),
+                    (1 << 20, false),
+                ] {
+                    let announced = known.then_some(length as u64);
+                    let window = dictionary.window(announced, 23);
+                    let kind = Kind {
+                        codec: Codec::ZstdDictionary,
+                        wrapper: Wrapper::Dcz,
+                        ..zstd(level, window)
+                    };
+                    let mut encoder = Encoder::new(kind).expect("no compressor");
+                    if let Some(length) = announced {
+                        encoder.set_length(length).unwrap();
+                    }
+                    encoder.set_dictionary(&dictionary).unwrap();
+                    compress(&mut encoder, &plain[..length], PIECE).unwrap();
+                    let foreseen = dictionary.most_memory(level, window, announced);
+                    assert!(
+                        encoder.size() <= foreseen,
+                        "level {level}, dictionary {size}, {is_prepared}, {announced:?}: {} bytes, \
+                         not {foreseen}",
+                        encoder.size()
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Fails if `most_memory` is less than a new compressor has after its first step, for example
 /// after an update of libzstd, or more than about twice as much.
 #[test]
@@ -266,6 +362,45 @@ fn zstd_without_memory_gives_an_error() {
         });
         if !SEEN.get().refused {
             assert!(unzstd(&result.unwrap(), plain.len()) == plain);
+            break;
+        }
+        assert!(result.is_err(), "request {n}: not noticed");
+        refused += 1;
+    }
+    assert!(refused >= 2, "malloc is not replaced");
+}
+
+/// The same with a dictionary that is prepared. One that is not takes a few bytes from Rust
+/// too, and without those the program ends.
+#[test]
+fn zstd_with_a_dictionary_but_without_memory_gives_an_error() {
+    let plain = text(200_000);
+    let dictionary = Dictionary::dcz(plain[..100_000].to_vec(), [0; 32]);
+    dictionary.prepare(3, usize::MAX).unwrap().unwrap();
+    let kind = Kind {
+        codec: Codec::ZstdDictionary,
+        wrapper: Wrapper::Dcz,
+        ..zstd(3, 19)
+    };
+    let mut encoder = Encoder::new(kind).unwrap();
+    encoder.set_dictionary(&dictionary).unwrap();
+    let expected = compress(&mut encoder, &plain, PIECE).unwrap();
+    let mut refused = 0;
+    for n in 0.. {
+        start(Some(n));
+        let result = watch(|| Encoder::new(kind)).and_then(|mut encoder| {
+            watch(|| encoder.set_dictionary(&dictionary))?;
+            let result = compress(&mut encoder, &plain, PIECE);
+            if result.is_err() {
+                encoder.reset();
+                encoder.set_dictionary(&dictionary).unwrap();
+                let packed = compress(&mut encoder, &plain, PIECE).expect("there is memory again");
+                assert!(packed == expected, "request {n}");
+            }
+            result
+        });
+        if !SEEN.get().refused {
+            assert!(result.unwrap() == expected);
             break;
         }
         assert!(result.is_err(), "request {n}: not noticed");

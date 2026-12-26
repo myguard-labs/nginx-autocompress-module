@@ -420,6 +420,12 @@ class Memory(Case):
             """
             location /on/ { ROOT autocompress on; autocompress_test level=3; }
             location /gzip/ { ROOT gzip on; }
+            location /quiet/ {
+                ROOT autocompress on; autocompress_test level=3; error_log quiet.log error;
+            }
+            location /loud/ {
+                ROOT autocompress on; autocompress_test level=3; error_log loud.log warn;
+            }
             """,
             "autocompress_memory 4m;",
         )
@@ -459,6 +465,15 @@ class Memory(Case):
         for headers in (self.ZSTD, both):
             self.assertEqual(self.get("/on/large.html", headers, body=self.LARGE), "zstd")
         self.given_back(start)
+
+    def test_log_without_warnings_leaves_the_line_to_another(self):
+        """error_log can differ per location, but the quiet minute is the worker's."""
+        self.hold("/on/large.html", self.ZSTD)
+        self.assertEqual(self.facts("/quiet/large.html", self.ZSTD)["reason"], "memory")
+        self.assertNotIn(self.WARNING, (self.nginx.work / "quiet.log").read_text())
+        for _ in range(2):
+            self.assertIsNone(self.get("/loud/large.html", self.ZSTD, body=self.LARGE))
+        self.assertEqual((self.nginx.work / "loud.log").read_text().count(self.WARNING), 1)
 
     def test_client_that_leaves_gives_it_back(self):
         sock = self.hold("/on/large.html", self.ZSTD)
@@ -899,7 +914,9 @@ class Refused(unittest.TestCase):
         """Check the published gzip recipe, its adaptive settings, and logging."""
         blocks = re.findall(r"^```nginx\n(.*?)^```$", README.read_text(), re.MULTILINE | re.DOTALL)
         (gzip,) = [block for block in blocks if "load_module" in block and "gzip on;" in block]
-        (adaptive,) = [block for block in blocks if "autocompress on;" in block]
+        (adaptive,) = [
+            block for block in blocks if block.startswith("http {") and "autocompress on;" in block
+        ]
         (logging,) = [block for block in blocks if "log_format compression" in block]
         gzip = gzip.split("http {", 1)[1].rsplit("}", 1)[0]
         adaptive = adaptive.split("http {", 1)[1].rsplit("}", 1)[0]

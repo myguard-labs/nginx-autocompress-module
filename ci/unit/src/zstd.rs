@@ -60,6 +60,10 @@ fn unpack_in_window(packed: &[u8], window: u8) -> Result<(Vec<u8>, bool), &'stat
     decoder
         .set_parameter(DParameter::WindowLogMax(window.into()))
         .map_err(get_error_name)?;
+    unpack_with(decoder, packed)
+}
+
+pub fn unpack_with(mut decoder: DCtx, packed: &[u8]) -> Result<(Vec<u8>, bool), &'static str> {
     let mut input = InBuffer::around(packed);
     let (mut plain, mut piece) = (Vec::new(), vec![0; AMPLE]);
     loop {

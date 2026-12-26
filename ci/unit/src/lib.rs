@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Unit tests of src/cache.rs and src/codec/, which need no nginx.
+//! Unit tests of src/cache.rs, src/codec/ and src/dictionaries.rs, which need no nginx.
 //!
 //! They are in a crate of their own, because a test program of the module itself
 //! does not link: only nginx has the functions that the filters call. Every test
@@ -14,9 +14,13 @@ mod cache;
 #[path = "../../../src/codec/mod.rs"]
 #[expect(dead_code, reason = "tests/allocation.rs has the estimates of memory")]
 mod codec;
+#[path = "../../../src/dictionaries.rs"]
+mod dictionaries;
 
 mod brotli;
 mod contract;
+mod dictionary;
+mod files;
 mod zstd;
 
 use cache::{Compressor, Share, clear, idle, in_use, memory, reserve};
