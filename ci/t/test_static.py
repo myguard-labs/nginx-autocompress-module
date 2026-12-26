@@ -1,6 +1,7 @@
 """brotli_static and zstd_static: files that were compressed before, next to gzip_static."""
 
 import os
+import random
 import re
 import struct
 import subprocess
@@ -8,7 +9,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness import MODULE_SO, NGINX_BIN, Nginx, connect, fetch, gunzip, read_all, web_root
+from harness import (
+    MODULE_SO,
+    NGINX_BIN,
+    Nginx,
+    Response,
+    connect,
+    fetch,
+    gunzip,
+    read_all,
+    wait_for,
+    web_root,
+)
 from test_coexist import unbrotli, unzstd
 from test_header import DEGRADATION
 
@@ -723,6 +735,118 @@ class Together(Case):
             with self.subTest(path):
                 response = fetch(nginx.port, path, accept("br, zstd;q=0.5"))
                 self.check(response, kind, kind is not None)
+
+
+class ProbeLifetime(unittest.TestCase):
+    """Sidecar probes release their references and respect open-file cache freshness."""
+
+    def sidecar_fds(self, nginx, sidecar):
+        links = Path(f"/proc/{nginx.worker()}/fd")
+        found = set()
+        for link in links.iterdir():
+            try:
+                if os.readlink(link) == str(sidecar):
+                    found.add(link.name)
+            except FileNotFoundError:
+                continue
+        return found
+
+    def test_held_response(self):
+        plain = random.Random(26).randbytes(768 * 1024)
+        packed = tool("zstd", "-qc", data=plain)
+        for cached in (False, True):
+            for selected in (False, True):
+                with self.subTest(cached=cached, selected=selected):
+                    root = web_root(
+                        {"page.html": plain, "page.html.zst": packed}
+                        | {f"evict-{i}.html": PAGE for i in range(4)},
+                        self.addCleanup,
+                    )
+                    sidecar = root / "page.html.zst"
+                    cache = "max=2" if cached else "off"
+                    nginx = Nginx(
+                        f"zstd_static on; gzip_vary on; sendfile on; open_file_cache {cache};",
+                        root,
+                        self.addCleanup,
+                        listen="sndbuf=8k",
+                    )
+                    if cached:
+                        response = fetch(nginx.port, "/page.html", accept("zstd"), method="HEAD")
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.headers.get("content-encoding"), "zstd")
+                        self.assertEqual(response.body, b"")
+                        self.assertEqual(len(self.sidecar_fds(nginx, sidecar)), 1)
+
+                    coding = "zstd" if selected else None
+                    body = packed if selected else plain
+                    headers = accept("zstd" if selected else "identity, zstd;q=0.5")
+                    with connect(nginx.port, "/page.html", headers, receive_buffer=32768) as sock:
+                        prefix = bytearray()
+                        while b"\r\n\r\n" not in prefix:
+                            part = sock.recv(4096)
+                            self.assertTrue(part)
+                            prefix.extend(part)
+                        partial = Response(bytes(prefix))
+                        self.assertEqual(int(partial.headers["content-length"]), len(body))
+                        self.assertLess(len(partial.body), len(body))
+                        active_file = sidecar if selected else root / "page.html"
+                        self.assertEqual(len(self.sidecar_fds(nginx, active_file)), 1)
+                        if cached:
+                            # A cache-owned descriptor can stay open after the request
+                            # releases it. Expel the entry while the response is held.
+                            for index in range(4):
+                                eviction = fetch(nginx.port, f"/evict-{index}.html")
+                                self.assertEqual(eviction.status, 200)
+                                self.assertEqual(eviction.body, PAGE)
+                            self.assertEqual(len(self.sidecar_fds(nginx, active_file)), 1)
+                        held = self.sidecar_fds(nginx, sidecar)
+                        response = Response(bytes(prefix) + read_all(sock))
+
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers.get("content-encoding"), coding)
+                    self.assertEqual(vary(response), [b"Accept-Encoding"])
+                    self.assertTrue(response.body == body)
+                    wait_for(
+                        lambda nginx=nginx, sidecar=sidecar: not self.sidecar_fds(nginx, sidecar),
+                        "sidecar descriptor to close after the response",
+                    )
+                    nginx.stop()
+                    self.assertEqual(len(held), int(selected))
+
+    def test_replacement_at_same_uri(self):
+        # Change the inode and content while holding the length and mtime equal.
+        old_bytes = PACKED["zst"]
+        new_bytes = b"uncompressed replacement".ljust(len(old_bytes), b" ")
+        root = web_root({"page.html": PAGE, "page.html.zst": old_bytes}, self.addCleanup)
+        nginx = Nginx(
+            "zstd_static on; open_file_cache max=9; open_file_cache_valid 2s;",
+            root,
+            self.addCleanup,
+        )
+        uri = "/page.html"
+        self.assertTrue(fetch(nginx.port, uri, accept("zstd")).body == old_bytes)
+        sidecar = root / "page.html.zst"
+        before = sidecar.stat()
+        incoming = root / "replacement.zst"
+        incoming.write_bytes(new_bytes)
+        os.utime(incoming, ns=(before.st_atime_ns, before.st_mtime_ns))
+        incoming.replace(sidecar)
+        after = sidecar.stat()
+        self.assertNotEqual(after.st_ino, before.st_ino)
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+
+        def refreshed():
+            response = fetch(nginx.port, uri, accept("zstd"))
+            self.assertEqual(response.status, 200)
+            if response.headers.get("content-encoding") == "zstd":
+                self.assertTrue(response.body == old_bytes)
+                return False
+            self.assertNotIn("content-encoding", response.headers)
+            self.assertTrue(response.body == PAGE)
+            return True
+
+        wait_for(refreshed, "open-file cache to revalidate the replacement")
+        self.assertTrue(refreshed())
 
 
 class Refused(unittest.TestCase):

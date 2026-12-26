@@ -38,8 +38,8 @@ use nginx_sys::{
     ngx_http_module_t, ngx_http_output_filter, ngx_http_phases_NGX_HTTP_CONTENT_PHASE,
     ngx_http_request_t, ngx_http_send_header, ngx_http_set_content_type,
     ngx_http_set_disable_symlinks, ngx_http_set_etag, ngx_int_t, ngx_list_push, ngx_module_t,
-    ngx_open_cached_file, ngx_open_file_info_t, ngx_pcalloc, ngx_pmemalign, ngx_pnalloc, ngx_str_t,
-    ngx_table_elt_t, ngx_uint_t,
+    ngx_open_cached_file, ngx_open_file_info_t, ngx_pcalloc, ngx_pmemalign, ngx_pnalloc,
+    ngx_pool_cleanup_t, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::log::{LOG_BUFFER_SIZE, write_fmt};
 use ngx::ngx_string;
@@ -354,8 +354,10 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
                 continue;
             }
             set_suffix(&mut path, end, original, coding);
-            let info = match open(r, coding, &mut path) {
-                Ok(Some(info)) => info,
+            // Zero is a valid initial value for the open-file fields.
+            let mut info: ngx_open_file_info_t = zeroed();
+            let probe = match open(r, coding, &mut path, &mut info) {
+                Ok(Some(probe)) => probe,
                 Err(stop) if rank.sends_alone() => return Err(stop),
                 Ok(None) | Err(_) => continue,
             };
@@ -364,22 +366,23 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
                 Rank::No => break,
                 Rank::Fallback { forced: false, .. } => {
                     // This file only replaces an actual forced file of lower weight.
-                    // The request pool owns both opens even when we decline.
-                    preferred = Some((coding, info));
+                    preferred = Some((coding, info, probe));
                     continue;
                 }
                 _ => {}
             }
-            let (coding, mut info) = match preferred {
-                Some(file @ (coding, _)) => {
+            let (coding, mut info, probe) = match preferred {
+                Some(file @ (coding, ..)) => {
+                    drop(probe);
                     set_suffix(&mut path, end, original, coding);
                     file
                 }
-                None => (coding, info),
+                None => (coding, info, probe),
             };
             if varies {
                 autocompress_vary(r);
             }
+            probe.keep_for_response();
             return send(r, coding, path, &mut info, conf.gzip);
         }
         if varies {
@@ -475,25 +478,59 @@ unsafe fn log_error(
     }
 }
 
+/// Owns the request pool cleanup for one open-file probe until it is selected.
+struct Probe(*mut ngx_pool_cleanup_t);
+
+impl Probe {
+    /// The output path can use the file until the request pool runs the cleanup.
+    fn keep_for_response(mut self) {
+        self.0 = ptr::null_mut();
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        // SAFETY: a non-null entry was added by this probe to the live request pool.
+        // Take its handler before running it so pool teardown cannot run it a second time.
+        unsafe {
+            if let Some(cleanup) = self.0.as_mut() {
+                if let Some(handler) = cleanup.handler.take() {
+                    handler(cleanup.data);
+                }
+            }
+        }
+    }
+}
+
 /// Opens a file as the location says, through nginx's cache of open files. `None` if it is not
 /// there or cannot be used.
 unsafe fn open(
     r: *mut ngx_http_request_t,
     coding: Coding,
     path: &mut ngx_str_t,
-) -> Result<Option<ngx_open_file_info_t>, Stop> {
-    // SAFETY: r is live, see the module comment, and path ends with a 0. nginx closes the
-    // file with the request, or when its cache drops it. Zeroed memory is a valid
-    // ngx_open_file_info_t: numbers and a pointer.
+    info: &mut ngx_open_file_info_t,
+) -> Result<Option<Probe>, Stop> {
+    // SAFETY: r is live, see the module comment, and path ends with a 0.
     unsafe {
         let core: *mut ngx_http_core_loc_conf_t =
             (*(*r).loc_conf.add(ngx_http_core_module.ctx_index)).cast();
-        let mut info: ngx_open_file_info_t = zeroed();
-        autocompress_open_rules(core, &mut info);
-        if ngx_http_set_disable_symlinks(r, core, path, &mut info) != OK {
+        autocompress_open_rules(core, info);
+        if ngx_http_set_disable_symlinks(r, core, path, info) != OK {
             return Err(NO_MEMORY);
         }
-        if ngx_open_cached_file((*core).open_file_cache, path, &mut info, (*r).pool) != OK {
+
+        // nginx prepends at most one cleanup here. Its own callback closes an
+        // uncached file or releases the request's reference to a cached file.
+        let pool = (*r).pool;
+        let before = (*pool).cleanup;
+        let rc = ngx_open_cached_file((*core).open_file_cache, path, info, pool);
+        let after = (*pool).cleanup;
+        let probe = Probe(if after == before {
+            ptr::null_mut()
+        } else {
+            after
+        });
+        if rc != OK {
             let level = match info.err {
                 0 => return Err(NO_MEMORY),
                 NGX_ENOENT | NGX_ENOTDIR | NGX_ENAMETOOLONG => return Ok(None),
@@ -510,7 +547,7 @@ unsafe fn open(
             return Ok(None);
         }
 
-        let kind = autocompress_file_kind(&mut info);
+        let kind = autocompress_file_kind(info);
         if kind & DIRECTORY != 0 {
             return Ok(None);
         }
@@ -523,10 +560,10 @@ unsafe fn open(
             );
             return Err(Stop(NGX_HTTP_NOT_FOUND as ngx_int_t));
         }
-        if coding == Coding::Zstd && !unpacks(r, path, &info, kind & DIRECTIO != 0)? {
+        if coding == Coding::Zstd && !unpacks(r, path, info, kind & DIRECTIO != 0)? {
             return Ok(None);
         }
-        Ok(Some(info))
+        Ok(Some(probe))
     }
 }
 
