@@ -2,7 +2,7 @@ name: Fuzzing
 
 # First every input that failed before, then new ones, for each program: a minute by
 # hand, an hour from CI Deep. ci/run.sh has the list of the programs, which run one after
-# another: with three compressors and ten minutes for the parser, over three hours.
+# another: with three compressors and ten minutes for each parser, over three hours.
 # ci-deep.yml starts a run of this, or a person does. No pull request does.
 
 on:
@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   fuzz:
-    name: Compressor reuse and Accept-Encoding
+    name: Compressor reuse, Accept-Encoding and .zst files
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: ${{ inputs.fuzz_seconds > 60 && 300 || 20 }}
     steps:
