@@ -8,10 +8,8 @@
 //! `brotli_static` and `zstd_static`: files that were compressed before, next to the
 //! original. A second nginx module in the same shared object.
 //!
-//! nginx's own `gzip_static` belongs to the choice too. It knows only gzip, and once it has
-//! its turn it does not look at the other two. nginx asks the content handlers in reverse
-//! order of their modules, and `gzip_static` can only be built in, never loaded. So this one
-//! always comes first, and sends the `.gz` file itself if the client likes that best.
+//! The combined selector takes over the merged `gzip_static` setting in each location
+//! where `brotli_static` or `zstd_static` is enabled. It handles the `.gz` file there too.
 //! Without this module's directives in a location, `gzip_static` does its work there alone.
 //!
 //! Safety, for every function here that takes a request: nginx calls the handler on the
@@ -36,7 +34,7 @@ use nginx_sys::{
     NGX_HTTP_OK, NGX_LOG_CRIT, NGX_LOG_ERR, NGX_OK, ngx_array_push, ngx_buf_t, ngx_chain_t,
     ngx_command_t, ngx_conf_enum_t, ngx_conf_set_enum_slot, ngx_conf_t, ngx_err_t, ngx_file_t,
     ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
-    ngx_http_discard_request_body, ngx_http_gzip_ok, ngx_http_handler_pt, ngx_http_map_uri_to_path,
+    ngx_http_discard_request_body, ngx_http_handler_pt, ngx_http_map_uri_to_path,
     ngx_http_module_t, ngx_http_output_filter, ngx_http_phases_NGX_HTTP_CONTENT_PHASE,
     ngx_http_request_t, ngx_http_send_header, ngx_http_set_content_type,
     ngx_http_set_disable_symlinks, ngx_http_set_etag, ngx_int_t, ngx_list_push, ngx_module_t,
@@ -70,6 +68,8 @@ const BLOCK: usize = 4096;
 
 // src/request.c
 unsafe extern "C" {
+    fn autocompress_gzip_policy(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_mark_static_gzip(r: *mut ngx_http_request_t);
     fn autocompress_vary(r: *mut ngx_http_request_t);
     fn autocompress_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_open_rules(
@@ -206,7 +206,7 @@ unsafe extern "C" fn merge_loc_conf(
         if (conf.zstd, conf.brotli) == (OFF, OFF) {
             return ptr::null_mut();
         }
-        conf.gzip = gzip_static(cf);
+        conf.gzip = take_gzip_static(cf);
         let values = [conf.zstd, conf.brotli, conf.gzip];
         conf.varies =
             values.contains(&ON) || values.iter().filter(|value| **value != OFF).count() > 1;
@@ -222,12 +222,13 @@ unsafe extern "C" fn merge_loc_conf(
     ptr::null_mut()
 }
 
-/// The value of `gzip_static` in the block that nginx is merging, `OFF` if nginx is built
-/// without that module. The table of its directives tells where the value is.
+/// Takes the merged `gzip_static` value for this location and turns off the stock handler
+/// here. The stock module has already merged all its locations, including children that
+/// inherit this value. Without the stock module, there is no gzip sidecar to select.
 ///
 /// # Safety
 /// `cf` must be live and inside the http block, and the gzip_static module merged.
-unsafe fn gzip_static(cf: *mut ngx_conf_t) -> ngx_uint_t {
+unsafe fn take_gzip_static(cf: *mut ngx_conf_t) -> ngx_uint_t {
     // SAFETY: see above. The list of modules ends with a null pointer and that of directives
     // with an empty name. The handler of the directive writes an ngx_uint_t at this offset.
     unsafe {
@@ -246,7 +247,8 @@ unsafe fn gzip_static(cf: *mut ngx_conf_t) -> ngx_uint_t {
                         .is_some_and(|set| ptr::fn_addr_eq(set, ngx_conf_set_enum_slot as Handler))
                 {
                     let conf = current_conf(cf, module);
-                    return conf.byte_add((*command).offset).cast::<ngx_uint_t>().read();
+                    let mode = conf.byte_add((*command).offset).cast::<ngx_uint_t>();
+                    return ptr::replace(mode, OFF);
                 }
                 command = command.add(1);
             }
@@ -345,26 +347,55 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
         }
         let original = end.offset_from(path.data) as usize;
 
+        let mut preferred = None;
+        let mut varies = false;
         for (coding, rank) in ranked(r, conf).into_iter().flatten() {
-            let suffix = coding.suffix().to_bytes_with_nul();
-            ptr::copy_nonoverlapping(suffix.as_ptr(), end, suffix.len());
-            path.len = original + suffix.len() - 1;
-            let mut info = match open(r, coding, &mut path) {
+            if preferred.is_some() && !rank.sends_alone() {
+                continue;
+            }
+            set_suffix(&mut path, end, original, coding);
+            let info = match open(r, coding, &mut path) {
                 Ok(Some(info)) => info,
-                Err(stop) if rank != Rank::No => return Err(stop),
+                Err(stop) if rank.sends_alone() => return Err(stop),
                 Ok(None) | Err(_) => continue,
             };
-            // Now it is sure that the answer depends on the client.
-            if conf.varies {
+            varies = conf.varies;
+            match rank {
+                Rank::No => break,
+                Rank::Fallback { forced: false, .. } => {
+                    // This file only replaces an actual forced file of lower weight.
+                    // The request pool owns both opens even when we decline.
+                    preferred = Some((coding, info));
+                    continue;
+                }
+                _ => {}
+            }
+            let (coding, mut info) = match preferred {
+                Some(file @ (coding, _)) => {
+                    set_suffix(&mut path, end, original, coding);
+                    file
+                }
+                None => (coding, info),
+            };
+            if varies {
                 autocompress_vary(r);
             }
-            if rank == Rank::No {
-                break;
-            }
-            return send(r, coding, path, &mut info);
+            return send(r, coding, path, &mut info, conf.gzip);
+        }
+        if varies {
+            autocompress_vary(r);
         }
     }
     Ok(DECLINED)
+}
+
+/// # Safety
+/// `end` must point into `path` at offset `original`, with room for a suffix and NUL.
+unsafe fn set_suffix(path: &mut ngx_str_t, end: *mut u8, original: usize, coding: Coding) {
+    let suffix = coding.suffix().to_bytes_with_nul();
+    // SAFETY: the URI path allocation reserves space for the suffix.
+    unsafe { ptr::copy_nonoverlapping(suffix.as_ptr(), end, suffix.len()) };
+    path.len = original + suffix.len() - 1;
 }
 
 /// How much a client likes a coding, the worst first.
@@ -372,20 +403,25 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
 enum Rank {
     /// It gets another file. If this one is there, the answer depends on the client.
     No,
-    /// The client does not take it, or would rather have no coding, but the site says
-    /// `always`. With its weight: the file that the client can read goes first.
-    Anyway(u16),
+    /// Below identity. Readable files can take the place of lower-weight forced files.
+    Fallback { weight: u16, forced: bool },
     /// With this weight.
     Weight(u16),
 }
 
-/// The codings that the site has on, the client's favourite first. When it likes them
-/// equally: zstd, Brotli, gzip.
+impl Rank {
+    fn sends_alone(self) -> bool {
+        matches!(self, Self::Weight(_) | Self::Fallback { forced: true, .. })
+    }
+}
+
+/// The codings that the site has on, ranked best first. For equal ranks: zstd, Brotli, gzip.
 unsafe fn ranked(r: *mut ngx_http_request_t, conf: &LocConf) -> [Option<(Coding, Rank)>; 3] {
     // SAFETY: r is live, see the module comment.
     unsafe {
         let main = ptr::eq(r, (*r).main);
         let client = client_weights((*r).headers_in.accept_encoding);
+        let has_always = [conf.zstd, conf.brotli, conf.gzip].contains(&ALWAYS);
         let mut files = [
             (Coding::Zstd, conf.zstd, client.zstd),
             (Coding::Brotli, conf.brotli, client.br),
@@ -396,13 +432,20 @@ unsafe fn ranked(r: *mut ngx_http_request_t, conf: &LocConf) -> [Option<(Coding,
             if value == OFF || (value == ON && !main) {
                 return None;
             }
-            let takes = weight > 0
-                && weight >= client.identity
+            let readable = weight > 0
+                && (weight >= client.identity || has_always)
                 // gzip_static has these rules; the two others never had them.
-                && (value == ALWAYS || coding != Coding::Gzip || ngx_http_gzip_ok(r) == OK);
-            let rank = match value {
-                _ if takes => Rank::Weight(weight),
-                ALWAYS => Rank::Anyway(weight),
+                && (value == ALWAYS || coding != Coding::Gzip || autocompress_gzip_policy(r) != 0);
+            let rank = match (value, readable) {
+                (_, true) if weight >= client.identity => Rank::Weight(weight),
+                (ALWAYS, _) => Rank::Fallback {
+                    weight,
+                    forced: true,
+                },
+                (_, true) => Rank::Fallback {
+                    weight,
+                    forced: false,
+                },
                 _ => Rank::No,
             };
             Some((coding, rank))
@@ -602,6 +645,7 @@ unsafe fn send(
     coding: Coding,
     path: ngx_str_t,
     info: &mut ngx_open_file_info_t,
+    gzip_mode: ngx_uint_t,
 ) -> Result<ngx_int_t, Stop> {
     // SAFETY: r is live, see the module comment. The header and the body are in its pool, and
     // zeroed memory is a valid buffer and a valid file.
@@ -648,6 +692,9 @@ unsafe fn send(
         (*b).file = file;
         autocompress_file_body(r, info, b);
 
+        if coding == Coding::Gzip && gzip_mode == ON {
+            autocompress_mark_static_gzip(r);
+        }
         let rc = ngx_http_send_header(r);
         if rc == ERROR || rc > OK || autocompress_header_only(r) != 0 {
             return Ok(rc);
