@@ -1,14 +1,90 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Unit tests of src/legacy/values.rs. Every test names a change that makes it fail.
+//! Unit tests of src/legacy. Every test names a change that makes it fail.
 
 #![cfg(test)]
 
+#[path = "../../../src/legacy/descriptor.rs"]
+mod descriptor;
 #[path = "../../../src/legacy/values.rs"]
 mod values;
 
 use values::{Buffers, Origin, Set, Tuning, possible};
+
+/// Fails if a custom setter is accepted with metadata different from the pinned Zstd wrapper.
+#[test]
+fn enable_setter_requires_pinned_zstd_wrapper_metadata() {
+    use descriptor::zstd_wrapper_matches;
+
+    assert!(zstd_wrapper_matches("zstd", 0, true, true));
+    assert!(!zstd_wrapper_matches("brotli", 0, true, true), "name");
+    assert!(
+        !zstd_wrapper_matches("zstd", size_of::<usize>(), true, true),
+        "offset"
+    );
+    assert!(!zstd_wrapper_matches("zstd", 0, false, true), "flags");
+    assert!(!zstd_wrapper_matches("zstd", 0, true, false), "post");
+}
+
+/// Fails if the Vary field can be read without the pinned policy slots and setter metadata.
+#[test]
+fn bypass_vary_requires_pinned_policy_slots() {
+    use descriptor::bypass_vary_matches;
+
+    let expected = (72, 80);
+    assert!(bypass_vary_matches(
+        Some(72),
+        80,
+        expected,
+        true,
+        true,
+        || true
+    ));
+    assert!(!bypass_vary_matches(None, 80, expected, true, true, || {
+        true
+    }));
+    assert!(!bypass_vary_matches(
+        Some(64),
+        80,
+        expected,
+        true,
+        true,
+        || true
+    ));
+    assert!(!bypass_vary_matches(
+        Some(72),
+        88,
+        expected,
+        true,
+        true,
+        || true
+    ));
+    assert!(!bypass_vary_matches(
+        Some(72),
+        80,
+        expected,
+        false,
+        true,
+        || true
+    ));
+    assert!(!bypass_vary_matches(
+        Some(72),
+        80,
+        expected,
+        true,
+        false,
+        || true
+    ));
+    assert!(!bypass_vary_matches(
+        Some(72),
+        80,
+        expected,
+        true,
+        true,
+        || false
+    ));
+}
 
 /// Fails if a value from above counts as one of the block itself, or if the default does.
 #[test]

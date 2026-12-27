@@ -25,26 +25,28 @@
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::fmt;
+use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 use nginx_sys::{
     NGX_CONF_1MORE, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_TAKE2, NGX_CONF_TAKE12, NGX_CONF_UNSET,
-    NGX_CONF_UNSET_SIZE, NGX_ERROR, NGX_HTTP_LIF_CONF, NGX_HTTP_MAIN_CONF,
-    NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE, NGX_HTTP_VAR_NOCACHEABLE, NGX_LOG_DEBUG,
-    NGX_LOG_EMERG, NGX_LOG_NOTICE, NGX_LOG_WARN, NGX_OK, ngx_array_create, ngx_array_push,
-    ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_check_num_bounds, ngx_conf_full_name,
-    ngx_conf_num_bounds_t, ngx_conf_post_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot,
-    ngx_conf_set_num_slot, ngx_conf_set_size_slot, ngx_conf_set_str_slot, ngx_conf_t, ngx_flag_t,
-    ngx_hash_key_t, ngx_hash_t, ngx_http_add_variable, ngx_http_complex_value_t,
-    ngx_http_conf_addr_t, ngx_http_conf_ctx_t, ngx_http_conf_port_t, ngx_http_core_loc_conf_t,
-    ngx_http_core_main_conf_t, ngx_http_core_module, ngx_http_core_srv_conf_t,
-    ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module_t, ngx_http_request_t,
-    ngx_http_set_predicate_slot, ngx_http_types_slot, ngx_http_variable_t,
-    ngx_http_variable_value_t, ngx_int_t, ngx_module_t, ngx_palloc, ngx_str_t, ngx_uint_t,
+    NGX_CONF_UNSET_SIZE, NGX_ERROR, NGX_HTTP_LIF_CONF, NGX_HTTP_LOC_CONF_OFFSET,
+    NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE, NGX_HTTP_VAR_NOCACHEABLE,
+    NGX_LOG_DEBUG, NGX_LOG_EMERG, NGX_LOG_NOTICE, NGX_LOG_WARN, NGX_OK, ngx_array_create,
+    ngx_array_push, ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_check_num_bounds,
+    ngx_conf_full_name, ngx_conf_num_bounds_t, ngx_conf_post_t, ngx_conf_set_bufs_slot,
+    ngx_conf_set_flag_slot, ngx_conf_set_num_slot, ngx_conf_set_size_slot, ngx_conf_set_str_slot,
+    ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_hash_key_t, ngx_hash_t, ngx_http_add_variable,
+    ngx_http_complex_value_t, ngx_http_conf_addr_t, ngx_http_conf_ctx_t, ngx_http_conf_port_t,
+    ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
+    ngx_http_core_srv_conf_t, ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module,
+    ngx_http_module_t, ngx_http_request_t, ngx_http_set_predicate_slot, ngx_http_types_slot,
+    ngx_http_variable_t, ngx_http_variable_value_t, ngx_int_t, ngx_module_t, ngx_palloc, ngx_str_t,
+    ngx_test_config, ngx_uint_t,
 };
 use ngx::core::NGX_CONF_ERROR;
-use ngx::{ngx_conf_log_error, ngx_string};
+use ngx::{ngx_conf_log_error, ngx_log_error, ngx_string};
 
 use crate::filter::{OldVariable, answer, dictionary_hit, old_variable};
 use crate::offer::{List, Location, Rules, Store, WINDOW};
@@ -57,6 +59,7 @@ use values::{
     has_uncovered_header, header_name, number, possible,
 };
 
+mod descriptor;
 pub mod values;
 
 /// What the old directives say in a block.
@@ -531,6 +534,18 @@ pub unsafe fn settings<'a>(cf: *mut ngx_conf_t) -> &'a Settings {
     }
 }
 
+/// A standalone filter's explicit enable directive, before it inherits from its parent.
+///
+/// # Safety
+/// As for `settings()`.
+pub unsafe fn external_enables(cf: *mut ngx_conf_t) -> [Option<bool>; 2] {
+    // SAFETY: see above; the legacy merge captured these before the standalone merges.
+    unsafe {
+        let conf = current_conf(cf, &raw const ngx_http_autocompress_legacy_module);
+        (*conf.cast::<LocConf>()).external_enables
+    }
+}
+
 /// For a block in which `autocompress on` holds: its directives that only tune do nothing.
 /// When nginx has read the whole configuration, one line in its log names those of all
 /// such blocks.
@@ -585,6 +600,13 @@ struct MainConf {
     /// The coding of an old module that has the directives itself.
     brotli_elsewhere: bool,
     zstd_elsewhere: bool,
+    /// Built-in gzip and the recognized standalone Brotli and Zstd filters.
+    gzip_filter: Option<EnableSlot>,
+    external_filters: [Option<EnableSlot>; 2],
+    /// Which of those three filters had an enabled block suppressed in this cycle.
+    suppressed_filters: [bool; 3],
+    external_policy: ExternalPolicy,
+    unsupported_filter: Option<&'static str>,
     /// What `ignore_tuning()` collected, and `zstd_limits()`.
     ignored: Tuning,
     limited: Tuning,
@@ -684,6 +706,7 @@ impl GzipLines {
 struct LocConf {
     lines: Lines,
     settings: Settings,
+    external_enables: [Option<bool>; 2],
 }
 
 /// A directive for all blocks, of which `set` stores the value at this offset in the
@@ -1182,6 +1205,7 @@ pub static mut ngx_http_autocompress_legacy_module: ngx_module_t = ngx_module_t 
     ctx: ptr::addr_of!(CTX).cast_mut().cast(),
     commands: (&raw mut COMMANDS).cast(),
     type_: NGX_HTTP_MODULE as _,
+    init_module: Some(init_module),
     ..ngx_module_t::default()
 };
 
@@ -1222,6 +1246,11 @@ unsafe extern "C" fn create_main_conf(cf: *mut ngx_conf_t) -> *mut c_void {
         trust_hashes: NGX_CONF_UNSET,
         brotli_elsewhere: false,
         zstd_elsewhere: false,
+        gzip_filter: None,
+        external_filters: [None; 2],
+        suppressed_filters: [false; 3],
+        external_policy: ExternalPolicy::default(),
+        unsupported_filter: None,
         ignored: Tuning::NONE,
         limited: Tuning::NONE,
     };
@@ -1233,6 +1262,7 @@ unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
     let conf = LocConf {
         lines: NOTHING,
         settings: Settings::DEFAULT,
+        external_enables: [None; 2],
     };
     // SAFETY: as in create_main_conf().
     unsafe { store(cf, conf) }
@@ -1241,9 +1271,15 @@ unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
 /// # Safety
 /// `cf` must be live and inside the http block.
 unsafe fn main_conf(cf: *mut ngx_conf_t) -> *mut MainConf {
+    // SAFETY: see above; the context belongs to a block in this cycle.
+    unsafe { main_conf_in((*cf).ctx.cast()) }
+}
+
+/// # Safety
+/// `ctx` must be a live context for a block inside http.
+unsafe fn main_conf_in(ctx: *const ngx_http_conf_ctx_t) -> *mut MainConf {
     // SAFETY: see above; every http block has this entry, from create_main_conf().
     unsafe {
-        let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
         let place = (*ctx).main_conf;
         (*place.add(ngx_http_autocompress_legacy_module.ctx_index)).cast()
     }
@@ -1262,19 +1298,19 @@ unsafe fn modules<'a>(cf: *mut ngx_conf_t) -> impl Iterator<Item = &'a ngx_modul
     }
 }
 
-/// The names of a module's directives.
+/// The entries of a module's directive table.
 ///
 /// # Safety
 /// The module must be one that nginx has loaded, and not be this one.
-unsafe fn names(module: &ngx_module_t) -> impl Iterator<Item = &[u8]> {
+pub unsafe fn commands(module: &ngx_module_t) -> impl Iterator<Item = &ngx_command_t> {
     let table = module.commands;
     // SAFETY: see above; an empty name ends the table, if there is one.
     (0..).map_while(move |place| unsafe {
         if table.is_null() {
             return None;
         }
-        let name = &(*table.add(place)).name;
-        (!name.is_empty()).then(|| name.as_bytes())
+        let command = &*table.add(place);
+        (!command.name.is_empty()).then_some(command)
     })
 }
 
@@ -1282,15 +1318,264 @@ unsafe fn names(module: &ngx_module_t) -> impl Iterator<Item = &[u8]> {
 ///
 /// # Safety
 /// As for `modules()`.
-unsafe fn owner<'a>(cf: *mut ngx_conf_t, commands: &[ngx_command_t]) -> Option<&'a ngx_module_t> {
+unsafe fn owner<'a>(cf: *mut ngx_conf_t, claimed: &[ngx_command_t]) -> Option<&'a ngx_module_t> {
     let own = &raw const ngx_http_autocompress_legacy_module;
-    let known = |name: &[u8]| commands.iter().any(|c| c.name.as_bytes() == name);
+    let known = |name: &[u8]| claimed.iter().any(|c| c.name.as_bytes() == name);
     // SAFETY: see above.
     unsafe {
         modules(cf)
             .filter(|module| !ptr::eq(*module, own) && module.type_ == NGX_HTTP_MODULE)
-            .find(|module| names(module).any(known))
+            .find(|module| commands(module).any(|command| known(command.name.as_bytes())))
     }
+}
+
+/// A typed slot advertised by a known filter's location directive.
+#[derive(Clone, Copy)]
+struct DirectiveSlot<T> {
+    index: usize,
+    offset: usize,
+    value: PhantomData<T>,
+}
+
+type EnableSlot = DirectiveSlot<ngx_flag_t>;
+
+/// A location directive whose offset and setter belong to a known filter.
+///
+/// # Safety
+/// `module` must be a live nginx module, and a matching setter must write T at the offset.
+unsafe fn slot<T>(
+    module: &ngx_module_t,
+    name: &str,
+    matches: impl Fn(&ngx_command_t) -> bool,
+) -> Option<DirectiveSlot<T>> {
+    // SAFETY: see above. The command must use the location config and expected setter.
+    unsafe { commands(module) }
+        .find(|command| {
+            command.name.as_bytes() == name.as_bytes()
+                && command.conf == NGX_HTTP_LOC_CONF_OFFSET
+                && command.offset % align_of::<T>() == 0
+                && matches(command)
+        })
+        .map(|command| DirectiveSlot {
+            index: module.ctx_index,
+            offset: command.offset,
+            value: PhantomData,
+        })
+}
+
+impl EnableSlot {
+    /// # Safety
+    /// `module` must be a live copy of the named gzip, Brotli or Zstd filter module.
+    unsafe fn find(module: &ngx_module_t, name: &str) -> Option<Self> {
+        // SAFETY: see above. The matching descriptors store a flag at the given offset.
+        unsafe {
+            slot::<ngx_flag_t>(module, name, |command| {
+                command.type_ & NGX_CONF_FLAG != 0
+                    && command.set.is_some_and(|set| {
+                        ptr::fn_addr_eq(set, ngx_conf_set_flag_slot as Handler)
+                            || descriptor::zstd_wrapper_matches(
+                                name,
+                                command.offset,
+                                command.type_ == BLOCKS | NGX_HTTP_LIF_CONF | NGX_CONF_FLAG,
+                                command.post.is_null(),
+                            )
+                    })
+            })
+        }
+    }
+}
+
+impl<T> DirectiveSlot<T> {
+    /// # Safety
+    /// `location` must be the loc_conf array of a live block of the same configuration.
+    unsafe fn at(self, location: *mut *mut c_void) -> Option<NonNull<T>> {
+        // SAFETY: nginx indexed this array before reading the block, and allocated the slot
+        // in this filter's own configuration. A missing configuration has no slot.
+        unsafe {
+            let conf = NonNull::new(*location.add(self.index))?;
+            Some(conf.byte_add(self.offset).cast())
+        }
+    }
+}
+
+/// The prefix of ngx_http_zstd_loc_conf_t through bypass_vary in standalone Zstd 9847dddf.
+#[repr(C)]
+struct ZstdPolicyPrefix {
+    enable: ngx_flag_t,
+    level: ngx_int_t,
+    min_length: isize,
+    max_length: isize,
+    target_cblock_size: isize,
+    window_log: ngx_int_t,
+    long_mode: ngx_flag_t,
+    max_cctx_memory: isize,
+    dcz_window_cap: ngx_int_t,
+    bypass: *mut ngx_array_t,
+    bypass_vary: ngx_str_t,
+}
+
+/// Standalone settings used by the automatic eligibility rules. The original filter still
+/// parses, validates and inherits its directives for legacy mode.
+#[derive(Default)]
+struct ExternalPolicy {
+    br_min_length: Option<DirectiveSlot<isize>>,
+    br_types: Option<DirectiveSlot<*mut ngx_array_t>>,
+    zstd_min_length: Option<DirectiveSlot<isize>>,
+    zstd_max_length: Option<DirectiveSlot<isize>>,
+    zstd_types: Option<DirectiveSlot<*mut ngx_array_t>>,
+    zstd_bypass: Option<DirectiveSlot<*mut ngx_array_t>>,
+    zstd_bypass_vary: Option<DirectiveSlot<ngx_str_t>>,
+}
+
+impl ExternalPolicy {
+    /// # Safety
+    /// `module` is the recognized standalone Brotli or Zstd filter named by `coding`.
+    unsafe fn capture(&mut self, module: &ngx_module_t, coding: &str) {
+        let matches = |set: Handler| {
+            move |command: &ngx_command_t| command.set.is_some_and(|f| ptr::fn_addr_eq(f, set))
+        };
+        // SAFETY: see above. The standard setters store the listed types. Zstd's
+        // validated bypass Vary setter stores an ngx_str_t at its advertised offset.
+        unsafe {
+            if coding == "brotli" {
+                self.br_min_length =
+                    slot::<isize>(module, "brotli_min_length", matches(ngx_conf_set_size_slot));
+                self.br_types =
+                    slot::<*mut ngx_array_t>(module, "brotli_types", matches(ngx_http_types_slot));
+            } else {
+                self.zstd_min_length =
+                    slot::<isize>(module, "zstd_min_length", matches(ngx_conf_set_size_slot));
+                self.zstd_max_length =
+                    slot::<isize>(module, "zstd_max_length", matches(ngx_conf_set_size_slot));
+                self.zstd_types =
+                    slot::<*mut ngx_array_t>(module, "zstd_types", matches(ngx_http_types_slot));
+                self.zstd_bypass = slot::<*mut ngx_array_t>(
+                    module,
+                    "zstd_bypass",
+                    matches(ngx_http_set_predicate_slot),
+                );
+                self.zstd_bypass_vary = slot::<ngx_str_t>(module, "zstd_bypass_vary", |command| {
+                    // The pinned setter writes the struct field directly, ignoring cmd->offset.
+                    // Require both pinned offsets and a setter from the same loaded image.
+                    descriptor::bypass_vary_matches(
+                        self.zstd_bypass.map(|slot| slot.offset),
+                        command.offset,
+                        (
+                            offset_of!(ZstdPolicyPrefix, bypass),
+                            offset_of!(ZstdPolicyPrefix, bypass_vary),
+                        ),
+                        command.type_ == BLOCKS | NGX_CONF_TAKE1,
+                        command.post.is_null(),
+                        || {
+                            let module_start =
+                                Source::file(ptr::from_ref(module)).map(|(_, start)| start);
+                            command
+                                .set
+                                .and_then(|set| Source::file(set as *const c_void))
+                                .is_some_and(|(_, setter_start)| Some(setter_start) == module_start)
+                        },
+                    )
+                });
+            }
+        }
+    }
+
+    /// # Safety
+    /// `location` is live in the same cycle, before the standalone modules merge it.
+    unsafe fn read(&self, location: *mut *mut c_void, lines: &mut Lines) {
+        // SAFETY: see above. Each field uses the same type as its directive slot.
+        unsafe fn copy<T: Copy>(
+            slot: Option<DirectiveSlot<T>>,
+            location: *mut *mut c_void,
+            value: &mut T,
+        ) {
+            if let Some(slot) = slot.and_then(|slot| unsafe { slot.at(location) }) {
+                *value = unsafe { slot.as_ptr().read() };
+            }
+        }
+        // SAFETY: see above; capture() recorded types for these exact fields.
+        unsafe {
+            copy(self.br_min_length, location, &mut lines.brotli_min_length);
+            copy(self.br_types, location, &mut lines.brotli_types);
+            copy(self.zstd_min_length, location, &mut lines.zstd_min_length);
+            copy(self.zstd_max_length, location, &mut lines.zstd_max_length);
+            copy(self.zstd_types, location, &mut lines.zstd_types);
+            copy(self.zstd_bypass, location, &mut lines.zstd_bypass);
+            copy(self.zstd_bypass_vary, location, &mut lines.zstd_bypass_vary);
+        }
+    }
+}
+
+/// Which codecs are available to the automatic selector with standalone filters present.
+///
+/// # Safety
+/// As for `settings()`.
+pub unsafe fn recognized_filters(cf: *mut ngx_conf_t) -> [bool; 2] {
+    // SAFETY: see above; main_conf is live and lookup completed in preconfiguration.
+    unsafe { (*main_conf(cf)).external_filters.map(|slot| slot.is_some()) }
+}
+
+/// Disable dynamic filters in one automatic block, after all merges have finished.
+///
+/// # Safety
+/// `cf` and `location` must come from the same live cycle in postconfiguration.
+pub unsafe fn suppress(cf: *mut ngx_conf_t, location: *mut *mut c_void) -> Option<()> {
+    // SAFETY: see above. The indexes and offsets are from this cycle. No request in the
+    // new cycle can see these writes before nginx finishes installing the configuration.
+    unsafe {
+        let main = &mut *main_conf(cf);
+        if let Some(name) = main.unsupported_filter {
+            refuse(
+                cf,
+                format_args!("autocompress: cannot suppress {name} in this configuration"),
+            );
+            return None;
+        }
+        for (filter, suppressed) in [main.gzip_filter]
+            .into_iter()
+            .chain(main.external_filters)
+            .zip(&mut main.suppressed_filters)
+        {
+            if let Some(filter) = filter {
+                let flag = filter.at(location)?;
+                *suppressed |= flag.as_ptr().replace(0) == 1;
+            }
+        }
+    }
+    Some(())
+}
+
+const GZIP_FILTER: &str = "ngx_http_gzip_filter_module";
+const BROTLI_FILTER: &str = "ngx_http_brotli_filter_module";
+const ZSTD_FILTER: &str = "ngx_http_zstd_filter_module";
+
+/// nginx calls this once when committing a new cycle, before starting its workers.
+/// The configuration tester reaches the same callback but does not apply the cycle.
+unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
+    // SAFETY: nginx passes the live cycle and installed log. The http slot is null
+    // when the configuration has no http block.
+    unsafe {
+        if ngx_test_config == 0 {
+            let ctx = *(*cycle).conf_ctx.add(ngx_http_module.index);
+            if !ctx.is_null() {
+                let main = &*main_conf_in(ctx.cast());
+                for (name, suppressed) in [GZIP_FILTER, BROTLI_FILTER, ZSTD_FILTER]
+                    .into_iter()
+                    .zip(main.suppressed_filters)
+                {
+                    if suppressed {
+                        ngx_log_error!(
+                            NGX_LOG_NOTICE,
+                            (*cycle).log,
+                            "autocompress: {name} dynamic compression is disabled where \
+                             autocompress on applies"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    NGX_OK as ngx_int_t
 }
 
 /// What dladdr() says about an address.
@@ -1413,6 +1698,34 @@ unsafe fn take_names(cf: *mut ngx_conf_t) -> Option<()> {
             );
             return None;
         }
+        (*main).gzip_filter = EnableSlot::find(&*gzip, "gzip");
+        if (*main).gzip_filter.is_none() {
+            (*main).unsupported_filter = Some(GZIP_FILTER);
+        }
+        let mut after_legacy = false;
+        for module in modules(cf).filter(|module| module.type_ == NGX_HTTP_MODULE) {
+            if ptr::eq(module, own) {
+                after_legacy = true;
+            }
+            let name = CStr::from_ptr(module.name);
+            let (index, directive, name) = match name.to_str() {
+                Ok(BROTLI_FILTER) => (0, "brotli", BROTLI_FILTER),
+                Ok(ZSTD_FILTER) => (1, "zstd", ZSTD_FILTER),
+                _ => continue,
+            };
+            // Before the merge we can tell an explicit `off` from the default, as for gzip.
+            let slot = if after_legacy {
+                EnableSlot::find(module, directive)
+            } else {
+                None
+            };
+            (*main).external_filters[index] = slot;
+            if slot.is_some() {
+                (*main).external_policy.capture(module, directive);
+            } else {
+                (*main).unsupported_filter = Some(name);
+            }
+        }
     }
     Some(())
 }
@@ -1474,6 +1787,8 @@ unsafe extern "C" fn init_main_conf(cf: *mut ngx_conf_t, main: *mut c_void) -> *
         let Some(gzip) = GzipLines::read(cf) else {
             return NGX_CONF_ERROR;
         };
+        let ctx: *const ngx_http_conf_ctx_t = (*cf).ctx.cast();
+        main.external_policy.read((*ctx).loc_conf, &mut conf.lines);
         conf.settings = above.inside(&conf.lines, &gzip);
     }
     ptr::null_mut()
@@ -1678,7 +1993,14 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: &mut LocConf, conf: &mut LocConf) -> 
     // an earlier call.
     unsafe {
         let gzip = GzipLines::read(cf)?;
+        let ctx: *const ngx_http_conf_ctx_t = (*cf).ctx.cast();
+        let main = &*main_conf(cf);
+        main.external_policy.read((*ctx).loc_conf, &mut conf.lines);
         conf.settings = prev.settings.inside(&conf.lines, &gzip);
+        conf.external_enables = main.external_filters.map(|slot| {
+            let enable = slot?.at((*ctx).loc_conf)?;
+            flag(enable.as_ptr().read())
+        });
         // This puts the default types into the lines of prev, if nothing else is there, and
         // makes its hash. What the settings of prev say about directives does not change, so
         // they still say that there is none.

@@ -11,6 +11,8 @@ The module makes that trade per response while respecting the site's compression
 | [3. How we know](#3-how-we-know) | Test coverage, evidence for this revision, and the CI and release process |
 | [4. Reference](#4-reference) | Source files, invariants, and a checklist for changing the implementation |
 
+For a staged migration, follow the [canary rollout and rollback](../README.md#roll-out-on-one-vhost).
+
 See the [installation and configuration guide](../README.md) for the operator's workflow and
 [CONTRIBUTING](../CONTRIBUTING.md) for build, test and release commands.
 
@@ -351,6 +353,19 @@ In automatic mode, a child `gzip off` excludes all dynamic codings handled here.
 `off`. See `test_legacy.py` for inheritance, re-enabling in a deeper
 location and coexistence. With `autocompress off` the legacy switches can still enable compression.
 
+An applied configuration disables the built-in gzip and recognized standalone Brotli and Zstd dynamic
+filters where `autocompress on` applies. The error log records a `notice` for each filter that was
+enabled in at least one of those contexts. It appears once at startup and once per applied reload.
+A suppressed Brotli filter produces this line.
+
+```text
+autocompress: ngx_http_brotli_filter_module dynamic compression is disabled where autocompress on applies
+```
+
+The notice covers only dynamic compression in those contexts. The legacy filters can still serve other
+locations and static sidecar selection continues as configured. Absent filters, filters that remain
+enabled only outside automatic mode, and configuration tests (`nginx -t`) produce no suppression notice.
+
 The built-in minimum for a known body is 256 bytes. The shortest explicitly configured `gzip_min_length`,
 `brotli_min_length` or `zstd_min_length` replaces that default. The built-in type list includes HTML, CSS,
 JavaScript, WebAssembly, uncompressed fonts and subtypes ending in `+json` or `+xml`. Of the image, audio
@@ -529,7 +544,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Area | Start with |
 | --- | --- |
 | nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables |
-| Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance |
+| Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance, `src/legacy/descriptor.rs` for standalone Zstd directive metadata |
 | Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
 | Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |

@@ -128,6 +128,32 @@ http {
 Check the configuration with `nginx -t` before reloading. The loopback
 requests above still work after the change.
 
+## Roll out on one vhost
+
+Keep the current configuration as a rollback copy, including all existing
+location exclusions. On a site that already has legacy compression enabled,
+add this line inside the canary `server` block only. Leave its sibling vhosts
+unchanged.
+
+```nginx
+# Canary vhost
+autocompress on;
+```
+
+Run `nginx -t` and then `nginx -s reload` (use `angie` for Angie). Check the
+error log at `notice` level for the suppression message below. Request a
+compressible page from both the canary and an unchanged sibling, with the same
+`Accept-Encoding` header, and check the response encoding and decoded body.
+For example, with legacy Brotli and gzip enabled, a request accepting
+`br;q=0.1, gzip;q=1` selects gzip on the canary and Brotli on the sibling.
+The debug error log identifies the adaptive compressor on the canary. Check
+site-specific bypasses and exclusions too.
+
+To roll back, restore the saved configuration, run `nginx -t` and
+`nginx -s reload` again, and repeat the requests: the canary should return to
+its previous legacy behavior while the sibling remains unchanged. Use the same
+service-specific configuration and reload commands as your deployment.
+
 ## What gets compressed
 
 The module honors the weights in `Accept-Encoding` first. On an eligible
@@ -143,6 +169,21 @@ for all codings in that block. `brotli off;` and `zstd off;` exclude their own
 codings. An explicit `autocompress on;` in the same block takes precedence over
 all three legacy switches. With adaptive mode off, legacy gzip, Brotli and zstd
 settings can still enable their respective filters.
+
+Where `autocompress on` applies, it takes over dynamic compression from built-in
+gzip and recognized standalone Brotli and Zstd filters. At startup and after an
+applied reload, the error log at `notice` level shows one line per filter whose
+dynamic compression was disabled in at least one such context. A suppressed
+gzip filter produces this line.
+
+```text
+autocompress: ngx_http_gzip_filter_module dynamic compression is disabled where autocompress on applies
+```
+
+The notice applies only to dynamic compression in those contexts. Static sidecars
+and locations where `autocompress off` applies keep their existing behavior.
+`nginx -t` does not emit suppression notices.
+
 When upgrading from fixed selection, remove the old `autocompress_types`,
 `autocompress_min_length`, `autocompress_max_length` and codec-specific
 `autocompress_*_level` and `autocompress_*_window` directives before running

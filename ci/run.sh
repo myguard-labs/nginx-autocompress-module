@@ -128,11 +128,11 @@ run_parts() {
     trap - EXIT INT TERM
 }
 
-# with_filters <command>...: the zstd and brotli modules, and then the command. Two parts
-# need them: the second one waits, and finds them built.
+# with_filters <command>...: build the standalone filters and fixtures before the command.
+# Callers wait for the shared build and reuse its results.
 with_filters() {
     mkdir -p .build
-    flock .build/filters.lock ./ci/tools/build-filter.sh zstd brotli
+    flock .build/filters.lock ./ci/tools/build-filter.sh zstd brotli incompatible incompatible-order
     "$@"
 }
 
@@ -145,7 +145,7 @@ stage_test() {
     local variants variant name jobs compile parts=()
     for name in "${REQUEST_TESTS[@]}"; do
         # Only these load the other modules, so only they wait for their build.
-        if [[ $name =~ ^(coexist|legacy)$ ]]; then
+        if [[ $name =~ ^(coexist|legacy|readme)$ ]]; then
             parts+=("with_filters python3 ci/t/test_$name.py")
         else
             parts+=("python3 ci/t/test_$name.py")
@@ -166,9 +166,8 @@ stage_test() {
     FAILED=()
     jobs="$(python3 ci/tools/memcheck.py --jobs "$PART_MIB")"
     echo "== ${#parts[@]} parts, $jobs at a time"
-    # At most nine parts compile (test-flags.sh, test-no-gzip.sh, test-defines.sh, the
-    # other modules, clippy and unit). Side by side each gets half the jobs, rounded up: nine
-    # times that in all, about 4.5 times CARGO_BUILD_JOBS.
+    # At most ten parts compile (test-flags.sh, test-no-gzip.sh, test-defines.sh, the
+    # other modules, clippy and unit). Side by side each gets half the jobs, rounded up.
     compile="$CARGO_BUILD_JOBS"
     [ "$jobs" -eq 1 ] || compile=$(((compile + 1) / 2))
     CARGO_BUILD_JOBS="$compile" run_parts "$jobs" "${parts[@]}"
@@ -190,13 +189,13 @@ request_tests() {
 
 stage_valgrind() {
     ./ci/tools/build-nginx.sh valgrind
-    ./ci/tools/build-filter.sh zstd brotli
+    ./ci/tools/build-filter.sh zstd brotli incompatible
     NGINX_BIN="$NGINX_DIR-valgrind/objs/${NGINX_BIN##*/}" python3 ci/tools/memcheck.py valgrind
 }
 
 stage_asan() {
     ./ci/tools/build-nginx.sh plain asan
-    ./ci/tools/build-filter.sh zstd brotli
+    ./ci/tools/build-filter.sh zstd brotli incompatible
     local module="$ROOT/target/asan/$TARGET/release/${MODULE_SO##*/}"
     NGINX_BUILD_DIR="$NGINX_DIR-asan/objs" CARGO_TARGET_DIR="$ROOT/target/asan" \
         CC=clang CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g" \
@@ -259,7 +258,7 @@ stage_coverage() {
         build_module "$MODULE_SO" cargo build --locked --release
     # The build scripts wrote profiles too.
     rm -rf "$dir/profiles"
-    ./ci/tools/build-filter.sh zstd brotli
+    ./ci/tools/build-filter.sh zstd brotli incompatible incompatible-order
     request_tests
     "$tools/llvm-profdata" merge -sparse "$dir"/profiles/*.profraw -o "$dir/all.profdata"
     "$tools/llvm-cov" report "$MODULE_SO" -object="${MODULE_SO%/*}/testing/${MODULE_SO##*/}" -instr-profile="$dir/all.profdata" "$ROOT/src" |

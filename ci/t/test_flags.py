@@ -1,8 +1,9 @@
-"""Run by ci/t/test-flags.sh, against an nginx that keeps its request flags elsewhere."""
+"""Request flag and gzip descriptor checks for the builds made by ci/t/test-flags.sh."""
 
 import unittest
 
 from harness import GZIP, Nginx, fetch, gunzip, web_root
+from test_legacy import error
 
 LINES = b"".join(b"<p>line %d</p>\n" % n for n in range(4000))
 # Not HTML: the SSI filter would then ask for this file in memory by itself.
@@ -34,5 +35,16 @@ class Flags(unittest.TestCase):
         self.check("/page.html", b"<b>begin</b>" + LINES + b"<b>end</b>")
 
 
+class IncompatibleGzip(unittest.TestCase):
+    def test_incompatible_gzip_descriptor(self):
+        # Leave gzip implicit so nginx never calls the setter with the altered selector.
+        config = "server {}"
+        self.assertIsNone(error(config, modules=()))
+        self.assertEqual(
+            error(config),
+            'autocompress: directive "gzip" is missing in this nginx or works differently',
+        )
+
+
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(defaultTest="Flags")

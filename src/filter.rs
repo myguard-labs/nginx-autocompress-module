@@ -219,8 +219,8 @@ unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
             }
             // A number in place of a pointer, see `shared()`: this needs no memory.
             *context(r) = ptr::without_provenance_mut(reason as usize);
-            // nginx's own gzip knows neither these two rules nor those of "autocompress on".
-            if matches!(reason, Reason::Header | Reason::Guard) || (*loc_conf(r)).mode == Mode::On {
+            // In legacy mode, nginx's own gzip still needs to see these two vetoes.
+            if (*loc_conf(r)).mode != Mode::On && matches!(reason, Reason::Header | Reason::Guard) {
                 return pass_unchanged(r);
             }
             next_header(r)
