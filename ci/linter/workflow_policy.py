@@ -180,58 +180,101 @@ def check_runners() -> int:
 # docs
 
 
-# What a README shows as text or not at all: a fenced block, which only a fence
-# at least as long closes, a span between as many backticks as opened it, and an
-# HTML comment.
-NO_BADGE_RE = re.compile(
+# Code examples and comments are outside the Project checks prose.
+NON_PROSE = re.compile(
     r"(?ms)^ {0,3}(([`~])\2{2,}).*?(?:^ {0,3}\1\2*[ \t]*$|\Z)"
     r"|(?<!`)(`+)(?!`).+?(?<!`)\3(?!`)"
     r"|<!--.*?(?:-->|\Z)"
+    r"|^(?: {4}| {0,3}\t)[^\n]*"
 )
+CHECK_SECTION = re.compile(
+    r"(?ms)^ {0,3}##[ \t]+Project checks(?:[ \t]+#+)?[ \t]*\n"
+    r"(.*?)(?=^ {0,3}#{1,2}(?:[ \t]|$)|\Z)"
+)
+FILENAME = r"[\w.-]+\.ya?ml"
+ACTIONS = re.escape("https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows")
+BADGE_LINE = re.compile(
+    rf"(?m)^(?P<wrap>\[)?!\[[^\]\n]*\]\({ACTIONS}/({FILENAME})/badge\.svg\)"
+    rf"(?(wrap)\]\({ACTIONS}/({FILENAME})\))[ \t]*$"
+)
+SIMPLE_LINK = re.compile(r"(?<![\\!])\[([^\[\]\\<>\n]+)\]\(([^()\s<>]+)\)")
+DEFINITION = re.compile(rf"(?:\./)?\.github/workflows/({FILENAME})")
+
+
+def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
+    """Read the badge lines and simple inline links used in Project checks."""
+    masked = NON_PROSE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
+    if not (section := CHECK_SECTION.search(masked)):
+        return set(), []
+    badges = BADGE_LINE.findall(section[1])
+    prose = BADGE_LINE.sub("", section[1])
+    if re.search(r"(?m)^ {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+>", prose):
+        return set(), []
+
+    links: set[str] = set()
+
+    def mask_link(link: re.Match[str]) -> str:
+        label, url = link.groups()
+        if (definition := DEFINITION.fullmatch(url)) and any(
+            char.isprintable() and not char.isspace() for char in label
+        ):
+            links.add(definition[1])
+            return "check"
+        return ""
+
+    remainder = SIMPLE_LINK.sub(mask_link, prose)
+    # Spaced comparison operators inside a line are plain prose.
+    remainder = re.sub(r"(?<=\S)[ \t]+[<>](?=[ \t]+\S)", "", remainder)
+    # Other Markdown containers and complex links are outside this convention.
+    if re.search(r"[\[\]<>`\\]|(?m:^[ \t:|-]*\|[ \t:|-]*$)", remainder):
+        return set(), []
+    return links, [(name, target) for _, name, target in badges]
 
 
 def check_docs() -> int:
-    """Every workflow with runs of its own has a badge; no README link is dead.
+    """Check that the README exposes the CI status and every standalone workflow.
 
-    A workflow with only `workflow_call` must have none: it has no runs of its own, so
-    its badge says "no status". One with only `workflow_run` needs none: it is no result.
-    A badge address in code is text, one in an HTML comment is not shown.
+    Standard Markdown badge lines or README-relative workflow links count in Project
+    checks. Workflows with only `workflow_call` have no standalone status.
     """
     errors: list[str] = []
     readme = ROOT / "README.md"
     if not readme.is_file():
         print("docs-drift: no README.md", file=sys.stderr)
         return 2
-    text = readme.read_text(encoding="utf-8")
-    text = NO_BADGE_RE.sub("", text)
+    links, badge_routes = project_checks(readme.read_text(encoding="utf-8"))
+    badges = {name for name, _ in badge_routes}
+    destinations = {target for _, target in badge_routes if target}
+    for name, target in badge_routes:
+        if name == "ci.yml" and target != name:
+            errors.append(f"README.md CI badge links to {target or 'nothing'}. Link it to ci.yml.")
 
     paths = workflows()
     names = {p.name for p in paths}
     triggers = {p.name: events(load(p)) for p in paths}
     own_runs = [n for n, t in triggers.items() if t not in ({"workflow_call"}, {"workflow_run"})]
     for name, trigger in triggers.items():
-        if trigger == {"workflow_call"} and f"/actions/workflows/{name}/badge.svg" in text:
+        if trigger == {"workflow_call"} and name in badges:
             errors.append(
                 f"README.md has a badge for {name}, which only others call: it can "
                 'only say "no status"'
             )
     for name in own_runs:
-        if f"/actions/workflows/{name}/badge.svg" not in text:
+        if name == "ci.yml" and name not in badges:
+            errors.append(f"{name} has runs of its own but no visible CI badge in README.md")
+        elif name not in links and name not in badges:
             errors.append(
-                f"{name} has runs of its own but no badge in README.md -- nobody sees its result"
+                f"{name} has runs of its own but no visible check link or badge in README.md"
             )
-    # Only with a path: a bare "ci.yml" in prose could be any file.
-    refs = re.findall(r"(?:\.github|actions)/workflows/([\w.-]+\.ya?ml)", text)
-    for ref in sorted(set(refs)):
-        if ref not in names:
-            errors.append(
-                f"README.md links to the workflow {ref}, which does not "
-                "exist -- a dead link or a stale badge"
-            )
+    for ref in sorted((links | badges | destinations) - names):
+        errors.append(
+            f"README.md links to the workflow {ref}, which does not "
+            "exist -- a dead link or a stale badge"
+        )
     return report(
         "docs-drift",
         errors,
-        f"{len(names)} workflow(s), a badge for each of the {len(own_runs)} with runs of its own",
+        f"{len(names)} workflow(s), a visible check for each of the {len(own_runs)} with its own runs",
     )
 
 
