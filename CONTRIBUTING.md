@@ -181,5 +181,9 @@ ci/linter/              the linters, see its README
   measurement put it there, with its date and CPU, and run `ci/tools/cost-table.py`. A
   unit test fails if the two differ.
 - A new workflow with tests must be started by `ci-deep.yml`, and be called by
-  `ci.yml` if a pull request is to run it. One with runs of its own needs a badge in
-  the README.
+  `ci.yml` if a pull request is to run it. Keep the CI status badge in the README
+  and list each workflow with runs of its own under Project checks. Use simple
+  Markdown links with plain-text labels and README-relative `.github/workflows/`
+  paths in prose or top-level lists. Indent wrapped lines with two spaces.
+  Keep task lists, nested lists, tables and complex links in other sections.
+  Put each Actions badge on its own line and link the CI badge to the CI run list.

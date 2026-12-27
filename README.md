@@ -1,42 +1,41 @@
 # nginx-autocompress-module
 
-`autocompress on;` gives nginx and Angie one response filter for Zstandard, Brotli,
-gzip and deflate. The filter starts with what the client accepts, then uses the
-body size and worker load to pick a coding and level. The filter can spend less CPU on compression as the worker gets busy.
-You can spend less time staring at compression levels.
+## Project checks
 
-Already happy with gzip? Load the module and keep `gzip on;`. That uses the
-module's zlib-ng encoder with nginx's gzip configuration. Adaptive compression
-is off until you enable it.
+[![CI status](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
 
-## Where the gzip code comes from
+- Pull request CI runs [build and test](.github/workflows/build-test.yml),
+  [lint](.github/workflows/lint.yml), [security scanners](.github/workflows/security-scanners.yml)
+  and [CodeQL](.github/workflows/codeql.yml). Open the CI badge and select a run
+  to see the individual job results.
+- [CI Deep](.github/workflows/ci-deep.yml) adds [fuzzing](.github/workflows/fuzzing.yml),
+  [Valgrind](.github/workflows/valgrind.yml) and [AddressSanitizer](.github/workflows/asan.yml).
+  [Bump versions](.github/workflows/bump.yml) maintains the CI version pins.
 
-This project grew out of the gzip-only **nginx-filter-zlibng2-module**. Use one
-of the two modules in a server. For the original, see the
-[nginx-filter-zlibng2-module GitHub repository](https://github.com/myguard-labs/nginx-filter-zlibng2-module)
-and [its MyGuard article](https://deb.myguard.nl/articles/nginx-zlib-ng-module/).
+## What the module does
 
-There is also a build-time option from the zlib-ng project:
-[`1.30.0-zlib-ng.patch`](https://github.com/zlib-ng/patches/blob/34ac8aa761329e06d7f79da596bccf2275057c35/nginx/1.30.0-zlib-ng.patch).
-It makes nginx itself use zlib-ng while keeping nginx's gzip filter. Autocompress
-loads as a dynamic module and uses its own encoder for responses. The server's
-`gunzip` and compressed access logs still use whatever nginx was linked against.
+Autocompress is a response filter for nginx and Angie. Enable it with
+`autocompress on;` to negotiate Zstandard, Brotli, gzip or deflate. The filter
+starts with the client's preferences, then uses response size and worker load
+to select the coding and level. It can reduce the compression effort as worker
+load rises.
 
-For the longer story, see the [MyGuard article about Autocompress](https://deb.myguard.nl/articles/nginx-autocompress-module/).
-The [technical guide](docs/README.md) explains the internals and labels the
-historical revisions used for its comparisons.
+You can also load the module and keep `gzip on;`. This uses the module's zlib-ng
+encoder with your existing nginx gzip settings. Adaptive compression stays off
+until you enable it.
 
 ## Install
 
-Use nginx 1.26.3 or later, or Angie, with HTTP gzip support compiled in.
-The module requires Rust 1.85 or later. The default Cargo build includes Brotli
-and Zstandard. See the [CI version pins](.github/versions.env) for the server
-and toolchain versions used by this checkout.
+Build against nginx 1.26.3 or later, or Angie, with HTTP gzip support compiled
+in. You need Rust 1.85 or later. The default Cargo build includes Brotli and
+Zstandard. The [CI version pins](.github/versions.env) list the server and
+toolchain versions tested by this checkout.
 
-Use the source for the exact server product and version you run. Check its
-build arguments with `nginx -V` or `angie -V`, then configure the source to match.
-Include `--with-compat` when the installed server uses it. For a packaged Angie
-build, follow the [Angie instructions for external modules](https://en.angie.software/angie/docs/installation/external-modules/#building-a-module-for-the-packaged-version-of-angie-or-angie-pro).
+Get the source for the exact server product and version you run. Use
+`nginx -V` or `angie -V` to see the server's build arguments and configure that
+source to match. Include `--with-compat` if it appears in the server's arguments.
+For a packaged Angie build, follow the
+[Angie instructions for external modules](https://en.angie.software/angie/docs/installation/external-modules/#building-a-module-for-the-packaged-version-of-angie-or-angie-pro).
 
 A basic Debian or Ubuntu build needs the following development tools and headers.
 Your server's configure options may require other development libraries.
@@ -51,28 +50,31 @@ Run `make` in the configured server source. Then build from this checkout:
 NGINX_BUILD_DIR=/absolute/path/to/server-source/objs cargo build --locked --release
 ```
 
-Copy `target/release/libngx_http_autocompress_filter_module.so` to the server
-and load it at the top level of the configuration. Use the actual installed
-path in place of the example.
+Install `target/release/libngx_http_autocompress_filter_module.so` on the server.
+In the top level of the server configuration, load the module from its
+installed path.
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
 ```
 
-When upgrading an already loaded module, install the new binary at a new path
-and update `load_module` to point there. Check the configuration with `nginx -t`
-or `angie -t` before applying it. For the upgrade, restart the service or use
-a server binary upgrade to load the new code.
+To upgrade an already loaded module, install the new binary at a new path and
+update `load_module`. Check the configuration with `nginx -t` or `angie -t`.
+Restart the service or use a server binary upgrade to load the new code.
 
 ## Try it on loopback
 
-Save this as `nginx.conf` in a scratch directory. The `http` settings can also
-be merged into a real configuration. Keep one copy of each directive in the
-block. Debian's `nginx.conf` already has `gzip on;`.
+Save this example as `nginx.conf` in an empty scratch directory. In an
+existing configuration, add the sample `server` alongside your other virtual
+hosts and put the example gzip settings in that server block. This keeps the
+other hosts' compression settings in place. Debian's `nginx.conf` already has
+`gzip on;`, so the sample server can inherit that directive unless its own
+configuration turns gzip off.
 
-The first run uses legacy gzip at level 2. To compare it with adaptive mode,
-[turn on adaptive compression](#turn-on-adaptive-compression) and run the same
-requests. Adaptive mode chooses the level and logs that it ignores the fixed setting.
+Start with legacy gzip at level 2. Then
+[turn on adaptive compression](#turn-on-adaptive-compression) and repeat the
+requests. Adaptive mode chooses the level and logs that it ignores the fixed
+setting.
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
@@ -105,8 +107,9 @@ curl -fsS -D - -o /dev/null -H 'Accept-Encoding: identity' http://127.0.0.1:8080
 nginx -p "$PWD/" -c nginx.conf -s quit
 ```
 
-Expect HTTP 200 and `Vary: Accept-Encoding` on both responses. The first should
-also say `Content-Encoding: gzip`. The second body is plain.
+Both requests should return HTTP 200 and `Vary: Accept-Encoding`. The gzip
+request should also return `Content-Encoding: gzip`. The identity request
+returns a plain body.
 
 ## Turn on adaptive compression
 
@@ -127,11 +130,12 @@ requests above still work after the change.
 
 ## What gets compressed
 
-Client weights come first. On an eligible route, `gzip;q=1, zstd;q=0.5` favors
-gzip. Equal weights let the module make the trade-off. Deflate can enter the
-running only when its weight exceeds gzip's. `autocompress_prefer` sets the
-site's bias to `smaller`, `balanced` (the default), or `faster`.
-`autocompress_codings` restricts the available codings.
+The module honors the weights in `Accept-Encoding` first. On an eligible
+route, `gzip;q=1, zstd;q=0.5` favors gzip. With equal weights the module can choose
+among the eligible codings. Deflate is eligible only when its weight exceeds
+gzip's. Set `autocompress_prefer` to `smaller`, `balanced` (the default), or
+`faster` to tune that choice. Use `autocompress_codings` to restrict the
+available codings.
 
 Start with `autocompress on;` and check for inherited policy before adding
 more directives. When a child inherits adaptive mode, `gzip off;` disables it
@@ -151,9 +155,9 @@ Already encoded upstream bodies pass through. The filter also leaves alone
 responses marked `Cache-Control: no-transform` or carrying an integrity digest
 header visible to the filter. A response with a digest only in a trailer can
 still be compressed.
-A response can go out plain because of its size, type, client policy, a bypass,
-or encoder memory pressure. Varying on `Accept-Encoding` also applies to the
-plain variant when the response reaches negotiation.
+Response size, media type, client policy, a bypass or encoder memory pressure
+can leave a response plain. When the response reaches negotiation, the plain
+variant also varies on `Accept-Encoding`.
 
 #### An upstream that compresses by itself
 
@@ -267,26 +271,31 @@ log_format compression '$status $autocompress_coding $autocompress_level $autoco
                        '$autocompress_bytes_in $autocompress_bytes_out $autocompress_reason';
 ```
 
-Measure with your own traffic mix before calling anything faster. Compare
-bytes sent and latency, including under sustained load. If your benchmark
-client only offers zstd, it has quietly volunteered a much easier job than
-your public site gets. See the [measurements and their setup](docs/README.md#what-the-measurements-show)
-and the [comparison harness](ci/t/compare-modes.py).
+Compare bytes sent and latency under sustained load with a traffic mix and
+`Accept-Encoding` values representative of your clients. See the
+[measurements and their setup](docs/README.md#what-the-measurements-show) and the
+[comparison harness](ci/t/compare-modes.py).
 
 If you redistribute a built module, include the [licence notices for bundled
 zlib-ng, Zstandard and Brotli](licenses/).
 
-## Project checks
+## Where the gzip code comes from
 
-[![CI](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
-[![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
-[![Build&Test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
-[![Security Scanners](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/security-scanners.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/security-scanners.yml)
-[![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
-[![Valgrind](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/valgrind.yml)
-[![CodeQL](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/codeql.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/codeql.yml)
-[![ASan](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/asan.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/asan.yml)
-[![CI Deep](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci-deep.yml)
-[![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
+Autocompress grew out of the gzip-only
+[nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module).
+Use one of these modules per server. The
+[MyGuard article about the gzip module](https://deb.myguard.nl/articles/nginx-zlib-ng-module/)
+describes the original.
+
+The zlib-ng project also publishes
+[`1.30.0-zlib-ng.patch`](https://github.com/zlib-ng/patches/blob/34ac8aa761329e06d7f79da596bccf2275057c35/nginx/1.30.0-zlib-ng.patch),
+which makes nginx's built-in gzip use zlib-ng at build time. Autocompress
+loads as a dynamic module with its own response encoder. The server's
+`gunzip` and compressed access logs still use the library nginx was linked
+against.
+
+Read the [MyGuard Autocompress article](https://deb.myguard.nl/articles/nginx-autocompress-module/)
+for project background and the [technical guide](docs/README.md) for internals
+and the exact revisions used in the comparisons.
 
 [Contributing and CI](CONTRIBUTING.md) · [Changelog](CHANGES) · [BSD 2-Clause license](LICENSE)

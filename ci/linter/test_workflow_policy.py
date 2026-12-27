@@ -29,8 +29,13 @@ def call(name, member, extra=""):
     return f"  {name}:\n    uses: ./.github/workflows/{member}\n{extra}"
 
 
-def badge(name):
-    return f"![x](https://github.com/o/r/actions/workflows/{name}/badge.svg)\n"
+ACTIONS = "https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows"
+
+
+def badge(name, target=None):
+    image = f"![x]({ACTIONS}/{name}/badge.svg)"
+    target = name if name == "ci.yml" and target is None else target
+    return f"[{image}]({ACTIONS}/{target})\n" if target else f"{image}\n"
 
 
 SELF_HOSTED = "[self-hosted, builder02]"
@@ -49,6 +54,8 @@ class Case(unittest.TestCase):
                 flow = "/" not in name and name.endswith((".yml", ".yaml"))
                 path = workflows / name if flow else pathlib.Path(root, name)
                 path.parent.mkdir(parents=True, exist_ok=True)
+                if name == "README.md" and not text.startswith("# "):
+                    text = f"## Project checks\n\n{text}"
                 path.write_text(text, encoding="utf-8")
             done = subprocess.run(
                 [sys.executable, str(SCRIPT), *command.split()],
@@ -147,32 +154,101 @@ class Docs(Case):
 
     def test_clean(self):
         files = {"ci.yml": self.CI, "README.md": badge("ci.yml")}
-        self.clean("docs", files, "a badge for each of the 1 with runs of its own")
+        self.clean("docs", files, "a visible check for each of the 1 with its own runs")
+
+    def test_project_checks_can_link_to_workflow_definitions(self):
+        files = {
+            "ci.yml": self.CI,
+            "nightly.yml": workflow(SCHEDULE),
+            "README.md": badge("ci.yml")
+            + "\n- Check [(Nightly)](.github/workflows/nightly.yml).\n",
+        }
+        self.clean("docs", files, "a visible check for each of the 2")
+
+    def test_project_checks_accepts_plain_alternate_spellings(self):
+        for readme in (
+            "# Example\n\n   ##\tProject checks ###\n\n[Nightly](.github/workflows/nightly.yml)\n",
+            "- Check [Nightly](./.github/workflows/nightly.yml).\n",
+            "Scheduled | [Nightly](.github/workflows/nightly.yml)\n",
+            "Example `[Other](.github/workflows/gone.yml)`\n"
+            "[Nightly](.github/workflows/nightly.yml)\n",
+        ):
+            with self.subTest(readme=readme):
+                self.clean(
+                    "docs",
+                    {"nightly.yml": workflow(SCHEDULE), "README.md": readme},
+                    "a visible check",
+                )
+
+    def test_ci_badge_click_opens_ci(self):
+        for image, destination in (
+            (badge("ci.yml", "nightly.yml"), "nightly.yml"),
+            (f"![CI]({ACTIONS}/ci.yml/badge.svg)\n", "nothing"),
+        ):
+            with self.subTest(destination=destination):
+                files = {
+                    "ci.yml": self.CI,
+                    "nightly.yml": workflow(SCHEDULE),
+                    "README.md": image + "\n[Nightly](.github/workflows/nightly.yml)\n",
+                }
+                self.findings("docs", files, f"CI badge links to {destination}")
+
+    def test_ci_requires_its_image_badge(self):
+        for readme in (
+            "[CI](.github/workflows/ci.yml)\n",
+            f"[CI]({ACTIONS}/ci.yml/badge.svg)\n",
+            "![CI](https://github.com/other/project/actions/workflows/ci.yml/badge.svg)\n",
+        ):
+            with self.subTest(readme=readme):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "README.md": readme},
+                    "ci.yml has runs of its own but no visible CI badge",
+                )
 
     def test_no_badge(self):
-        # To name the workflow is not enough.
-        self.findings(
-            "docs",
-            {
-                "nightly.yml": workflow(SCHEDULE),
-                "README.md": "`.github/workflows/nightly.yml`\n",
-            },
-            "nightly.yml has runs of its own but no badge",
-        )
+        path = ".github/workflows/nightly.yml"
+        for readme in (
+            f"`{path}`\n",
+            f"[Nightly]<!-- separator -->({path})\n",
+            f"<!-- [Nightly]({path}) -->\n",
+            f"## Usage\n\n[Nightly]({path})\n",
+            f"   ## Usage ###\n\n[Nightly]({path})\n",
+            f"##\tUsage\n\n[Nightly]({path})\n",
+            f"##\n\n[Nightly]({path})\n",
+            f"\\[Nightly]({path})\n",
+            f"[Nightly\\]({path})\n",
+            f"![Example [Nightly]({path})](example.svg)\n",
+            f"| Check |\n| --- |\n| Label | [Nightly]({path}) |\n",
+        ):
+            with self.subTest(readme=readme):
+                self.findings(
+                    "docs",
+                    {"nightly.yml": workflow(SCHEDULE), "README.md": readme},
+                    "nightly.yml has runs of its own but no visible check link or badge",
+                )
 
     def test_yaml_extension(self):
         self.findings(
             "docs",
             {"probe.yaml": self.CI, "README.md": "nothing\n"},
-            "probe.yaml has runs of its own but no badge",
+            "probe.yaml has runs of its own but no visible check link or badge",
         )
 
     def test_stale_badge(self):
-        self.findings(
-            "docs",
-            {"ci.yml": self.CI, "README.md": badge("ci.yml") + badge("gone.yml")},
-            "links to the workflow gone.yml, which does not exist",
-        )
+        for stale, errors in (
+            (badge("gone.yml"), ()),
+            ("[Gone](.github/workflows/gone.yml)\n", ()),
+            ("[Gone](./.github/workflows/gone.yml)\n", ()),
+            (badge("ci.yml", "gone.yml"), ("CI badge links to gone.yml",)),
+        ):
+            with self.subTest(stale=stale):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "README.md": badge("ci.yml") + stale},
+                    "links to the workflow gone.yml, which does not exist",
+                    *errors,
+                )
 
     def test_called_workflows_and_reactions_need_no_badge(self):
         files = {
@@ -181,7 +257,7 @@ class Docs(Case):
             "note.yml": workflow("{workflow_run: {workflows: [x]}}"),
             "README.md": badge("ci.yml"),
         }
-        self.clean("docs", files, "3 workflow(s), a badge for each of the 1")
+        self.clean("docs", files, "3 workflow(s), a visible check for each of the 1")
 
     def test_badge_of_a_called_workflow(self):
         self.findings(
@@ -195,7 +271,7 @@ class Docs(Case):
         )
 
     def test_badge_that_is_only_text(self):
-        url = "https://github.com/o/r/actions/workflows/ci.yml/badge.svg"
+        url = f"{ACTIONS}/ci.yml/badge.svg"
         for where, text in (
             ("span", f"Write `![CI]({url})` for the badge.\n"),
             ("block", f"```text\n{url}\n```\n"),
@@ -207,7 +283,7 @@ class Docs(Case):
                 self.findings(
                     "docs",
                     {"ci.yml": self.CI, "README.md": text},
-                    "ci.yml has runs of its own but no badge",
+                    "ci.yml has runs of its own but no visible CI badge",
                 )
 
     def test_no_readme(self):
