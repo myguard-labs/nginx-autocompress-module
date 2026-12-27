@@ -18,6 +18,7 @@ there. If it says so and it is not true, that is a failure too.
 import os
 import re
 import resource
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +26,7 @@ import unittest
 from http.client import HTTPConnection
 from pathlib import Path
 
+import test_legacy
 from harness import GZIP, MAX_RESPONSE, MODULE_SO, NGINX_BIN, Nginx, Upstream, free_port, gunzip
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -187,6 +189,264 @@ def refusal(*lines):
             check=False,
         )
     return result.stderr if result.returncode else None
+
+
+# The probe runs only in a dedicated nginx -t child. Retaining a loader reference
+# keeps the exact library alive until our atexit callback, after preconfiguration.
+PROBE_SOURCE = r"""
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
+
+static void *module_handle;
+static int valid_name(const unsigned char *name, size_t length) {
+    if (!name || !length || length > 128) return 0;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return 0;
+    }
+    return 1;
+}
+static void report(void) {
+    const char *path = getenv("AUTOCOMPRESS_PROBE_OUTPUT");
+    FILE *out = path ? fopen(path, "w") : NULL;
+    if (!out || !module_handle) return;
+    ngx_module_t **modules = dlsym(module_handle, "ngx_modules");
+    const char **names = dlsym(module_handle, "ngx_module_names");
+    if (!modules || !names) { fprintf(out, "ERROR symbols\n"); fclose(out); return; }
+    size_t i;
+    for (i = 0; i < 128 && modules[i]; i++) {
+        if (!names[i] || !valid_name((const unsigned char *) names[i], strnlen(names[i], 129))) {
+            fprintf(out, "ERROR module name\n"); fclose(out); return;
+        }
+        fprintf(out, "M %s\n", names[i]);
+        ngx_command_t *commands = modules[i]->commands;
+        if (!commands) continue;
+        size_t j;
+        for (j = 0; j < 512; j++) {
+            ngx_str_t name = commands[j].name;
+            if (!name.len) {
+                if (name.data) { fprintf(out, "ERROR sentinel\n"); fclose(out); return; }
+                break;
+            }
+            if (!valid_name(name.data, name.len)) {
+                fprintf(out, "ERROR directive bytes\n"); fclose(out); return;
+            }
+            fprintf(out, "D %.*s\n", (int) name.len, name.data);
+        }
+        if (j == 512) { fprintf(out, "ERROR sentinel missing\n"); fclose(out); return; }
+    }
+    if (i == 128 || names[i]) { fprintf(out, "ERROR module sentinel\n"); fclose(out); return; }
+    if (fflush(out) != 0 || ferror(out) || fputs("END\n", out) == EOF || fflush(out) != 0) {
+        fclose(out); remove(path); return;
+    }
+    if (fclose(out) != 0) remove(path);
+}
+
+void *dlopen(const char *path, int flags) {
+    void *(*next)(const char *, int) = dlsym(RTLD_NEXT, "dlopen");
+    if (!next) return NULL;
+    void *handle = next(path, flags);
+    const char *expected = getenv("AUTOCOMPRESS_PROBE_MODULE");
+    if (handle && path && expected && strcmp(path, expected) == 0) {
+        if (module_handle) return handle;
+        module_handle = next(path, RTLD_NOLOAD | RTLD_LAZY);
+        if (module_handle && atexit(report) != 0) {
+            dlclose(module_handle);
+            module_handle = NULL;
+        }
+    }
+    return handle;
+}
+"""
+
+
+# Each case consists of the same statements sent to nginx -t.
+DIRECTIVE_CASES = [
+    *((((name, good[0]),)) for name, (_, good, _) in test_legacy.DIRECTIVES.items() if good),
+    (("zstd_dict_file", "a.dict"), ("zstd_dict_file_unsafe", "on")),
+    *(
+        (((name, value),))
+        for name, value in (
+            ("gzip_breach_guard", "on"),
+            ("autocompress", "on"),
+            ("autocompress_codings", "gzip"),
+            ("autocompress_prefer", "balanced"),
+            ("autocompress_memory", "1m"),
+            ("autocompress_bypass", "$arg_a"),
+            ("brotli_static", "on"),
+            ("zstd_static", "on"),
+            ("zstd_static_dict_bypass", "on"),
+        )
+    ),
+]
+
+
+class DirectiveCoverage(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.work = tempfile.TemporaryDirectory(prefix="autocompress-directives-")
+        cls.addClassCleanup(cls.work.cleanup)
+        work = Path.cwd().joinpath(cls.work.name)
+        source = work / "probe.c"
+        cls.probe = work / "probe.so"
+        source.write_text(PROBE_SOURCE, encoding="utf-8")
+        objs = Path.cwd().joinpath(os.environ["NGINX_BUILD_DIR"])
+        makefile = (objs / "Makefile").read_text(encoding="utf-8")
+        match = re.search(r"^ALL_INCS = ((?:.*\\\n)*.*)", makefile, re.MULTILINE)
+        if not match:
+            raise AssertionError("nginx build does not expose ALL_INCS")
+        includes = shlex.split(match[1].replace("\\\n", " "), comments=True)
+        compiler = shlex.split(os.environ.get("CC", "cc"))
+        subprocess.run(
+            [
+                *compiler,
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-shared",
+                "-fPIC",
+                *includes,
+                "-o",
+                cls.probe,
+                source,
+                "-ldl",
+            ],
+            cwd=objs.parent,
+            check=True,
+        )
+
+    def inventory(self, module, preload=None):
+        work = Path.cwd().joinpath(self.work.name)
+        module = str(Path.cwd().joinpath(module).resolve())
+        output = work / "inventory"
+        output.unlink(missing_ok=True)
+        config = work / "nginx.conf"
+        self.assertNotRegex(module, r"[\r\n]", "newline in module path")
+        module_arg = module.replace("\\", "\\\\").replace('"', '\\"')
+        pid_arg = str(work / "nginx.pid").replace("\\", "\\\\").replace('"', '\\"')
+        self.assertNotRegex(pid_arg, r"[\r\n]", "newline in pid path")
+        config.write_text(
+            f'load_module "{module_arg}"; pid "{pid_arg}"; events {{}} http {{}}\n',
+            encoding="utf-8",
+        )
+        env = {
+            name: value for name, value in os.environ.items() if name not in ("NGINX", "LD_PRELOAD")
+        }
+        env.update(
+            LD_PRELOAD="./probe.so" if preload is None else str(preload),
+            AUTOCOMPRESS_PROBE_MODULE=module,
+            AUTOCOMPRESS_PROBE_OUTPUT=str(output),
+        )
+        result = subprocess.run(
+            [NGINX_BIN, "-t", "-p", str(work), "-c", str(config), "-e", "stderr"],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.is_file(), f"module inventory probe did not report: {result.stderr}")
+        return self.parse_inventory(output.read_text(encoding="utf-8").splitlines())
+
+    def parse_inventory(self, lines):
+        self.assertTrue(lines and lines[-1] == "END", f"incomplete probe: {lines!r}")
+        modules, names = set(), set()
+        for line in lines[:-1]:
+            kind, separator, name = line.partition(" ")
+            self.assertTrue(
+                separator and re.fullmatch(r"[a-z0-9_]+", name), f"invalid probe record: {line!r}"
+            )
+            if kind == "M":
+                self.assertTrue(
+                    name.startswith("ngx_http_autocompress_"), f"unexpected module: {name}"
+                )
+                self.assertNotIn(name, modules, f"duplicate module: {name}")
+                modules.add(name)
+            elif kind == "D":
+                self.assertTrue(modules, line)
+                self.assertNotIn(name, names, f"duplicate directive: {name}")
+                names.add(name)
+            else:
+                self.fail(f"bad probe record: {line!r}")
+        self.assertTrue(
+            {
+                "ngx_http_autocompress_filter_module",
+                "ngx_http_autocompress_legacy_module",
+                "ngx_http_autocompress_static_module",
+            }
+            <= modules,
+            modules,
+        )
+        self.assertTrue(names, "empty command inventory")
+        self.assertNotIn("autocompress_test", names, "test directive in production module")
+        return names
+
+    def assert_coverage(self, inventory, cases):
+        self.assertEqual(inventory, {name for case in cases for name, _ in case})
+
+    def test_registered_directives_have_executable_cases(self):
+        inventory = self.inventory(MODULE_SO)
+        self.assert_coverage(inventory, DIRECTIVE_CASES)
+        for case in DIRECTIVE_CASES:
+            with self.subTest(case=case):
+                self.assertIsNone(
+                    test_legacy.error(" ".join(f"{name} {args};" for name, args in case))
+                )
+        for target in ("autocompress_prefer", "zstd_dict_file_unsafe"):
+            cases = [
+                tuple(statement for statement in case if statement[0] != target)
+                for case in DIRECTIVE_CASES
+            ]
+            with self.subTest(missing=target), self.assertRaisesRegex(AssertionError, target):
+                self.assert_coverage(inventory, cases)
+
+    def test_incomplete_or_malformed_probe_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, "probe did not report"):
+            self.inventory(MODULE_SO, preload="/dev/null")
+        for lines, expected in (
+            ([], "incomplete probe"),
+            (["M ngx_http_autocompress_filter_module", "D x"], "incomplete probe"),
+            (
+                ["M ngx_http_unexpected_module", "END"],
+                "unexpected module: ngx_http_unexpected_module",
+            ),
+            (["ERROR symbols", "END"], "bad probe record"),
+            (
+                ["M ngx_http_autocompress_filter_module", "D bad-name", "END"],
+                "invalid probe record",
+            ),
+            (
+                ["M ngx_http_autocompress_filter_module", "D x", "D x", "END"],
+                "duplicate directive: x",
+            ),
+            (
+                [
+                    "M ngx_http_autocompress_filter_module",
+                    "M ngx_http_autocompress_filter_module",
+                    "END",
+                ],
+                "duplicate module: ngx_http_autocompress_filter_module",
+            ),
+        ):
+            with self.subTest(lines=lines), self.assertRaisesRegex(AssertionError, expected):
+                self.parse_inventory(lines)
+
+    def test_wrong_and_test_only_modules_are_rejected(self):
+        with self.assertRaises(AssertionError):
+            self.inventory(NGINX_BIN)
+        production = Path.cwd().joinpath(MODULE_SO)
+        testing = production.parent / "testing" / production.name
+        with self.assertRaisesRegex(AssertionError, "test directive in production module"):
+            self.inventory(testing)
 
 
 class Readme(unittest.TestCase):

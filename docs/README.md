@@ -1,13 +1,8 @@
 # Adaptive compression for nginx
 
-With the AC-53 candidate, an eligible HTML response may leave as Brotli on a quiet worker and as Zstandard when the worker is busy. An
-explicit client preference can choose gzip in both cases. Compression trades bytes on the network for work on the
-server. This module makes that trade per response while keeping the site's rules about what can be compressed.
-
-**Implementation status.** The baseline at `7930a1a` has the gzip replacement, fixed selection for gzip,
-deflate, Brotli and Zstandard, and serving of ready-made `.br` and `.zst` files. This source contains
-the AC-53 candidate for adaptive selection and legacy Brotli and zstd filter directives. Use the configuration
-for the revision you build. Dictionary compression and the change to conditional response metadata are separate work.
+An eligible HTML response may leave as Brotli on a quiet worker and as Zstandard when the worker is busy. An
+explicit client preference can choose gzip in both cases. Compression trades network bytes for server work.
+The module makes that trade per response while respecting the site's compression rules.
 
 | Part | What you will find |
 | --- | --- |
@@ -27,7 +22,7 @@ A single compression level can be a good fit for a particular site. Its cost sti
 codings each client accepts, and the amount of time a worker has for compression. A level that buys a smaller
 response on an idle worker also takes time away from other connections on a busy one.
 
-The AC-53 adaptive mode lets an operator start with `autocompress on;`. For an eligible response, it looks at the
+The adaptive mode lets an operator start with `autocompress on;`. For an eligible response, it looks at the
 client's coding weights first and uses size, worker load and site preference to choose among the available
 options. An existing `Content-Encoding`, a response marked `no-transform`, or a site rule can take the response
 out of that decision. The [configuration examples](#configuration) show both the default and a location override.
@@ -72,30 +67,18 @@ measured. The repository has a [comparison harness](#performance-evidence) for t
 
 ### What works today
 
-| Capability | State at the revisions covered here |
-| --- | --- |
-| gzip replacement using nginx's existing gzip directives | In the master baseline |
-| Four dynamic codings and static `.br` and `.zst` serving | In the master baseline, with the configuration and fixed selection of that revision |
-| Load- and size-aware selection, `autocompress_prefer`, legacy Brotli and zstd filter directives | In the AC-53 candidate |
-| Dictionary configuration | Compatibility syntax in AC-53. AC-80 adds dynamic dictionary compression |
-| Dynamic 304 metadata parity | Supported for locally generated responses |
-| General response decompression | Separate work |
+The module supports adaptive gzip, deflate, Brotli and zstd, legacy gzip/Brotli/zstd configuration,
+static Brotli and zstd sidecars, and dynamic zstd dictionaries. The static handler can also select nginx's
+`gzip_static` sidecars when that module is available. General response decompression is separate work.
 
 ## 2. How it works
 
 ### Modules in the shared object
 
-On master, one `load_module` line loads the response filter and the static content handler. Master uses
-nginx's gzip rules when only `gzip on` is enabled. With `autocompress on`, it chooses the highest-weight
-coding from the configured list, breaks ties in list order and uses the configured codec settings. A strictly
-higher `identity` weight selects the plain body. The [master recipe](#master-recipe) shows that setup.
-
-#### AC-53 module layout
-
-In the pinned AC-53 snapshot, one `load_module` line loads the filter, a configuration module, and a static
-content handler. The configuration module in AC-53 `./src/legacy.rs` sees settings before nginx's gzip merge, while it can still distinguish
-an explicit `off` from an unset flag. The filter uses the merged values in `src/lib.rs`. The
-content handler in `src/static_files.rs` handles files compressed in advance.
+One `load_module` line loads the filter, a configuration module and a static content handler. The
+configuration module in `src/legacy.rs` sees settings before nginx's gzip merge, while it can still distinguish
+an explicit `off` from an unset flag. The filter uses the merged values in `src/lib.rs`; the content handler in
+`src/static_files.rs` handles files compressed in advance.
 
 The response order is deliberate. The filter follows the listed transformation filters such as SSI, sub_filter
 and charset, and any separately loaded Brotli and zstd filters that the module order identifies. nginx's gzip
@@ -121,7 +104,7 @@ flowchart LR
     g --> h["Stream output to nginx"]
 ```
 
-In the AC-53 flow shown here, the header filter checks status, an existing content coding, length and media type. For the common dynamic path
+In the flow shown here, the header filter checks status, an existing content coding, length and media type. For the common dynamic path
 the eligible statuses are 200, 403 and 404, plus 207 on Angie. The legacy zstd mode also admits 201–203, 207–299
 and 410. Eligibility by status still leaves the other filters and rules in effect.
 
@@ -174,7 +157,7 @@ case, recognizes `x-gzip`, keeps the first entry for a duplicate coding, and app
 Weights are stored in thousandths. An invalid weight gets zero. With no header the module's parser treats all compression codings as unoffered. HTTP itself permits any
 coding in that case. [HTTP Semantics, Accept-Encoding](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3)
 
-In AC-53 automatic mode the highest positive weight among the offered and eligible codings determines the candidate
+In automatic mode the highest positive weight among the offered and eligible codings determines the candidate
 set. A strictly higher `identity` weight selects the plain body. Equal weights among codings allow the module to
 choose. Deflate is eligible only when its weight exceeds gzip's, even at a site that has disabled gzip as an
 offered coding. It uses the zlib wrapper. Request restrictions and the budget can still leave the response plain.
@@ -186,9 +169,9 @@ order zstd, Brotli, gzip. Legacy gzip retains nginx's acceptance rule, which can
 parser gives zero for gzip. This legacy selector does not compare the parsed `identity` weight, and can try a
 lower-ranked coding when an earlier one cannot fit the budget. The static handler has its own `always` rule.
 
-### The automatic choice in AC-53
+### The automatic choice
 
-At configuration time the candidate’s `src/choose.rs` builds a table for each distinct set of applicable settings.
+At configuration time `src/choose.rs` builds a table for each distinct set of applicable settings.
 For an accepted set of codings, it compares predicted bytes plus a price for CPU time. The price doubles per load
 step. The site preference adjusts the starting price. Among options within 3% of the lowest total, it uses the
 configured coding order and the modeled CPU cost constraint. Raising the step for the same size class and
@@ -227,7 +210,7 @@ the response. The final level may reflect a length learned at the start of the b
 
 ### Encoders, memory and scheduling
 
-The ranges and admission paths below describe AC-53.
+The ranges and admission paths below describe this implementation.
 
 | | gzip and deflate | zstd | Brotli |
 | --- | --- | --- | --- |
@@ -292,7 +275,7 @@ location /assets/ {
 ```
 
 The handler considers `.zst`, `.br` and, with nginx's `gzip_static` enabled, `.gz`. Use a single owner
-for the Brotli and zstd static directive names. In AC-53, a separately loaded static module can claim those names first. For acceptable
+for the Brotli and zstd static directive names. A separately loaded static module can claim those names first. For acceptable
 files it uses client weights, with ties in that order. It tries the next candidate when a file is absent or
 skipped, then lets the normal response path run. Static `on` requires acceptance of the coding. `always` can
 serve a file to a client that did not accept it when no acceptable file wins. Both static directives default
@@ -302,7 +285,7 @@ to `off`. Use `brotli_static` and `zstd_static` in `http`, `server` or `location
 No static handler is installed unless one of the module's two static directives enables it somewhere. Configuring
 dynamic compression, bypass or the BREACH guard controls the dynamic filter. Static selection uses the static
 switches. With `gzip_static on`, the selector checks nginx's gzip request rules for `.gz` files. With
-`gzip_static always`, it skips that check even when the client accepts gzip. In an AC-53 automatic location
+`gzip_static always`, it skips that check even when the client accepts gzip. In an automatic location
 with no explicit `gzip_proxied`, requests with `Via` are eligible for `gzip_static on`. Explicit
 `gzip_proxied` settings still apply. [nginx gzip proxy policy](https://nginx.org/en/docs/http/ngx_http_gzip_module.html#gzip_proxied)
 
@@ -314,34 +297,26 @@ later data frames in a concatenated file. Prepare and validate the sidecars when
 
 ### Configuration
 
-#### Master recipe
+#### Adaptive recipe
 
-This complete example for the `7930a1a` master baseline enables fixed-selection compression. The child location uses the module's gzip
-replacement at a fixed level. Set the module path for your nginx build and the document root for your site.
-The inline MIME map covers HTML, CSS and JavaScript. Use your site's full MIME map when serving other file types.
+Set the module path for the server build and the document root for your site. The child location uses the
+module's gzip replacement with nginx's gzip configuration. The inline MIME map is a small example; use your
+site's complete `mime.types` map for other file types. Adaptive defaults include HTML, CSS and JavaScript.
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
-pid logs/nginx.pid;
-
 events {}
-
 http {
     types {
         text/html html;
         text/css css;
         text/javascript js;
     }
-
     autocompress on;
-    autocompress_types text/css text/javascript;
     autocompress_codings zstd br gzip deflate;
-    autocompress_gzip_level 2;
-
     server {
         listen 127.0.0.1:8080;
         root /srv/www;
-
         location /gzip-compat/ {
             autocompress off;
             gzip on;
@@ -351,17 +326,7 @@ http {
 }
 ```
 
-On master, `autocompress_types` and `autocompress_min_length` default to the corresponding gzip settings.
-`autocompress_max_length` can set an upper bound for bodies with a known length. The fixed codec settings are
-`autocompress_gzip_level`, `autocompress_zstd_level`, `autocompress_br_level`,
-`autocompress_zstd_window` and `autocompress_br_window`. See the
-[baseline directive guide](https://github.com/myguard-labs/nginx-autocompress-module/blob/7930a1ab9ee5eb6641fa79823a9de39ea9f05c92/README.md#autocompress)
-for the full configuration.
-
-#### AC-53 directives
-
-An AC-53 build uses `autocompress on;` for adaptive selection. Omit the master-specific `autocompress_types`
-and `autocompress_gzip_level` lines with AC-53. The gzip level in the compatibility location still applies there.
+#### Adaptive directives
 
 | Directive | Where and what it changes |
 | --- | --- |
@@ -373,7 +338,7 @@ and `autocompress_gzip_level` lines with AC-53. The gzip level in the compatibil
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
 
-#### AC-53 compatibility with nginx, Brotli and zstd settings
+#### Compatibility with nginx, Brotli and zstd settings
 
 The filter selects one of four modes. `Off` passes through. `Gzip` uses nginx's gzip rules when gzip is the
 only enabled filter the module takes over. `Old` applies per-coding eligibility and settings when a legacy
@@ -383,7 +348,7 @@ The startup log identifies it.
 
 In automatic mode, a child `gzip off` excludes all dynamic codings handled here. A child `brotli off` or
 `zstd off` excludes just that coding. A same-block `autocompress on` takes precedence over a legacy
-`off`. See the candidate’s `test_legacy.py` for inheritance, re-enabling in a deeper
+`off`. See `test_legacy.py` for inheritance, re-enabling in a deeper
 location and coexistence. With `autocompress off` the legacy switches can still enable compression.
 
 The built-in minimum for a known body is 256 bytes. The shortest explicitly configured `gzip_min_length`,
@@ -417,8 +382,8 @@ Here are the compatibility directives and the parts of their behavior that matte
 | `zstd`, `zstd_types`, `zstd_min_length`, `zstd_max_length`, `zstd_bypass`, `zstd_bypass_vary` | Enable and define eligibility and client-dependent bypass for legacy zstd. |
 | `zstd_comp_level`, `zstd_window_log`, `zstd_long`, `zstd_target_cblock_size` | For legacy zstd, level 0 means the default level 3. Parsed values can be wider than runtime values. Runtime clamps levels to -7 through 19 and window size to 8 MiB. The long-distance and target block options have no effect. |
 | `zstd_buffers`, `zstd_buffers_unsafe`, `zstd_max_cctx_memory` | Buffer settings and a context limit for legacy zstd. The budget can force a lower level or another coding. |
-| `zstd_dict_file`, `zstd_dict_file_unsafe`, `zstd_dict_strict_path`, `zstd_dcz_dict_file`, `zstd_dcz_dict_trust_hashes`, `zstd_dcz_assume_secure_transport` | Syntax only in AC-53: a startup notice, and ordinary compression. AC-80 compresses with these files, see the [dictionary guide](../README.md#dictionaries). |
-| `zstd_static_dict_bypass` | Unsupported in AC-53. With AC-80 this module owns it: a request that gets a dictionary response skips the zstd and Brotli sidecars. A `gzip_static` sidecar keeps its stock rules. |
+| `zstd_dict_file`, `zstd_dict_file_unsafe`, `zstd_dict_strict_path`, `zstd_dcz_dict_file`, `zstd_dcz_dict_trust_hashes`, `zstd_dcz_assume_secure_transport` | Configure dynamic dictionary compression; see [dictionaries](#dictionaries) and the [operator guide](../README.md#dictionaries). |
+| `zstd_static_dict_bypass` | When enabled, this module skips the zstd and Brotli sidecars for an eligible dictionary request. A `gzip_static` sidecar follows the gzip selection rules described above, including the automatic-mode `Via` exception. |
 
 Explicit tuning settings from the recognized list are ignored in automatic mode and reported together at
 startup. Some names such as `gzip_vary` and `brotli_buffers` have their own compatibility semantics.
@@ -427,27 +392,42 @@ zlib-ng level 1 when it knows before starting compression that the body is at mo
 
 #### Logs and the BREACH guard
 
-Both revisions provide `$autocompress_coding`, `$autocompress_level`, `$autocompress_ratio`,
-`$autocompress_bytes_in`, `$autocompress_bytes_out`, `$autocompress_reason` and `$autocompress_accept`.
-AC-53 adds `$autocompress_step`. In that build, log the coding, actual level and step together to distinguish
-a response from the worker-wide observations. A plain response can have a `reason` such as `client`, `bypass`, `guard` or
-`memory`. A bodyless `HEAD` can advertise compression headers without reporting encoder facts. The AC-53 legacy
-variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and `$zstd_bytes_out`.
-The dictionary variables `$zstd_dcz_dicts_hashed` and `$zstd_dcz_dict_hit` have no value in AC-53.
+The module provides `$autocompress_coding`, `$autocompress_level`, `$autocompress_ratio`,
+`$autocompress_bytes_in`, `$autocompress_bytes_out`, `$autocompress_reason`, `$autocompress_accept` and
+`$autocompress_step`. Log coding, level and step together. A plain response can have a `reason` such as
+`client`, `bypass`, `guard` or `memory`. A bodyless `HEAD` can advertise compression headers without reporting
+encoder facts. Legacy variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and
+`$zstd_bytes_out`; dictionary variables include `$zstd_dcz_dicts_hashed` and `$zstd_dcz_dict_hit`.
 
-The subsequent dynamic dictionary implementation is described in the [dictionary guide](../README.md#dictionaries).
-Its request tests exercise admission, cache variants, reloads and TLS.
-
-The guard defaults to off on master. AC-53 enables it by default in adaptive mode. It mitigates a particular compression side channel. When enabled, it suppresses dynamic compression
-for a request with `Cookie` or `Authorization` unless exactly one `Sec-Fetch-Site` field has the exact
-value `same-origin` or `none`. For example, `same-site` alone does not pass this check. It uses the main
-request's headers and applies to the codings the module handles, including suppression of nginx's built-in
-gzip for that response.
+The guard defaults to on in adaptive mode and off in legacy modes. It suppresses dynamic compression for a
+request with `Cookie` or `Authorization` unless exactly one `Sec-Fetch-Site` field has the exact value
+`same-origin` or `none`. It uses the main request's headers and applies to the codings the module handles,
+including suppression of nginx's built-in gzip for that response.
 
 The guard has no inspection of application secrets. It leaves ready-made files, already encoded upstream
 responses, and responses already compressed by a separately loaded filter unchanged. Consider these paths
 when you configure a sensitive route. See [the configuration guide](../README.md#secrets-in-compressed-pages)
 for the operator examples and what the guard covers.
+
+#### Dictionaries
+
+`zstd_dcz_dict_file` configures a dictionary for eligible clients that offer `dcz` and identify it. The
+module requires secure transport unless `zstd_dcz_assume_secure_transport` is explicitly enabled for a trusted
+TLS-terminating proxy. Separately from module configuration, publish the dictionary with the
+`Use-As-Dictionary` header on that dictionary's HTTP response. Request selection
+also varies with `Available-Dictionary` and `Sec-Fetch-Site`; preserve these fields in cache keys.
+
+For legacy zstd, `zstd_dict_file` requires `zstd_dict_file_unsafe on` and a pre-shared dictionary. The
+`zstd_dict_strict_path` and `zstd_dcz_dict_trust_hashes` controls affect file loading and hash verification.
+Files are read at configuration time and reloaded on nginx reload. Each must be a nonempty regular file no
+larger than 10 MiB. Prepared dcz dictionaries share a 64 MiB limit, excluding their original bytes.
+Dictionaries that do not fit remain usable but need more work per response. Enable strict paths before
+loading dictionaries. By default supplied hashes are verified. Enable trusted hashes before loading dictionaries
+with supplied hashes only when a trusted process has already verified them. Trusting a wrong hash can give
+clients undecodable responses.
+With `zstd_static_dict_bypass` enabled, a dcz-eligible request skips Brotli and zstd sidecars; `gzip_static`
+can still serve a gzip sidecar under the gzip selection rules described above. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
+configuration, request admission, reload and TLS cases.
 
 ### Build and platform limits
 
@@ -477,15 +457,15 @@ establishes a particular behavior.
 | Coverage | Tests |
 | --- | --- |
 | Content coding, headers, HTTP status, and conditional and bodyless responses | `test_autocompress.py`, `test_header.py`, `test_protocol.py` |
-| AC-53 automatic choices across types, sizes, clients and protocols. Forced steps and a real load-and-recovery scenario | `test_automatic.py` |
+| Automatic choices across types, sizes, clients and protocols. Forced steps and a real load-and-recovery scenario | `test_automatic.py` |
 | Configuration parsing and coexistence with stock gzip | `test_config.py`, `test_coexist.py` |
 | Packaged configuration recipes and virtual host routing | `test_readme.py` |
-| AC-53 legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
+| Legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
-| Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py`, `test_memory.py`, `ci/unit/tests/allocation.rs`, AC-53 `./ci/unit/tests/reserve.rs` |
+| Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
@@ -530,18 +510,17 @@ The GitHub workflows specify the toolchain, server matrix, permissions and dispa
 
 ### Rules that must hold
 
-Use the rule next to the code you are changing, then run the checks that can expose a regression. Candidate-only
-paths in the tables are relative to the root of this source tree.
+Use the rule next to the code you are changing, then run the checks that can expose a regression. Paths in the tables are relative to the root of this source tree.
 
 | Rule | Where to verify | Checks |
 | --- | --- | --- |
 | A complete encoded body decodes to the original. An encoder failure or a stalled operation must take the error path. | `src/filter.rs`, `src/codec/mod.rs` | `ci/t/test_body.py`, `ci/unit/src/contract.rs` |
 | Each encoder has one active owner. A reused encoder must match the plan and be safe to reset. | `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_cache.py`, `ci/fuzz/` |
-| On master, fixed selection breaks equal client weights by site order. AC-53 applies its cost model after selecting the highest eligible coding weight. | `src/accept.rs`, `src/choose.rs`, `src/filter.rs` | `ci/unit/tests/accept.rs`, `ci/unit/tests/choose.rs`, AC-53 `./ci/t/test_automatic.py` |
+| Automatic selection applies its cost model after selecting the highest eligible coding weight. | `src/accept.rs`, `src/choose.rs`, `src/filter.rs` | `ci/unit/tests/accept.rs`, `ci/unit/tests/choose.rs`, `ci/t/test_automatic.py` |
 | Dynamic negotiation sets Vary on the eligible code paths, including a negotiated plain response. Check transformed metadata, conditional responses and static handling separately. | `src/filter.rs`, `src/request.c`, `src/static_files.rs` | `ci/t/test_header.py`, `ci/t/test_proxy_cache.py`, `ci/t/test_static.py` |
 | The dynamic filter bypasses protected bodies. Stock gzip must see the same decision when the module suppresses it. | `src/filter.rs`, `src/request.c` | `ci/t/test_header.py`, `ci/t/test_breach_guard.py` |
-| Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, AC-53 `./ci/t/test_legacy.py`, AC-53 `./ci/unit/tests/reserve.rs` |
-| For AC-53, preserve the legacy directives that affect eligibility, distinguish explicit and inherited settings, and exercise each runtime limit and startup notice. | `src/lib.rs`, AC-53 `./src/legacy.rs`, AC-53 `./src/legacy/values.rs` | AC-53 `./ci/t/test_legacy.py`, AC-53 `./ci/unit/tests/legacy.rs` |
+| Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, `ci/t/test_legacy.py`, `ci/unit/tests/reserve.rs` |
+| Preserve the legacy directives that affect eligibility, distinguish explicit and inherited settings, and exercise each runtime limit and startup notice. | `src/lib.rs`, `src/legacy.rs`, `src/legacy/values.rs` | `ci/t/test_legacy.py`, `ci/unit/tests/legacy.rs` |
 | The dynamic zstd encoder stays within an 8 MiB window. The static path rejects disallowed windows and known dictionary IDs in the first data frame. | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/unit/tests/zstd_frame.rs`, `ci/t/test_static.py` |
 | Preserve the build's symbol isolation and allocation failure controls. | `build.rs`, `deny.toml`, `src/lib.rs` | `ci/tools/check-symbols.sh`, `ci/unit/tests/allocation.rs` |
 
@@ -557,7 +536,7 @@ paths in the tables are relative to the root of this source tree.
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |
 
-To change the AC-53 modeled choice, start with the corpus measurements in `ci/tools/codec-costs.csv` and regenerate
+To change the modeled choice, start with the corpus measurements in `ci/tools/codec-costs.csv` and regenerate
 the table with `cost-table.py`. A load-controller change belongs in the rules and tests in `src/load.rs` and
 `ci/unit/tests/load.rs`, with fresh workload evidence for any performance claim. Put static selection regressions
 next to `ci/t/test_static.py`. A change to a codec should exercise boundary buffers, incomplete input and
