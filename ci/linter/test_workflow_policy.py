@@ -165,6 +165,22 @@ class Docs(Case):
         }
         self.clean("docs", files, "a visible check for each of the 2")
 
+    def test_project_checks_accepts_comparisons_in_prose(self):
+        link = "[Nightly](.github/workflows/nightly.yml)"
+        for prose in (
+            f"Expected duration < 10 minutes.\nCheck again if it takes > 20 minutes.\n{link}\n",
+            f"{link} > 20 minutes.\n",
+            f"- {link} > 20 minutes.\n",
+            f"Expected duration < {link}\n",
+        ):
+            with self.subTest(prose=prose):
+                files = {
+                    "ci.yml": self.CI,
+                    "nightly.yml": workflow(SCHEDULE),
+                    "README.md": badge("ci.yml") + "\n" + prose,
+                }
+                self.clean("docs", files, "a visible check for each of the 2")
+
     def test_project_checks_accepts_plain_alternate_spellings(self):
         for readme in (
             "# Example\n\n   ##\tProject checks ###\n\n[Nightly](.github/workflows/nightly.yml)\n",
@@ -220,6 +236,12 @@ class Docs(Case):
             f"[Nightly\\]({path})\n",
             f"![Example [Nightly]({path})](example.svg)\n",
             f"| Check |\n| --- |\n| Label | [Nightly]({path}) |\n",
+            f"<div>\n[Nightly]({path})\n</div>\n",
+            f"> [Nightly]({path})\n",
+            f"- > Check [Nightly]({path})\n",
+            f"1. > Check [Nightly]({path})\n",
+            f"- - > Check [Nightly]({path})\n",
+            f"- 1. + > Check [Nightly]({path})\n",
         ):
             with self.subTest(readme=readme):
                 self.findings(

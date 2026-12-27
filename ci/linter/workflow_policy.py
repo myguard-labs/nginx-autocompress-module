@@ -208,15 +208,26 @@ def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
         return set(), []
     badges = BADGE_LINE.findall(section[1])
     prose = BADGE_LINE.sub("", section[1])
-    # Other Markdown containers and complex links are outside this convention.
-    if re.search(r"[\[\]<>`\\]|(?m:^[ \t:|-]*\|[ \t:|-]*$)", SIMPLE_LINK.sub("", prose)):
+    if re.search(r"(?m)^ {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+>", prose):
         return set(), []
-    links = {
-        match[1]
-        for label, url in SIMPLE_LINK.findall(prose)
-        if (match := DEFINITION.fullmatch(url))
-        and any(char.isprintable() and not char.isspace() for char in label)
-    }
+
+    links: set[str] = set()
+
+    def mask_link(link: re.Match[str]) -> str:
+        label, url = link.groups()
+        if (definition := DEFINITION.fullmatch(url)) and any(
+            char.isprintable() and not char.isspace() for char in label
+        ):
+            links.add(definition[1])
+            return "check"
+        return ""
+
+    remainder = SIMPLE_LINK.sub(mask_link, prose)
+    # Spaced comparison operators inside a line are plain prose.
+    remainder = re.sub(r"(?<=\S)[ \t]+[<>](?=[ \t]+\S)", "", remainder)
+    # Other Markdown containers and complex links are outside this convention.
+    if re.search(r"[\[\]<>`\\]|(?m:^[ \t:|-]*\|[ \t:|-]*$)", remainder):
+        return set(), []
     return links, [(name, target) for _, name, target in badges]
 
 
