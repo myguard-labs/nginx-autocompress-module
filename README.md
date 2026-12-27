@@ -9,8 +9,6 @@ Already happy with gzip? Load the module and keep `gzip on;`. That uses the
 module's zlib-ng encoder with nginx's gzip configuration. Adaptive compression
 is off until you enable it.
 
-[![CI](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
-
 ## Where the gzip code comes from
 
 This project grew out of the gzip-only **nginx-filter-zlibng2-module**. Use one
@@ -72,9 +70,9 @@ Save this as `nginx.conf` in a scratch directory. The `http` settings can also
 be merged into a real configuration. Keep one copy of each directive in the
 block. Debian's `nginx.conf` already has `gzip on;`.
 
-Adaptive mode chooses the gzip level and logs that it ignores the fixed setting.
-To compare with legacy gzip at level 2, change `autocompress on;` to
-`autocompress off;` and run the same requests.
+The first run uses legacy gzip at level 2. To compare it with adaptive mode,
+[turn on adaptive compression](#turn-on-adaptive-compression) and run the same
+requests. Adaptive mode chooses the level and logs that it ignores the fixed setting.
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
@@ -85,7 +83,7 @@ events {}
 http {
     gzip on;
     gzip_comp_level 2;
-    autocompress on;
+    gzip_proxied any;
 
     server {
         listen 127.0.0.1:8080;
@@ -110,6 +108,23 @@ nginx -p "$PWD/" -c nginx.conf -s quit
 Expect HTTP 200 and `Vary: Accept-Encoding` on both responses. The first should
 also say `Content-Encoding: gzip`. The second body is plain.
 
+## Turn on adaptive compression
+
+Merge the settings below into your existing `http` block. Keep one
+`gzip_proxied any;` if you are using the loopback example. For a live site,
+use the proxy policy you intend for requests carrying `Via`.
+
+```nginx
+http {
+    autocompress on;
+    autocompress_bypass $arg_nocompress;
+    gzip_proxied any;
+}
+```
+
+Check the configuration with `nginx -t` before reloading. The loopback
+requests above still work after the change.
+
 ## What gets compressed
 
 Client weights come first. On an eligible route, `gzip;q=1, zstd;q=0.5` favors
@@ -130,6 +145,8 @@ When upgrading from fixed selection, remove the old `autocompress_types`,
 `nginx -t`. See the [configuration reference](docs/README.md#configuration)
 for contexts, defaults and coexistence rules.
 
+### Response eligibility and upstream compression
+
 Already encoded upstream bodies pass through. The filter also leaves alone
 responses marked `Cache-Control: no-transform` or carrying an integrity digest
 header visible to the filter. A response with a digest only in a trailer can
@@ -137,6 +154,8 @@ still be compressed.
 A response can go out plain because of its size, type, client policy, a bypass,
 or encoder memory pressure. Varying on `Accept-Encoding` also applies to the
 plain variant when the response reaches negotiation.
+
+#### An upstream that compresses by itself
 
 If you want the edge to compress a proxied response, configure the upstream to
 send a plain body. `proxy_set_header Accept-Encoding "";` omits the header,
@@ -146,6 +165,17 @@ has no `Content-Encoding` header.
 Defining a `proxy_set_header` in a block replaces the inherited header settings
 as a group. Repeat any settings that the location needs in that block. Keep
 forwarding `Accept-Encoding` if it is part of a signed request.
+
+Here is the proxy fragment. Set the upstream address for your site and enable
+`autocompress on;` in the location or its parent.
+
+```nginx
+location / {
+    proxy_set_header Host $host;
+    proxy_set_header Accept-Encoding "";
+    proxy_pass http://127.0.0.1:8080;
+}
+```
 
 ## Serve files compressed at deploy time
 
@@ -172,6 +202,11 @@ transport before using it. Publish the dictionary over HTTPS and set
 `Use-As-Dictionary` yourself so the client knows it can keep the file. Keep
 secrets and visitor data out of dictionaries.
 
+If a trusted proxy terminates TLS before nginx, set
+`zstd_dcz_assume_secure_transport on;` only when every client path to that
+nginx listener uses TLS up to the proxy. Otherwise nginx must see TLS itself
+before the module will use a dictionary.
+
 Responses on a dictionary-enabled path can vary on `Available-Dictionary`
 and `Sec-Fetch-Site` as well as `Accept-Encoding`. Preserve these distinctions
 when configuring an explicit cache key.
@@ -181,7 +216,9 @@ For legacy zstd with a pre-shared dictionary, set `zstd_dict_file` and
 the serving route. Clients need the dictionary in advance. A public site is
 a poor place to discover which clients forgot to bring it.
 
-## Secrets in compressed pages
+## Sensitive routes
+
+### Secrets in compressed pages
 
 Adaptive mode enables `gzip_breach_guard` by default. It checks request headers
 and can suppress dynamic compression on credentialed requests. It has no way
@@ -193,12 +230,42 @@ configure the upstream to send plain responses. Check that the response you
 serve has no `Content-Encoding` header.
 [Guard details](docs/README.md#logs-and-the-breach-guard).
 
+To enable the guard for an account area in legacy mode, put this in the
+server block:
+
+```nginx
+location /account/ {
+    gzip_breach_guard on;
+}
+```
+
+If you manage the policy with a map instead, this `http` fragment marks
+credentialed requests under the indicated conditions as `no-transform`.
+It leaves existing cache-control headers in place. If a location sets its own
+`add_header` directives, repeat the policy there as needed.
+
+```nginx
+map "$http_sec_fetch_site|$http_cookie$http_authorization" $breach_cache_control {
+    default                   "no-transform";
+    "~^[^|]*\|$"              "";  # no cookie and no password
+    "~^(same-origin|none)\|"  "";  # from your own site, or typed in by the user
+}
+add_header Cache-Control $breach_cache_control always;
+```
+
 ## Performance
 
 Log `$autocompress_coding`, `$autocompress_level`, `$autocompress_step` and
 `$autocompress_reason` to see what the filter chose and why a request stayed
 plain. `autocompress_memory` is a per-worker encoder admission budget, with a
 default of 64 MiB. Buffers and other worker allocations are accounted for separately.
+
+For a log format you can select in `access_log`, add this in `http`:
+
+```nginx
+log_format compression '$status $autocompress_coding $autocompress_level $autocompress_step '
+                       '$autocompress_bytes_in $autocompress_bytes_out $autocompress_reason';
+```
 
 Measure with your own traffic mix before calling anything faster. Compare
 bytes sent and latency, including under sustained load. If your benchmark
@@ -208,5 +275,18 @@ and the [comparison harness](ci/t/compare-modes.py).
 
 If you redistribute a built module, include the [licence notices for bundled
 zlib-ng, Zstandard and Brotli](licenses/).
+
+## Project checks
+
+[![CI](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
+[![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
+[![Build&Test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
+[![Security Scanners](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/security-scanners.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/security-scanners.yml)
+[![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
+[![Valgrind](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/valgrind.yml)
+[![CodeQL](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/codeql.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/codeql.yml)
+[![ASan](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/asan.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/asan.yml)
+[![CI Deep](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci-deep.yml)
+[![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
 
 [Contributing and CI](CONTRIBUTING.md) · [Changelog](CHANGES) · [BSD 2-Clause license](LICENSE)
