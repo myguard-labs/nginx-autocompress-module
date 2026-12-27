@@ -2,7 +2,7 @@
 # Build the pinned zstd and brotli filters as dynamic modules for the test nginx, for
 # the coexistence tests. Needs ci/tools/build-nginx.sh first, and libzstd-dev for zstd.
 #
-#   ci/tools/build-filter.sh zstd|brotli...
+#   ci/tools/build-filter.sh zstd|brotli|incompatible|incompatible-order...
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
@@ -23,17 +23,23 @@ fetch() {
     git -C "$3" checkout -q --detach FETCH_HEAD
 }
 
-# build_filter zstd|brotli. A subshell, so that its directory and the trap that
-# removes it are its own.
+# build_filter zstd|brotli|incompatible|incompatible-order. The subshell owns its
+# temporary build directory and cleanup trap.
 build_filter() (
     name="$1"
+    fixture=""
+    so="ngx_http_${name}_filter_module.so"
     case "$name" in
         zstd) commits="$ZSTD_COMMIT" ;;
         brotli) commits="$BROTLI_COMMIT $BROTLI_LIB_COMMIT" ;;
+        incompatible|incompatible-order)
+            fixture="$ROOT/ci/fixtures/incompatible-zstd${name#incompatible}"
+            commits="$(sha256sum "$fixture"/*)"
+            so="ngx_http_zstd_filter_module.so"
+            ;;
         *) echo "error: no filter $name" >&2; exit 2 ;;
     esac
     work="$ROOT/.build/$name"
-    so="ngx_http_${name}_filter_module.so"
     module="$work/$so"
     # The same nginx source and configure arguments as the test nginx.
     read -r sha args <"$NGINX_DIR/.stamp"
@@ -58,7 +64,7 @@ build_filter() (
     trap 'rm -rf "$build"' EXIT
     if [ "$name" = zstd ]; then
         fetch "$ZSTD_REPO" "$ZSTD_COMMIT" "$build/src"
-    else
+    elif [ "$name" = brotli ]; then
         fetch "$BROTLI_REPO" "$BROTLI_COMMIT" "$build/src"
         fetch "$BROTLI_LIB_REPO" "$BROTLI_LIB_COMMIT" "$build/src/deps/brotli"
         # The module links the static libraries from here, into a shared object.
@@ -67,6 +73,8 @@ build_filter() (
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON >"$build/cmake.log"
         cmake --build "$lib/out" --parallel "$CARGO_BUILD_JOBS" --target brotlienc \
             >>"$build/cmake.log"
+    else
+        cp -R "$fixture" "$build/src"
     fi
 
     configure_nginx "$NGINX_RELEASE" "$sha" "$build/nginx" "${args[@]}" \
@@ -76,7 +84,7 @@ build_filter() (
     echo "$stamp" >"$work/.stamp"
 )
 
-[ "$#" -gt 0 ] || { echo "usage: $0 zstd|brotli..." >&2; exit 2; }
+[ "$#" -gt 0 ] || { echo "usage: $0 zstd|brotli|incompatible|incompatible-order..." >&2; exit 2; }
 for name in "$@"; do
     build_filter "$name"
 done

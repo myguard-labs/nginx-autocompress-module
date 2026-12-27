@@ -1237,8 +1237,8 @@ class Together(Case):
                         re.findall(r"(?mi)^vary: (.*?)\r?$", head), ["Accept-Encoding", "X-Plain"]
                     )
 
-    def test_old_module_still_there(self):
-        """It has the coding, and its "off" is not known here: so nobody else makes it."""
+    def test_automatic_owns_zstd_with_the_standalone_filter_loaded(self):
+        """Automatic mode owns zstd and honors the standalone filter's explicit off."""
         with load_order(ZSTD_SO, OURS):
             self.start(
                 "location /off/ { ROOT zstd off; } location /only/ { ROOT zstd off;"
@@ -1246,7 +1246,7 @@ class Together(Case):
                 "autocompress on; zstd on;",
             )
         self.assertEqual(self.get("/page.html", self.ZSTD), "zstd")
-        self.assertEqual(self.facts("/page.html", self.ZSTD)["coding"], "-")
+        self.assertEqual(self.facts("/page.html", self.ZSTD)["coding"], "zstd")
         self.assertIsNone(self.get("/off/page.html", self.ZSTD))
         self.assertIsNone(self.get("/only/page.html", self.ZSTD))
         self.assertIn(self.get("/off/page.html", {"Accept-Encoding": ALL}), ("br", "gzip"))

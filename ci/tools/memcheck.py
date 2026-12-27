@@ -87,6 +87,9 @@ GROUP_MIB = 768
 NATIVE_ONLY = {
     "test_failed_creation_ends_only_that_request",
     "test_strict_path_refuses_a_file_that_others_can_change",
+    # Only the ordinary test stage builds the incompatible-order fixture. The
+    # failed reload test still runs here and uses the incompatible fixture.
+    "test_zstd_descriptor_compatibility",
 }
 
 
