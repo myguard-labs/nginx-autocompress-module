@@ -31,10 +31,10 @@ response bodies.
 
 ## Build and load
 
-Build against the exact nginx or Angie version that will load the module. The
-server needs HTTP gzip support. This checkout requires Rust 1.85 or later; the
-default build includes Brotli and Zstandard. See the [CI version pins](.github/versions.env)
-for the versions exercised by this repository.
+Build against nginx 1.26.3 or later, or Angie, with HTTP gzip support. Match
+the exact server version and build options that will load the module. This
+checkout requires Rust 1.85 or later; the default build includes Brotli and
+Zstandard.
 
 On Debian or Ubuntu, install the usual build tools and headers:
 
@@ -132,9 +132,8 @@ For a first smoke test, serve a text or HTML file on loopback and request it
 with `Accept-Encoding: gzip`, then with `Accept-Encoding: identity`. An
 eligible gzip response should have `Content-Encoding: gzip`; the plain variant
 should have no content coding. Responses reaching negotiation vary on
-`Accept-Encoding`, including responses that stay plain. The complete setup,
-including a ready-to-run nginx config and curl commands, is in the
-[operator guide](docs/README.md).
+`Accept-Encoding`, including responses that stay plain. The [operator guide](docs/README.md)
+covers the configuration details and response behavior.
 
 ## A few operational facts
 
@@ -212,7 +211,7 @@ location / {
 
 Keep forwarding `Accept-Encoding` if it is part of a signed request.
 
-## Logging and performance
+## Performance
 
 Log `$autocompress_coding`, `$autocompress_level`, `$autocompress_step` and
 `$autocompress_reason` to see what the filter chose and why a request stayed
@@ -258,5 +257,5 @@ For the broader adaptive-compression story, see the
 - [BSD 2-Clause license](LICENSE)
 - [CI status](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
 
-If you redistribute a built module, include the [licence notices for bundled
+If you redistribute a built module, include the [license notices for bundled
 zlib-ng, Zstandard and Brotli](licenses/).
