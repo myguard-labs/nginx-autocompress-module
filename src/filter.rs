@@ -89,6 +89,7 @@ unsafe extern "C" {
     fn autocompress_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_vary(r: *mut ngx_http_request_t);
     fn autocompress_allowed(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_cache_turbo_policy(r: *mut ngx_http_request_t) -> ngx_int_t;
     fn autocompress_probe_bypasses(
         r: *mut ngx_http_request_t,
         conditions: *const *mut ngx_array_t,
@@ -173,12 +174,21 @@ enum Reason {
     Client,
     Bypass,
     Guard,
+    CachePolicy,
     Memory,
 }
 
 /// The word for each `Reason`, in the same order.
 const REASONS: [&str; Reason::Memory as usize] = [
-    "status", "header", "length", "type", "client", "bypass", "guard", "memory",
+    "status",
+    "header",
+    "length",
+    "type",
+    "client",
+    "bypass",
+    "guard",
+    "cache-policy",
+    "memory",
 ];
 
 /// Every response comes through here, so this is only the test for a location where the
@@ -260,7 +270,7 @@ unsafe fn choose(
         if conf.mode == Mode::Old {
             return choose_old(r, conf, admission);
         }
-        if let Some(reason) = incompressible(r) {
+        if let Some(reason) = incompressible(r, admission) {
             return Ok(Err(reason));
         }
         if fixed(r, admission) {
@@ -318,6 +328,9 @@ unsafe fn choose(
         }
         if conf.breach_guard && may_leak(r) {
             return Ok(Err(Reason::Guard));
+        }
+        if conf.mode == Mode::On && cache_turbo_veto(r, admission) {
+            return Ok(Err(Reason::CachePolicy));
         }
         let mut plan = Plan::new(r, conf, choice, levels, dictionary);
         // The last test, because it takes the memory. The answer to HEAD needs none.
@@ -902,7 +915,7 @@ pub(super) unsafe fn loc_conf(r: *mut ngx_http_request_t) -> *mut LocConf {
 
 /// Why no client gets the response compressed, if there is a reason. These are the rules of
 /// stock gzip, in its order.
-unsafe fn incompressible(r: *mut ngx_http_request_t) -> Option<Reason> {
+unsafe fn incompressible(r: *mut ngx_http_request_t, admission: Admission) -> Option<Reason> {
     // SAFETY: r is live, see the module comment.
     unsafe {
         let conf = &*loc_conf(r);
@@ -931,7 +944,8 @@ unsafe fn incompressible(r: *mut ngx_http_request_t) -> Option<Reason> {
         {
             return Some(Reason::Type);
         }
-        (autocompress_header_only(r) != 0).then_some(Reason::Status)
+        (admission == Admission::Reserve && autocompress_header_only(r) != 0)
+            .then_some(Reason::Status)
     }
 }
 
@@ -986,12 +1000,12 @@ unsafe fn fixed(r: *mut ngx_http_request_t, admission: Admission) -> bool {
     }
 }
 
-pub(crate) unsafe extern "C" fn has_no_transform(r: *mut ngx_http_request_t) -> ngx_uint_t {
+pub(crate) unsafe fn has_no_transform(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: the headers probe calls this with live header storage.
     unsafe {
         has_response_header(r, |header| {
             cache_control_fixes(header.key.as_bytes(), header.value.as_bytes())
-        }) as ngx_uint_t
+        })
     }
 }
 
@@ -1056,6 +1070,10 @@ fn may_have_no_transform(value: &[u8]) -> bool {
 /// Whether a `Cache-Control` value has the directive `no-transform`. A directive is
 /// known by its name alone (RFC 9111, section 5.2), so an argument changes nothing.
 fn no_transform(value: &[u8]) -> bool {
+    cache_control_has(value, |name| name.eq_ignore_ascii_case(b"no-transform"))
+}
+
+fn cache_control_has(value: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
     let (mut quoted, mut escaped) = (false, false);
     value
         .split(|&c| {
@@ -1068,7 +1086,41 @@ fn no_transform(value: &[u8]) -> bool {
             false
         })
         .filter_map(|directive| directive.split(|&c| c == b'=').next())
-        .any(|name| name.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
+        .any(|name| matches(name.trim_ascii()))
+}
+
+/// Check final response headers as well, including fields added after capture.
+unsafe fn cache_turbo_veto(r: *mut ngx_http_request_t, admission: Admission) -> bool {
+    // SAFETY: r and its outgoing headers are live in the header filter.
+    unsafe {
+        match autocompress_cache_turbo_policy(r) {
+            NGX_DECLINED => false,
+            OK => {
+                let page_policy = match admission {
+                    Admission::Check => not_modified::cache_turbo_veto(r),
+                    Admission::Reserve => None,
+                };
+                page_policy.unwrap_or_else(|| cache_turbo_header_veto(r))
+            }
+            _ => true,
+        }
+    }
+}
+
+pub(crate) unsafe fn cache_turbo_header_veto(r: *mut ngx_http_request_t) -> bool {
+    // SAFETY: r and its outgoing headers are live in the header filter or probe.
+    unsafe {
+        has_response_header(r, |header| {
+            let name = header.key.as_bytes();
+            name.eq_ignore_ascii_case(b"Set-Cookie")
+                || (name.eq_ignore_ascii_case(b"Cache-Control")
+                    && cache_control_has(header.value.as_bytes(), |directive| {
+                        [b"private".as_slice(), b"no-store", b"no-cache"]
+                            .iter()
+                            .any(|private| directive.eq_ignore_ascii_case(private))
+                    }))
+        })
+    }
 }
 
 /// For `gzip_breach_guard`: whether another site may have made the browser send this

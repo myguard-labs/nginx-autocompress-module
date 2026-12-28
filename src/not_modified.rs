@@ -19,17 +19,22 @@ use core::ffi::{CStr, c_void};
 use core::ptr;
 
 use nginx_sys::{
-    NGX_ERROR, NGX_HTTP_MODULE, NGX_HTTP_NOT_MODIFIED, NGX_HTTP_OK, NGX_OK, ngx_conf_t,
-    ngx_http_module_t, ngx_http_output_header_filter_pt, ngx_http_request_t,
+    NGX_DECLINED, NGX_ERROR, NGX_HTTP_MODULE, NGX_HTTP_NOT_MODIFIED, NGX_HTTP_OK, NGX_OK,
+    ngx_conf_t, ngx_http_module_t, ngx_http_output_header_filter_pt, ngx_http_request_t,
     ngx_http_top_header_filter, ngx_int_t, ngx_module_t, ngx_str_t, ngx_uint_t, off_t,
 };
 
 unsafe extern "C" {
     fn autocompress_save_bypass_state(r: *mut ngx_http_request_t) -> *mut c_void;
+    fn autocompress_cache_turbo_page(
+        r: *mut ngx_http_request_t,
+        length: *mut off_t,
+        content_type: *mut ngx_str_t,
+    ) -> ngx_int_t;
     fn autocompress_probe_headers(
         r: *mut ngx_http_request_t,
         headers_filter: ngx_http_output_header_filter_pt,
-        fixed: unsafe extern "C" fn(*mut ngx_http_request_t) -> ngx_uint_t,
+        inspect: unsafe extern "C" fn(*mut ngx_http_request_t) -> ngx_uint_t,
         result: *mut ngx_uint_t,
         bypass_state: *mut c_void,
     ) -> ngx_int_t;
@@ -131,6 +136,20 @@ unsafe fn headers_probe_slot(r: *mut ngx_http_request_t) -> *mut *mut c_void {
     }
 }
 
+const NO_TRANSFORM: ngx_uint_t = 1;
+const CACHE_TURBO_VETO: ngx_uint_t = 2;
+
+unsafe extern "C" fn inspect_headers(r: *mut ngx_http_request_t) -> ngx_uint_t {
+    // SAFETY: the probe calls this with the replayed 200 headers still installed.
+    unsafe {
+        let no_transform = crate::filter::has_no_transform(r);
+        let cache_turbo_veto = (*crate::filter::loc_conf(r)).mode == crate::Mode::On
+            && crate::filter::cache_turbo_header_veto(r);
+        (NO_TRANSFORM * ngx_uint_t::from(no_transform))
+            | (CACHE_TURBO_VETO * ngx_uint_t::from(cache_turbo_veto))
+    }
+}
+
 unsafe extern "C" fn before_headers(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live. A local 304 has a snapshot while nginx runs the header chain.
     unsafe {
@@ -141,19 +160,19 @@ unsafe extern "C" fn before_headers(r: *mut ngx_http_request_t) -> ngx_int_t {
             with_page(r, || {
                 let slot = headers_probe_slot(r);
                 slot.write(ptr::without_provenance_mut(1));
-                let mut fixed = 0;
+                let mut policy = 0;
                 let result = autocompress_probe_headers(
                     r,
                     HEADERS,
-                    crate::filter::has_no_transform,
-                    &mut fixed,
+                    inspect_headers,
+                    &mut policy,
                     bypass_state(r),
                 );
                 slot.write(ptr::null_mut());
                 if result == NGX_OK as ngx_int_t {
                     (*(*place(r)).cast::<Page>())
-                        .no_transform
-                        .set(Some(fixed != 0));
+                        .header_policy
+                        .set(Some(policy));
                 }
                 result
             })
@@ -202,15 +221,37 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // Nothing here can panic.
     unsafe {
         let input = &raw const (*r).headers_in;
-        if !((*input).if_none_match.is_null() && (*input).if_modified_since.is_null()) {
+        if (*r).headers_out.status == NGX_HTTP_NOT_MODIFIED as ngx_uint_t
+            || !((*input).if_none_match.is_null() && (*input).if_modified_since.is_null())
+        {
             let out = &raw const (*r).headers_out;
             let encoding = (*out).content_encoding;
             // A page that has a coding already is not for this module.
-            if (*out).status == NGX_HTTP_OK as ngx_uint_t
-                && ptr::eq((*r).main, r)
+            if ptr::eq((*r).main, r)
+                && crate::filter::enabled(r)
                 && (encoding.is_null() || (*encoding).value.len == 0)
             {
                 let mut page = Page::read(r);
+                match (*out).status as ngx_int_t {
+                    NGX_HTTP_OK => {}
+                    NGX_HTTP_NOT_MODIFIED
+                        if (*crate::filter::loc_conf(r)).mode != crate::Mode::On =>
+                    {
+                        return NEXT.map_or(NGX_ERROR, |next| next(r));
+                    }
+                    NGX_HTTP_NOT_MODIFIED => {
+                        match autocompress_cache_turbo_page(
+                            r,
+                            &raw mut page.length,
+                            &raw mut page.content_type,
+                        ) {
+                            NGX_OK => page.type_len = page.content_type.len,
+                            NGX_DECLINED => return NEXT.map_or(NGX_ERROR, |next| next(r)),
+                            _ => return NGX_ERROR,
+                        }
+                    }
+                    _ => return NEXT.map_or(NGX_ERROR, |next| next(r)),
+                }
                 if crate::filter::has_bypass(r) {
                     page.bypass_state = autocompress_save_bypass_state(r);
                 }
@@ -230,7 +271,7 @@ struct Page {
     content_type: ngx_str_t,
     type_len: usize,
     bypass_state: *mut c_void,
-    no_transform: Cell<Option<bool>>,
+    header_policy: Cell<Option<ngx_uint_t>>,
 }
 
 impl Page {
@@ -242,7 +283,7 @@ impl Page {
                 content_type: (*r).headers_out.content_type,
                 type_len: (*r).headers_out.content_type_len,
                 bypass_state: ptr::null_mut(),
-                no_transform: Cell::new(None),
+                header_policy: Cell::new(None),
             }
         }
     }
@@ -304,5 +345,16 @@ pub unsafe fn bypass_state(r: *mut ngx_http_request_t) -> *mut c_void {
 /// The nginx headers filter's Cache-Control policy for the 200, used within with_page().
 pub unsafe fn no_transform(r: *mut ngx_http_request_t) -> Option<bool> {
     // SAFETY: r is live and with_page() uses the snapshot in the synchronous header chain.
-    unsafe { (*(*place(r)).cast::<Page>()).no_transform.get() }
+    unsafe { header_policy(r).map(|policy| policy & NO_TRANSFORM != 0) }
+}
+
+/// Whether the replayed 200 headers disallow compression on a Cache Turbo route.
+pub unsafe fn cache_turbo_veto(r: *mut ngx_http_request_t) -> Option<bool> {
+    // SAFETY: r is live and with_page() uses the snapshot in the synchronous header chain.
+    unsafe { header_policy(r).map(|policy| policy & CACHE_TURBO_VETO != 0) }
+}
+
+unsafe fn header_policy(r: *mut ngx_http_request_t) -> Option<ngx_uint_t> {
+    // SAFETY: callers are within with_page() and the snapshot is still live.
+    unsafe { (*(*place(r)).cast::<Page>()).header_policy.get() }
 }

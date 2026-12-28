@@ -3,13 +3,13 @@
 ## Project checks
 
 [![CI status](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
+[![Build and test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
 [![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
 [![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
 [![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
 
 See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
-[Build and test](.github/workflows/build-test.yml), [CI Deep](.github/workflows/ci-deep.yml),
-[CodeQL](.github/workflows/codeql.yml),
+[CI Deep](.github/workflows/ci-deep.yml), [CodeQL](.github/workflows/codeql.yml),
 [Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
 [Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
 
@@ -273,6 +273,16 @@ a poor place to discover which clients forgot to bring it.
 ## Sensitive routes
 
 ### Secrets in compressed pages
+
+When using Cache Turbo, `autocompress on;` also respects Cache Turbo's
+per-response compression policy. Eligible public responses use the normal
+client negotiation on a cache hit or fill. Cache bypasses, private responses
+and entries without an eligibility decision use identity. An explicit
+`cache_turbo off;` also keeps dynamic responses plain. See the [combined
+deployment guide](https://github.com/myguard-labs/nginx-cache-turbo-module/blob/main/docs/autocompress.md).
+nginx logs a notice on startup and successful reload when it detects the
+Cache Turbo integration and at least one automatic location has
+`gzip_breach_guard` enabled.
 
 Adaptive mode enables `gzip_breach_guard` by default. It checks request headers
 and can suppress dynamic compression on credentialed requests. It has no way
