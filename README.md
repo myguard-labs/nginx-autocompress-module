@@ -3,13 +3,23 @@
 ## Project checks
 
 [![CI status](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
+[![Build and test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
+[![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
+[![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
+[![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
 
-Pull requests run [build and test](.github/workflows/build-test.yml),
-[lint](.github/workflows/lint.yml), [security scanners](.github/workflows/security-scanners.yml)
-and [CodeQL](.github/workflows/codeql.yml). [CI Deep](.github/workflows/ci-deep.yml)
-adds [fuzzing](.github/workflows/fuzzing.yml), [Valgrind](.github/workflows/valgrind.yml)
-and [AddressSanitizer](.github/workflows/asan.yml). [Version bumps](.github/workflows/bump.yml)
-are handled separately.
+See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
+[CI Deep](.github/workflows/ci-deep.yml), [CodeQL](.github/workflows/codeql.yml),
+[Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
+[Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
+
+- Pull request CI runs [build and test](.github/workflows/build-test.yml),
+  [lint](.github/workflows/lint.yml), [security scanners](.github/workflows/security-scanners.yml)
+  and [CodeQL](.github/workflows/codeql.yml). Open the CI badge and select a run
+  to see the individual job results.
+- [CI Deep](.github/workflows/ci-deep.yml) adds [fuzzing](.github/workflows/fuzzing.yml),
+  [Valgrind](.github/workflows/valgrind.yml) and [AddressSanitizer](.github/workflows/asan.yml).
+  [Bump versions](.github/workflows/bump.yml) maintains the CI version pins.
 
 nginx already has gzip. What it does not have is a tiny committee that checks
 what the client accepts, how large the response is, and whether the worker is
@@ -58,8 +68,10 @@ at the top level of the server configuration:
 load_module /path/to/libngx_http_autocompress_filter_module.so;
 ```
 
-Check the configuration with `nginx -t` (or `angie -t`) before restarting or
-performing a server binary upgrade. For packaged Angie, follow its
+For an upgrade, install the new module binary at a new path and update
+`load_module`. Check the configuration with `nginx -t` (or `angie -t`), then
+restart the service or perform a server binary upgrade to load the new code.
+For packaged Angie, follow its
 [external module build instructions](https://en.angie.software/angie/docs/installation/external-modules/#building-a-module-for-the-packaged-version-of-angie-or-angie-pro).
 
 ## Try it on loopback
@@ -128,29 +140,84 @@ http {
 }
 ```
 
-For a first smoke test, serve a text or HTML file on loopback and request it
-with `Accept-Encoding: gzip`, then with `Accept-Encoding: identity`. An
-eligible gzip response should have `Content-Encoding: gzip`; the plain variant
-should have no content coding. Responses reaching negotiation vary on
-`Accept-Encoding`, including responses that stay plain. The [operator guide](docs/README.md)
+Restart the loopback server with the updated configuration and repeat the
+gzip and identity requests. With the default build and no separate legacy zstd
+filter, also request the page with `Accept-Encoding: zstd`; an eligible
+response should have `Content-Encoding: zstd`. This distinguishes adaptive
+selection from the original gzip-only setup. Responses reaching negotiation
+vary on `Accept-Encoding`, including responses that stay plain. The [operator guide](docs/README.md)
 covers the configuration details and response behavior.
 
+## Roll out on one vhost
+
+Keep the current configuration as a rollback copy, including all existing
+location exclusions. On a site that already has legacy compression enabled,
+add this line inside the canary `server` block only. Leave its sibling vhosts
+unchanged.
+
+```nginx
+# Canary vhost
+autocompress on;
+```
+
+Run `nginx -t` and then `nginx -s reload` (use `angie` for Angie). Check the
+error log at `notice` level for the suppression message below. Request a
+compressible page from both the canary and an unchanged sibling, with the same
+`Accept-Encoding` header, and check the response encoding and decoded body.
+For example, with legacy Brotli and gzip enabled, a request accepting
+`br;q=0.1, gzip;q=1` selects gzip on the canary and Brotli on the sibling.
+The debug error log identifies the adaptive compressor on the canary. Check
+site-specific bypasses and exclusions too.
+
+To roll back, restore the saved configuration, run `nginx -t` and
+`nginx -s reload` again, and repeat the requests: the canary should return to
+its previous legacy behavior while the sibling remains unchanged. Use the same
+service-specific configuration and reload commands as your deployment.
+
 ## A few operational facts
+
+Start with `autocompress on;` and check for inherited policy before adding
+more directives. When a child inherits adaptive mode, `gzip off;` disables it
+for all codings in that block. `brotli off;` and `zstd off;` exclude their own
+codings. An explicit `autocompress on;` in the same block takes precedence over
+all three legacy switches. With adaptive mode off, legacy gzip, Brotli and zstd
+settings can still enable their respective filters.
+
+Where `autocompress on` applies, it takes over dynamic compression from built-in
+gzip and recognized standalone Brotli and Zstd filters. At startup and after an
+applied reload, the error log at `notice` level shows one line per filter whose
+dynamic compression was disabled in at least one such context. A suppressed
+gzip filter produces this line.
+
+```text
+autocompress: ngx_http_gzip_filter_module dynamic compression is disabled where autocompress on applies
+```
+
+The notice applies only to dynamic compression in those contexts. Static sidecars
+and locations where `autocompress off` applies keep their existing behavior.
+`nginx -t` does not emit suppression notices.
+
+When upgrading from fixed selection, remove the old `autocompress_types`,
+`autocompress_min_length`, `autocompress_max_length` and codec-specific
+`autocompress_*_level` and `autocompress_*_window` directives before running
+`nginx -t`. See the [configuration reference](docs/README.md#configuration)
+for contexts, defaults and coexistence rules.
 
 - Already encoded upstream responses pass through. The filter also avoids
   transforming `Cache-Control: no-transform` responses and responses carrying
   supported integrity digest headers.
 - Compression can be skipped because of status, media type, size, client
-  policy, a configured bypass, or encoder memory admission. Plain is a valid
-  answer; the worker does not need another reason to sulk.
+  policy, a configured bypass, or encoder memory admission. The response can
+  stay plain even when a client sends `identity;q=0` and considers identity
+  unacceptable.
 - Adaptive mode enables the gzip breach guard by default. It checks request
   headers, but cannot know whether an application reflects a secret beside
   attacker-controlled text. Keep sensitive routes uncompressed when needed,
   including static sidecars and any separately loaded filters.
 - `autocompress_memory` is a per-worker encoder admission budget (64 MiB by
   default), not a cap on all worker memory.
-- If nginx or Angie is behind a proxy, configure the upstream to send a plain
-  response if you expect this filter to compress it. An upstream
+- For proxied responses, configure the upstream to send a plain response if
+  you expect this filter to compress it. An upstream
   `Content-Encoding` is left alone.
 
 The [configuration reference and behavior details](docs/README.md) cover
@@ -158,7 +225,29 @@ inheritance, cache keys, dictionaries, static files, logs, the breach guard,
 limits and test evidence. Read it before deploying a configuration assembled
 from snippets found in a server room at 2 a.m.
 
-### Secrets in compressed pages
+## Dictionaries
+
+For dictionary-compressed Zstandard, preserve `Available-Dictionary` and
+`Sec-Fetch-Site` as well as `Accept-Encoding` in explicit cache keys. If a
+cache serves both secure and insecure transport, keep their dictionary variants
+separate. Legacy `zstd_dict_file` with `zstd_dict_file_unsafe on;` requires
+clients to have the same pre-shared dictionary. See the [dictionary configuration](docs/README.md#dictionaries)
+for transport, publishing and selection requirements. If a trusted proxy
+terminates TLS, enable `zstd_dcz_assume_secure_transport on;` only when every
+client path to that nginx listener uses TLS up to the proxy. Otherwise nginx
+must see TLS itself before the module will use a negotiated `dcz` dictionary.
+
+## Secrets in compressed pages
+
+When using Cache Turbo, `autocompress on;` also respects Cache Turbo's
+per-response compression policy. Eligible public responses use the normal
+client negotiation on a cache hit or fill. Cache bypasses, private responses
+and entries without an eligibility decision use identity. An explicit
+`cache_turbo off;` also keeps dynamic responses plain. See the [combined
+deployment guide](https://github.com/myguard-labs/nginx-cache-turbo-module/blob/main/docs/autocompress.md).
+nginx logs a notice on startup and successful reload when it detects the
+Cache Turbo integration and at least one automatic location has
+`gzip_breach_guard` enabled.
 
 Adaptive mode enables `gzip_breach_guard` by default. It checks request
 headers, but cannot know whether an application reflects a secret beside
@@ -188,12 +277,20 @@ add_header Cache-Control $breach_cache_control always;
 
 The guard cannot see secrets embedded by the application, and it does not
 cover static sidecars or an upstream that already sends compressed content.
-To keep a route plain, set `autocompress off;`, `gzip off;`, `brotli off;` and
-`zstd off;` in its serving location, disable static compression, and make the
-upstream send an uncompressed response.
+To keep a route plain, set `autocompress off;` and `gzip off;` in its serving
+location; also set `brotli off;` and `zstd off;` where those directives are
+available. Disable static compression and separately loaded compression filters,
+and make the upstream send an uncompressed response. Invalidate previously
+encoded entries in any intermediary cache. For every coding the deployed
+filters can emit, make a representative request that would otherwise qualify
+for that coding, including required credentials and codec-specific prerequisites.
+Offer the coding in `Accept-Encoding`. For dictionary compression, exercise
+eligible secure `dcz` negotiation with a matching `Available-Dictionary` as
+described above. Check the expected successful status and intended page body,
+and verify that the response has no `Content-Encoding` header.
 See the [guard details](docs/README.md#logs-and-the-breach-guard).
 
-#### An upstream that compresses by itself
+### An upstream that compresses by itself
 
 If you want this filter to compress a proxied response, configure the upstream
 to send a plain body. The upstream may still choose a coding even when the
@@ -209,7 +306,8 @@ location / {
 }
 ```
 
-Keep forwarding `Accept-Encoding` if it is part of a signed request.
+Preserve signed request headers, including `Host` and `Accept-Encoding` when
+they are part of the signature; adapt this example to the signing scheme.
 
 ## Performance
 
@@ -237,7 +335,8 @@ Autocompress grew from the gzip-only
 That module uses zlib-ng for gzip responses while retaining nginx's gzip
 configuration. It is in maintenance mode; new work continues here. The
 [WordPress article about nginx-filter-zlibng2-module](https://deb.myguard.nl/articles/nginx-zlib-ng-module/)
-covers the original module. Use one of these two dynamic modules per server.
+covers the original module. Use one of these two dynamic modules per nginx or
+Angie instance; its virtual hosts share the global module load.
 
 There is also the zlib-ng project's
 [`1.30.0-zlib-ng.patch`](https://github.com/zlib-ng/patches/blob/34ac8aa761329e06d7f79da596bccf2275057c35/nginx/1.30.0-zlib-ng.patch).

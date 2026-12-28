@@ -11,6 +11,8 @@ The module makes that trade per response while respecting the site's compression
 | [3. How we know](#3-how-we-know) | Test coverage, evidence for this revision, and the CI and release process |
 | [4. Reference](#4-reference) | Source files, invariants, and a checklist for changing the implementation |
 
+For a staged migration, follow the [canary rollout and rollback](../README.md#roll-out-on-one-vhost).
+
 See the [installation and configuration guide](../README.md) for the operator's workflow and
 [CONTRIBUTING](../CONTRIBUTING.md) for build, test and release commands.
 
@@ -351,6 +353,19 @@ In automatic mode, a child `gzip off` excludes all dynamic codings handled here.
 `off`. See `test_legacy.py` for inheritance, re-enabling in a deeper
 location and coexistence. With `autocompress off` the legacy switches can still enable compression.
 
+An applied configuration disables the built-in gzip and recognized standalone Brotli and Zstd dynamic
+filters where `autocompress on` applies. The error log records a `notice` for each filter that was
+enabled in at least one of those contexts. It appears once at startup and once per applied reload.
+A suppressed Brotli filter produces this line.
+
+```text
+autocompress: ngx_http_brotli_filter_module dynamic compression is disabled where autocompress on applies
+```
+
+The notice covers only dynamic compression in those contexts. The legacy filters can still serve other
+locations and static sidecar selection continues as configured. Absent filters, filters that remain
+enabled only outside automatic mode, and configuration tests (`nginx -t`) produce no suppression notice.
+
 The built-in minimum for a known body is 256 bytes. The shortest explicitly configured `gzip_min_length`,
 `brotli_min_length` or `zstd_min_length` replaces that default. The built-in type list includes HTML, CSS,
 JavaScript, WebAssembly, uncompressed fonts and subtypes ending in `+json` or `+xml`. Of the image, audio
@@ -389,6 +404,9 @@ Explicit tuning settings from the recognized list are ignored in automatic mode 
 startup. Some names such as `gzip_vary` and `brotli_buffers` have their own compatibility semantics.
 In gzip-only mode, nginx presents its explicit level 1 the same way it presents the default. The module uses
 zlib-ng level 1 when it knows before starting compression that the body is at most 1 KiB. Otherwise it uses level 2.
+On nginx builds that provide `gzip_hash` and `postpone_gzipping`, existing
+configurations can still use those directives. They have no effect on the
+module's gzip compression or buffering.
 
 #### Logs and the BREACH guard
 
@@ -408,6 +426,23 @@ The guard has no inspection of application secrets. It leaves ready-made files, 
 responses, and responses already compressed by a separately loaded filter unchanged. Consider these paths
 when you configure a sensitive route. See [the configuration guide](../README.md#secrets-in-compressed-pages)
 for the operator examples and what the guard covers.
+
+#### Cache Turbo
+
+Automatic mode discovers Cache Turbo's internal request variables when both integrated modules are
+loaded. The cache captures identity before the compressor runs and remembers the eligibility of each
+stored response. On a hit, AutoCompress negotiates again for the current client. The conditional 304
+uses the original media type and length so its `Vary` and `ETag` match the selected response.
+
+Cache Turbo can veto compression for a bypass, an uncaptured response, a cookie-keyed variant or an
+entry without eligibility evidence. The normal header and BREACH guards still apply. The compression
+log reason is `cache-policy` when the cache policy prevents an otherwise eligible coding. Locations
+with no Cache Turbo configuration follow the standard standalone rules.
+
+Startup and each successful reload log one notice if the Cache Turbo
+compression policy is detected and at least one effective automatic
+location has `gzip_breach_guard` enabled. The notice also covers locations
+that inherit the guard or use its default setting.
 
 #### Dictionaries
 
@@ -459,6 +494,7 @@ establishes a particular behavior.
 | Content coding, headers, HTTP status, and conditional and bodyless responses | `test_autocompress.py`, `test_header.py`, `test_protocol.py` |
 | Automatic choices across types, sizes, clients and protocols. Forced steps and a real load-and-recovery scenario | `test_automatic.py` |
 | Configuration parsing and coexistence with stock gzip | `test_config.py`, `test_coexist.py` |
+| Cache Turbo policy, compression filter order, and startup and reload notices | `test_cache_turbo.py` |
 | Packaged configuration recipes and virtual host routing | `test_readme.py` |
 | Legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
@@ -501,8 +537,8 @@ of the figures in this guide.
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 
-`ci/run.sh` provides the `build`, `clippy`, `unit`, `test`, `comparison`, `valgrind`,
-`asan`, `fuzz`, `coverage` and `clang` stages. `ci/linter/run-all.sh` selects the local checkers.
+`ci/run.sh` provides the `build`, `clippy`, `unit`, `test`, `cache_turbo`, `comparison`,
+`valgrind`, `asan`, `fuzz`, `coverage` and `clang` stages. `ci/linter/run-all.sh` selects the local checkers.
 The GitHub workflows specify the toolchain, server matrix, permissions and dispatch behavior. See
 [CONTRIBUTING](../CONTRIBUTING.md) for the pinned inputs, exceptions, and the release procedure.
 
@@ -529,7 +565,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Area | Start with |
 | --- | --- |
 | nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables |
-| Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance |
+| Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance, `src/legacy/descriptor.rs` for standalone Zstd directive metadata |
 | Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
 | Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |

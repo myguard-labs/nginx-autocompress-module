@@ -20,14 +20,28 @@ import re
 import resource
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from types import SimpleNamespace
 
+import test_coexist
 import test_legacy
-from harness import GZIP, MAX_RESPONSE, MODULE_SO, NGINX_BIN, Nginx, Upstream, free_port, gunzip
+from harness import (
+    GZIP,
+    MAX_RESPONSE,
+    MODULE_SO,
+    NGINX_BIN,
+    Nginx,
+    Upstream,
+    free_port,
+    gunzip,
+    wait_for,
+    web_root,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 README = Path(os.environ.get("README", ROOT / "README.md"))
@@ -441,8 +455,10 @@ class DirectiveCoverage(unittest.TestCase):
                 self.parse_inventory(lines)
 
     def test_wrong_and_test_only_modules_are_rejected(self):
-        with self.assertRaises(AssertionError):
-            self.inventory(NGINX_BIN)
+        with self.assertRaisesRegex(
+            AssertionError, "unexpected module: ngx_http_zstd_filter_module"
+        ):
+            self.inventory(test_coexist.ZSTD_SO)
         production = Path.cwd().joinpath(MODULE_SO)
         testing = production.parent / "testing" / production.name
         with self.assertRaisesRegex(AssertionError, "test directive in production module"):
@@ -499,6 +515,75 @@ class Readme(unittest.TestCase):
             self.assertEqual(gunzip(body) if encoding == "gzip" else body, PAGE)
         finally:
             connection.close()
+
+
+class Canary(test_coexist.Case):
+    """Apply the README's actual vhost excerpt to a running master and roll it back."""
+
+    DECODERS = test_coexist.CompressionOwnership.DECODERS
+    FILTERS = test_coexist.CompressionOwnership.FILTERS
+    SUPPRESSION_NOTICE = test_coexist.CompressionOwnership.SUPPRESSION_NOTICE
+    compressed_by = test_coexist.CompressionOwnership.compressed_by
+    assert_suppression_notices = test_coexist.CompressionOwnership.assert_suppression_notices
+
+    def test_rollout_and_rollback(self):
+        [snippet] = [
+            block
+            for block in FENCE.findall(README.read_text())
+            if block.startswith("# Canary vhost\n")
+        ]
+        root = web_root({"page.html": test_coexist.LINES}, self.addCleanup)
+        sibling_port = free_port()
+        outer = (
+            f"{test_coexist.CompressionOwnership.ENABLE} "
+            f"server {{ listen 127.0.0.1:{sibling_port}; }}"
+        )
+        modules = (test_coexist.ZSTD_SO, test_coexist.BROTLI_SO, MODULE_SO)
+        with test_coexist.load_order(*modules):
+            nginx = test_coexist.TwoWorkerNginx(
+                f"# canary settings\nlocation /excluded/ {{ autocompress off; alias {root}/; }}",
+                root,
+                self.addCleanup,
+                outer=outer,
+            )
+        sibling = SimpleNamespace(port=sibling_port, module_log=nginx.module_log)
+        config = nginx.work / "nginx.conf"
+        original = config.read_text()
+        weighted = "br;q=0.1, gzip;q=1"
+
+        def responses(canary_encoding, adaptive):
+            self.compressed_by(
+                nginx, "/page.html", weighted, canary_encoding, autocompress=adaptive
+            )
+            self.compressed_by(sibling, "/page.html", weighted, "br", autocompress=False)
+            self.compressed_by(nginx, "/excluded/page.html", weighted, "br", autocompress=False)
+
+        def apply(text):
+            previous = set(nginx.workers())
+            config.write_text(text)
+            check = subprocess.run(
+                [NGINX_BIN, "-t", "-p", str(nginx.work), "-c", str(config), "-e", "stderr"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+            os.kill(nginx.process.pid, signal.SIGHUP)
+            wait_for(
+                lambda: len(nginx.workers()) == 2 and previous.isdisjoint(nginx.workers()),
+                "new workers after canary reload",
+            )
+
+        wait_for(lambda: len(nginx.workers()) == 2, "two startup workers")
+        responses("br", False)
+        start = len(nginx.log_text())
+        apply(original.replace("# canary settings", snippet))
+        self.assert_suppression_notices(nginx, self.FILTERS, start=start)
+        responses("gzip", True)
+        start = len(nginx.log_text())
+        apply(original)
+        self.assert_suppression_notices(nginx, (), start=start)
+        responses("br", False)
 
 
 class Control(unittest.TestCase):
