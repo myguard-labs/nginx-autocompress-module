@@ -524,6 +524,7 @@ establishes a particular behavior.
 | Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
+| The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
@@ -613,6 +614,33 @@ These scripts are in `ci/tools/`.
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
 The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
+
+### Compare a CDN with its origin
+
+`tools/cdn-check.py` takes the URL of one stable resource at the origin and its URL at the CDN.
+It needs Python 3.11 or newer; br and zstd also need the system libraries `libbrotlidec` and `libzstd`.
+
+```sh
+tools/cdn-check.py https://origin.example/app.js https://cdn.example/app.js
+```
+
+Both URLs are asked for identity, gzip, br and zstd with GET, HEAD and a conditional GET that carries
+that endpoint's own validator. Each endpoint and coding gets one line, and the decoded bytes are compared
+with the origin's identity response.
+
+| Verdict | Meaning | Exit status |
+| --- | --- | --- |
+| `pass` | Legal coding and headers, same decoded bytes, validator honoured | 0 |
+| `expected-transformation` | The CDN sent another coding, other encoded bytes or another ETag | 0 |
+| `mismatch` | Coding the client did not ask for, missing `Vary`, other or damaged body, unexpected status, ignored validator | 1 |
+| `inconclusive` | Timeout, connection or TLS failure, redirect, 408, 429, 502 to 504, size limit, missing decoder or validator, or a resource that changed during the check | 3 |
+
+A usage error exits with 2. Only the two given URLs are contacted: redirects are reported and not
+followed, and proxy environment variables are ignored. `--timeout` (seconds per request, default 10),
+`--max-bytes` (body as sent, default 16 MiB) and `--max-decoded` (default 64 MiB) bound the work.
+A run makes at most 26 requests; name lookup and connecting come before the
+per-request time and are bounded by the system and per address. A warm cache that holds only the identity response passes with
+`sent unencoded`, so read the lines, not only the result.
 
 ### Check a change
 
