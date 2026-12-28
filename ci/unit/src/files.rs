@@ -5,7 +5,7 @@
 //! ci/unit/src/dictionary.rs has those of the compressor.
 
 use std::fs::{self, File, Permissions};
-use std::os::unix::fs::{PermissionsExt, chown, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -414,8 +414,16 @@ fn a_strict_path_has_nothing_that_others_can_change() {
         let process = std::process::id();
         let root = File::open("/").unwrap();
         let status = format!("/proc/{process}/status");
-        let theirs = format!("\"{process}\" belongs to user {us}, and not to root");
-        let result = open_strictly(root, Path::new(&status), us + 1).map(drop);
+        // A user namespace may map /proc's owner to a non-root UID. Accept that
+        // owner to reach our process; if it is ours, reject /proc itself instead.
+        let proc_owner = fs::metadata("/proc").unwrap().uid();
+        let (user, foreign) = if proc_owner == us {
+            (us + 1, "proc".to_string())
+        } else {
+            (proc_owner, process.to_string())
+        };
+        let theirs = format!("\"{foreign}\" belongs to user {us}, and not to root");
+        let result = open_strictly(root, Path::new(&status), user).map(drop);
         refused(result, &[&theirs]);
     }
 
