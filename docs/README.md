@@ -608,9 +608,11 @@ These scripts are in `ci/tools/`.
 | Build and symbols | `build-nginx.sh`, `build-filter.sh`, `build-comparison.sh`, `check-symbols.sh` |
 | Coverage builds and source maps | `coverage.sh`, `coverage.py` |
 | Rust coverage compiler flags | `coverage-rustc.sh` |
-| Memory checking and choice table | `memcheck.py`, `cost-table.py` |
+| Memory checking and choice table | `memcheck.py`, `test_memcheck_env.py`, `cost-table.py` |
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
+
+The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
 
 ### Check a change
 
