@@ -47,7 +47,7 @@ class ServerEnvironment(unittest.TestCase):
                 result = subprocess.run(
                     [start, "argument with spaces"],
                     env={"NGINX": "stable", "PATH": str(root), **options},
-                    check=False
+                    check=False,
                 )
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(os.environ["NGINX"], "stable")
