@@ -4,9 +4,8 @@ name: CI
 # request needs. CI Deep starts a run of it too. There is no push trigger: the
 # merge commit has the tested tree only if master did not move after the run.
 #
-# Jobs run side by side. At most four self-hosted runners at once (the four
-# servers), of six; the security scan, Lint and CodeQL use GitHub's. Valgrind, ASan
-# and fuzzing are only in CI Deep.
+# Only nginx mainline uses the self-hosted pool. The security scan and Lint
+# use GitHub's runners.
 
 on:
   pull_request:
@@ -16,7 +15,8 @@ concurrency:
   # A run that was started by hand or by CI Deep has a group of its own.
   # A called workflow has the same github.workflow, so its group needs another
   # prefix, or it would cancel this run.
-  group: orchestrator-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  group: >-
+    orchestrator-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -26,15 +26,11 @@ jobs:
   build-test:
     name: Build&Test
     uses: $/.github/workflows/build-test.yml
+    with:
+      quick: true
   security-scanners:
     name: Security Scanners
     uses: $/.github/workflows/security-scanners.yml
-  codeql:
-    name: CodeQL
-    permissions:
-      contents: read
-      security-events: write # to upload the results
-    uses: $/.github/workflows/codeql.yml
   lint:
     name: Lint
     uses: $/.github/workflows/lint.yml

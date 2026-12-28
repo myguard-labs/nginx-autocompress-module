@@ -12,6 +12,7 @@
 # The test stage runs its parts side by side; CHECK_JOBS sets how many at once, 1 is
 # one after the other. CARGO_BUILD_JOBS (default 8) bounds the compile jobs.
 # clippy and unit that come before test run as parts of it.
+# TEST_PROFILE=quick selects the request and configuration checks used in PR CI.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/tools/env.sh"
@@ -144,13 +145,23 @@ stage_cache_turbo() {
 }
 
 stage_test() {
-    # The parts share the downloaded tarballs, so these are fetched before them.
-    unpack_nginx "$NGINX_RELEASE" "$NGINX_SHA256"
-    unpack_nginx "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256"
+    local profile="${TEST_PROFILE:-full}"
+    case "$profile" in
+        full)
+            # The build variants share the tarballs, so fetch them first.
+            unpack_nginx "$NGINX_RELEASE" "$NGINX_SHA256"
+            unpack_nginx "nginx-$NGINX_OLDEST" "$NGINX_OLDEST_SHA256"
+            ;;
+        quick) ;;
+        *) echo "error: TEST_PROFILE must be full or quick" >&2; return 2 ;;
+    esac
 
     # The request tests first: all but one are short, so the builds start soon.
     local variants variant name jobs compile parts=()
     for name in "${REQUEST_TESTS[@]}"; do
+        if [[ $profile == quick && $name =~ ^(memory|coexist|acme|legacy|readme)$ ]]; then
+            continue
+        fi
         # Only these load the other modules, so only they wait for their build.
         if [[ $name =~ ^(coexist|legacy|readme)$ ]]; then
             parts+=("with_filters python3 ci/t/test_$name.py")
@@ -159,17 +170,25 @@ stage_test() {
         fi
     done
     for name in "${CODED_TESTS[@]}"; do
+        if [[ $profile == quick && ${name#*:} == body ]]; then
+            continue
+        fi
         parts+=("env CODING=${name%:*} python3 ci/t/test_${name#*:}.py")
     done
-    parts+=("python3 ci/tools/test_memcheck_env.py")
-    # After memory, which is the longest.
-    parts=("${parts[0]}" "${beside[@]/#/stage_}" "${parts[@]:1}")
+    if [ "$profile" = full ]; then
+        parts+=("python3 ci/tools/test_memcheck_env.py")
+        # Start memory first, then Clippy and unit tests.
+        parts=("${parts[0]}" "${beside[@]/#/stage_}" "${parts[@]:1}")
+        variants="$(./ci/t/test-flags.sh --list)"
+        for variant in $variants; do
+            parts+=("./ci/t/test-flags.sh $variant")
+        done
+        parts+=(./ci/t/test-no-gzip.sh ./ci/t/test-defines.sh)
+    else
+        parts=("${beside[@]/#/stage_}" "${parts[@]}")
+    fi
     beside=()
-    variants="$(./ci/t/test-flags.sh --list)"
-    for variant in $variants; do
-        parts+=("./ci/t/test-flags.sh $variant")
-    done
-    parts+=(./ci/t/test-no-gzip.sh ./ci/t/test-defines.sh ./ci/t/test-config.sh "python3 ci/t/bench.py --rounds 0")
+    parts+=(./ci/t/test-config.sh "python3 ci/t/bench.py --rounds 0")
 
     FAILED=()
     jobs="$(python3 ci/tools/memcheck.py --jobs "$PART_MIB")"
