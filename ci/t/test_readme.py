@@ -455,8 +455,10 @@ class DirectiveCoverage(unittest.TestCase):
                 self.parse_inventory(lines)
 
     def test_wrong_and_test_only_modules_are_rejected(self):
-        with self.assertRaises(AssertionError):
-            self.inventory(NGINX_BIN)
+        with self.assertRaisesRegex(
+            AssertionError, "unexpected module: ngx_http_zstd_filter_module"
+        ):
+            self.inventory(test_coexist.ZSTD_SO)
         production = Path.cwd().joinpath(MODULE_SO)
         testing = production.parent / "testing" / production.name
         with self.assertRaisesRegex(AssertionError, "test directive in production module"):
