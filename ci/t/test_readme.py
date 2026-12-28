@@ -15,6 +15,7 @@ If the README says that a distribution's `nginx.conf` already has a line, as in 
 there. If it says so and it is not true, that is a failure too.
 """
 
+import json
 import os
 import re
 import resource
@@ -45,6 +46,7 @@ from harness import (
 
 ROOT = Path(__file__).resolve().parents[2]
 README = Path(os.environ.get("README", ROOT / "README.md"))
+DOCS_README = Path(os.environ.get("DOCS_README", ROOT / "docs/README.md"))
 # The name in the README, and the file.
 DISTRIBUTIONS = {"Debian": "debian", "nginx.org": "nginx.org", "Angie": "angie"}
 PAGE = b"<p>A page that is worth to compress.</p>\n" * 400
@@ -544,6 +546,83 @@ class Readme(unittest.TestCase):
             self.assertEqual(gunzip(body) if encoding == "gzip" else body, PAGE)
         finally:
             connection.close()
+
+
+class AccessLog(unittest.TestCase):
+    def test_json_recipe(self):
+        [snippet] = [
+            block
+            for block in FENCE.findall(DOCS_README.read_text(encoding="utf-8"))
+            if block.startswith("# Autocompress JSON access log format\n")
+        ]
+        nginx = Nginx(
+            "autocompress on; autocompress_codings gzip; autocompress_bypass $arg_skip; "
+            "access_log access.json autocompress_json;",
+            web_root({"page.html": PAGE}, self.addCleanup),
+            self.addCleanup,
+            outer=snippet,
+        )
+        checked = subprocess.run(
+            [
+                NGINX_BIN,
+                "-t",
+                "-p",
+                str(nginx.work),
+                "-c",
+                str(nginx.work / "nginx.conf"),
+                "-e",
+                "stderr",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        log = nginx.work / "access.json"
+
+        def request(method, path):
+            connection = HTTPConnection("127.0.0.1", nginx.port, timeout=30)
+            try:
+                connection.request(method, path, headers=GZIP)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                encoding, body = response.getheader("Content-Encoding"), response.read()
+            finally:
+                connection.close()
+            return encoding, body
+
+        encoding, body = request("GET", "/page.html")
+        self.assertEqual(encoding, "gzip")
+        self.assertEqual(gunzip(body), PAGE)
+        compressed_size = len(body)
+        encoding, body = request("GET", "/page.html?skip=1")
+        self.assertIsNone(encoding)
+        self.assertEqual(body, PAGE)
+        encoding, body = request("HEAD", "/page.html")
+        self.assertEqual(encoding, "gzip")
+        self.assertEqual(body, b"")
+        wait_for(
+            lambda: log.exists() and len(log.read_text(encoding="utf-8").splitlines()) >= 3,
+            "access log",
+        )
+        compressed, bypass, head = [
+            json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(compressed["coding"], "gzip")
+        self.assertTrue(compressed["level"].isdigit())
+        self.assertTrue(compressed["step"].isdigit())
+        self.assertEqual(compressed["bytes_in"], str(len(PAGE)))
+        self.assertEqual(compressed["bytes_out"], str(compressed_size))
+        self.assertEqual(compressed["reason"], "")
+        self.assertEqual(bypass["reason"], "bypass")
+        for field in ("coding", "level", "step"):
+            self.assertEqual(bypass[field], "")
+        for entry in (bypass, head):
+            self.assertEqual(entry["bytes_in"], "")
+            self.assertEqual(entry["bytes_out"], "")
+        self.assertEqual(head["coding"], "")
+        self.assertEqual(head["level"], "")
+        self.assertEqual(head["step"], "")
 
 
 class Canary(test_coexist.Case):
