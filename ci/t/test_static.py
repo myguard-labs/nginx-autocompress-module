@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from harness import (
     MODULE_SO,
@@ -358,7 +359,16 @@ class LikeGzipStatic(unittest.TestCase):
             """
             for kind, directive in DIRECTIVES.items()
         )
-        return Nginx(common + http, root, self.addCleanup)
+        server = Nginx(common + http, root, self.addCleanup)
+        worker = server.worker()
+        notice = re.compile(
+            rf"^\S+ \S+ \[notice\] {server.process.pid}#\d+: "
+            rf"start worker process {worker}$",
+            re.MULTILINE,
+        )
+        # The worker can answer before the master logs its creation.
+        wait_for(lambda: notice.search(server.log_text()), "initial worker startup notice")
+        return server
 
     def answer(self, server, kind, name, headers, method):
         """The answer and what it left in the error log, without what may differ."""
@@ -419,6 +429,17 @@ class LikeGzipStatic(unittest.TestCase):
                     found = self.answer(server, kind, name, headers, method)
                     self.assertEqual(found[0], wanted[0])
                     self.assertEqual(found[1], wanted[1])
+
+    def test_waits_for_exact_master_worker_notice(self):
+        server = Mock()
+        server.process.pid = 101
+        server.worker.return_value = 202
+        master = "2026/01/01 00:00:00 [notice] 101#101: start worker process "
+        other = master.replace("101#101", "999#999")
+        server.log_text.side_effect = [master + "2020\n", other + "202\n", master + "202\n"]
+        with patch(__name__ + ".Nginx", return_value=server):
+            self.assertIs(self.start("plain", "on"), server)
+        self.assertEqual(server.log_text.call_count, 3)
 
     def test_what_is_compared(self):
         """That the answers of gzip_static are not all the same error."""
