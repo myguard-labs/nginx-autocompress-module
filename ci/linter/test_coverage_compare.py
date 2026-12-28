@@ -1,0 +1,415 @@
+"""Check that the coverage comparison fails on lost and missing coverage, and only then."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "ci/tools"))
+
+import coverage  # noqa: E402
+import coverage_compare  # noqa: E402
+
+RUST = """fn choose(value: u32) -> u32 {
+    if value > 1 {
+        return value - 1;
+    }
+    value + 2
+}
+"""
+# Line 2 has a branch; "true" is line 3, "false" is line 5.
+RUST_LINES = {"1": 2, "2": 2, "3": 1, "5": 1, "6": 2}
+RUST_BRANCHES = {"2:8-2:17:true": 1, "2:8-2:17:false": 1}
+C = """int request(int value) {
+    if (value) {
+        return 1;
+    }
+    return 0;
+}
+"""
+C_LINES = {"1": 2, "2": 2, "3": 1, "5": 1}
+C_BRANCHES = {"2:request:15.1:0x1:0x2:0": 1, "2:request:15.1:0x1:0x2:1": 1}
+FILES = {
+    "src/lib.rs": {"lines": RUST_LINES, "branches": RUST_BRANCHES},
+    "src/request.c": {"lines": C_LINES, "branches": C_BRANCHES},
+}
+RUST_PROFILE = "unit default/debug"
+
+
+def git(root, *args):
+    identity = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
+    return subprocess.run(
+        ["git", "-C", root, *identity, *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class Tree(unittest.TestCase):
+    """A repository with a base commit, and reports of both sides made from dicts."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name)
+        self.root = self.work / "repo"
+        (self.root / "src").mkdir(parents=True)
+        git(self.root, "init", "-q", "-b", "main")
+        self.addCleanup(setattr, coverage, "ROOT", coverage.ROOT)
+        coverage.ROOT = self.root
+        self.base = self.commit({"src/lib.rs": RUST, "src/request.c": C})
+
+    def commit(self, texts):
+        for name, text in texts.items():
+            (self.root / name).write_text(text)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "c")
+        return git(self.root, "rev-parse", "HEAD")
+
+    def reports(self, commit, files=None, change=None):
+        """Write the twelve reports; change(report) may alter or drop (False) one."""
+        files = FILES if files is None else files
+        directory = Path(tempfile.mkdtemp(dir=self.work))
+        hashes = {
+            name: hashlib.sha256(text.encode()).hexdigest()
+            for name, text in coverage_compare.sources(commit).items()
+        }
+        for number, (suite, profile) in enumerate(sorted(coverage_compare.PROFILES)):
+            real = suite == "real-server"
+            measured = json.loads(
+                json.dumps(
+                    {path: record for path, record in files.items() if real or path[-1] != "c"}
+                )
+            )
+            report = {
+                "commit": commit,
+                "source_sha256": hashes,
+                "build_inputs_sha256": {".github/versions.env": "pins"},
+                "suite": suite,
+                "profile": profile,
+                "rustc": "rustc 1",
+                "tools": {"llvm_profdata": "1", "llvm_cov": "1"}
+                | ({"gcov": "1", "gcc": "1"} if real else {}),
+                "server": {"name": "nginx"} if real else None,
+                "files": measured,
+            }
+            report["counts"] = coverage.counts(measured)
+            if change and change(report) is False:
+                continue
+            (directory / f"{number}.json").write_text(json.dumps(report))
+        return directory
+
+    def run_compare(self, head, base_dir, head_dir, base_sha=None):
+        output = self.work / "comparison.json"
+        # The module reads coverage.ROOT, so the command runs from a copy of the tools.
+        tools = self.root / "ci/tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        for name in ("coverage.py", "coverage_compare.py"):
+            (tools / name).write_bytes((ROOT / "ci/tools" / name).read_bytes())
+        done = subprocess.run(
+            [sys.executable, "-B", tools / "coverage_compare.py", "compare",
+             "--base", base_dir, "--base-sha", base_sha or self.base,
+             "--head", head_dir, "--head-sha", head, "--output", output],
+            capture_output=True, text=True, check=False, timeout=60,
+        )  # fmt: skip
+        return done.returncode, done.stdout + done.stderr, json.loads(output.read_text())
+
+    def findings(self, texts=None, head_files=None, base_files=None):
+        head = self.commit(texts or {})
+        status, out, result = self.run_compare(
+            head, self.reports(self.base, base_files), self.reports(head, head_files)
+        )
+        self.assertIsNone(result["error"], out)
+        self.assertEqual(status, 1 if result["findings"] else 0, out)
+        return result["findings"], out
+
+
+def edit(path, kind, **counts):
+    files = json.loads(json.dumps(FILES))
+    for key, value in counts.items():
+        if value is None:
+            del files[path][kind][key]
+        else:
+            files[path][kind][key] = value
+    return files
+
+
+class Coverage(Tree):
+    def test_unchanged_and_improved_pass(self):
+        self.assertEqual(self.findings()[0], [])
+        more = edit("src/lib.rs", "lines", **{"3": 9})
+        self.assertEqual(self.findings(head_files=more)[0], [])
+
+    def test_removed_test_loses_line_and_branch(self):
+        files = edit("src/lib.rs", "lines", **{"3": 0})
+        files["src/lib.rs"]["branches"]["2:8-2:17:true"] = 0
+        found, out = self.findings(head_files=files)
+        self.assertEqual({item["reason"] for item in found}, {"lost coverage"})
+        self.assertEqual(len(found), 2 * len(coverage_compare.PROFILES), out)
+        self.assertIn(f"src/lib.rs:3: lost coverage (base src/lib.rs:3) [{RUST_PROFILE}]", out)
+        self.assertIn("src/lib.rs:2 branch columns 8-17 true: lost coverage", out)
+
+    def test_loss_in_one_profile_is_not_hidden_by_the_others(self):
+        head = self.commit({})
+
+        def weaken(report):
+            if report["suite"] == "unit" and report["profile"] == "zstd/debug":
+                report["files"]["src/lib.rs"]["lines"]["3"] = 0
+                report["counts"] = coverage.counts(report["files"])
+
+        status, out, result = self.run_compare(
+            head, self.reports(self.base), self.reports(head, change=weaken)
+        )
+        self.assertEqual((status, len(result["findings"])), (1, 1), out)
+        self.assertIn("[unit zstd/debug]", out)
+
+    def test_line_no_longer_measured(self):
+        found, out = self.findings(head_files=edit("src/lib.rs", "lines", **{"3": None}))
+        self.assertEqual({item["reason"] for item in found}, {"no longer measured"}, out)
+
+    def test_new_uncovered_branch(self):
+        text = RUST.replace("    value + 2\n", "    if value == 0 {\n    }\n    value + 2\n")
+        files = edit("src/lib.rs", "lines", **{"5": 2, "6": 2, "7": 1, "8": 2})
+        files["src/lib.rs"]["branches"].update({"5:8-5:18:true": 0, "5:8-5:18:false": 2})
+        found, out = self.findings({"src/lib.rs": text}, files)
+        self.assertEqual(len(found), 1, out)
+        self.assertIn("src/lib.rs:5 branch columns 8-18 true: new and not covered", out)
+
+    def test_new_code_covered_by_one_profile_passes(self):
+        head = self.commit({"src/lib.rs": RUST + "fn zstd_only() {}\n"})
+
+        def only_zstd(report):
+            report["files"]["src/lib.rs"]["lines"]["7"] = int(report["profile"] == "zstd/debug")
+            report["counts"] = coverage.counts(report["files"])
+
+        status, out, _ = self.run_compare(
+            head, self.reports(self.base), self.reports(head, change=only_zstd)
+        )
+        self.assertEqual(status, 0, out)
+
+    def test_edited_uncovered_line_is_new(self):
+        files = edit("src/lib.rs", "lines", **{"5": 0})
+        found, out = self.findings(
+            {"src/lib.rs": RUST.replace("value + 2", "value + 3")}, files, files
+        )
+        self.assertEqual([(item["line"], item["reason"]) for item in found],
+                         [(5, "new and not covered")], out)  # fmt: skip
+
+    def test_old_gap_and_added_comment_pass(self):
+        files = edit("src/lib.rs", "lines", **{"5": 0})
+        self.assertEqual(self.findings(head_files=files, base_files=files)[0], [])
+        text = RUST.replace("    value + 2\n", "    // why\n    value + 2\n")
+        shifted = edit("src/lib.rs", "lines", **{"5": 0, "6": 0, "7": 2})
+        self.assertEqual(self.findings({"src/lib.rs": text}, shifted, files)[0], [])
+
+    def shifted(self, **counts):
+        """The reports of the base after two lines were added at the top."""
+        lines = {str(int(key) + 2): value for key, value in RUST_LINES.items()} | counts
+        branches = {"4:8-4:17:true": 1, "4:8-4:17:false": 1}
+        return FILES | {"src/lib.rs": {"lines": {"1": 1} | lines, "branches": branches}}
+
+    def test_line_move_passes_and_moved_loss_fails(self):
+        text = "const A: u32 = 1;\n\n" + RUST
+        self.assertEqual(self.findings({"src/lib.rs": text}, self.shifted())[0], [])
+        found, out = self.findings({"src/lib.rs": text}, self.shifted(**{"5": 0}))
+        self.assertEqual({item["base"] for item in found}, {"src/lib.rs:3"}, out)
+        self.assertEqual({item["line"] for item in found}, {5}, out)
+
+    def test_code_moved_to_another_file_keeps_its_history(self):
+        files = {"src/lib.rs": {"lines": {"1": 1}, "branches": {}}} | {
+            "src/moved.rs": FILES["src/lib.rs"],
+            "src/request.c": FILES["src/request.c"],
+        }
+        texts = {"src/lib.rs": "mod moved;\n", "src/moved.rs": RUST}
+        found, out = self.findings(texts, files)
+        self.assertEqual(found, [], out)
+        files["src/moved.rs"] = edit("src/lib.rs", "lines", **{"3": 0})["src/lib.rs"]
+        found, out = self.findings(texts, files)
+        self.assertEqual({item["reason"] for item in found}, {"lost coverage"}, out)
+
+    def test_c_branch_survives_new_checksums(self):
+        files = edit("src/request.c", "branches")
+        files["src/request.c"]["branches"] = {
+            "2:request:15.1:0x9:0x9:0": 1,
+            "2:request:15.1:0x9:0x9:1": 0,
+        }
+        found, out = self.findings(head_files=files)
+        self.assertEqual({item["branch"] for item in found}, {"outcome 1"}, out)
+        self.assertEqual({item["reason"] for item in found}, {"lost coverage"}, out)
+
+    def test_renamed_c_function_keeps_its_branches(self):
+        head_files = edit("src/request.c", "branches")
+        head_files["src/request.c"]["branches"] = {
+            key.replace("request", "handle"): count for key, count in C_BRANCHES.items()
+        }
+        found, out = self.findings(
+            texts={"src/request.c": C.replace("int request(", "int handle(")},
+            head_files=head_files,
+        )
+        self.assertEqual(found, [], out)
+
+    def test_two_functions_on_a_line_are_not_merged(self):
+        branches = {"2:request:15.1:0x1:0x2:0": 1, "2:other:15.1:0x3:0x4:0": 1}
+        base_files = edit("src/request.c", "branches")
+        base_files["src/request.c"]["branches"] = branches
+        head_files = edit("src/request.c", "branches")
+        head_files["src/request.c"]["branches"] = {**branches, "2:other:15.1:0x3:0x4:0": 0}
+        found, out = self.findings(base_files=base_files, head_files=head_files)
+        self.assertEqual({item["branch"] for item in found}, {"other outcome 0"}, out)
+
+    def test_changed_file_that_nothing_measures(self):
+        found, out = self.findings({"src/new.rs": "pub fn unbuilt() {}\n"})
+        self.assertEqual([item["reason"] for item in found], ["changed file is not measured"], out)
+        for name, text, count in (
+            ("src/new.rs", "pub const A: u32 = 1;\n", 0),
+            ("src/new.rs", 'extern "C" {\n    pub fn one(a: [u8; 4]);\n}\nstruct B {}\n', 0),
+            ("src/new.rs", "fn two(\n    a: [[u8; 2]; 2],\n) -> [u8; 2] {\n    a[0]\n}\n", 1),
+            ("src/new.rs", "fn deep(a: [[[u8; 2]; 2]; 2]) {}\n", 1),
+            ("src/new.c", "/* call(one) { } */\nint two(void);\n", 0),
+            ("src/new.c", "int three(int value);\nstruct b { int a; };\n", 0),
+            ("src/new.c", "int four(void)\n{\n    return 4;\n}\n", 1),
+        ):
+            with self.subTest(text=text):
+                (self.root / "src/new.rs").unlink(missing_ok=True)
+                self.assertEqual(len(self.findings({name: text})[0]), count)
+                (self.root / name).unlink()
+
+
+class FailClosed(Tree):
+    def rejected(self, text, change=None, base_change=None, **kwargs):
+        head = self.commit({})
+        status, out, result = self.run_compare(
+            head,
+            self.reports(self.base, change=base_change),
+            self.reports(head, change=change),
+            **kwargs,
+        )
+        self.assertEqual(status, 2, out)
+        self.assertIn(text, result["error"])
+
+    def one(self, **values):
+        def change(report):
+            if report["suite"] == "real-server" and report["profile"] == "mainline/zstd/release":
+                for key, value in values.items():
+                    report[key] = value
+
+        return change
+
+    def test_missing_report(self):
+        self.rejected("missing ['unit zstd/debug']",
+                      lambda report: report["profile"] != "zstd/debug" or report["suite"] != "unit")  # fmt: skip
+
+    def test_duplicate_report(self):
+        self.rejected(
+            "duplicate coverage profile", self.one(profile="mainline/zstd/test-directive")
+        )
+
+    def test_other_profile(self):
+        self.rejected("unexpected ['real-server stable", self.one(profile="stable/default/release"))
+
+    def test_malformed_report(self):
+        for values in (
+            {"files": []},
+            {"files": {"src/lib.rs": {"lines": {"x": 1}, "branches": {}}}},
+            {"files": {"src/lib.rs": {"lines": {"99": 1}, "branches": {}}}},
+            {"files": {"src/lib.rs": {"lines": {"1": -1}, "branches": {}}}},
+            {"files": {"src/lib.rs": {"lines": {}, "branches": {"2:8-99:17:true": 1}}}},
+            {"files": {"src/lib.rs": {"lines": {}, "branches": {"2:8-1:17:true": 1}}}},
+            {"counts": {}},
+            {"tools": None},
+            {"profile": 1},
+            {"suite": ["unit"]},
+        ):
+            with self.subTest(values=values):
+                head = self.commit({})
+                status, out, _ = self.run_compare(
+                    head, self.reports(self.base), self.reports(head, change=self.one(**values))
+                )
+                self.assertEqual(status, 2, out)
+                self.assertNotIn("Traceback", out)
+
+    def test_build_inputs_that_are_no_mapping(self):
+        def change(report):
+            report["build_inputs_sha256"] = [".github/versions.env"]
+
+        self.rejected("malformed build input hashes", change)
+
+    def test_truncated_report(self):
+        head = self.commit({})
+        head_dir = self.reports(head)
+        (head_dir / "0.json").write_text("{")
+        status, out, _ = self.run_compare(head, self.reports(self.base), head_dir)
+        self.assertEqual(status, 2, out)
+
+    def test_wrong_commit(self):
+        self.rejected("built from", self.one(commit="0" * 40))
+
+    def test_wrong_sources(self):
+        self.rejected("measured sources differ", self.one(source_sha256={}))
+
+    def test_mixed_build_inputs(self):
+        inputs = {".github/versions.env": "pins", "x": "y"}
+        self.rejected("different build inputs", self.one(build_inputs_sha256=inputs))
+
+    def test_environment_differs(self):
+        for name, value in (
+            ("rustc", "rustc 2"),
+            ("gcc", "2"),
+            (".github/versions.env", "other"),
+        ):
+            with self.subTest(name=name):
+
+                def change(report, name=name, value=value):
+                    if name == "rustc":
+                        report["rustc"] = value
+                    elif name == "gcc" and report["server"]:
+                        report["tools"]["gcc"] = value
+                    elif name.startswith(".github"):
+                        report["build_inputs_sha256"] = {name: value}
+
+                self.rejected(f"{name} differs", change)
+
+    def test_other_server(self):
+        def change(report):
+            if report["server"]:
+                report["server"] = {"name": "angie"}
+
+        self.rejected("server differs", change)
+
+    def test_no_c_measurements(self):
+        def change(report):
+            if report["suite"] == "real-server":
+                del report["files"]["src/request.c"]
+                report["counts"] = coverage.counts(report["files"])
+
+        self.rejected("missing measured C", change)
+
+
+class Base(Tree):
+    def test_first_parent_of_a_merge_commit(self):
+        git(self.root, "checkout", "-q", "-b", "topic")
+        self.commit({"src/lib.rs": RUST + "\n"})
+        git(self.root, "checkout", "-q", "main")
+        main = self.commit({"src/request.c": C + "\n"})
+        git(self.root, "merge", "-q", "--no-ff", "-m", "m", "topic")
+        event = {"GITHUB_EVENT_NAME": "pull_request"}
+        self.assertEqual(coverage_compare.base_commit(event), main)
+
+    def test_pull_request_without_a_merge_commit(self):
+        with self.assertRaises(coverage_compare.Incomparable):
+            coverage_compare.base_commit({"GITHUB_EVENT_NAME": "pull_request"})
+
+    def test_branch_that_was_started_by_hand(self):
+        git(self.root, "update-ref", "refs/remotes/origin/main", self.base)
+        self.commit({})
+        # A tag of the same short name must not win over the branch.
+        git(self.root, "update-ref", "refs/tags/origin/main", "HEAD")
+        self.assertEqual(coverage_compare.base_commit({"DEFAULT_BRANCH": "main"}), self.base)
+        with self.assertRaises(coverage_compare.Incomparable):
+            coverage_compare.base_commit({})
+
+
+if __name__ == "__main__":
+    unittest.main()
