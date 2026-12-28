@@ -43,6 +43,8 @@ BUILD_INPUTS = (
     "ci/unit/trained.dict",
 )
 TRACKED_FIXTURES = (
+    ":(glob)ci/fixtures/incompatible-zstd/**",
+    ":(glob)ci/fixtures/incompatible-zstd-order/**",
     ":(glob)ci/t/nginx-conf/*.conf",
     ":(glob)ci/t/test_*.py",
     ":(glob)ci/unit/src/*.rs",
