@@ -588,6 +588,7 @@ These scripts are in `ci/tools/`.
 | Environment and dependency setup | `env.sh`, `versions-env.sh`, `install-tools.sh` |
 | Build and symbols | `build-nginx.sh`, `build-filter.sh`, `build-comparison.sh`, `check-symbols.sh` |
 | Coverage builds and source maps | `coverage.sh`, `coverage.py` |
+| Rust coverage compiler flags | `coverage-rustc.sh` |
 | Memory checking and choice table | `memcheck.py`, `cost-table.py` |
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |

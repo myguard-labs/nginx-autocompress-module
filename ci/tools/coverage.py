@@ -33,6 +33,7 @@ BUILD_INPUTS = (
     "ci/tools/build-nginx.sh",
     "ci/tools/codec-costs.csv",
     "ci/tools/cost-table.py",
+    "ci/tools/coverage-rustc.sh",
     "ci/tools/coverage.py",
     "ci/tools/coverage.sh",
     "ci/tools/env.sh",

@@ -46,6 +46,12 @@ class CoverageInputs(unittest.TestCase):
             with self.subTest(path=name):
                 self.assertEqual(hashes[name], coverage.digest(ROOT / name))
 
+    def test_snapshot_hashes_the_workspace_rustc_wrapper(self):
+        wrapper = "ci/tools/coverage-rustc.sh"
+        self.assertEqual(
+            coverage.build_input_hashes().get(wrapper), coverage.digest(ROOT / wrapper)
+        )
+
     def test_each_filter_fixture_drift_changes_its_hash(self):
         local_git_vars = subprocess.check_output(
             ["git", "rev-parse", "--local-env-vars"], text=True

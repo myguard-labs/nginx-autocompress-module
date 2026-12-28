@@ -82,7 +82,12 @@ run_coverage() (
     baseline="$work/source.json"
     python3 ci/tools/coverage.py snapshot "$baseline"
     export LLVM_PROFILE_FILE="$work/build-%m.profraw"
-    export RUSTFLAGS="-Cinstrument-coverage -Zcoverage-options=branch -Clink-arg=-Wl,--build-id=sha1"
+    # Coverage reports only measure workspace sources. Keep dependency mappings
+    # out of the instrumented build, including when a dependency is linked in.
+    # This stage owns the workspace wrapper. Cargo still nests RUSTC_WRAPPER.
+    export RUSTC_WORKSPACE_WRAPPER="$ROOT/ci/tools/coverage-rustc.sh"
+    unset CARGO_ENCODED_RUSTFLAGS
+    export RUSTFLAGS="-Clink-arg=-Wl,--build-id=sha1"
     ./ci/tools/build-nginx.sh
     if [ "$NGINX" = mainline ] || [ "$smoke" = 1 ]; then
         coverage_unit default brotli,zstd
