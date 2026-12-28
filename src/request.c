@@ -334,8 +334,8 @@ static ngx_int_t prepare_probe_headers(ngx_http_request_t *r,
  * It runs on the saved bypass state, if there is one, and leaves there what a 200's
  * bypass would see: add_header can evaluate a map that sets captures or variables. */
 ngx_int_t autocompress_probe_headers(ngx_http_request_t *r,
-    ngx_http_output_header_filter_pt filter, ngx_uint_t (*fixed)(ngx_http_request_t *),
-    ngx_uint_t *no_transform, void *saved) {
+    ngx_http_output_header_filter_pt filter, ngx_uint_t (*inspect)(ngx_http_request_t *),
+    ngx_uint_t *policy, void *saved) {
     if (filter == NULL) {
         return NGX_ERROR;
     }
@@ -351,7 +351,7 @@ ngx_int_t autocompress_probe_headers(ngx_http_request_t *r,
     if (result == NGX_OK) {
         result = filter(r);
         if (result == NGX_OK) {
-            *no_transform = fixed(r);
+            *policy = inspect(r);
             *isolated = bypass_state(r);
         }
     }

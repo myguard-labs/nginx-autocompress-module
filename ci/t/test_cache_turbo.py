@@ -50,7 +50,7 @@ class CacheTurbo(unittest.TestCase):
             headers["Cache-Control"] += ", no-transform"
         request.reply(body, headers)
 
-    def combined(self, order, cache_config="", compression_config=""):
+    def combined(self, order, cache_config="", compression_config="", *, outer=""):
         proxy = f"proxy_pass http://127.0.0.1:{self.upstream.port}/page/;"
         http = f"""
             autocompress on;
@@ -68,7 +68,9 @@ class CacheTurbo(unittest.TestCase):
             location /standalone/ {{ {proxy} }}
         """
         with load_order(*order):
-            return Nginx(http, self.root, self.addCleanup, outer="cache_turbo_zone pages 2m;")
+            return Nginx(
+                http, self.root, self.addCleanup, outer=f"cache_turbo_zone pages 2m; {outer}"
+            )
 
     def gzip_page(self, response):
         self.assertEqual(response.status, 200)
@@ -158,6 +160,38 @@ class CacheTurbo(unittest.TestCase):
                     fetch(nginx.port, "/pages/fixed", {**GZIP, "X-Test-Response": "no-transform"}),
                     PAGE,
                 )
+
+    def test_conditional_hit_uses_the_full_response_cache_policy(self):
+        for order in load_orders():
+            for private_status in (200, 304):
+                with self.subTest(order=order, private_status=private_status):
+                    self.requests.clear()
+                    edge_policy = (
+                        f'map $status $edge_policy {{ {private_status} private; default ""; }}'
+                    )
+                    nginx = self.combined(
+                        order,
+                        "add_header Cache-Control $edge_policy;",
+                        outer=edge_policy,
+                    )
+                    full = fetch(nginx.port, "/pages/validator", GZIP)
+                    if private_status == 200:
+                        self.identity(full, PAGE)
+                        self.assertEqual(full.headers.get("etag"), '"catalogue"')
+                    else:
+                        self.gzip_page(full)
+                        self.assertEqual(full.headers.get("etag"), 'W/"catalogue"')
+
+                    conditional = fetch(
+                        nginx.port,
+                        "/pages/validator",
+                        {**GZIP, "If-None-Match": full.headers["etag"]},
+                    )
+                    self.assertEqual(conditional.status, 304)
+                    self.assertEqual(conditional.headers.get("x-cache"), "HIT")
+                    self.assertEqual(conditional.headers.get("etag"), full.headers["etag"])
+                    self.assertEqual(conditional.body, b"")
+                    self.assertEqual(self.requests["/page/validator"], 1)
 
     def reload(self, nginx):
         previous = nginx.worker()

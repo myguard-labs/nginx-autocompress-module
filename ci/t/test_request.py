@@ -23,8 +23,21 @@ class Request(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="autocompress-request-") as work:
             program = Path(work) / "request_test"
             compiler = shlex.split(os.environ.get("CC", "cc"))
+            # The standalone fixture does not call the Cache Turbo variable readers.
+            # Discard those functions, whose nginx symbols are available in the server.
             subprocess.run(
-                [*compiler, "-Wall", "-Wextra", "-Werror", *includes, "-o", program, SOURCE],
+                [
+                    *compiler,
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-ffunction-sections",
+                    "-Wl,--gc-sections",
+                    *includes,
+                    "-o",
+                    program,
+                    SOURCE,
+                ],
                 cwd=OBJS.parent,
                 check=True,
             )

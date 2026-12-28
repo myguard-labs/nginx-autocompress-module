@@ -329,7 +329,7 @@ unsafe fn choose(
         if conf.breach_guard && may_leak(r) {
             return Ok(Err(Reason::Guard));
         }
-        if conf.mode == Mode::On && cache_turbo_veto(r) {
+        if conf.mode == Mode::On && cache_turbo_veto(r, admission) {
             return Ok(Err(Reason::CachePolicy));
         }
         let mut plan = Plan::new(r, conf, choice, levels, dictionary);
@@ -1000,12 +1000,12 @@ unsafe fn fixed(r: *mut ngx_http_request_t, admission: Admission) -> bool {
     }
 }
 
-pub(crate) unsafe extern "C" fn has_no_transform(r: *mut ngx_http_request_t) -> ngx_uint_t {
+pub(crate) unsafe fn has_no_transform(r: *mut ngx_http_request_t) -> bool {
     // SAFETY: the headers probe calls this with live header storage.
     unsafe {
         has_response_header(r, |header| {
             cache_control_fixes(header.key.as_bytes(), header.value.as_bytes())
-        }) as ngx_uint_t
+        })
     }
 }
 
@@ -1090,23 +1090,36 @@ fn cache_control_has(value: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
 }
 
 /// Check final response headers as well, including fields added after capture.
-unsafe fn cache_turbo_veto(r: *mut ngx_http_request_t) -> bool {
+unsafe fn cache_turbo_veto(r: *mut ngx_http_request_t, admission: Admission) -> bool {
     // SAFETY: r and its outgoing headers are live in the header filter.
     unsafe {
         match autocompress_cache_turbo_policy(r) {
             NGX_DECLINED => false,
-            OK => has_response_header(r, |header| {
-                let name = header.key.as_bytes();
-                name.eq_ignore_ascii_case(b"Set-Cookie")
-                    || (name.eq_ignore_ascii_case(b"Cache-Control")
-                        && cache_control_has(header.value.as_bytes(), |directive| {
-                            [b"private".as_slice(), b"no-store", b"no-cache"]
-                                .iter()
-                                .any(|private| directive.eq_ignore_ascii_case(private))
-                        }))
-            }),
+            OK => {
+                let page_policy = match admission {
+                    Admission::Check => not_modified::cache_turbo_veto(r),
+                    Admission::Reserve => None,
+                };
+                page_policy.unwrap_or_else(|| cache_turbo_header_veto(r))
+            }
             _ => true,
         }
+    }
+}
+
+pub(crate) unsafe fn cache_turbo_header_veto(r: *mut ngx_http_request_t) -> bool {
+    // SAFETY: r and its outgoing headers are live in the header filter or probe.
+    unsafe {
+        has_response_header(r, |header| {
+            let name = header.key.as_bytes();
+            name.eq_ignore_ascii_case(b"Set-Cookie")
+                || (name.eq_ignore_ascii_case(b"Cache-Control")
+                    && cache_control_has(header.value.as_bytes(), |directive| {
+                        [b"private".as_slice(), b"no-store", b"no-cache"]
+                            .iter()
+                            .any(|private| directive.eq_ignore_ascii_case(private))
+                    }))
+        })
     }
 }
 
