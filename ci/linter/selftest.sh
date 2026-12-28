@@ -51,6 +51,7 @@ case_ 0 "--list works" ci/linter/run-all.sh --list
 
 # The checks of workflow_policy.py, on short workflows that are wrong or right.
 case_ 0 "workflow_policy.py: its own tests" python3 ci/linter/test_workflow_policy.py
+case_ 0 "coverage input fixture hashes" python3 ci/linter/test_coverage_inputs.py
 
 # Wiring: a checker that nothing starts looks like a clean tree. core.hooksPath
 # replaces .git/hooks/, so the hook has to start pre-commit itself.
