@@ -16,6 +16,7 @@ The last line lets every commit check the staged files.
 ```sh
 ci/linter/run-all.sh        # all linters
 ci/run.sh                   # build, Clippy, unit tests, request tests, Valgrind
+TEST_PROFILE=quick ci/run.sh build unit test   # the pull request build and tests
 ci/run.sh asan fuzz         # the stages that need nightly Rust
 NGINX=oldest ci/run.sh build test   # or stable, or angie
 ```
@@ -36,18 +37,18 @@ NGINX_BIN="$NGINX_BIN" MODULE_SO="$MODULE_SO" python3 ci/t/test_body.py
 A pull request starts `.github/workflows/ci.yml`, which calls these:
 
 - Lint: the other checkers of `ci/linter/`, among them gitleaks.
-- Build&Test: all request tests on nginx mainline, stable and the oldest supported
-  version, and on Angie. On mainline also Clippy, the oldest and the newest supported
-  Rust, and the unit tests.
+- Build&Test: nginx mainline, the module build and exported symbols, unit tests,
+  and the quick request and configuration checks.
 - Security Scanners: Semgrep, flawfinder and cppcheck over the source; cargo-deny
   over the dependencies.
-- CodeQL: CodeQL over the Rust code; it also runs monthly.
 
-Valgrind, ASan and fuzzing are not part of a pull request. CI Deep (`ci-deep.yml`)
-runs monthly and has every test: it starts Lint, CodeQL, Build&Test, Security
-Scanners, Valgrind and ASan (all servers), Fuzzing (an hour for each compressor) and at
-the end CI, each
-as a run of its own. It also compares with nginx that has the zlib-ng patch
+CI Deep (`ci-deep.yml`) runs monthly and on demand. It starts full Build&Test on
+mainline, including Clippy, the oldest supported Rust, memory tests, optional-codec
+body tests, extra builds and cache-turbo. CI Deep also builds and runs the full
+request suite on nginx stable, the oldest supported nginx and Angie.
+It starts Lint, CodeQL, Security Scanners, Valgrind and ASan (all servers),
+Fuzzing (an hour for each compressor) and finally CI, each as a run of its own.
+It also compares with nginx that has the zlib-ng patch
 (`ci/run.sh comparison`), makes a coverage report, and builds and tests the README's
 build with clang (`ci/run.sh clang`).
 
@@ -87,6 +88,7 @@ ci/run.sh build valgrind              # NGINX=stable, oldest or angie for anothe
 ci/run.sh asan
 FUZZ_SECONDS=3600 ci/run.sh fuzz
 gh workflow run ci-deep.yml --ref <branch>                  # every part
+gh workflow run ci-deep.yml --ref <branch> -f part=build-test # full tests on all four servers
 gh workflow run ci-deep.yml --ref <branch> -f part=valgrind # one part: or asan
 gh workflow run ci-deep.yml --ref <branch> -f part=fuzz -f fuzz_seconds=600
 ```
@@ -102,12 +104,12 @@ Bump versions (`bump.yml`) runs weekly: it checks the dependencies against new
 security advisories, and opens a pull request with newer versions of nginx, Angie,
 actions and linters, which merges by itself when the required checks are green. Newer
 crates come in a second pull request, which never merges by itself. When a
-scheduled run of CI Deep, CodeQL or Bump versions fails, an issue is opened, or the
+scheduled run of CI Deep or Bump versions fails, an issue is opened, or the
 open one gets a comment.
 
-Known limit: Valgrind, ASan and fuzzing are not among those checks, so the pull request
-of the weekly bump merges without them. A fault that only they see can be on `master`
-until the next CI Deep.
+The weekly bump can merge after the mainline checks. Regressions that only the
+compatibility servers or other Deep checks detect can reach `master` before the
+next CI Deep.
 
 The bump takes a new nginx or Angie only with a good PGP signature by a key in
 `.github/scripts/release-keys/`. When a project signs with another key, the run fails:

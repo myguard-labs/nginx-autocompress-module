@@ -13,12 +13,14 @@ See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
 [Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
 [Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
 
-- Pull request CI runs [build and test](.github/workflows/build-test.yml),
-  [lint](.github/workflows/lint.yml), [security scanners](.github/workflows/security-scanners.yml)
-  and [CodeQL](.github/workflows/codeql.yml). Open the CI badge and select a run
+- Pull request CI runs [build and test on nginx mainline](.github/workflows/build-test.yml),
+  [lint](.github/workflows/lint.yml) and [security scanners](.github/workflows/security-scanners.yml).
+  Open the CI badge and select a run
   to see the individual job results.
-- [CI Deep](.github/workflows/ci-deep.yml) adds [fuzzing](.github/workflows/fuzzing.yml),
-  [Valgrind](.github/workflows/valgrind.yml) and [AddressSanitizer](.github/workflows/asan.yml).
+- [CI Deep](.github/workflows/ci-deep.yml) runs the full suites on mainline, stable,
+  the oldest supported nginx and Angie. It adds [CodeQL](.github/workflows/codeql.yml),
+  [fuzzing](.github/workflows/fuzzing.yml), [Valgrind](.github/workflows/valgrind.yml)
+  and [AddressSanitizer](.github/workflows/asan.yml).
   [Bump versions](.github/workflows/bump.yml) maintains the CI version pins.
 
 nginx already has gzip. What it does not have is a tiny committee that checks
