@@ -220,6 +220,27 @@ for contexts, defaults and coexistence rules.
   you expect this filter to compress it. An upstream
   `Content-Encoding` is left alone.
 
+### Response eligibility and upstream compression
+
+#### An upstream that compresses by itself
+
+If you want this filter to compress a proxied response, configure the upstream
+to send a plain body. The upstream may still choose a coding even when the
+request omits `Accept-Encoding`; check that its response has no
+`Content-Encoding` header. A `proxy_set_header` in a block replaces inherited
+header settings as a group, so repeat any settings the location needs.
+
+```nginx
+location / {
+    proxy_set_header Host $host;
+    proxy_set_header Accept-Encoding "";
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+Preserve signed request headers, including `Host` and `Accept-Encoding` when
+they are part of the signature; adapt this example to the signing scheme.
+
 The [configuration reference and behavior details](docs/README.md) cover
 inheritance, cache keys, dictionaries, static files, logs, the breach guard,
 limits and test evidence. Read it before deploying a configuration assembled
@@ -232,12 +253,17 @@ For dictionary-compressed Zstandard, preserve `Available-Dictionary` and
 cache serves both secure and insecure transport, keep their dictionary variants
 separate. Legacy `zstd_dict_file` with `zstd_dict_file_unsafe on;` requires
 clients to have the same pre-shared dictionary. See the [dictionary configuration](docs/README.md#dictionaries)
-for transport, publishing and selection requirements. If a trusted proxy
-terminates TLS, enable `zstd_dcz_assume_secure_transport on;` only when every
-client path to that nginx listener uses TLS up to the proxy. Otherwise nginx
-must see TLS itself before the module will use a negotiated `dcz` dictionary.
+for transport, publishing and selection requirements.
+nginx checks TLS on the connection it receives. Use
+`zstd_dcz_assume_secure_transport on;`
+only when all traffic on that listener reached a trusted proxy over TLS. If a
+proxy sends both HTTP and HTTPS clients to nginx over TLS, keep dictionary
+compression disabled on the shared listener or route the HTTPS traffic to a
+separate listener.
 
-## Secrets in compressed pages
+## Sensitive routes
+
+### Secrets in compressed pages
 
 When using Cache Turbo, `autocompress on;` also respects Cache Turbo's
 per-response compression policy. Eligible public responses use the normal
@@ -289,25 +315,6 @@ eligible secure `dcz` negotiation with a matching `Available-Dictionary` as
 described above. Check the expected successful status and intended page body,
 and verify that the response has no `Content-Encoding` header.
 See the [guard details](docs/README.md#logs-and-the-breach-guard).
-
-### An upstream that compresses by itself
-
-If you want this filter to compress a proxied response, configure the upstream
-to send a plain body. The upstream may still choose a coding even when the
-request omits `Accept-Encoding`; check that its response has no
-`Content-Encoding` header. A `proxy_set_header` in a block replaces inherited
-header settings as a group, so repeat any settings the location needs.
-
-```nginx
-location / {
-    proxy_set_header Host $host;
-    proxy_set_header Accept-Encoding "";
-    proxy_pass http://127.0.0.1:8080;
-}
-```
-
-Preserve signed request headers, including `Host` and `Accept-Encoding` when
-they are part of the signature; adapt this example to the signing scheme.
 
 ## Performance
 
