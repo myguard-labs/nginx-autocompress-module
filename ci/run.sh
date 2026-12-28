@@ -162,6 +162,7 @@ stage_test() {
         parts+=("env CODING=${name%:*} python3 ci/t/test_${name#*:}.py")
     done
     parts+=("python3 ci/tools/test_memcheck_env.py")
+    parts+=("python3 ci/t/test_cdn_check.py")
     # After memory, which is the longest.
     parts=("${parts[0]}" "${beside[@]/#/stage_}" "${parts[@]:1}")
     beside=()
