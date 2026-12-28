@@ -404,6 +404,9 @@ Explicit tuning settings from the recognized list are ignored in automatic mode 
 startup. Some names such as `gzip_vary` and `brotli_buffers` have their own compatibility semantics.
 In gzip-only mode, nginx presents its explicit level 1 the same way it presents the default. The module uses
 zlib-ng level 1 when it knows before starting compression that the body is at most 1 KiB. Otherwise it uses level 2.
+On nginx builds that provide `gzip_hash` and `postpone_gzipping`, existing
+configurations can still use those directives. They have no effect on the
+module's gzip compression or buffering.
 
 #### Logs and the BREACH guard
 
