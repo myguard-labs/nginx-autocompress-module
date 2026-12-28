@@ -5,7 +5,7 @@
 //! ci/unit/src/dictionary.rs has those of the compressor.
 
 use std::fs::{self, File, Permissions};
-use std::os::unix::fs::{PermissionsExt, chown, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -412,10 +412,17 @@ fn a_strict_path_has_nothing_that_others_can_change() {
         open("/a/b/c/file", us).unwrap();
     } else {
         let process = std::process::id();
-        let root = File::open("/").unwrap();
-        let status = format!("/proc/{process}/status");
+        let proc = File::open("/proc").unwrap();
+        let proc_owner = proc.metadata().unwrap().uid();
+        // User namespaces can map the mount's owner to an overflow UID.
+        let starter = if proc_owner == 0 { us + 1 } else { proc_owner };
+        assert_ne!(
+            starter, us,
+            "the process directory must have a different owner"
+        );
+        let status = format!("/{process}/status");
         let theirs = format!("\"{process}\" belongs to user {us}, and not to root");
-        let result = open_strictly(root, Path::new(&status), us + 1).map(drop);
+        let result = open_strictly(proc, Path::new(&status), starter).map(drop);
         refused(result, &[&theirs]);
     }
 
