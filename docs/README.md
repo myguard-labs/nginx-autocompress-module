@@ -497,6 +497,7 @@ establishes a particular behavior.
 | Cache Turbo policy, compression filter order, and startup and reload notices | `test_cache_turbo.py` |
 | Packaged configuration recipes and virtual host routing | `test_readme.py` |
 | Legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
+| Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
@@ -586,6 +587,7 @@ These scripts are in `ci/tools/`.
 | --- | --- |
 | Environment and dependency setup | `env.sh`, `versions-env.sh`, `install-tools.sh` |
 | Build and symbols | `build-nginx.sh`, `build-filter.sh`, `build-comparison.sh`, `check-symbols.sh` |
+| Coverage builds and source maps | `coverage.sh`, `coverage.py` |
 | Memory checking and choice table | `memcheck.py`, `cost-table.py` |
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |

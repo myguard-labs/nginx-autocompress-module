@@ -282,6 +282,26 @@ void *dlopen(const char *path, int flags) {
 """
 
 
+# A loadable module with the same server ABI and a different identity.
+OTHER_MODULE_SOURCE = """
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
+
+static ngx_http_module_t other_context = {0};
+static ngx_module_t other = {
+    NGX_MODULE_V1,
+    &other_context, NULL, NGX_HTTP_MODULE,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NGX_MODULE_V1_PADDING
+};
+
+ngx_module_t *ngx_modules[] = { &other, NULL };
+char *ngx_module_names[] = { "ngx_http_unrelated_test_module", NULL };
+char *ngx_module_order[] = { NULL };
+"""
+
+
 # Each case consists of the same statements sent to nginx -t.
 DIRECTIVE_CASES = [
     *((((name, good[0]),)) for name, (_, good, _) in test_legacy.DIRECTIVES.items() if good),
@@ -309,9 +329,8 @@ class DirectiveCoverage(unittest.TestCase):
         cls.work = tempfile.TemporaryDirectory(prefix="autocompress-directives-")
         cls.addClassCleanup(cls.work.cleanup)
         work = Path.cwd().joinpath(cls.work.name)
-        source = work / "probe.c"
         cls.probe = work / "probe.so"
-        source.write_text(PROBE_SOURCE, encoding="utf-8")
+        cls.other_module = work / "other.so"
         objs = Path.cwd().joinpath(os.environ["NGINX_BUILD_DIR"])
         makefile = (objs / "Makefile").read_text(encoding="utf-8")
         match = re.search(r"^ALL_INCS = ((?:.*\\\n)*.*)", makefile, re.MULTILINE)
@@ -319,23 +338,29 @@ class DirectiveCoverage(unittest.TestCase):
             raise AssertionError("nginx build does not expose ALL_INCS")
         includes = shlex.split(match[1].replace("\\\n", " "), comments=True)
         compiler = shlex.split(os.environ.get("CC", "cc"))
-        subprocess.run(
-            [
-                *compiler,
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-shared",
-                "-fPIC",
-                *includes,
-                "-o",
-                cls.probe,
-                source,
-                "-ldl",
-            ],
-            cwd=objs.parent,
-            check=True,
-        )
+        for library, text, libs in (
+            (cls.probe, PROBE_SOURCE, ["-ldl"]),
+            (cls.other_module, OTHER_MODULE_SOURCE, []),
+        ):
+            source = library.with_suffix(".c")
+            source.write_text(text, encoding="utf-8")
+            subprocess.run(
+                [
+                    *compiler,
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-shared",
+                    "-fPIC",
+                    *includes,
+                    "-o",
+                    library,
+                    source,
+                    *libs,
+                ],
+                cwd=objs.parent,
+                check=True,
+            )
 
     def inventory(self, module, preload=None):
         work = Path.cwd().joinpath(self.work.name)
@@ -459,6 +484,10 @@ class DirectiveCoverage(unittest.TestCase):
             AssertionError, "unexpected module: ngx_http_zstd_filter_module"
         ):
             self.inventory(test_coexist.ZSTD_SO)
+        with self.assertRaisesRegex(
+            AssertionError, "unexpected module: ngx_http_unrelated_test_module$"
+        ):
+            self.inventory(self.other_module)
         production = Path.cwd().joinpath(MODULE_SO)
         testing = production.parent / "testing" / production.name
         with self.assertRaisesRegex(AssertionError, "test directive in production module"):
