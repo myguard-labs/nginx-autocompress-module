@@ -51,6 +51,35 @@ as a run of its own. It also compares with nginx that has the zlib-ng patch
 (`ci/run.sh comparison`), makes a coverage report, and builds and tests the README's
 build with clang (`ci/run.sh clang`).
 
+The coverage artifact contains per-file line and branch counts and uncovered
+locations for the unit tests and real-server requests. Full request suites run
+with the default codecs on each supported server. On nginx mainline, focused
+unit and real-server tests also cover the single-codec and minimal builds.
+Reports identify the exact source files, server and module builds, and
+distinguish the release-feature module from the module with `test-directive`.
+The latter can map test-only code such as `src/forced.rs`.
+Each run captures the commit, owned source hashes and checked-in build input
+hashes before building. Build inputs cover Cargo manifests, the lockfile and
+Cargo config, the pinned tool versions, CI and build scripts, and tracked
+fixtures for the measured suites. Collection rejects changes to that snapshot,
+and the union requires matching source and build input identities.
+
+Coverage uses the pinned nightly's LLVM tools for Rust branches and GCC/gcov for
+`src/request.c`. The reports count unique mapped source lines. LLVM's summary
+uses function mappings, which can give it a different line total. The reports
+include only mapped `src/` code. A location can be absent from a profile when it
+was not compiled. The union combines matching Rust source spans and C
+control-flow mappings. It counts a location as covered if any contributing
+profile hit it. Files without a compatible branch mapping retain separate branch
+entries.
+
+After installing the pinned nightly and its `llvm-tools` component, run the
+focused smoke below. It writes reports to `target/coverage-smoke/`.
+
+```sh
+COVERAGE_SMOKE=1 NGINX=stable ci/run.sh coverage
+```
+
 To run the long tests by hand, locally or on GitHub:
 
 ```sh

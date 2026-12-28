@@ -23,6 +23,19 @@ fn main() {
         .file("src/request.c")
         .includes(include)
         .flags(defines());
+    println!("cargo::rerun-if-env-changed=AUTOCOMPRESS_GCOV");
+    if env::var_os("AUTOCOMPRESS_GCOV").as_deref() == Some(OsStr::new("1")) {
+        assert!(
+            build.get_compiler().is_like_gnu(),
+            "coverage needs GCC and its gcov"
+        );
+        build.flags([
+            "--coverage",
+            "-fprofile-abs-path",
+            "-fprofile-update=atomic",
+        ]);
+        println!("cargo::rustc-link-arg-cdylib=-lgcov");
+    }
     build.compile("autocompress_request");
     // A module may have undefined symbols, so the linker accepts one without src/request.c
     // or a compressor, which nginx then cannot load.

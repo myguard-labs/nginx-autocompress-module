@@ -183,17 +183,27 @@ jobs:
     needs: [build-test, security, comparison]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'coverage') }}
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ./ci/tools/install-tools.sh packages llvm
-      - run: ./ci/run.sh build coverage
+      - run: ./ci/tools/install-tools.sh packages stable nightly
+      - name: Collect coverage and combine compatible source maps
+        shell: bash
+        run: |
+          source ci/tools/env.sh
+          rustup component add llvm-tools --toolchain "$RUST_NIGHTLY"
+          for server in mainline stable oldest angie; do
+            export NGINX="$server"
+            ./ci/run.sh coverage
+          done
+          python3 ci/tools/coverage.py union target/coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
-          path: target/coverage/*.txt
+          path: target/coverage/**/*.json
+          if-no-files-found: error
           retention-days: 90
       - name: The README's build with clang
         run: ./ci/run.sh clang
