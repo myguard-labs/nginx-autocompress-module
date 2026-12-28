@@ -374,6 +374,10 @@ class CompressionOwnership(Case):
                 location /auto/gzip-off/ {{ gzip off; alias {root}/; }}
                 location /auto/br-off/ {{ brotli off; alias {root}/; }}
                 location /auto/zstd-off/ {{ zstd off; alias {root}/; }}
+                location /auto/gzip-only/ {{
+                    alias {root}/; autocompress_codings gzip;
+                    location /auto/gzip-only/reset/ {{ alias {root}/; autocompress_codings all; }}
+                }}
                 location /auto/br-types/ {{ brotli_types application/octet-stream; alias {root}/; }}
                 location /auto/zstd-limit/ {{ zstd_max_length 1k; alias {root}/; }}
                 location /auto/zstd-bypass/ {{
@@ -486,6 +490,20 @@ class CompressionOwnership(Case):
                         self.assertNotRegex(
                             "\n".join(server.module_log(start)), r"compressor (?:created|reused)"
                         )
+
+    def test_coding_switches_suppress_competing_filters(self):
+        for modules, server in zip(self.orders, self.servers, strict=True):
+            for coding in ("br", "zstd"):
+                with self.subTest(order=modules, coding=coding):
+                    path = "/auto/gzip-only/"
+                    headers = {"Accept-Encoding": coding}
+                    self.plain(fetch(server.port, f"{path}page.html", headers), LINES, varies=True)
+                    self.compressed_by(
+                        server, f"{path}reset/page.html", coding, coding, autocompress=True
+                    )
+            self.compressed_by(
+                server, "/auto/gzip-only/page.html", "gzip", "gzip", autocompress=True
+            )
 
     def test_static_and_upstream_encodings(self):
         for modules, server in zip(self.orders, self.servers, strict=True):

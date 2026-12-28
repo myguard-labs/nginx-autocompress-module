@@ -224,9 +224,10 @@ The ranges and admission paths below describe this implementation.
 | Encoder reuse | Yes, when safe to reset | Yes, when safe to reset | A fresh encoder per response |
 
 These are range bounds. The adaptive table uses measured choices within those bounds. Brotli and zstd encoders
-are optional Cargo features, both enabled by default. A build without an encoder excludes it from the default
-offer, rejects it in `autocompress_codings` and rejects enabling that encoder through the module in legacy
-mode. The static content handler serves precompressed bytes and needs no encoder for those files.
+are optional Cargo features, both enabled by default. A build without an encoder excludes its codings from
+the default offer and rejects positive names for them in `autocompress_codings`. It also rejects enabling
+that encoder through the module in legacy mode. The static content handler serves precompressed bytes and
+needs no encoder for those files.
 
 There is one encoder accounting budget per worker. `autocompress_memory` is set in `http`, defaults to
 64 MiB, and accepts a minimum of 1 MiB. It covers reservations and encoder memory rather than everything the
@@ -315,7 +316,7 @@ http {
         text/javascript js;
     }
     autocompress on;
-    autocompress_codings zstd br gzip deflate;
+    autocompress_codings all;
     server {
         listen 127.0.0.1:8080;
         root /srv/www;
@@ -333,12 +334,28 @@ http {
 | Directive | Where and what it changes |
 | --- | --- |
 | `autocompress` | `http`, `server`, `location`, or `if` in a location. `on` enables adaptive selection. `off` returns the location to its independently enabled gzip, Brotli and zstd filters. |
-| `autocompress_codings` | `http`, `server` or `location`. Restricts the offered list. The default order is `zstd br gzip deflate`, limited to built-in encoders. Order is a near-tie decision. |
+| `autocompress_codings` | `http`, `server` or `location`. Selects dynamic codings in adaptive mode. An unset child inherits its parent's selection. |
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
 | `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
+
+An unset directive at `http` scope has the same effect as `all`. This enables every built-in coding,
+with plain codings in `zstd br gzip deflate` order and `dcz` for eligible requests. Start with `all`
+and append exclusions such as `all -br -dcz`. An exclusion may name an encoder absent from the build.
+A positive allowlist keeps its configured order for near-ties among the plain codings. For compatibility,
+`zstd` in an allowlist also permits `dcz` unless the list includes `-dcz`. A positive `dcz` can appear
+on its own or with other codings. Eligible `dcz` keeps its existing priority when it ties the highest
+client weight among the offered codings. `all -zstd` allows `dcz` while `all -zstd -dcz` omits both.
+Unknown names, duplicate or conflicting switches, and positive names after `all` are configuration errors.
+
+An explicit child `all` replaces its inherited coding list. Build availability,
+legacy opt-outs, `autocompress_bypass`, and request and response eligibility
+still apply. If no static handler serves an accepted sidecar, a client that
+accepts only an excluded coding and permits identity gets a plain response. With
+`autocompress off`, the legacy filters follow their own settings. The `*_static`
+directives continue to select precompressed files independently.
 
 #### Compatibility with nginx, Brotli and zstd settings
 
@@ -348,8 +365,9 @@ Brotli or zstd filter is enabled through this module. `On` uses the adaptive sel
 module leaves an old filter's coding, directives and variables with that filter if it is loaded separately.
 The startup log identifies it.
 
-In automatic mode, a child `gzip off` excludes all dynamic codings handled here. A child `brotli off` or
-`zstd off` excludes just that coding. A same-block `autocompress on` takes precedence over a legacy
+In automatic mode, a child `gzip off` excludes all dynamic codings handled here. A child `brotli off`
+excludes `br`, and a child `zstd off` excludes plain zstd and `dcz`. A same-block
+`autocompress on` takes precedence over a legacy
 `off`. See `test_legacy.py` for inheritance, re-enabling in a deeper
 location and coexistence. With `autocompress off` the legacy switches can still enable compression.
 
@@ -480,7 +498,8 @@ loading dictionaries. By default supplied hashes are verified. Enable trusted ha
 with supplied hashes only when a trusted process has already verified them. Trusting a wrong hash can give
 clients undecodable responses.
 With `zstd_static_dict_bypass` enabled, a dcz-eligible request skips Brotli and zstd sidecars; `gzip_static`
-can still serve a gzip sidecar under the gzip selection rules described above. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
+can still serve a gzip sidecar under the gzip selection rules described above. If adaptive coding switches
+disable `dcz`, dictionary bypass does not apply. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
 configuration, request admission, reload and TLS cases.
 
 ### Build and platform limits

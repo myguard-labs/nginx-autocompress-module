@@ -22,6 +22,7 @@ from harness import (
     Upstream,
     connect,
     fetch,
+    free_port,
     gunzip,
     read_all,
     wait_for,
@@ -94,7 +95,7 @@ def headers_of(accept, available=(), site=None):
 class Case(unittest.TestCase):
     def dcz(self, response, dictionary=DICTIONARY, name=None):
         self.assertEqual(response.status, 200)
-        self.assertEqual(response.headers["content-encoding"], "dcz")
+        self.assertEqual(response.headers.get("content-encoding"), "dcz")
         body = response.body
         self.assertEqual(body[:40], MAGIC + (name or hashlib.sha256(dictionary).digest()))
         self.assertTrue(unzstd(body, dictionary) == PAGE)
@@ -264,6 +265,103 @@ class Dcz(Case):
                     )
 
 
+class CodingVhosts(Nginx):
+    def _config(self, *args):
+        self.second_port = free_port()
+        return super()._config(*args).replace("SECOND_PORT", str(self.second_port))
+
+
+class CodingSwitches(Case):
+    @classmethod
+    def setUpClass(cls):
+        root = web_root({"a.dict": DICTIONARY, "page.html": PAGE}, cls.addClassCleanup)
+        dictionary = f"zstd_dcz_dict_file {root}/a.dict; zstd_dcz_assume_secure_transport on;"
+        cls.nginx = CodingVhosts(
+            f"""
+            {dictionary}
+            location /reset/ {{ alias {root}/; autocompress_codings all; }}
+            location /old-list/ {{ alias {root}/; autocompress_codings zstd; }}
+            location /no-both/ {{ alias {root}/; autocompress_codings all -zstd -dcz; }}
+            location /no-zstd/ {{ alias {root}/; autocompress_codings all -zstd; }}
+            location /legacy-off/ {{
+                alias {root}/; zstd off; autocompress_codings all;
+            }}
+            location /legacy-mode/ {{
+                alias {root}/; zstd on; autocompress off; autocompress_codings gzip;
+            }}
+            """,
+            root,
+            cls.addClassCleanup,
+            outer=f"""
+            autocompress on;
+            autocompress_codings zstd -dcz;
+            server {{
+                listen 127.0.0.1:SECOND_PORT;
+                autocompress_codings dcz;
+                location /dictionary/ {{ alias {root}/; {dictionary} }}
+                location /empty/ {{
+                    alias {root}/; {dictionary} autocompress_codings all -zstd -br -gzip -deflate -dcz;
+                }}
+            }}
+            """,
+        )
+
+    def request(self, path, accept, available=(HAS,), second=False):
+        port = self.nginx.second_port if second else self.nginx.port
+        return fetch(port, path, headers_of(accept, available))
+
+    def test_inheritance_reset_and_legacy(self):
+        for path, coding in (
+            ("/page.html", None),
+            ("/reset/page.html", "dcz"),
+            ("/old-list/page.html", "dcz"),
+            ("/no-both/page.html", None),
+            ("/legacy-off/page.html", None),
+            ("/legacy-mode/page.html", "dcz"),
+        ):
+            with self.subTest(path):
+                response = self.request(path, "dcz")
+                if coding == "dcz":
+                    self.dcz(response)
+                    self.assertIn(VARY, vary_of(response))
+                else:
+                    self.ordinary(response, None)
+                    self.assertNotIn(VARY, vary_of(response))
+        self.ordinary(self.request("/page.html", "zstd, dcz"), "zstd")
+        self.ordinary(self.request("/no-both/page.html", "zstd, dcz"), None)
+        self.ordinary(self.request("/legacy-off/page.html", "zstd, dcz"), None)
+
+    def test_dcz_without_plain_zstd(self):
+        path = "/dictionary/page.html"
+        self.dcz(self.request(path, "dcz", second=True))
+        self.dcz(self.request(path, "zstd, dcz;q=0.1", second=True))
+        for accept, available in (
+            ("zstd", (HAS,)),
+            ("dcz;q=0", (HAS,)),
+            ("dcz;q=0.5, identity;q=0.6", (HAS,)),
+            ("dcz", ()),
+            ("dcz", (named(OTHER),)),
+        ):
+            with self.subTest(accept=accept, available=available):
+                response = self.request(path, accept, available, second=True)
+                self.ordinary(response, None)
+                self.assertIn(VARY, vary_of(response))
+        for path in ("/page.html", "/empty/page.html"):
+            with self.subTest(path):
+                response = self.request(path, "dcz", second=True)
+                self.ordinary(response, None)
+                self.assertNotIn(VARY, vary_of(response))
+        self.like_its_304(
+            self.nginx.second_port, "/dictionary/page.html", headers_of("dcz", [HAS]), "dcz", True
+        )
+
+    def test_dcz_competes_with_enabled_weights(self):
+        path = "/no-zstd/page.html"
+        self.dcz(self.request(path, "zstd, dcz;q=0.7, gzip;q=0.7"))
+        self.ordinary(self.request(path, "dcz;q=0.7, gzip;q=0.8"), "gzip")
+        self.ordinary(self.request(path, "dcz, gzip;q=0.1", (named(OTHER),)), "gzip")
+
+
 class Plain(Case):
     def test_only_where_zstd_is_on(self):
         """Fails if a page gets the dictionary where "zstd on" does not ask for it, or not where
@@ -316,6 +414,10 @@ class ProxyCache(Case):
             expires 10m;
             location /auto/ {{ alias {root}/; autocompress on; {files} }}
             location /old/ {{ alias {root}/; zstd on; {files} }}
+            location /dcz-only/ {{ alias {root}/; autocompress on; autocompress_codings dcz; {files} }}
+            location /zstd-only/ {{
+                alias {root}/; autocompress on; autocompress_codings zstd -dcz; {files}
+            }}
             """,
             root,
             cls.addClassCleanup,
@@ -359,6 +461,26 @@ class ProxyCache(Case):
 
     def test_the_client_with_the_dictionary_last(self):
         self.run_order("old", list(reversed(self.CLIENTS)))
+
+    def test_cache_with_either_zstd_coding_disabled(self):
+        for path, current, stale, stale_first in (
+            ("dcz-only", "dcz", None, "MISS"),
+            ("zstd-only", "zstd", "zstd", "HIT"),
+        ):
+            for available, coding, status in (
+                (HAS, current, "MISS"),
+                (named(OTHER), stale, stale_first),
+                (HAS, current, "HIT"),
+                (named(OTHER), stale, "HIT"),
+            ):
+                with self.subTest(path=path, available=available, status=status):
+                    headers = headers_of("zstd, dcz", [available])
+                    response = fetch(self.nginx.port, f"/{path}/page.html", headers)
+                    self.assertEqual(response.headers["x-cache"], status)
+                    if coding == "dcz":
+                        self.dcz(response)
+                    else:
+                        self.ordinary(response, coding)
 
 
 def reload(nginx):
@@ -771,6 +893,8 @@ class StaticDictionaryBypass(Case):
             zstd_static_dict_bypass on;
             location /off/ {{ {sidecars} {dictionary} zstd_static_dict_bypass off; }}
             location /on/ {{ {sidecars} {dictionary} autocompress_bypass $arg_plain; }}
+            location /no-dcz/ {{ {sidecars} {dictionary} autocompress_codings all -zstd -dcz; }}
+            location /dcz-only/ {{ {sidecars} {dictionary} autocompress_codings dcz; }}
             location /on-gzip/ {{ {sidecars} {dictionary} gzip_static on; }}
             location /always/ {{ {sidecars} {dictionary} gzip_static always; }}
             location /no-dictionary/ {{ {sidecars} gzip_static on; }}
@@ -802,6 +926,12 @@ class StaticDictionaryBypass(Case):
 
     def test_enabled_match_reaches_dictionary_filter(self):
         self.dcz(self.request("/on/page.html"))
+
+    def test_dictionary_switch_controls_static_bypass(self):
+        self.dcz(self.request("/dcz-only/page.html"))
+        response = self.request("/no-dcz/page.html")
+        self.static_zstd(response)
+        self.assertNotIn(VARY, vary_of(response))
 
     def test_enabled_match_keeps_stock_gzip_admission_and_etag(self):
         self.stock_gzip(self.request("/on-gzip/page.html"), self.request("/stock/page.html"))
