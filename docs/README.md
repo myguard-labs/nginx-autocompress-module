@@ -417,6 +417,25 @@ The module provides `$autocompress_coding`, `$autocompress_level`, `$autocompres
 encoder facts. Legacy variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and
 `$zstd_bytes_out`; dictionary variables include `$zstd_dcz_dicts_hashed` and `$zstd_dcz_dict_hit`.
 
+For example, define this format in `http` and select it with `access_log`:
+
+```nginx
+# Autocompress JSON access log format
+log_format autocompress_json escape=json
+    '{"coding":"$autocompress_coding",'
+    '"level":"$autocompress_level",'
+    '"step":"$autocompress_step",'
+    '"bytes_in":"$autocompress_bytes_in",'
+    '"bytes_out":"$autocompress_bytes_out",'
+    '"reason":"$autocompress_reason"}';
+```
+
+All values are JSON strings. With `escape=json`, nginx writes an unavailable
+variable as an empty string. A `HEAD` response can advertise a coding without
+running an encoder, so its encoder fields are empty. Select the format on an
+access log, for example
+`access_log /var/log/nginx/autocompress.json autocompress_json;`.
+
 The guard defaults to on in adaptive mode and off in legacy modes. It suppresses dynamic compression for a
 request with `Cookie` or `Authorization` unless exactly one `Sec-Fetch-Site` field has the exact value
 `same-origin` or `none`. It uses the main request's headers and applies to the codings the module handles,
