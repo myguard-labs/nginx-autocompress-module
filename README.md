@@ -3,6 +3,15 @@
 ## Project checks
 
 [![CI status](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
+[![Build and test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
+[![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
+[![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
+[![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
+
+See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
+[CI Deep](.github/workflows/ci-deep.yml), [CodeQL](.github/workflows/codeql.yml),
+[Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
+[Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
 
 - Pull request CI runs [build and test](.github/workflows/build-test.yml),
   [lint](.github/workflows/lint.yml), [security scanners](.github/workflows/security-scanners.yml)
