@@ -6,7 +6,7 @@ import re
 import signal
 import subprocess
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import harness
@@ -24,6 +24,10 @@ PART = b"<b>included</b>\n"
 # Built by ci/tools/build-filter.sh brotli.
 BROTLI_SO = os.environ.get("BROTLI_SO") or str(
     Path(__file__).resolve().parents[2] / ".build/brotli/ngx_http_brotli_filter_module.so"
+)
+# Built by ci/tools/build-filter.sh incompatible.
+INCOMPATIBLE_SO = str(
+    Path(__file__).resolve().parents[2] / ".build/incompatible/ngx_http_zstd_filter_module.so"
 )
 MANY = 1 << 20
 
@@ -59,6 +63,17 @@ def load_order(*modules):
         yield
     finally:
         harness.MODULE_SO = previous
+
+
+def config_test(work, config, log, *, check=False):
+    return subprocess.run(
+        [harness.NGINX_BIN, "-t", "-p", work, "-c", config, "-e", log],
+        env={name: value for name, value in os.environ.items() if name != "NGINX"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=check,
+    )
 
 
 class Case(unittest.TestCase):
@@ -318,13 +333,7 @@ class DescriptorCompatibility(unittest.TestCase):
                     "zstd on; zstd_min_length; zstd_bypass_vary;\n"
                     "} } }\n"
                 )
-                check = subprocess.run(
-                    [harness.NGINX_BIN, "-t", "-p", work, "-c", config, "-e", "stderr"],
-                    env={name: value for name, value in os.environ.items() if name != "NGINX"},
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                check = config_test(work, config, "stderr")
                 self.assertEqual(check.returncode, status, check.stderr)
                 if status:
                     self.assertRegex(
@@ -599,13 +608,7 @@ class CompressionOwnership(Case):
             .replace(str(nginx.log), str(test_log))
             .replace("nginx.pid;", "validate.pid;")
         )
-        result = subprocess.run(
-            [harness.NGINX_BIN, "-t", "-p", nginx.work, "-c", test_config, "-e", test_log],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
+        result = config_test(nginx.work, test_config, test_log, check=True)
         self.assertNotIn(
             self.SUPPRESSION_NOTICE, result.stdout + result.stderr + test_log.read_text()
         )
@@ -615,21 +618,31 @@ class CompressionOwnership(Case):
         config = nginx.work / "no-http.conf"
         pid = nginx.work / "no-http.pid"
         config.write_text(
-            f"load_module {harness.MODULE_SO};\ndaemon off;\nmaster_process off;\n"
+            f"load_module {harness.MODULE_SO};\ndaemon off;\n"
             f"pid {pid};\nerror_log stderr notice;\nevents {{}}\n"
         )
         command = [harness.NGINX_BIN, "-p", nginx.work, "-c", config, "-e", "stderr"]
-        with subprocess.Popen(command, stderr=subprocess.PIPE, text=True) as process:
+        log_path = nginx.work / "no-http.log"
+        with (
+            log_path.open("w") as stderr,
+            subprocess.Popen(command, stderr=stderr, start_new_session=True) as process,
+        ):
             try:
-                wait_for(pid.exists, "the process with no http block")
+                wait_for(
+                    lambda: pid.exists() and "start worker process " in log_path.read_text(),
+                    "a worker in the process with no http block",
+                )
             finally:
                 process.terminate()
                 try:
-                    _, log = process.communicate(timeout=10)
+                    process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
                     raise
+        log = log_path.read_text()
         self.assertEqual(process.returncode, 0, log)
+        self.assertRegex(log, r"worker process \d+ exited with code 0")
         self.assertNotIn(self.SUPPRESSION_NOTICE, log)
 
     def test_rejected_reload_keeps_legacy_owner(self):
@@ -675,11 +688,22 @@ class CompressionOwnership(Case):
         self.compressed_by(nginx, "/page.html", weighted, "gzip", autocompress=True)
         self.assert_suppression_notices(nginx, self.FILTERS, start=start)
 
+    def start_with_disabled_incompatible_filter(self):
+        with load_order(INCOMPATIBLE_SO, BROTLI_SO, harness.MODULE_SO):
+            return TwoWorkerNginx(
+                "autocompress off;", self.root, self.addCleanup, outer="brotli on;"
+            )
+
+    def test_incompatible_filter_config_test_when_disabled(self):
+        nginx = self.start_with_disabled_incompatible_filter()
+        check = config_test(nginx.work, nginx.work / "nginx.conf", "stderr")
+        self.assertEqual(check.returncode, 0, check.stderr)
+
     def test_incompatible_filter_rejected_on_reload(self):
-        fixture = (
-            Path(__file__).resolve().parents[2]
-            / ".build/incompatible/ngx_http_zstd_filter_module.so"
-        )
+        # The live control also runs under the memory checker and frees its pool on shutdown.
+        control = self.start_with_disabled_incompatible_filter()
+        self.compressed_by(control, "/page.html", "br", "br", autocompress=False)
+        self.assert_suppression_notices(control, ())
         with load_order(BROTLI_SO, harness.MODULE_SO):
             nginx = TwoWorkerNginx(
                 "autocompress off;", self.root, self.addCleanup, outer="brotli on;"
@@ -688,15 +712,7 @@ class CompressionOwnership(Case):
         self.compressed_by(nginx, "/page.html", "br", "br", autocompress=False)
         config = nginx.work / "nginx.conf"
         original = config.read_text()
-        legacy = f"load_module {fixture};\n" + original
-        config.write_text(legacy)
-        check = subprocess.run(
-            [harness.NGINX_BIN, "-t", "-p", str(nginx.work), "-c", str(config), "-e", "stderr"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(check.returncode, 0, check.stderr)
+        legacy = f"load_module {INCOMPATIBLE_SO};\n" + original
         previous = set(nginx.workers())
         start = len(nginx.log_text())
         config.write_text(legacy.replace("autocompress off;", "autocompress on;"))

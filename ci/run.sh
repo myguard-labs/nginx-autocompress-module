@@ -161,6 +161,7 @@ stage_test() {
     for name in "${CODED_TESTS[@]}"; do
         parts+=("env CODING=${name%:*} python3 ci/t/test_${name#*:}.py")
     done
+    parts+=("python3 ci/tools/test_memcheck_env.py")
     # After memory, which is the longest.
     parts=("${parts[0]}" "${beside[@]/#/stage_}" "${parts[@]:1}")
     beside=()

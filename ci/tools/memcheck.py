@@ -90,6 +90,10 @@ NATIVE_ONLY = {
     # Only the ordinary test stage builds the incompatible-order fixture. The
     # failed reload test still runs here and uses the incompatible fixture.
     "test_zstd_descriptor_compatibility",
+    # Successful nginx -t also leaves its configuration pool allocated. The
+    # startup notices and incompatible-filter live startup and reload still run here.
+    "test_config_test_does_not_log_suppression",
+    "test_incompatible_filter_config_test_when_disabled",
 }
 
 
@@ -183,10 +187,15 @@ def valgrind(nginx, logs):
         f"--log-file={logs}/%p.log",
         f"--suppressions={TOOLS / 'valgrind.supp'}",
     ]
+    return server_wrapper(logs, ["valgrind", *options, nginx]), {}
+
+
+def server_wrapper(logs, command):
+    """Keep the CI profile for tests, but not nginx's inherited-socket variable."""
     wrapper = logs / "nginx"
-    wrapper.write_text(f'#!/bin/sh\nexec {shlex.join(["valgrind", *options, nginx])} "$@"\n')
+    wrapper.write_text(f'#!/bin/sh\nunset NGINX\nexec {shlex.join(command)} "$@"\n')
     wrapper.chmod(0o700)
-    return wrapper, {}
+    return wrapper
 
 
 def asan(nginx, logs):
@@ -194,7 +203,7 @@ def asan(nginx, logs):
     for file in (nginx, os.environ["MODULE_SO"]):
         if b"__asan_init" not in Path(file).read_bytes():
             sys.exit(f"{file} is built without AddressSanitizer")
-    return nginx, {
+    return server_wrapper(logs, [nginx]), {
         "ASAN_OPTIONS": f"log_path={logs}/log:detect_stack_use_after_return=1",
         "LSAN_OPTIONS": f"suppressions={TOOLS / 'lsan.supp'}:print_suppressions=0",
     }
