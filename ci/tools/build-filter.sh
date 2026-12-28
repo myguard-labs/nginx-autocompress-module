@@ -2,7 +2,7 @@
 # Build the pinned zstd and brotli filters as dynamic modules for the test nginx, for
 # the coexistence tests. Needs ci/tools/build-nginx.sh first, and libzstd-dev for zstd.
 #
-#   ci/tools/build-filter.sh zstd|brotli|incompatible|incompatible-order...
+#   ci/tools/build-filter.sh zstd|brotli|cache-turbo|incompatible|incompatible-order...
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
@@ -16,6 +16,9 @@ BROTLI_COMMIT=53e0fb55f250f48fe80c0ddbf6c0f7103cdbaae1
 BROTLI_LIB_REPO=https://github.com/google/brotli
 BROTLI_LIB_COMMIT=db24a98aed38a16de78cc05ca15cdd8dc2a0d92d
 
+CACHE_TURBO_REPO=https://github.com/myguard-labs/nginx-cache-turbo-module
+CACHE_TURBO_COMMIT=a6b4d25b06c11f8ca64c8b4bffe695b8e295a34a
+
 # fetch <repository> <commit> <directory>
 fetch() {
     git init -q "$3"
@@ -23,8 +26,7 @@ fetch() {
     git -C "$3" checkout -q --detach FETCH_HEAD
 }
 
-# build_filter zstd|brotli|incompatible|incompatible-order. The subshell owns its
-# temporary build directory and cleanup trap.
+# Each subshell owns its temporary build directory and cleanup trap.
 build_filter() (
     name="$1"
     fixture=""
@@ -32,6 +34,7 @@ build_filter() (
     case "$name" in
         zstd) commits="$ZSTD_COMMIT" ;;
         brotli) commits="$BROTLI_COMMIT $BROTLI_LIB_COMMIT" ;;
+        cache-turbo) commits="$CACHE_TURBO_COMMIT"; so=ngx_http_cache_turbo_module.so ;;
         incompatible|incompatible-order)
             fixture="$ROOT/ci/fixtures/incompatible-zstd${name#incompatible}"
             commits="$(sha256sum "$fixture"/*)"
@@ -73,6 +76,8 @@ build_filter() (
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON >"$build/cmake.log"
         cmake --build "$lib/out" --parallel "$CARGO_BUILD_JOBS" --target brotlienc \
             >>"$build/cmake.log"
+    elif [ "$name" = cache-turbo ]; then
+        fetch "$CACHE_TURBO_REPO" "$CACHE_TURBO_COMMIT" "$build/src"
     else
         cp -R "$fixture" "$build/src"
     fi
@@ -80,11 +85,14 @@ build_filter() (
     configure_nginx "$NGINX_RELEASE" "$sha" "$build/nginx" "${args[@]}" \
         --add-dynamic-module="$build/src"
     make -C "$build/nginx" -j"$CARGO_BUILD_JOBS" modules >"$build/nginx/make.log"
+    if [ "$name" = cache-turbo ]; then
+        cp "$build/src/docs/autocompress.md" "$work/autocompress.md"
+    fi
     cp "$build/nginx/objs/$so" "$module"
     echo "$stamp" >"$work/.stamp"
 )
 
-[ "$#" -gt 0 ] || { echo "usage: $0 zstd|brotli|incompatible|incompatible-order..." >&2; exit 2; }
+[ "$#" -gt 0 ] || { echo "usage: $0 zstd|brotli|cache-turbo|incompatible|incompatible-order..." >&2; exit 2; }
 for name in "$@"; do
     build_filter "$name"
 done

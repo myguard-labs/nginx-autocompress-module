@@ -19,13 +19,18 @@ use core::ffi::{CStr, c_void};
 use core::ptr;
 
 use nginx_sys::{
-    NGX_ERROR, NGX_HTTP_MODULE, NGX_HTTP_NOT_MODIFIED, NGX_HTTP_OK, NGX_OK, ngx_conf_t,
-    ngx_http_module_t, ngx_http_output_header_filter_pt, ngx_http_request_t,
+    NGX_DECLINED, NGX_ERROR, NGX_HTTP_MODULE, NGX_HTTP_NOT_MODIFIED, NGX_HTTP_OK, NGX_OK,
+    ngx_conf_t, ngx_http_module_t, ngx_http_output_header_filter_pt, ngx_http_request_t,
     ngx_http_top_header_filter, ngx_int_t, ngx_module_t, ngx_str_t, ngx_uint_t, off_t,
 };
 
 unsafe extern "C" {
     fn autocompress_save_bypass_state(r: *mut ngx_http_request_t) -> *mut c_void;
+    fn autocompress_cache_turbo_page(
+        r: *mut ngx_http_request_t,
+        length: *mut off_t,
+        content_type: *mut ngx_str_t,
+    ) -> ngx_int_t;
     fn autocompress_probe_headers(
         r: *mut ngx_http_request_t,
         headers_filter: ngx_http_output_header_filter_pt,
@@ -202,15 +207,37 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // Nothing here can panic.
     unsafe {
         let input = &raw const (*r).headers_in;
-        if !((*input).if_none_match.is_null() && (*input).if_modified_since.is_null()) {
+        if (*r).headers_out.status == NGX_HTTP_NOT_MODIFIED as ngx_uint_t
+            || !((*input).if_none_match.is_null() && (*input).if_modified_since.is_null())
+        {
             let out = &raw const (*r).headers_out;
             let encoding = (*out).content_encoding;
             // A page that has a coding already is not for this module.
-            if (*out).status == NGX_HTTP_OK as ngx_uint_t
-                && ptr::eq((*r).main, r)
+            if ptr::eq((*r).main, r)
+                && crate::filter::enabled(r)
                 && (encoding.is_null() || (*encoding).value.len == 0)
             {
                 let mut page = Page::read(r);
+                match (*out).status as ngx_int_t {
+                    NGX_HTTP_OK => {}
+                    NGX_HTTP_NOT_MODIFIED
+                        if (*crate::filter::loc_conf(r)).mode != crate::Mode::On =>
+                    {
+                        return NEXT.map_or(NGX_ERROR, |next| next(r));
+                    }
+                    NGX_HTTP_NOT_MODIFIED => {
+                        match autocompress_cache_turbo_page(
+                            r,
+                            &raw mut page.length,
+                            &raw mut page.content_type,
+                        ) {
+                            NGX_OK => page.type_len = page.content_type.len,
+                            NGX_DECLINED => return NEXT.map_or(NGX_ERROR, |next| next(r)),
+                            _ => return NGX_ERROR,
+                        }
+                    }
+                    _ => return NEXT.map_or(NGX_ERROR, |next| next(r)),
+                }
                 if crate::filter::has_bypass(r) {
                     page.bypass_state = autocompress_save_bypass_state(r);
                 }

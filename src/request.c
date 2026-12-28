@@ -23,6 +23,57 @@ uint64_t autocompress_cpu_time(void) {
 
 ngx_uint_t autocompress_header_only(ngx_http_request_t *r) { return r->header_only; }
 
+/* Optional per-cycle handshake. Read the producer into a stack value so an
+ * early indexed variable read, a reload or an absent module needs no state. */
+static ngx_int_t cache_turbo_variable(ngx_http_request_t *r, const ngx_str_t name,
+                                     ngx_http_variable_value_t *value) {
+    ngx_http_core_main_conf_t *cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+    ngx_uint_t key = ngx_hash_key(name.data, name.len);
+    const ngx_http_variable_t *var =
+        ngx_hash_find(&cmcf->variables_hash, key, name.data, name.len);
+    if (var == NULL) {
+        return NGX_DECLINED;
+    }
+
+    if (var->get_handler == NULL || var->get_handler(r, value, var->data) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    return value->len == 0 ? NGX_DECLINED : NGX_OK;
+}
+
+ngx_int_t autocompress_cache_turbo_policy(ngx_http_request_t *r) {
+    static const ngx_str_t name = ngx_string("cache_turbo_compression");
+    ngx_http_variable_value_t value = ngx_http_variable_null_value;
+    ngx_int_t rc = cache_turbo_variable(r, name, &value);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+    return value.len == 1 && value.data[0] == '1' ? NGX_OK : NGX_ERROR;
+}
+
+ngx_int_t autocompress_cache_turbo_page(ngx_http_request_t *r, off_t *length,
+                                      ngx_str_t *content_type) {
+    static const ngx_str_t name = ngx_string("cache_turbo_compression_page");
+    ngx_http_variable_value_t value = ngx_http_variable_null_value;
+    ngx_int_t rc = cache_turbo_variable(r, name, &value);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    u_char *end = value.data + value.len;
+    u_char *space = ngx_strlchr(value.data, end, ' ');
+    if (space == NULL || space + 1 == end) {
+        return NGX_ERROR;
+    }
+    *length = ngx_atoof(value.data, space - value.data);
+    if (*length == NGX_ERROR) {
+        return NGX_ERROR;
+    }
+    content_type->data = space + 1;
+    content_type->len = end - content_type->data;
+    return NGX_OK;
+}
+
 /* Whether $http_x_forwarded_for reads the dedicated header rather than the generic list. */
 ngx_uint_t autocompress_has_xff_variable(void) {
 #if (NGX_HTTP_X_FORWARDED_FOR)
