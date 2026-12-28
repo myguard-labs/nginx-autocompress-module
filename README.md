@@ -265,6 +265,16 @@ a poor place to discover which clients forgot to bring it.
 
 ### Secrets in compressed pages
 
+When using Cache Turbo, `autocompress on;` also respects Cache Turbo's
+per-response compression policy. Eligible public responses use the normal
+client negotiation on a cache hit or fill. Cache bypasses, private responses
+and entries without an eligibility decision use identity. An explicit
+`cache_turbo off;` also keeps dynamic responses plain. See the [combined
+deployment guide](https://github.com/myguard-labs/nginx-cache-turbo-module/blob/main/docs/autocompress.md).
+nginx logs a notice on startup and successful reload when it detects the
+Cache Turbo integration and at least one automatic location has
+`gzip_breach_guard` enabled.
+
 Adaptive mode enables `gzip_breach_guard` by default. It checks request headers
 and can suppress dynamic compression on credentialed requests. It has no way
 to tell whether your application puts a token beside reflected user input.

@@ -427,6 +427,23 @@ responses, and responses already compressed by a separately loaded filter unchan
 when you configure a sensitive route. See [the configuration guide](../README.md#secrets-in-compressed-pages)
 for the operator examples and what the guard covers.
 
+#### Cache Turbo
+
+Automatic mode discovers Cache Turbo's internal request variables when both integrated modules are
+loaded. The cache captures identity before the compressor runs and remembers the eligibility of each
+stored response. On a hit, AutoCompress negotiates again for the current client. The conditional 304
+uses the original media type and length so its `Vary` and `ETag` match the selected response.
+
+Cache Turbo can veto compression for a bypass, an uncaptured response, a cookie-keyed variant or an
+entry without eligibility evidence. The normal header and BREACH guards still apply. The compression
+log reason is `cache-policy` when the cache policy prevents an otherwise eligible coding. Locations
+with no Cache Turbo configuration follow the standard standalone rules.
+
+Startup and each successful reload log one notice if the Cache Turbo
+compression policy is detected and at least one effective automatic
+location has `gzip_breach_guard` enabled. The notice also covers locations
+that inherit the guard or use its default setting.
+
 #### Dictionaries
 
 `zstd_dcz_dict_file` configures a dictionary for eligible clients that offer `dcz` and identify it. The
@@ -477,6 +494,7 @@ establishes a particular behavior.
 | Content coding, headers, HTTP status, and conditional and bodyless responses | `test_autocompress.py`, `test_header.py`, `test_protocol.py` |
 | Automatic choices across types, sizes, clients and protocols. Forced steps and a real load-and-recovery scenario | `test_automatic.py` |
 | Configuration parsing and coexistence with stock gzip | `test_config.py`, `test_coexist.py` |
+| Cache Turbo policy, compression filter order, and startup and reload notices | `test_cache_turbo.py` |
 | Packaged configuration recipes and virtual host routing | `test_readme.py` |
 | Legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
@@ -519,8 +537,8 @@ of the figures in this guide.
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 
-`ci/run.sh` provides the `build`, `clippy`, `unit`, `test`, `comparison`, `valgrind`,
-`asan`, `fuzz`, `coverage` and `clang` stages. `ci/linter/run-all.sh` selects the local checkers.
+`ci/run.sh` provides the `build`, `clippy`, `unit`, `test`, `cache_turbo`, `comparison`,
+`valgrind`, `asan`, `fuzz`, `coverage` and `clang` stages. `ci/linter/run-all.sh` selects the local checkers.
 The GitHub workflows specify the toolchain, server matrix, permissions and dispatch behavior. See
 [CONTRIBUTING](../CONTRIBUTING.md) for the pinned inputs, exceptions, and the release procedure.
 

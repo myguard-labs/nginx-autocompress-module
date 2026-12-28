@@ -5,7 +5,7 @@
 #                             need nightly Rust
 #   ci/run.sh <stage>...      only these, in this order; the first is usually build
 #
-# Stages: build, clippy, unit, test, valgrind, asan, fuzz, comparison, coverage, clang.
+# Stages: build, clippy, unit, test, cache_turbo, valgrind, asan, fuzz, comparison, coverage, clang.
 # NGINX=stable or NGINX=oldest takes another nginx than the mainline one, NGINX=angie
 # takes Angie. comparison builds the servers that it needs itself.
 #
@@ -134,6 +134,13 @@ with_filters() {
     mkdir -p .build
     flock .build/filters.lock ./ci/tools/build-filter.sh zstd brotli incompatible incompatible-order
     "$@"
+}
+
+stage_cache_turbo() {
+    local cache_turbo="$ROOT/.build/cache-turbo"
+    ./ci/tools/build-filter.sh cache-turbo zstd brotli
+    CACHE_TURBO_SO="$cache_turbo/ngx_http_cache_turbo_module.so" \
+        CACHE_TURBO_GUIDE="$cache_turbo/autocompress.md" python3 ci/t/test_cache_turbo.py
 }
 
 stage_test() {

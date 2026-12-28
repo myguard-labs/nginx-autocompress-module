@@ -39,16 +39,17 @@ use nginx_sys::{
     NGX_CONF_1MORE, NGX_CONF_BITMASK_SET, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_UNSET, NGX_ERROR,
     NGX_HTTP_GZIP_PROXIED_ANY, NGX_HTTP_GZIP_PROXIED_OFF, NGX_HTTP_LIF_CONF, NGX_HTTP_LOC_CONF,
     NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE,
-    NGX_HTTP_SRV_CONF, NGX_LOG_EMERG, NGX_OK, ngx_array_t, ngx_bufs_t, ngx_command_t,
-    ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot, ngx_conf_set_size_slot,
-    ngx_conf_t, ngx_current_msec, ngx_cycle_t, ngx_flag_t, ngx_hash_key_t, ngx_hash_t,
-    ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
-    ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module, ngx_http_module_t,
-    ngx_http_set_predicate_slot, ngx_http_types_slot, ngx_http_variable_t, ngx_int_t, ngx_module_t,
-    ngx_palloc, ngx_parse_size, ngx_pcalloc, ngx_pool_t, ngx_str_t, ngx_uint_t,
+    NGX_HTTP_SRV_CONF, NGX_LOG_EMERG, NGX_LOG_NOTICE, NGX_OK, ngx_array_t, ngx_bufs_t,
+    ngx_command_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot,
+    ngx_conf_set_size_slot, ngx_conf_t, ngx_current_msec, ngx_cycle_t, ngx_flag_t, ngx_hash_key_t,
+    ngx_hash_t, ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t,
+    ngx_http_core_module, ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module,
+    ngx_http_module_t, ngx_http_set_predicate_slot, ngx_http_types_slot, ngx_http_variable_t,
+    ngx_int_t, ngx_module_t, ngx_palloc, ngx_parse_size, ngx_pcalloc, ngx_pool_t, ngx_str_t,
+    ngx_test_config, ngx_uint_t,
 };
 use ngx::core::NGX_CONF_ERROR;
-use ngx::{ngx_conf_log_error, ngx_string};
+use ngx::{ngx_conf_log_error, ngx_log_error, ngx_string};
 
 use choose::{Coding, Prefer, Table};
 use forced::Forced;
@@ -165,6 +166,8 @@ struct MainConf {
     tables: *mut Tables,
     /// Blocks where automatic mode owns dynamic compression, including opt-outs.
     automatic: *mut LocConf,
+    /// Whether this cycle should log the Cache Turbo guard notice once it is installed.
+    cache_turbo_guard_notice: bool,
 }
 
 /// The table for the choices of all locations with the same settings, and the next one.
@@ -894,12 +897,14 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
     // until nginx looks up their handlers after it, and holds variables only.
     unsafe {
         let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
-        let main: *const MainConf = main_conf(ctx).cast();
+        let main: *mut MainConf = main_conf(ctx).cast();
         let mut automatic = (*main).automatic;
+        let mut guarded_automatic = false;
         while let Some(location) = automatic.as_ref() {
             if legacy::suppress(cf, location.suppression_scope).is_none() {
                 return NGX_ERROR as ngx_int_t;
             }
+            guarded_automatic |= location.mode == Mode::On && location.breach_guard;
             automatic = location.next_automatic;
         }
         filter::install();
@@ -908,8 +913,34 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
         let core = *(*ctx).main_conf.add(ngx_http_core_module.ctx_index);
         let variables = &(*(*core.cast::<ngx_http_core_main_conf_t>()).variables_keys).keys;
         for key in variables.as_slice::<ngx_hash_key_t>() {
-            if key.key.as_bytes() == b"gzip_ratio" {
-                (*key.value.cast::<ngx_http_variable_t>()).get_handler = Some(filter::gzip_ratio);
+            let variable = key.value.cast::<ngx_http_variable_t>();
+            match key.key.as_bytes() {
+                b"gzip_ratio" => (*variable).get_handler = Some(filter::gzip_ratio),
+                b"cache_turbo_compression" => {
+                    (*main).cache_turbo_guard_notice =
+                        guarded_automatic && (*variable).get_handler.is_some();
+                }
+                _ => {}
+            }
+        }
+    }
+    NGX_OK as ngx_int_t
+}
+
+/// Runs once in the master when nginx installs this cycle, before starting its workers.
+unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
+    // SAFETY: nginx passes the live cycle and installed log. The http slot is null
+    // without an http block. Configuration tests reach here without installing the cycle.
+    unsafe {
+        if ngx_test_config == 0 {
+            let ctx: *mut ngx_http_conf_ctx_t =
+                (*(*cycle).conf_ctx.add(ngx_http_module.index)).cast();
+            if !ctx.is_null() && (*main_conf(ctx).cast::<MainConf>()).cache_turbo_guard_notice {
+                ngx_log_error!(
+                    NGX_LOG_NOTICE,
+                    (*cycle).log,
+                    "autocompress: Cache Turbo compression policy detected with gzip_breach_guard on"
+                );
             }
         }
     }
@@ -942,6 +973,7 @@ pub static mut ngx_http_autocompress_filter_module: ngx_module_t = ngx_module_t 
     ctx: ptr::addr_of!(CTX).cast_mut().cast(),
     commands: (&raw mut COMMANDS).cast(),
     type_: NGX_HTTP_MODULE as _,
+    init_module: Some(init_module),
     init_process: Some(init_process),
     exit_process: Some(exit_process),
     ..ngx_module_t::default()
@@ -976,9 +1008,10 @@ pub static mut ngx_module_names: [*const c_char; 7] = [
 /// brotli win, and SSI, sub_filter, charset and friends see plain text.
 /// The first two are for src/legacy.rs, which has to come before gzip.
 /// The snapshot for a 304 runs after the slice filter has made a 200 of its 206
-/// and just before nginx evaluates the conditional headers.
+/// and just before nginx evaluates the conditional headers. Cache Turbo
+/// captures identity bodies and publishes its policy before selection.
 #[unsafe(no_mangle)]
-pub static mut ngx_module_order: [*const c_char; 25] = [
+pub static mut ngx_module_order: [*const c_char; 26] = [
     c"ngx_http_autocompress_legacy_module".as_ptr(),
     c"ngx_http_gzip_filter_module".as_ptr(),
     c"ngx_http_autocompress_filter_module".as_ptr(),
@@ -1003,5 +1036,6 @@ pub static mut ngx_module_order: [*const c_char; 25] = [
     c"ngx_http_not_modified_filter_module".as_ptr(),
     c"ngx_http_autocompress_not_modified_module".as_ptr(),
     c"ngx_http_slice_filter_module".as_ptr(),
+    c"ngx_http_cache_turbo_module".as_ptr(),
     ptr::null(),
 ];
