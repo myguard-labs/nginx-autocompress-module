@@ -650,6 +650,7 @@ establishes a particular behavior.
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
+| Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
@@ -665,6 +666,14 @@ establishes a particular behavior.
 test no longer loads or is marked to skip, or a case did not run. With `TEST_PROFILE=quick` it runs only its
 own cases and prints which part of `ci/run.sh` runs the others. The full profile runs those too, so it needs
 the filter modules of `ci/tools/build-filter.sh zstd brotli incompatible incompatible-order`.
+
+`ci/run.sh http3` is the only part that uses HTTP/3. It builds a second nginx with `--with-http_v3_module`
+in `.build/<release>-quic`, leaving the other builds as they are, a module against it, and a virtual
+environment with the client, aioquic, pinned by version and hash in `ci/t/http3-requirements.txt`. It needs
+`python3 -m venv` and access to PyPI. `test_http3.py` writes first-record and record-to-record times over
+HTTP/3 and HTTP/2, both over TLS, to `target/http3-latency.json`; CI Deep keeps that file of each server.
+The numbers carry no pass or fail verdict. A cancelled HTTP/3 response gives its compressor back when nginx
+next writes to it, while a reset HTTP/2 stream does so at once.
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
 controls with deliberately incorrect encoders. Unit tests also cover weight parsing, modeled choice ordering,
@@ -693,12 +702,12 @@ of the figures in this guide.
 | --- | --- |
 | Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
-| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
+| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe, HTTP/3 on all four servers and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 
 `ci/run.sh` provides the `build`, `clippy`, `unit`, `test`, `cache_turbo`, `comparison`,
-`valgrind`, `asan`, `fuzz`, `coverage` and `clang` stages. `ci/linter/run-all.sh` selects the local checkers.
+`http3`, `valgrind`, `asan`, `fuzz`, `coverage` and `clang` stages. `ci/linter/run-all.sh` selects the local checkers.
 The GitHub workflows specify the toolchain, server matrix, permissions and dispatch behavior. See
 [CONTRIBUTING](../CONTRIBUTING.md) for the pinned inputs, exceptions, and the release procedure.
 

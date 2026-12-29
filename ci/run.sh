@@ -5,7 +5,7 @@
 #                             need nightly Rust
 #   ci/run.sh <stage>...      only these, in this order; the first is usually build
 #
-# Stages: build, clippy, unit, test, cache_turbo, valgrind, asan, fuzz, comparison, coverage, clang.
+# Stages: build, clippy, unit, test, cache_turbo, http3, valgrind, asan, fuzz, comparison, coverage, clang.
 # NGINX=stable or NGINX=oldest takes another nginx than the mainline one, NGINX=angie
 # takes Angie. comparison builds the servers that it needs itself.
 #
@@ -142,6 +142,20 @@ stage_cache_turbo() {
     ./ci/tools/build-filter.sh cache-turbo zstd brotli
     CACHE_TURBO_SO="$cache_turbo/ngx_http_cache_turbo_module.so" \
         CACHE_TURBO_GUIDE="$cache_turbo/autocompress.md" python3 ci/t/test_cache_turbo.py
+}
+
+# Compression over HTTP/3: a server of its own, built with QUIC, a module built against it,
+# and the client that ci/t/http3-requirements.txt pins, in a virtual environment.
+stage_http3() {
+    ./ci/tools/build-nginx.sh quic
+    local module="$ROOT/target/quic/release/${MODULE_SO##*/}" venv="$ROOT/.build/http3-venv"
+    NGINX_BUILD_DIR="$NGINX_DIR-quic/objs" CARGO_TARGET_DIR="$ROOT/target/quic" \
+        build_module "$module" cargo build --locked --release
+    python3 -m venv "$venv"
+    "$venv/bin/pip" install --quiet --require-hashes --only-binary=:all: \
+        -r ci/t/http3-requirements.txt
+    NGINX_BIN="$NGINX_DIR-quic/objs/${NGINX_BIN##*/}" MODULE_SO="$module" \
+        "$venv/bin/python3" ci/t/test_http3.py
 }
 
 stage_test() {
