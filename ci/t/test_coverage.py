@@ -1,11 +1,14 @@
 """Small real-server exercise for modules built with optional codecs disabled."""
 
+import json
 import os
 import unittest
 from itertools import product
+from unittest import mock
 
 from codings import unpack
 from harness import Nginx, fetch, web_root
+from test_coexist import config_test
 from test_legacy import error
 
 
@@ -41,6 +44,19 @@ class CoverageFixture(unittest.TestCase):
                     error(f"autocompress_codings {coding};"),
                     f'coding "{coding}" in "autocompress_codings" is not built in',
                 )
+
+    def test_report_names_the_unavailable_encoders(self):
+        unavailable = {"br", "zstd"} - set(os.environ["COVERAGE_CODECS"].split(","))
+        if "zstd" in unavailable:
+            unavailable.add("dcz")
+        root = web_root({}, self.addCleanup)
+        server = Nginx("", root, self.addCleanup, outer="autocompress on;")
+        with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
+            result = config_test(server.work, server.work / "nginx.conf", "stderr", check=True)
+        for record in map(json.loads, result.stdout.splitlines()):
+            why = {name for name, reason in record["excluded"].items() if reason == "not-built"}
+            self.assertEqual(why, unavailable)
+            self.assertFalse(unavailable & set(record["codings"]))
 
 
 if __name__ == "__main__":

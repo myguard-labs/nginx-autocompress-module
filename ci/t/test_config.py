@@ -1,7 +1,9 @@
 """How nginx's gzip directives reach this module: defaults, inheritance, override. And what
 AUTOCOMPRESS_REPORT=1 with "nginx -t" says of the result."""
 
+import base64
 import contextlib
+import hashlib
 import json
 import os
 import random
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from harness import (
@@ -26,6 +29,7 @@ from harness import (
     wait_for,
     web_root,
 )
+from test_dictionaries import named
 
 WORDS = ["alpha", "beta", "gamma", "delta", "<div>", "</div>", "=", "item"]
 PAGE = " ".join(random.Random(0).choices(WORDS, k=8000)).encode()
@@ -520,6 +524,85 @@ class Report(unittest.TestCase):
                     if controls[coding] == "on":
                         served = coding
                     self.assertEqual(response.headers.get("content-encoding"), served)
+
+    def dictionaries(self):
+        """Blocks with and without a dictionary, and with every value that no report has: each
+        has "hidden" in it."""
+        self.dictionary = PAGE[:20_000] + b"the dictionary"
+        self.root = web_root(
+            {"page.html": PAGE, "hidden-dictionary.dict": self.dictionary}, self.addCleanup
+        )
+        alias = f"alias {self.root}/;"
+        file = f"zstd_dcz_dict_file {self.root}/hidden-dictionary.dict;"
+        self.start(
+            f"""
+            server_name tested;
+            zstd_dcz_assume_secure_transport on;
+            location /auto/ {{
+                {alias} autocompress on; {file}
+                autocompress_bypass $http_x_hidden_predicate;
+                zstd_bypass_vary X-Hidden-Header;
+                gzip_types application/x-hidden-type;
+            }}
+            location /old/ {{
+                {alias} zstd on; {file}
+                zstd_types application/x-hidden-zstd-type;
+                zstd_bypass $cookie_hidden_bypass;
+                zstd_bypass_vary X-Hidden-Old;
+            }}
+            location /out/ {{ {alias} autocompress on; {file} autocompress_codings all -dcz; }}
+            """
+        )
+
+    def test_dictionaries(self):
+        self.dictionaries()
+        found = {r["location"]: r for r in self.report()}
+        for location, codings, reason, word in (
+            ("/auto/", ["dcz", *CODINGS], None, True),
+            ("/old/", ["dcz", "zstd"], None, True),
+            ("/out/", CODINGS, "not-listed", False),
+        ):
+            with self.subTest(location):
+                record = found[location]
+                self.assertEqual(record["codings"], codings)
+                self.assertEqual(record["excluded"].get("dcz"), reason)
+                self.assertEqual("dictionary" in record["depends_on_request"], word)
+                for available, coding in ((named(self.dictionary), "dcz"), (None, "zstd")):
+                    headers = {"Accept-Encoding": "zstd, dcz"}
+                    if available:
+                        headers["Available-Dictionary"] = available
+                    response = fetch(self.nginx.port, f"{location}page.html", headers)
+                    self.assertEqual(
+                        response.headers.get("content-encoding"), coding if word else "zstd"
+                    )
+
+    def test_no_configured_values(self):
+        """Not what a request is tested against, no dictionary, and no list of types."""
+        self.dictionaries()
+        result = self.run_nginx("-t")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"bypass"', result.stdout)
+        self.assertIn('"dictionary"', result.stdout)
+        digest = hashlib.sha256(self.dictionary)
+        for value in ("hidden", digest.hexdigest(), base64.b64encode(digest.digest()).decode()):
+            with self.subTest(value):
+                self.assertNotIn(
+                    value, result.stdout.lower() if value == "hidden" else result.stdout
+                )
+
+    @unittest.skipUnless(Path(NGINX_BIN).name == "angie", "only Angie has combined locations")
+    def test_combined_locations(self):
+        """One record for each name, with the same settings."""
+        self.start(
+            f"server_name tested; location =/one /two {{ autocompress on; alias {self.root}/page.html; }}"
+        )
+        found = self.report()
+        self.assertEqual(
+            [(r["match"], r["location"]) for r in found],
+            [(None, None), ("exact", "/one"), ("prefix", "/two")],
+        )
+        for record in found[1:]:
+            self.assertEqual((record["mode"], record["codings"]), ("automatic", CODINGS))
 
     def test_places(self):
         """Each kind of location and block, in the order of the file."""
