@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! The memory that zstd and Brotli take, and what happens if there is none.
+//! The memory that zstd and Brotli take to pack and unpack, and what happens if there is none.
 //!
 //! In a file of its own, because this program has its own malloc. That counts what the C
 //! library takes, and can refuse one request.
@@ -11,6 +11,9 @@
 #[path = "../../../src/codec/mod.rs"]
 #[expect(dead_code, reason = "nothing is made with gzip here")]
 mod codec;
+#[path = "../../../src/decode/mod.rs"]
+#[expect(dead_code, reason = "tests/decode.rs looks at what is decoded")]
+mod decode;
 
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -19,6 +22,7 @@ use std::panic::catch_unwind;
 
 use codec::dictionary::Dictionary;
 use codec::{Codec, Encoder, Kind, Op, Wrapper};
+use decode::{Decoder, Error, Format, LARGEST_WINDOW, State};
 
 unsafe extern "C" {
     // glibc's own malloc and free, under their other names.
@@ -507,5 +511,117 @@ fn brotli_without_memory_gives_an_error() {
             refused += 1;
         }
         assert!(refused > 3, "malloc is not replaced");
+    }
+}
+
+/// The kind of compressor that makes a body for this decoder.
+fn packer(format: Format, level: i32, window: u8) -> Kind {
+    match format {
+        Format::Brotli => brotli(level, window),
+        Format::Zstd => zstd(level, window),
+    }
+}
+
+/// Unpacks a body that comes in pieces of this size, and gives the output. `size` is asked
+/// after every step.
+fn unpack(packed: &[u8], format: Format, piece: usize) -> Result<Vec<u8>, Error> {
+    let mut decoder = watch(|| Decoder::new(format, LARGEST_WINDOW))?;
+    let (mut plain, mut out) = (Vec::new(), vec![0; PIECE]);
+    for mut piece in packed.chunks(piece) {
+        loop {
+            let step = watch(|| decoder.step(piece, &mut out))?;
+            plain.extend_from_slice(&out[..step.written]);
+            piece = &piece[step.read..];
+            let (size, now) = (decoder.size(), SEEN.get().now as usize);
+            // malloc rounds each block up, and has page-sized ones of its own.
+            assert!(
+                now <= size + 16 * 1024,
+                "{format:?}: {now} bytes, not {size}"
+            );
+            if step.state != State::OutputFull {
+                break;
+            }
+        }
+    }
+    decoder.finish()?;
+    watch(|| drop(decoder));
+    Ok(plain)
+}
+
+/// Fails if a decoder takes more than `most_memory()` says, for example after an update of
+/// a library, or if that is far more than a body can need.
+#[test]
+fn a_decoder_takes_no_more_than_its_most() {
+    // Parts that differ, so that Brotli has many codes, in more than the largest window.
+    let parts = [text(300_000), noise(300_000), text(9000), vec![7; 100_000]];
+    let plain: Vec<u8> = parts.concat().into_iter().cycle().take(9 << 20).collect();
+    for format in [Format::Brotli, Format::Zstd] {
+        for (level, window) in [(5, 10), (5, 16), (9, 19), (5, 22), (9, 23)] {
+            let kind = packer(format, level, window);
+            let packed = compress(&mut Encoder::new(kind).unwrap(), &plain, PIECE).unwrap();
+            for piece in [1000, packed.len()] {
+                start(None);
+                let got = unpack(&packed, format, piece).expect("damaged");
+                assert!(got == plain, "{format:?}, window {window}");
+                let Seen { now, peak, .. } = SEEN.get();
+                assert_eq!(now, 0, "{format:?}: not all is given back");
+                let most = decode::most_memory(format, window);
+                let peak = peak as usize;
+                println!("{format:?}, window {window}: {peak} bytes, at most {most}");
+                let case = format!("{format:?}, window {window}: {peak} bytes, not {most}");
+                assert!(peak <= most + 16 * 1024, "{case}");
+                // Brotli counts the largest codes, which need 2.6 MiB.
+                assert!(most < peak + peak / 2 + (3 << 20), "{case}");
+            }
+        }
+    }
+}
+
+/// Fails if a body that is refused for its window can make the decoder take that window.
+#[test]
+fn a_refused_window_takes_no_memory() {
+    // Brotli with 16 MiB, and a frame of zstd with 128 MiB.
+    for (format, packed) in [
+        (Format::Brotli, &[0x0f, 0, 0, 0, 0, 0, 0][..]),
+        (Format::Zstd, &[0x28, 0xb5, 0x2f, 0xfd, 0, 17 << 3, 1, 0, 0]),
+    ] {
+        start(None);
+        assert_eq!(unpack(packed, format, 100), Err(Error::Window));
+        let peak = SEEN.get().peak;
+        println!("{format:?}: {peak} bytes");
+        assert!(peak < 200 * 1024, "{format:?}: {peak} bytes");
+    }
+}
+
+/// Refuses each request of a decoder in turn: that is an error, not a panic or a body.
+#[test]
+fn a_decoder_without_memory_gives_an_error() {
+    // Large enough for Brotli to make its window larger on the way.
+    let plain = [text(200_000), noise(100_000)].concat();
+    for (format, least) in [(Format::Brotli, 5), (Format::Zstd, 3)] {
+        let kind = packer(format, 9, 19);
+        let packed = compress(&mut Encoder::new(kind).unwrap(), &plain, PIECE).unwrap();
+        let mut refused = 0;
+        for n in 0.. {
+            start(Some(n));
+            let Ok(result) = catch_unwind(|| unpack(&packed, format, 7000)) else {
+                // As for the compressor: only if malloc refuses less than it just gave.
+                assert_eq!((format, n), (Format::Brotli, 1));
+                SEEN.set(Seen {
+                    on: false,
+                    ..SEEN.get()
+                });
+                refused += 1;
+                continue;
+            };
+            if !SEEN.get().refused {
+                assert!(result.as_ref() == Ok(&plain), "{format:?}");
+                break;
+            }
+            assert_eq!(result, Err(Error::NoMemory), "{format:?}, request {n}");
+            refused += 1;
+        }
+        println!("{format:?}: {refused} requests refused");
+        assert!(refused >= least, "malloc is not replaced");
     }
 }

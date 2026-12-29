@@ -14,6 +14,9 @@ mod choose;
 mod codec;
 #[cfg(feature = "zstd")]
 mod dcz;
+#[cfg(any(feature = "brotli", feature = "zstd"))]
+#[expect(dead_code, reason = "the filter that unpacks responses comes next")]
+mod decode;
 #[cfg(feature = "zstd")]
 mod dictionaries;
 mod filter;
