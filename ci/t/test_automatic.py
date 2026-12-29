@@ -420,6 +420,62 @@ class Load(Case):
     def check_under_load(self):
         """What else must hold while the load is there."""
 
+    def test_a_sudden_full_load_takes_two_steps_at_once(self):
+        """A load that comes at once and in full skips a step, also on a fast or a busy host.
+
+        One response keeps the worker busy without a pause, for as long as the client wants:
+        nginx reads a file that never ends, and the zeros in it become few bytes to send. No
+        other response begins meanwhile. So the next one finds the load of all those seconds
+        in one look, and that is a whole CPU: when the worker did not run, it waited for one."""
+        root = web_root({"small.html": BODIES[6000]}, self.addCleanup)
+        with (root / "endless.html").open("wb") as endless:
+            endless.truncate(1 << 40)  # It takes no space on the disk.
+        log = root / "step.log"
+        locations = self.LOCATIONS.replace("ROOT", f"alias {root}/;")
+        # The debug log of the endless response goes to a disk that others use too. A write
+        # there can sleep, and sleep is no load. So that response has a log without messages.
+        locations += f" location = /endless.html {{ error_log {root}/endless.log crit; }}"
+        nginx = Nginx(
+            f"access_log {log} step; {locations}",
+            root,
+            self.addCleanup,
+            outer=f"log_format step '$uri $autocompress_step'; {ONE_LINE}",
+        )
+
+        def small_steps():
+            return re.findall(r"^/small\.html (\d)$", log.read_text(), re.M)
+
+        fetch(nginx.port, "/small.html", self.BROWSER)
+        wait_for(small_steps, "the log line of the first response")
+        self.assertEqual(small_steps(), ["0"])
+        # Longer than the time between two looks. So the endless response begins with one, and
+        # the rest until here does not count as a part of the time after it.
+        time.sleep(1)
+        busy = connect(nginx.port, "/endless.html", {"Accept-Encoding": "br"})
+        self.addCleanup(busy.close)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            part = busy.recv(4096)
+            self.assertTrue(part)
+            head += part.lower()
+        self.assertTrue(head.startswith(b"http/1.1 200 "), head)
+        self.assertIn(b"\r\ncontent-encoding: br\r\n", head)
+        # The smoothed load passes the limit for two steps after a second and a half. The
+        # client reads all the time, or the worker would wait for it.
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            self.assertTrue(busy.recv(1 << 18))
+        # It is there before the endless response ends, so the worker has no rest between them.
+        after = connect(nginx.port, "/small.html", self.BROWSER)
+        self.addCleanup(after.close)
+        busy.close()
+        response = Response(read_all(after))
+        self.assertTrue(unpack(response.body, response.headers["content-encoding"]) == BODIES[6000])
+        wait_for(lambda: len(small_steps()) == 2, "the log line of the second response")
+        changes = [line for line in nginx.module_log() if "load step" in line]
+        self.assertEqual(small_steps(), ["0", "2"], changes)
+        self.assertEqual(len(changes), 1, changes)
+
     def test_the_steps_follow_the_load_and_come_back(self):
         """A response keeps the choice that it began with, also if the load changes before its
         compressor is made. A control: the same page, begun under the load, gets another."""
