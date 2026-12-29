@@ -115,7 +115,10 @@ fn response(plan: &mut Plan, known: &[Known]) {
         };
         plain.extend_from_slice(&piece.input);
         let op = piece.op;
-        let result = piece.feed(&mut compressor.encoder, &mut packed);
+        let result = piece.feed(
+            |input, out, op| compressor.encoder.step(input, out, op),
+            &mut packed,
+        );
         let right = length.is_none_or(|length| length == plain.len() as u64);
         if let Err(error) = result {
             let too_long = length.is_some_and(|length| length < plain.len() as u64);

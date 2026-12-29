@@ -54,7 +54,10 @@ fn response(plan: &mut Plan) {
         plain.extend_from_slice(&piece.input);
         let op = piece.op;
         piece
-            .feed(&mut compressor.encoder, &mut packed)
+            .feed(
+                |input, out, op| compressor.encoder.step(input, out, op),
+                &mut packed,
+            )
             .expect("compression failed");
         if op == Op::End {
             assert!(unpack(&packed, kind) == plain, "{kind:?}");

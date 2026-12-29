@@ -29,8 +29,10 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "brotlic",
+ "brotlic-sys",
  "flate2",
  "libfuzzer-sys",
+ "sha2",
  "zstd-safe",
 ]
 
