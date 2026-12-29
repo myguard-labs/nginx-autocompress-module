@@ -30,6 +30,8 @@ class Limits:
     # The number of variants depends on keys, their bytes on variants.
     keys: str = "1m"
     variants: str = "8m"
+    # Both in one, for the ceiling.
+    encoded: str = "9m"
     valid: str = "60s"
     # More for the source of the servers without variants, so that all have the same total.
     total: str = "17m"
@@ -133,7 +135,7 @@ def variants():
         proxy_http_version 1.1;
         # A stored Age would stand still.
         proxy_hide_header Age;
-        proxy_hide_header X-Variant-Source;
+        # X-Variant-Source stays, so that a page from the source's cache shows.
         add_header X-Variant $upstream_cache_status;
         max_ranges 0;
         autocompress off;
@@ -206,7 +208,7 @@ def config(arm, origin, work, limits=None):
         """
     else:
         stored = ceiling(limits)
-        outer += f"cache_turbo_zone encoded {limits.variants};"
+        outer += f"cache_turbo_zone encoded {limits.encoded};"
     http = f"""
         listen unix:{work}/source.sock;
         location / {{

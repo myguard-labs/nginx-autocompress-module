@@ -811,7 +811,7 @@ full. `max_size` limits their bytes, which nginx checks periodically and so can 
 | `plain` | Cache Turbo sends the identity body. The difference with the others is the cost of compression. |
 | `recompress` | Cache Turbo hit, compressed per request. The baseline. |
 | `reuse` | The prototype. |
-| `ceiling` | Cache Turbo sends stored compressed bytes that are not tied to the source. Unsafe to use. It is the most that a version without the hop could gain. |
+| `ceiling` | Cache Turbo sends stored compressed bytes that are not tied to the source. Unsafe to use. It is the most that a version without the hop could gain, and its bytes kept are those of the bodies alone, the least that such a version could need. |
 
 It measures these cells. The clients of all but `mixed` are browsers, in the shares of `compare-modes.py`: only
 they can have a variant.
@@ -825,8 +825,9 @@ they can have a variant.
 | `mixed` | All clients of `compare-modes.py`, one in five asking for a private page. No criterion. |
 | `wide` | 400 pages, more than the source zone holds next to variants. No criterion. |
 
-Each response is decoded and compared with the page that this user must get at that time. After each `churn`
-measurement the origin gets new pages, and none of the old ones may come back after a purge.
+Each response is decoded and compared with the page that this user must get at that time. A private page from
+a cache counts as wrong, even if it is the one of this user. After each `churn` measurement the origin gets new
+pages, and none of the old ones may come back after a purge.
 
 The criteria were fixed before the first measurement. They are in `ci/t/reuse_verdict.py`, which computes the
 verdict. Ratios are against `recompress`, by the median of the rounds.
@@ -845,8 +846,8 @@ verdict. Ratios are against `recompress`, by the median of the rounds.
 | Wrong, stale or private bytes served from a cache | 0 | Not negotiable, whatever the gain. |
 
 The verdict is *go* if `reuse` meets all of them. It is *native only* if `reuse` does not but `ceiling` meets
-those for CPU time, response time, bytes and memory: then only a version inside the modules, without the hop,
-can be worth it. Otherwise it is *no-go*. There is no verdict without five rounds on a host named
+those for CPU time, encodings, response time, bytes and memory: then only a version inside the modules, without
+the hop, can be worth it. Otherwise it is *no-go*. There is no verdict without five rounds on a host named
 `--dedicated`, rounds that agree within 10%, and a worker that was at least 90% busy under full load. That holds
 for every cell of the result, also for one without a criterion. Every cell with a criterion has to be there.
 

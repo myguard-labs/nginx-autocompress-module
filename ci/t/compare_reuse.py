@@ -17,8 +17,8 @@ import json
 import multiprocessing
 import os
 import random
-import shutil
 import signal
+import stat
 import statistics
 import sys
 import tempfile
@@ -66,6 +66,8 @@ BROWSERS = {
 }
 # How a request shows who it is from. The origin's answer is private for all of them.
 PUBLIC, CREDENTIALS, ANONYMOUS = "public", "Authorization", "X-User"
+# What X-Variant and X-Variant-Source say of a body that did not come from the cache.
+NOT_STORED = ("", "-", "MISS", "EXPIRED", "BYPASS")
 
 
 @dataclass(frozen=True)
@@ -213,6 +215,15 @@ def start_origin(root, cpu):
     return origin
 
 
+def kind_of(request, headers, body):
+    """What Checker has to know of a response. The last part says whether it is a private page
+    from a cache."""
+    states = [headers.get(name, "") for name in ("x-variant", "x-variant-source")]
+    stored = any(state not in NOT_STORED for state in states)
+    coding = headers.get("content-encoding")
+    return request, coding, zlib.crc32(body), request.user != PUBLIC and stored
+
+
 def run_client(port, cell, requests, first, begin, counted, end, interval):
     """One connection. Returns for each response between `counted` and `end` its time, size, user
     and whether it was reused, then how often each body came at any time, and those bodies."""
@@ -236,7 +247,7 @@ def run_client(port, cell, requests, first, begin, counted, end, interval):
             number += 1
             headers, body, wire = client.ask(path, request.accept, request.user, request.name)
             done = time.monotonic()
-            kind = (request, headers.get("content-encoding"), zlib.crc32(body))
+            kind = kind_of(request, headers, body)
             seen[kind] += 1
             bodies.setdefault(kind, body)
             if start >= counted and done <= end:
@@ -255,7 +266,8 @@ def client_pool(count):
 
 
 class Checker:
-    """Decodes each kind of body once, and says which are not the page that was asked for."""
+    """Decodes each kind of body once, and says which are not the page that was asked for. A
+    private page from a cache is wrong too, even if it is the one of this user."""
 
     def __init__(self, root):
         self.root = root
@@ -263,7 +275,9 @@ class Checker:
         self.known = {}
 
     def right(self, kind, body):
-        request, coding, _ = kind
+        request, coding, _, private_from_cache = kind
+        if private_from_cache:
+            return False
         if coding and coding not in modes.offered_codings(request.accept):
             return False
         if not self.unpack.get(coding):
@@ -291,7 +305,7 @@ def fetch_all(port, requests, times):
                 headers, body, _ = client.ask(
                     request.path, request.accept, request.user, request.name
                 )
-                kind = (request, headers.get("content-encoding"), zlib.crc32(body))
+                kind = kind_of(request, headers, body)
                 seen[kind] += 1
                 bodies.setdefault(kind, body)
     return seen, bodies
@@ -332,16 +346,24 @@ def row_of(results, encoded, seconds, before, after):
     }
 
 
+def allocated(path):
+    """The bytes on disk of a file, which nginx may remove at any time."""
+    try:
+        found = path.stat()
+    except FileNotFoundError:
+        return 0
+    return found.st_blocks * 512 if stat.S_ISREG(found.st_mode) else 0
+
+
 def kept_bytes(arm, work, seen, bodies):
     if arm == REUSE:
-        files = [path.stat() for path in (work / "variants").rglob("*") if path.is_file()]
-        return sum(found.st_blocks * 512 for found in files)
+        return sum(allocated(path) for path in (work / "variants").rglob("*"))
     if arm == CEILING:
         # Its zone does not say how much is in use. The bodies are the least that it can be, one
         # for each page and set of codings: clients with the same set share it.
         sizes = {}
         for kind in seen:
-            request, coding, _ = kind
+            request, coding, *_ = kind
             if request.user == PUBLIC and coding and accept_set(request.accept):
                 key = request.page, accept_set(request.accept)
                 sizes[key] = min(sizes.get(key, len(bodies[kind])), len(bodies[kind]))
@@ -351,11 +373,11 @@ def kept_bytes(arm, work, seen, bodies):
 
 def measure(pool, root, origin, arm, cell, requests, options, number, checker):
     """One measurement of one server."""
-    work = Path(tempfile.mkdtemp(prefix="reuse-"))
-    work.chmod(0o755)
-    outer, http = config(arm, origin.port, work, LIMITS)
-    nginx = Server(modes.COMMON + http, root, outer=outer)
-    try:
+    with tempfile.TemporaryDirectory(prefix="reuse-") as directory, closing() as cleanup:
+        work = Path(directory)
+        work.chmod(0o755)
+        outer, http = config(arm, origin.port, work, LIMITS)
+        nginx = Server(modes.COMMON + http, root, cleanup.append, outer=outer)
         worker = nginx.worker()
         os.sched_setaffinity(worker, {options.worker_cpu})
         first_seen, first_bodies = Counter(), {}
@@ -389,6 +411,7 @@ def measure(pool, root, origin, arm, cell, requests, options, number, checker):
         done = running.get(60)
         row = row_of(
             [result for part, *_ in done for result in part],
+            # All of public pages: this module does not compress a private response.
             len(encodings(work, start, stop)),
             options.seconds,
             before,
@@ -405,9 +428,6 @@ def measure(pool, root, origin, arm, cell, requests, options, number, checker):
         if cell.workload == CHURN and arm != CEILING:
             row["wrong"] += stale(nginx, root, requests, checker)
         return row
-    finally:
-        nginx.stop()
-        shutil.rmtree(work)
 
 
 def run(options, names):
@@ -483,8 +503,10 @@ SAME = ("commit", "server", "module_sha256", "cache_turbo_sha256", "cpu_model", 
 def merged(results):
     """The cells of several runs as one result. They must have measured the same thing."""
     first = results[0]
+    if any(result["schema"] != SCHEMA for result in results):
+        raise ValueError(f"a result is not of schema {SCHEMA}")
     for other in results[1:]:
-        for key in ("schema", "dedicated", "options", "identity_bytes"):
+        for key in ("dedicated", "options", "identity_bytes"):
             if other[key] != first[key]:
                 raise ValueError(f"the results differ in {key}")
         for key in SAME:
@@ -494,6 +516,11 @@ def merged(results):
     names = [cell["name"] for cell in cells]
     if len(set(names)) != len(names):
         raise ValueError("a cell is in more than one result")
+    for cell in cells:
+        # The verdict needs a cell by its name, and holds it to the criteria of its workload.
+        known = CELLS.get(cell["name"])
+        if not known or (cell["workload"], cell["load"]) != (known.workload, known.load):
+            raise ValueError(f"{cell['name']} is not a cell of this comparison")
     return {**first, "cells": cells}
 
 
@@ -547,10 +574,19 @@ def arguments(words=None):
     return options
 
 
+def loaded(text):
+    """A result.json. NaN is neither more nor less than any limit, so it must not be there."""
+
+    def refused(name):
+        raise ValueError(f"{name} in a result")
+
+    return json.loads(text, parse_constant=refused)
+
+
 def main():
     options = arguments()
     if options.merge:
-        result = merged([json.loads(path.read_text()) for path in options.merge])
+        result = merged([loaded(path.read_text()) for path in options.merge])
     else:
         result = run(options, list(dict.fromkeys(options.cell or CELLS)))
     options.out.mkdir(parents=True, exist_ok=True)
