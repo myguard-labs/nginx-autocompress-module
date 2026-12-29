@@ -4,7 +4,9 @@
 // autocompress_allowed() of src/request.c with an ngx_http_gzip_ok() of this file, which
 // shows what a client cannot see: that the request is afterwards as it was before. And
 // autocompress_pause(): when it posts an event, and when the response has to go on.
-// The headers probe must also restore the real response when allocation fails.
+// The headers probe must also restore the real response when it fails, at every allocation
+// that it makes. Then autocompress_upstream_ended() and autocompress_file_body(), whose rare
+// cases depend on what nginx has read when it calls a filter.
 // test_request.py compiles and runs it. Exit status 0 is a pass.
 
 #include "../../src/request.c"
@@ -41,12 +43,17 @@ ngx_uint_t ngx_http_degraded(ngx_http_request_t *r) {
 }
 #endif
 
-static void *allocations[3];
-static size_t allocated, allocation_limit;
+/* The pool: it refuses every allocation from number allocation_limit on, and number refused
+ * alone, so that going on after that one shows. Each allocation is a block of its own, so
+ * that AddressSanitizer sees an access outside it. */
+static void *allocations[8];
+static size_t allocated, allocation_limit, asked, refused = SIZE_MAX;
 
 void *ngx_palloc(ngx_pool_t *pool, size_t size) {
     (void)pool;
-    if (allocated >= sizeof(allocations) / sizeof(*allocations) || allocated >= allocation_limit) {
+    if (asked++ == refused || allocated >= sizeof(allocations) / sizeof(*allocations)
+        || allocated >= allocation_limit)
+    {
         return NULL;
     }
     void *allocation = malloc(size);
@@ -54,6 +61,13 @@ void *ngx_palloc(ngx_pool_t *pool, size_t size) {
         allocations[allocated++] = allocation;
     }
     return allocation;
+}
+
+static void free_allocations(void) {
+    while (allocated != 0) {
+        free(allocations[--allocated]);
+    }
+    asked = 0;
 }
 
 ngx_int_t ngx_http_test_predicates(ngx_http_request_t *r, ngx_array_t *predicates) {
@@ -103,7 +117,8 @@ static int check_headers_probe(ngx_uint_t keep) {
     int faults = 0;
     ngx_array_t condition = {0};
     ngx_array_t *const conditions[] = {&condition};
-    size_t capacity = sizeof(allocations) / sizeof(*allocations);
+    /* The saved state, the variables and the list of headers. */
+    size_t capacity = 3;
     for (size_t limit = keep ? 2 : 0; limit <= capacity; limit++) {
         ngx_uint_t fixed = 0;
         allocation_limit = capacity;
@@ -122,12 +137,307 @@ static int check_headers_probe(ngx_uint_t keep) {
 #if (NGX_PCRE)
         faults += probe.captures != NULL || probe.ncaptures != 0;
 #endif
-        while (allocated != 0) {
-            free(allocations[--allocated]);
-        }
+        free_allocations();
     }
     if (faults) {
         printf("headers probe, keep %d: %d faults\n", (int)keep, faults);
+    }
+    return faults;
+}
+
+/* A response with everything that the probe copies: headers in two parts of the list, a
+ * chain that starts in the second part and goes on outside the list, a header that is only
+ * in its field, and captures. */
+typedef struct {
+    ngx_http_request_t r;
+    ngx_http_core_main_conf_t core;
+    void *main_conf[1];
+    ngx_http_variable_value_t variables[2];
+    int captures[3];
+    ngx_table_elt_t first[2], second[1], outside, etag;
+    ngx_list_part_t part;
+} probe_t;
+
+static const ngx_str_t PROBE_VALUES[] = {
+    ngx_string("</a>; rel=preload"), ngx_string("Mon, 28 Sep 1970 06:00:00 GMT"),
+    ngx_string("no-transform"), ngx_string("max-age=1"), ngx_string("\"etag\""),
+};
+
+static void set_probe(probe_t *p) {
+    ngx_memzero(p, sizeof(*p));
+    p->main_conf[0] = &p->core;
+    p->r.main_conf = p->main_conf;
+    p->core.variables.nelts = 2;
+    p->r.variables = p->variables;
+    p->variables[0].valid = 1;
+#if (NGX_PCRE)
+    p->core.ncaptures = 3;
+    p->r.captures = p->captures;
+    p->r.ncaptures = 2;
+    p->captures[2] = 7;
+#endif
+
+    ngx_table_elt_t *headers[] = {
+        &p->first[0], &p->first[1], &p->second[0], &p->outside, &p->etag,
+    };
+    for (size_t i = 0; i < sizeof(headers) / sizeof(*headers); i++) {
+        headers[i]->hash = 1;
+        headers[i]->value = PROBE_VALUES[i];
+    }
+    ngx_http_headers_out_t *out = &p->r.headers_out;
+    out->headers.part.elts = p->first;
+    out->headers.part.nelts = 2;
+    out->headers.part.next = &p->part;
+    out->headers.last = &p->part;
+    p->part.elts = p->second;
+    p->part.nelts = 1;
+    out->link = &p->first[0];
+    out->last_modified = &p->first[1];
+    out->cache_control = &p->second[0];
+    p->second[0].next = &p->outside;
+    out->etag = &p->etag;
+    out->status = NGX_HTTP_OK;
+    out->content_length_n = 1000;
+}
+
+/* What is not as set_probe() left it. */
+static int probe_faults(probe_t *p) {
+    ngx_http_headers_out_t *out = &p->r.headers_out;
+    int faults = out->link != &p->first[0] || out->last_modified != &p->first[1];
+    faults += out->cache_control != &p->second[0] || p->second[0].next != &p->outside;
+    faults += out->etag != &p->etag || out->expires != NULL || p->outside.next != NULL;
+    faults += out->headers.part.elts != p->first || out->headers.part.nelts != 2;
+    faults += out->headers.part.next != &p->part || out->headers.last != &p->part;
+    faults += p->part.elts != p->second || p->part.nelts != 1 || p->part.next != NULL;
+    faults += out->status != NGX_HTTP_OK || out->content_length_n != 1000;
+    faults += p->r.expect_trailers != 0;
+    faults += p->r.variables != p->variables || !p->variables[0].valid || p->variables[1].valid;
+#if (NGX_PCRE)
+    faults += p->r.captures != p->captures || p->r.ncaptures != 2;
+    faults += p->captures[0] != 0 || p->captures[2] != 7;
+    faults += p->r.captures_data != NULL || p->r.realloc_captures;
+#endif
+    const ngx_table_elt_t *headers[] = {
+        &p->first[0], &p->first[1], &p->second[0], &p->outside, &p->etag,
+    };
+    for (size_t i = 0; i < sizeof(headers) / sizeof(*headers); i++) {
+        faults += headers[i]->hash != 1 || headers[i]->value.data != PROBE_VALUES[i].data
+                  || headers[i]->value.len != PROBE_VALUES[i].len;
+    }
+    return faults;
+}
+
+static probe_t *replayed;
+static ngx_int_t replay_result;
+static int replay_faults;
+static ngx_uint_t replays;
+
+/* The replayed filter: looks at the copies, then writes to everything it can reach. */
+static ngx_int_t overwrite_probe(ngx_http_request_t *r) {
+    replays++;
+    ngx_http_headers_out_t *out = &r->headers_out;
+    ngx_table_elt_t *copies = out->headers.part.elts;
+    int faults = out->headers.part.nelts != 3 || out->headers.part.next != NULL;
+    faults += copies == replayed->first || out->headers.last != &out->headers.part;
+    faults += out->link != &copies[0] || out->last_modified != &copies[1];
+    faults += out->cache_control != &copies[2] || out->expires != NULL;
+    ngx_table_elt_t *outside = out->cache_control->next;
+    faults += outside == NULL || outside == &replayed->outside || out->etag == &replayed->etag;
+    faults += r->variables == replayed->variables || !r->variables[0].valid;
+    if (faults) {
+        replay_faults += faults;
+        return NGX_ERROR;
+    }
+
+    ngx_table_elt_t *headers[] = {&copies[0], &copies[1], &copies[2], outside, out->etag};
+    for (size_t i = 0; i < sizeof(headers) / sizeof(*headers); i++) {
+        replay_faults += headers[i]->value.data != PROBE_VALUES[i].data;
+        replay_faults += headers[i]->next != (i == 2 ? outside : NULL);
+        ngx_memzero(headers[i], sizeof(*headers[i]));
+    }
+    /* There is room for one more, as ngx_list_push() adds it. */
+    replay_faults += out->headers.nalloc != 4;
+    ngx_table_elt_t *added = &copies[out->headers.part.nelts++];
+    ngx_memzero(added, sizeof(*added));
+    out->expires = added;
+    out->status = NGX_HTTP_NOT_MODIFIED;
+    out->content_length_n = -1;
+    r->expect_trailers = 1;
+    ngx_memzero(r->variables, 2 * sizeof(*r->variables));
+    r->variables[1].valid = 1;
+#if (NGX_PCRE)
+    replay_faults += r->captures == replayed->captures || r->captures[2] != 7;
+    ngx_memset(r->captures, 1, 3 * sizeof(*r->captures));
+    r->ncaptures = 3;
+    r->captures_data = (u_char *)"captured";
+    r->realloc_captures = 1;
+#endif
+    return replay_result;
+}
+
+static ngx_uint_t replay_policy(ngx_http_request_t *r) {
+    return r->headers_out.status == NGX_HTTP_NOT_MODIFIED ? 5 : 0;
+}
+
+/* The probe of that response, with this allocation refused. */
+static int run_probe(size_t number, ngx_int_t expected, ngx_uint_t expected_replays) {
+    static probe_t probe;
+    ngx_uint_t policy = 0;
+    set_probe(&probe);
+    replayed = &probe;
+    replays = 0;
+    replay_faults = 0;
+    allocation_limit = sizeof(allocations) / sizeof(*allocations);
+    refused = number;
+    ngx_int_t result = autocompress_probe_headers(&probe.r, overwrite_probe, replay_policy,
+        &policy, NULL);
+    refused = SIZE_MAX;
+    int faults = result != expected;
+    faults += replays != expected_replays || policy != (expected == NGX_OK ? 5 : 0);
+    faults += replay_faults + probe_faults(&probe);
+    if (faults) {
+        printf("headers probe, allocation %d refused: %d faults\n", (int)number, faults);
+    }
+    return faults;
+}
+
+static int check_probe_failures(void) {
+    /* The saved state, the variables, the captures, the list, and the two headers outside it. */
+#if (NGX_PCRE)
+    size_t needed = 6;
+#else
+    size_t needed = 5;
+#endif
+    replay_result = NGX_OK;
+    int faults = 0;
+    /* The probe never asks for number needed, so the last round has all that it wants. */
+    for (size_t number = 0; number <= needed; number++) {
+        ngx_uint_t enough = number == needed;
+        faults += run_probe(number, enough ? NGX_OK : NGX_ERROR, enough);
+        faults += allocated != number;
+        free_allocations();
+    }
+    /* The filter itself fails, after it has changed everything. */
+    replay_result = NGX_ERROR;
+    faults += run_probe(needed, NGX_ERROR, 1);
+    free_allocations();
+
+    probe_t probe;
+    ngx_uint_t policy = 0;
+    set_probe(&probe);
+    faults += autocompress_probe_headers(&probe.r, NULL, replay_policy, &policy, NULL)
+              != NGX_ERROR;
+    faults += allocated != 0 || policy != 0 || probe_faults(&probe);
+
+    /* More headers than fit in memory, in one part and in both together: no list then. */
+    ngx_uint_t counts[][2] = {
+        {SIZE_MAX / sizeof(ngx_table_elt_t), 1},
+        {2, SIZE_MAX / sizeof(ngx_table_elt_t) - 2},
+    };
+    for (size_t i = 0; i < sizeof(counts) / sizeof(*counts); i++) {
+        set_probe(&probe);
+        ngx_list_part_t *first = &probe.r.headers_out.headers.part;
+        first->nelts = counts[i][0];
+        probe.part.nelts = counts[i][1];
+        faults += autocompress_probe_headers(&probe.r, overwrite_probe, replay_policy, &policy,
+            NULL) != NGX_ERROR;
+        faults += allocated != needed - 3 || policy != 0;
+        faults += first->nelts != counts[i][0] || probe.part.nelts != counts[i][1];
+        first->nelts = 2;
+        probe.part.nelts = 1;
+        faults += probe_faults(&probe);
+        free_allocations();
+    }
+
+    /* Nothing to copy, and a size that does not fit in a size_t. */
+    static const uint64_t word;
+    faults += copy_array(NULL, NULL, 1, sizeof(word)) != NULL;
+    faults += copy_array(NULL, &word, SIZE_MAX / sizeof(word) + 1, sizeof(word)) != NULL;
+    faults += allocated != 0;
+    if (faults) {
+        printf("failures of the headers probe: %d faults\n", faults);
+    }
+    return faults;
+}
+
+/* Lists that no location has set are passed over, before and after one that is set. */
+static int check_unset_bypasses(void) {
+    probe_t probe;
+    set_probe(&probe);
+    /* ngx_http_test_predicates() declines with this. */
+    autocompress_bypass_state_t saved = bypass_state(&probe.r);
+    ngx_http_variable_value_t variables[2] = {{0}};
+    saved.variables = variables;
+    ngx_array_t condition = {0};
+    ngx_array_t *const lists[] = {NULL, NGX_CONF_UNSET_PTR, &condition, NULL};
+    int faults = autocompress_probe_bypasses(&probe.r, lists, 0, &saved) != NGX_OK;
+    faults += autocompress_probe_bypasses(&probe.r, lists, 2, &saved) != NGX_OK;
+    faults += autocompress_probe_bypasses(&probe.r, lists, 4, &saved) != NGX_DECLINED;
+    faults += probe_faults(&probe);
+    if (faults) {
+        printf("unset bypasses: %d faults\n", faults);
+    }
+    return faults;
+}
+
+/* One reason at a time why more of an upstream's response is still to come. */
+static int check_upstream_ended(void) {
+    enum {
+        ENDED, END_OF_FILE, COPY_IDLE, OUT, IN, LAST_THAT_ENDED = IN,
+        NO_UPSTREAM, NO_PIPE, READING, FAILED, WRITING, OUT_AND_IN, COPYING, POSTPONED, CASES,
+    };
+    int faults = 0;
+    for (int i = 0; i < CASES; i++) {
+        ngx_http_request_t r = {0};
+        ngx_http_upstream_t upstream = {0};
+        ngx_event_pipe_t pipe = {0};
+        ngx_output_chain_ctx_t copy = {0};
+        ngx_chain_t link = {0};
+        ngx_http_postponed_request_t postponed = {0};
+        void *contexts[] = {i == COPY_IDLE || i == COPYING ? &copy : NULL};
+        r.ctx = contexts;
+        r.upstream = i == NO_UPSTREAM ? NULL : &upstream;
+        upstream.pipe = i == NO_PIPE ? NULL : &pipe;
+        pipe.upstream_done = i != READING && i != END_OF_FILE;
+        pipe.upstream_eof = i == END_OF_FILE;
+        pipe.upstream_error = i == FAILED;
+        pipe.writing = i == WRITING ? &link : NULL;
+        pipe.out = i == OUT || i == OUT_AND_IN ? &link : NULL;
+        pipe.in = i == IN || i == OUT_AND_IN ? &link : NULL;
+        copy.in = i == COPYING ? &link : NULL;
+        r.postponed = i == POSTPONED ? &postponed : NULL;
+        if (autocompress_upstream_ended(&r) != (i <= LAST_THAT_ENDED)) {
+            printf("end of the upstream's response: case %d is wrong\n", i);
+            faults++;
+        }
+    }
+    return faults;
+}
+
+/* A file as the body, whole or empty, of the request itself or of a part of it. */
+static int check_file_body(void) {
+    int faults = 0;
+    for (int i = 0; i < 8; i++) {
+        ngx_uint_t part = i & 1, empty = i >> 1 & 1, directio = i >> 2 & 1;
+        ngx_http_request_t outer = {0}, r = {0};
+        ngx_open_file_info_t of = {0};
+        ngx_file_t file = {0};
+        ngx_buf_t b = {0};
+        r.main = part ? &outer : &r;
+        of.fd = 5;
+        of.size = empty ? 0 : 1000;
+        of.is_directio = directio;
+        b.file = &file;
+        autocompress_file_body(&r, &of, &b);
+        int wrong = b.file_pos != 0 || b.file_last != of.size || b.in_file == empty;
+        wrong += b.last_buf == part || !b.last_in_chain;
+        /* Without this, nginx takes the empty buffer of a part for a mistake. */
+        wrong += b.sync != (part && empty);
+        wrong += file.fd != 5 || file.directio != directio;
+        if (wrong) {
+            printf("file as the body, case %d: %d faults\n", i, wrong);
+            faults += wrong;
+        }
     }
     return faults;
 }
@@ -231,6 +541,10 @@ int main(void) {
     faults += check_pause();
     faults += check_headers_probe(0);
     faults += check_headers_probe(1);
+    faults += check_probe_failures();
+    faults += check_unset_bypasses();
+    faults += check_upstream_ended();
+    faults += check_file_body();
 
 #if (NGX_HTTP_DEGRADATION)
     answer = NGX_OK;
