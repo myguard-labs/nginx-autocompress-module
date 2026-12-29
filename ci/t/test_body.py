@@ -127,6 +127,13 @@ def unknown(request):
     chunked(BODIES[name][: int(size)], 100_000)(request)
 
 
+def closed(request):
+    """Neither a length nor chunks: only the closed connection ends the body."""
+    name, size = request.argument.split("/")
+    request.start(headers={"Connection": "close"})
+    request.wfile.write(BODIES[name][: int(size)])
+
+
 def late(request):
     """Holds the end back until nginx has passed on some of the data."""
     name, size = request.argument.split("/")
@@ -237,6 +244,7 @@ def setUpModule():
             "unknown": unknown,
             "late": late,
             "together": together,
+            "closed": closed,
             "flushes": flushes,
             "pieces": pieces,
             "broken": broken,
@@ -425,6 +433,7 @@ class SmallBody(unittest.TestCase):
             location /level2/ {{ alias {root}/; gzip_comp_level 2; }}
             location /known/ {{ proxy_pass {origin}/known/data/; }}
             location /together/ {{ proxy_pass {origin}/together/data/; }}
+            location /closed/ {{ proxy_pass {origin}/closed/data/; }}
             location /level3/ {{ proxy_pass {origin}/together/data/; gzip_comp_level 3; }}
             location /sub/ {{ proxy_pass {origin}/together/; sub_filter NEEDLE thread; }}
             location /sub/file/ {{ alias {root}/; sub_filter NEEDLE thread; }}
@@ -482,6 +491,30 @@ class SmallBody(unittest.TestCase):
                         packed, levels = self.fetch(path, plain)
                         self.assertEqual(levels, [level])
                         self.assertEqual(packed == level2, level == 2)
+
+    def test_end_marked_by_closing_the_connection(self):
+        """The end of the upstream shows that this is all of the body. Run with the release
+        module and with the one for the tests, which a configuration with its directive
+        loads."""
+        origin = f"http://127.0.0.1:{upstream.port}"
+        for_tests = Nginx(
+            f"""
+            {TUNED}
+            gzip_min_length 0;
+            location /closed/ {{ proxy_pass {origin}/closed/data/; }}
+            location /fixed/ {{ autocompress_test step=0; }}
+            """,
+            "/",
+            self.addCleanup,
+        )
+        for name, server in (("release", self.nginx), ("test-directive", for_tests)):
+            for size, level in ((SMALL, 1), (SMALL + 1, 2)):
+                with self.subTest(name, size=size):
+                    start = len(server.module_log())
+                    _, levels = self.fetch(f"/closed/{size}", DATA[:size], server)
+                    self.assertEqual(levels, [level])
+                    # The buffer fits the body.
+                    self.assertEqual(server.output_buffers(start), [first_buffer(size)])
 
     def test_configured_level_stays(self):
         self.assertEqual(self.fetch("/level3/1000", DATA[:1000])[1], [3])
