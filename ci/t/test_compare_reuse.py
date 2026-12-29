@@ -2,14 +2,15 @@
 
 import copy
 import gzip
-import multiprocessing
 import os
 import random
+import signal
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import compare_reuse
 from compare_reuse import (
@@ -23,7 +24,9 @@ from compare_reuse import (
     Cell,
     Checker,
     Request,
+    client_pool,
     drawn,
+    kept_bytes,
     measure,
     merged,
     point_to,
@@ -33,7 +36,21 @@ from compare_reuse import (
     start_origin,
     write_pages,
 )
-from reuse_verdict import ARMS, BASELINE, CEILING, CHURN, COLD, FULL, PLAIN, PRIVATE, QUIET, REUSE
+from harness import fetch
+from reuse_verdict import (
+    ARMS,
+    BASELINE,
+    CEILING,
+    CHURN,
+    COLD,
+    FULL,
+    NEEDED,
+    PLAIN,
+    PRIVATE,
+    QUIET,
+    REUSE,
+    WARM,
+)
 from variant_reuse import config
 
 PAGES = 6
@@ -69,6 +86,40 @@ class Counted(Pages):
         for request in found:
             self.assertEqual(request.path.startswith("/page/"), request.user == PUBLIC)
             self.assertEqual(request.name in USERS, request.user != PUBLIC)
+
+    def test_verdict_needs_every_cell_with_a_criterion(self):
+        named = [
+            name for name, cell in CELLS.items() if cell.workload in (WARM, COLD, PRIVATE, CHURN)
+        ]
+        self.assertEqual(named, list(NEEDED))
+
+    def test_a_body_that_clients_share_is_kept_once(self):
+        kinds = [
+            (Request(page, accept, *user), coding, size)
+            for page, accept, user, coding, size in (
+                ("0.json", "gzip", (), "gzip", 100),
+                ("0.json", "gzip, deflate", (), "gzip", 100),
+                # The same entry after a purge.
+                ("0.json", "gzip", (), "gzip", 90),
+                ("0.json", "gzip, deflate, br, zstd", (), "zstd", 70),
+                ("1.json", "gzip", (), "gzip", 50),
+                # Not in the cache.
+                ("0.json", "gzip;q=0.5, br", (), "br", 60),
+                ("0.json", "gzip", (ANONYMOUS, "one"), "gzip", 80),
+                ("2.json", "gzip", (), None, 1000),
+            )
+        ]
+        bodies = {kind: bytes(kind[2]) for kind in kinds}
+        self.assertEqual(kept_bytes(CEILING, None, dict.fromkeys(kinds, 5), bodies), 90 + 70 + 50)
+
+    def test_a_refused_purge_is_no_old_page(self):
+        refused = mock.patch.object(
+            compare_reuse, "fetch", return_value=SimpleNamespace(status=403)
+        )
+        checker = Checker(self.root)
+        with refused, self.assertRaisesRegex(AssertionError, "PURGE /page/0.json: 403"):
+            stale(SimpleNamespace(port=0), self.root, [Request("0.json", "gzip")], checker)
+        self.assertEqual(os.readlink(self.root / "now"), "v1")
 
     def test_only_the_page_itself_is_right(self):
         one, two = (Request("0.json", "gzip", ANONYMOUS, name) for name in USERS)
@@ -111,6 +162,12 @@ class Counted(Pages):
         self.assertEqual(row["busy"], 0.9)
         with self.assertRaises(AssertionError):
             row_of([], 0, 2, (0, 0), (1, 1))
+
+    def test_clients_end_without_a_traceback(self):
+        # harness.py has a handler that raises, and a fork inherits it.
+        self.assertIsNot(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        with client_pool(1) as pool:
+            self.assertEqual(pool.apply(signal.getsignal, (signal.SIGTERM,)), signal.SIG_DFL)
 
     def test_parts_of_a_run_are_judged_together(self):
         row = dict.fromkeys(compare_reuse.COLUMNS, 1.0)
@@ -155,7 +212,7 @@ class Servers(Pages):
         self.options = SimpleNamespace(
             clients=2, rate=200, rounds=2, seconds=0.4, warm=0.1, worker_cpu=cpu
         )
-        self.pool = multiprocessing.get_context("fork").Pool(2)
+        self.pool = client_pool(2)
         self.addCleanup(self.pool.terminate)
         self.origin = start_origin(self.root, max(os.sched_getaffinity(0)))
         self.addCleanup(self.origin.stop)
@@ -192,6 +249,25 @@ class Servers(Pages):
             with self.subTest(arm):
                 self.assertEqual(rows[arm]["reused"], 0)
                 self.assertGreater(rows[arm]["encodes"], 0.95)
+
+    def test_each_cold_page_is_new_to_the_source(self):
+        with tempfile.TemporaryDirectory(prefix="reuse-") as work:
+            Path(work).chmod(0o755)
+            outer, http = config(BASELINE, self.origin.port, work, LIMITS)
+            nginx = compare_reuse.Server(
+                compare_reuse.modes.COMMON + http, self.root, self.addCleanup, outer=outer
+            )
+            for number in range(3):
+                path = f"/page/0.json?0-{number}"
+                found = [
+                    fetch(nginx.port, path, {"Accept-Encoding": "gzip"}).headers.get(
+                        "x-variant-source"
+                    )
+                    for _ in range(2)
+                ]
+                self.assertNotEqual(found[0], "FRESH")
+                self.assertEqual(found[1], "FRESH")
+            nginx.stop()
 
     def test_pages_of_two_users(self):
         for user in (CREDENTIALS, ANONYMOUS):

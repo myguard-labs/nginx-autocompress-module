@@ -18,6 +18,7 @@ import multiprocessing
 import os
 import random
 import shutil
+import signal
 import statistics
 import sys
 import tempfile
@@ -45,7 +46,7 @@ from reuse_verdict import (
     judge,
     median,
 )
-from variant_reuse import Limits, config, encodings
+from variant_reuse import Limits, accept_set, config, encodings
 
 modes = importlib.import_module("compare-modes")
 
@@ -246,6 +247,13 @@ def run_client(port, cell, requests, first, begin, counted, end, interval):
                 client.ask(other.path, None, method="PURGE")
 
 
+def client_pool(count):
+    """The processes of the connections. They have the handler of harness.py, with which the end
+    of the pool would print a traceback for each, so they get the default one."""
+    fork = multiprocessing.get_context("fork")
+    return fork.Pool(count, signal.signal, (signal.SIGTERM, signal.SIG_DFL))
+
+
 class Checker:
     """Decodes each kind of body once, and says which are not the page that was asked for."""
 
@@ -295,7 +303,10 @@ def stale(nginx, root, requests, checker):
     point_to(root, "v2")
     try:
         for path in {request.path for request in public}:
-            fetch(nginx.port, path, method="PURGE")
+            status = fetch(nginx.port, path, method="PURGE").status
+            if status != 200:
+                # The old page is then right, and not a fault of this server.
+                raise AssertionError(f"PURGE {path}: {status}")
         return checker.wrong(*fetch_all(nginx.port, public, 3))
     finally:
         point_to(root, "v1")
@@ -326,8 +337,15 @@ def kept_bytes(arm, work, seen, bodies):
         files = [path.stat() for path in (work / "variants").rglob("*") if path.is_file()]
         return sum(found.st_blocks * 512 for found in files)
     if arm == CEILING:
-        # Its zone does not say how much is in use. The bodies are the least that it can be.
-        return sum(len(bodies[kind]) for kind in seen if kind[0].user == PUBLIC and kind[1])
+        # Its zone does not say how much is in use. The bodies are the least that it can be, one
+        # for each page and set of codings: clients with the same set share it.
+        sizes = {}
+        for kind in seen:
+            request, coding, _ = kind
+            if request.user == PUBLIC and coding and accept_set(request.accept):
+                key = request.page, accept_set(request.accept)
+                sizes[key] = min(sizes.get(key, len(bodies[kind])), len(bodies[kind]))
+        return sum(sizes.values())
     return 0
 
 
@@ -416,7 +434,7 @@ def run(options, names):
         sizes = write_pages(root, MANY_PAGES)
         result["identity_bytes"] = sum(sizes[:PAGES])
         # The clients fork before anything else is started.
-        pool = multiprocessing.get_context("fork").Pool(options.clients)
+        pool = client_pool(options.clients)
         cleanup.append(pool.terminate)
         origin = start_origin(root, options.origin_cpu)
         cleanup.append(origin.stop)

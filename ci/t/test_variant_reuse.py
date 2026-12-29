@@ -8,7 +8,7 @@ from collections import Counter
 from harness import MODULE_SO, Nginx, Upstream, fetch, gunzip, wait_for, web_root
 from reuse_verdict import REUSE
 from test_coexist import load_order, unbrotli, unzstd
-from variant_reuse import SETS, Limits, config, encodings
+from variant_reuse import SETS, Limits, accept_set, config, encodings
 
 PAGE = b"<p>public catalogue and availability</p>\n" * 200
 DECODE = {"gzip": gunzip, "br": unbrotli, "zstd": unzstd}
@@ -97,6 +97,7 @@ class VariantReuse(unittest.TestCase):
             with self.subTest(accept):
                 # get() fails on a coding that this client did not offer.
                 self.assertEqual(self.get(nginx, "/page/shared", accept), "REVALIDATED")
+                self.assertEqual(accept_set(accept), SETS[accept])
         self.assertEqual(len(self.kept()), len(SETS))
         self.assertEqual(self.requests["/page/shared"], 1)
 
@@ -199,6 +200,7 @@ class VariantReuse(unittest.TestCase):
                 self.assertNotIn("x-variant", response.headers)
                 self.assertNotIn("x-accel-expires", response.headers)
                 self.assertEqual(response.headers.get("content-encoding"), coding)
+                self.assertEqual(accept_set(accept), "")
         head = fetch(nginx.port, "/page/past", {"Accept-Encoding": "gzip"}, method="HEAD")
         self.assertNotIn("x-variant", head.headers)
         # They have the same source as the variants, and the variant is still there.

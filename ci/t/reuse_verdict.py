@@ -32,7 +32,20 @@ CRITERIA = {
     # The share of public responses that have to come from a variant to break even on CPU.
     "cutoff": 0.50,
 }
-# When the figures are good enough for a verdict.
+# The cells that the criteria are about, by the names of compare_reuse.py. Without one of them
+# there is no verdict: each kind of private response has to meet its criterion, for one.
+NEEDED = (
+    "warm-quiet",
+    "warm-full",
+    "cold-quiet",
+    "private-credentials",
+    "private-anonymous",
+    "churn-100",
+    "churn-20",
+    "churn-5",
+)
+# When the figures are good enough for a verdict. This is about every cell of a result, also about
+# one without a criterion.
 ELIGIBLE = {"rounds": 5, "spread": 0.10, "busy": 0.9}
 
 GO, NATIVE_ONLY, NO_GO, NONE = "go", "native only", "no-go", "no verdict"
@@ -59,10 +72,10 @@ def cells(result, workload, load=None):
 def missing(result):
     """What the run lacks for a verdict."""
     reasons = [] if result["dedicated"] else ["the host is not named --dedicated"]
-    wanted = [(WARM, QUIET), (WARM, FULL), (COLD, QUIET), (PRIVATE, FULL), (CHURN, FULL)]
-    reasons += [f"no {name} cell, {load}" for name, load in wanted if not cells(result, name, load)]
+    names = {cell["name"] for cell in result["cells"]}
+    reasons += [f"no cell {name}" for name in NEEDED if name not in names]
     for cell in result["cells"]:
-        where = f"{cell['workload']}, {cell['load']}"
+        where = cell["name"]
         for arm in ARMS:
             rows = cell["arms"].get(arm, [])
             if len(rows) < ELIGIBLE["rounds"]:

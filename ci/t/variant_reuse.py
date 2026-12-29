@@ -7,8 +7,9 @@ docs/README.md explains the design. All hops are in one nginx.
     source on a miss -> fill -> origin
 
 The hop is a second address of the same server, not a server of its own: Cache Turbo gives a
-page only to requests for the server and location that it was made for. The fill replaces the origin's ETag by one per fill. A variant is stored as expired, so nginx
-asks the source with that ETag before each use, and the source alone decides how long it lives.
+page only to requests for the server and location that it was made for. The fill replaces the
+origin's ETag by one per fill. A variant is stored as expired, so nginx asks the source with that
+ETag before each use, and the source alone decides how long it lives.
 """
 
 import os
@@ -49,6 +50,14 @@ def accept_map():
         f'"~*{has("gzip")}{listed}" g;',
     ]
     return "\n".join(["map $http_accept_encoding $accept_set {", 'default "";', *lines, "}"])
+
+
+def accept_set(header):
+    """What $accept_set is for this header."""
+    offered = {coding.strip() for coding in (header or "").split(",")}
+    if "gzip" not in offered or offered - {"zstd", "br", "gzip", "deflate"}:
+        return ""
+    return "".join(coding[0] for coding in ("zstd", "br", "gzip") if coding in offered)
 
 
 def maps():

@@ -847,7 +847,8 @@ verdict. Ratios are against `recompress`, by the median of the rounds.
 The verdict is *go* if `reuse` meets all of them. It is *native only* if `reuse` does not but `ceiling` meets
 those for CPU time, response time, bytes and memory: then only a version inside the modules, without the hop,
 can be worth it. Otherwise it is *no-go*. There is no verdict without five rounds on a host named
-`--dedicated`, rounds that agree within 10%, and a worker that was at least 90% busy under full load.
+`--dedicated`, rounds that agree within 10%, and a worker that was at least 90% busy under full load. That holds
+for every cell of the result, also for one without a criterion. Every cell with a criterion has to be there.
 
 ### CI and releases
 

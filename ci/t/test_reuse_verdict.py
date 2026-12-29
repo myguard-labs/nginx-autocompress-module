@@ -13,6 +13,7 @@ from reuse_verdict import (
     FULL,
     GO,
     NATIVE_ONLY,
+    NEEDED,
     NO_GO,
     NONE,
     PRIVATE,
@@ -39,11 +40,11 @@ ROW = {
 KEEPS = {"encodes": 0.01, "reused": 0.99, "kept_bytes": 2000}
 
 
-def cell(workload, load, cpu, **more):
+def cell(name, workload, load, cpu, **more):
     arms = {arm: [dict(ROW) for _ in range(5)] for arm in ARMS}
     for arm in (REUSE, CEILING):
         arms[arm] = [{**ROW, **KEEPS, "cpu_us": cpu, **more} for _ in range(5)]
-    return {"workload": workload, "load": load, "arms": arms}
+    return {"name": name, "workload": workload, "load": load, "arms": arms}
 
 
 def good():
@@ -51,12 +52,14 @@ def good():
         "dedicated": True,
         "identity_bytes": 10_000,
         "cells": [
-            cell(WARM, QUIET, 50.0),
-            cell(WARM, FULL, 50.0),
-            cell(COLD, QUIET, 110.0),
-            cell(PRIVATE, FULL, 100.0),
-            cell(CHURN, FULL, 90.0, reused=0.5),
-            cell(CHURN, FULL, 120.0, reused=0.2),
+            cell("warm-quiet", WARM, QUIET, 50.0),
+            cell("warm-full", WARM, FULL, 50.0),
+            cell("cold-quiet", COLD, QUIET, 110.0),
+            cell("private-credentials", PRIVATE, FULL, 100.0),
+            cell("private-anonymous", PRIVATE, FULL, 100.0),
+            cell("churn-100", CHURN, FULL, 60.0, reused=0.9),
+            cell("churn-20", CHURN, FULL, 90.0, reused=0.5),
+            cell("churn-5", CHURN, FULL, 120.0, reused=0.2),
         ],
     }
 
@@ -86,7 +89,7 @@ class Verdict(unittest.TestCase):
             "encodes": (0, {"encodes": 0.06}),
             "kept": (0, {"kept_bytes": 5001}),
             "rss_mib": (0, {"rss_mib": 36.1}),
-            "cutoff": (4, {"cpu_us": 130.0}),
+            "cutoff": (6, {"cpu_us": 130.0}),
         }
         self.assertEqual(set(limits), set(CRITERIA))
         for name, (index, figures) in limits.items():
@@ -118,8 +121,6 @@ class Verdict(unittest.TestCase):
         shared["dedicated"] = False
         short = good()
         short["cells"][0]["arms"][REUSE].pop()
-        lacking = good()
-        del lacking["cells"][3]
         idle = changed(1, REUSE, busy=0.89)
         uneven = good()
         for row, cpu in zip(uneven["cells"][1]["arms"][REUSE], (30, 40, 50, 60, 70), strict=True):
@@ -129,7 +130,6 @@ class Verdict(unittest.TestCase):
         for result, reason in (
             (shared, "dedicated"),
             (short, "4 rounds"),
-            (lacking, "no private cell"),
             (idle, "busy"),
             (uneven, "spread"),
             (baseline, "compared with"),
@@ -140,11 +140,20 @@ class Verdict(unittest.TestCase):
                 self.assertEqual(len(found["reasons"]), 1)
                 self.assertIn(reason, found["reasons"][0])
 
+    def test_no_verdict_without_each_cell_that_has_a_criterion(self):
+        self.assertEqual([cell["name"] for cell in good()["cells"]], list(NEEDED))
+        for index, name in enumerate(NEEDED):
+            with self.subTest(name):
+                result = good()
+                del result["cells"][index]
+                found = judge(result)
+                self.assertEqual((found["verdict"], found["reasons"]), (NONE, [f"no cell {name}"]))
+
     def test_cutoff_is_on_the_line_between_two_cells(self):
         # 0.9 at half, 1.2 at a fifth: even at 0.4.
         self.assertAlmostEqual(cutoff(good(), REUSE), 0.4)
         never = copy.deepcopy(good())
-        for index in (1, 4, 5):
+        for index in (1, 5, 6, 7):
             for row in never["cells"][index]["arms"][REUSE]:
                 row["cpu_us"] = 101.0
         self.assertIsNone(cutoff(never, REUSE))
