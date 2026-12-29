@@ -21,6 +21,7 @@ mod brotli;
 mod contract;
 mod dictionary;
 mod files;
+mod undcb;
 mod zstd;
 
 use cache::{Compressor, Share, clear, idle, in_use, memory, reserve};

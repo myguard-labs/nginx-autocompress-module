@@ -51,39 +51,85 @@ impl Brotli {
     }
 
     pub fn step(&mut self, input: &[u8], out: &mut [u8], op: Op) -> Result<Step, CodecError> {
-        let (part, operation) = match (input.get(..MAX_INPUT), op) {
-            (Some(part), _) if part.len() < input.len() => (part, BrotliOperation::Process),
-            (_, Op::Run) => (input, BrotliOperation::Process),
-            (_, Op::Flush) => (input, BrotliOperation::Flush),
-            (_, Op::End) => (input, BrotliOperation::Finish),
-        };
-        let result = self.encoder.compress(part, out, operation);
-        let result = result.map_err(|_| FAILED)?;
-        let done = result.bytes_read == input.len()
-            && match op {
-                // It has finished a flush when all output is out.
-                Op::Run | Op::Flush => !self.encoder.has_output(),
-                Op::End => self.encoder.is_finished(),
-            };
-        if done {
-            self.check()?;
-        }
-        Ok(Step {
-            read: result.bytes_read,
-            written: result.bytes_written,
-            done,
-        })
+        step(&mut self.encoder, input, out, op)
+    }
+}
+
+/// Google's encoder: that of brotlic, or the one with a dictionary.
+pub(super) trait Google {
+    /// Gives how much it read and how much it wrote.
+    fn compress(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        operation: BrotliOperation,
+    ) -> Result<(usize, usize), CodecError>;
+
+    /// Whether output is waiting for room.
+    fn has_output(&self) -> bool;
+
+    /// Whether the end of the body is out.
+    fn is_finished(&self) -> bool;
+}
+
+impl Google for BrotliEncoder {
+    fn compress(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        operation: BrotliOperation,
+    ) -> Result<(usize, usize), CodecError> {
+        // Its own method, not this one.
+        let result = BrotliEncoder::compress(self, input, out, operation).map_err(|_| FAILED)?;
+        Ok((result.bytes_read, result.bytes_written))
     }
 
-    /// An error if an allocation failed. The encoder can hide that: without memory for the
-    /// first input it drops the input, reports success, and at the end writes an empty body.
-    /// Only the next call fails, so here is one that does nothing else.
-    fn check(&mut self) -> Result<(), CodecError> {
-        let nothing = self
-            .encoder
-            .compress(&[], &mut [], BrotliOperation::Process);
-        nothing.map(drop).map_err(|_| FAILED)
+    fn has_output(&self) -> bool {
+        BrotliEncoder::has_output(self)
     }
+
+    fn is_finished(&self) -> bool {
+        BrotliEncoder::is_finished(self)
+    }
+}
+
+/// `Encoder::step()` with either of them.
+pub(super) fn step(
+    encoder: &mut impl Google,
+    input: &[u8],
+    out: &mut [u8],
+    op: Op,
+) -> Result<Step, CodecError> {
+    let (part, operation) = match (input.get(..MAX_INPUT), op) {
+        (Some(part), _) if part.len() < input.len() => (part, BrotliOperation::Process),
+        (_, Op::Run) => (input, BrotliOperation::Process),
+        (_, Op::Flush) => (input, BrotliOperation::Flush),
+        (_, Op::End) => (input, BrotliOperation::Finish),
+    };
+    let (read, written) = encoder.compress(part, out, operation)?;
+    let done = read == input.len()
+        && match op {
+            // It has finished a flush when all output is out.
+            Op::Run | Op::Flush => !encoder.has_output(),
+            Op::End => encoder.is_finished(),
+        };
+    if done {
+        check(encoder)?;
+    }
+    Ok(Step {
+        read,
+        written,
+        done,
+    })
+}
+
+/// An error if an allocation failed. The encoder can hide that: without memory for the
+/// first input it drops the input, reports success, and at the end writes an empty body.
+/// Only the next call fails, so here is one that does nothing else.
+fn check(encoder: &mut impl Google) -> Result<(), CodecError> {
+    encoder
+        .compress(&[], &mut [], BrotliOperation::Process)
+        .map(drop)
 }
 
 /// `Brotli::size()` for a body of this length.
@@ -135,7 +181,7 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
     tables * KIB + kept + ahead + each * held + first * held.min(up_to) + tree
 }
 
-const FAILED: CodecError = CodecError("brotli: no memory, or a wrong call");
+pub(super) const FAILED: CodecError = CodecError("brotli: no memory, or a wrong call");
 
 /// An error if there is no memory for a new encoder, for which brotlic panics. That needs
 /// 9 KiB in one block. This asks for more and gives it back at once, so a panic can only

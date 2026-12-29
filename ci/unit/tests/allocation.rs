@@ -16,7 +16,9 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use std::io::Read;
 use std::panic::catch_unwind;
+use std::sync::Arc;
 
+use codec::brotli_dictionary::{self, WithDictionary};
 use codec::dictionary::Dictionary;
 use codec::{Codec, Encoder, Kind, Op, Wrapper};
 
@@ -507,5 +509,173 @@ fn brotli_without_memory_gives_an_error() {
             refused += 1;
         }
         assert!(refused > 3, "malloc is not replaced");
+    }
+}
+
+fn dcb(bytes: &[u8]) -> brotli_dictionary::Dictionary {
+    let bytes = Arc::new(bytes.to_vec());
+    let made = brotli_dictionary::Dictionary::prepare(bytes, [7; 32], usize::MAX);
+    made.expect("not prepared").expect("no room")
+}
+
+/// As `compress`.
+fn compress_dcb(
+    encoder: &mut WithDictionary,
+    plain: &[u8],
+    piece: usize,
+) -> Result<Vec<u8>, codec::CodecError> {
+    let mut out = vec![0; plain.len() * 5 / 4 + 4096];
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let next = plain.len().min(read + piece);
+        let op = if next < plain.len() { Op::Run } else { Op::End };
+        let step = watch(|| encoder.step(&plain[read..next], &mut out[written..], op))?;
+        assert!(step.done, "{step:?}");
+        read = next;
+        written += step.written;
+        if op == Op::End {
+            out.truncate(written);
+            return Ok(out);
+        }
+    }
+}
+
+/// Refuses each request in turn: of a table, and then of a response. Fails without the define in
+/// .cargo/config.toml: the program ends. Fails if `Shared::new` takes a null pointer for an
+/// encoder, or without `check` in src/codec/brotli.rs.
+#[test]
+fn brotli_with_a_dictionary_but_without_memory_gives_an_error() {
+    let plain = text(60_000);
+    let bytes = Arc::new(plain[20_000..].to_vec());
+    let prepare = || {
+        let bytes = bytes.clone();
+        watch(|| brotli_dictionary::Dictionary::prepare(bytes, [7; 32], usize::MAX))
+    };
+    // What the library notes about its own memory, a table to make the other one from, and that
+    // one. The next is Rust's, which ends the program.
+    for n in 0..3 {
+        start(Some(n));
+        let made = prepare();
+        assert!(SEEN.get().refused, "malloc is not replaced");
+        assert!(made.is_err(), "request {n}: not noticed");
+        assert_eq!(SEEN.get().now, 0, "request {n}: not all is given back");
+    }
+    let dictionary = prepare().unwrap().unwrap();
+
+    for (level, length, piece) in [
+        (5, 60_000, 60_000),
+        (5, 60_000, 7000),
+        (9, 60_000, 60_000),
+        (10, 9000, 9000),
+        // This one is slow.
+        (11, 9000, 9000),
+        (11, 9000, 2000),
+    ] {
+        let plain = &plain[..length];
+        let mut encoder = WithDictionary::new(level, 19).unwrap();
+        encoder.set_dictionary(&dictionary).unwrap();
+        let expected = compress_dcb(&mut encoder, plain, piece).unwrap();
+        let mut refused = 0;
+        for n in 0.. {
+            start(Some(n));
+            let result = watch(|| encoder.set_dictionary(&dictionary))
+                .and_then(|()| compress_dcb(&mut encoder, plain, piece));
+            // The body is over, with or without an error.
+            assert_eq!(SEEN.get().now, 0, "level {level}, request {n}");
+            if !SEEN.get().refused {
+                assert!(result.unwrap() == expected, "level {level}");
+                break;
+            }
+            assert!(result.is_err(), "level {level}, request {n}: not noticed");
+            refused += 1;
+        }
+        assert!(refused > 3, "malloc is not replaced");
+    }
+}
+
+#[test]
+fn measure() {
+    let mut seed = 7u64;
+    let mut random = move |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 24) as usize % below
+    };
+    let digit = |byte: &u8| b"0123456789abcdef"[usize::from(byte & 15)];
+    let digits: Vec<u8> = noise(1 << 22).iter().map(digit).collect();
+    let page = text(1 << 20);
+    // Many matches of every length: pieces with a common start that then differ.
+    let mut ladder = Vec::new();
+    let base = noise(4096);
+    while ladder.len() < 1 << 20 {
+        let (at, length) = (random(64) * 8, 4 + random(300));
+        ladder.extend_from_slice(&base[at..at + length]);
+        ladder.push(random(256) as u8);
+    }
+    // The same with cuts of random places, so that each start occurs with each length.
+    let mut cuts = Vec::new();
+    while cuts.len() < 1 << 20 {
+        let (at, length) = (random(700), 5 + random(60));
+        cuts.extend_from_slice(&base[at..at + length]);
+    }
+    let few: Vec<u8> = (0..1 << 20).map(|_| b"ab"[random(2)]).collect();
+    // Steps: for each block of a body, the dictionary has it with 32 different ends, the short
+    // ones last. The library looks from the last one on, and notes each that is longer.
+    let blocks = noise(64 * 96);
+    let mut steps = Vec::new();
+    for block in blocks.chunks(96) {
+        for end in (0..32).rev() {
+            steps.extend_from_slice(&block[..48 + end]);
+            steps.push(!block[48 + end]);
+        }
+    }
+    let mut stairs = Vec::new();
+    while stairs.len() < 1 << 20 {
+        stairs.extend_from_slice(&blocks[random(64) * 96..][..80]);
+    }
+    let bodies = [
+        ("stairs", &stairs),
+        ("digits", &digits),
+        ("page", &page),
+        ("ladder", &ladder),
+        ("cuts", &cuts),
+        ("ab", &few),
+    ];
+    println!("level window length body dict | plain peak, dcb peak, foreseen");
+    for (level, window) in (5..=11).flat_map(|l| [10, 16, 17, 19, 22].map(|w| (l, w))) {
+        for length in [1000, 9000, 65_536, 262_144, 600_000] {
+            if level > 9 && (length > 262_144 || (length > 65_536 && window != 19)) {
+                continue;
+            }
+            for (name, all) in &bodies {
+                let plain = &all[..length];
+                let (alone, _) = brotli_takes(brotli(level, window), plain, PIECE);
+                let mut peaks = Vec::new();
+                for (from, to) in [(0, length), (all.len() - 300_000, all.len())] {
+                    let bytes = if *name == "stairs" {
+                        &steps[..]
+                    } else {
+                        &all[from..to]
+                    };
+                    let shared = dcb(bytes);
+                    for piece in [PIECE, 2 * PIECE] {
+                        start(None);
+                        let mut encoder = WithDictionary::new(level, window).unwrap();
+                        watch(|| encoder.set_dictionary(&shared)).unwrap();
+                        compress_dcb(&mut encoder, plain, piece).unwrap();
+                        assert_eq!(SEEN.get().now, 0);
+                        peaks.push(SEEN.get().peak);
+                    }
+                }
+                let foreseen = brotli_dictionary::most_memory(level, window, length);
+                let most = *peaks.iter().max().unwrap() as usize;
+                let mark = if most > foreseen { "OVER" } else { "" };
+                println!(
+                    "M {level} {window} {length} {name} | {alone} {peaks:?} {foreseen} {:.2} {mark}",
+                    most as f64 / foreseen as f64
+                );
+            }
+        }
     }
 }

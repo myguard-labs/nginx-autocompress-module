@@ -21,9 +21,18 @@
 
 #[cfg(feature = "brotli")]
 pub mod brotli;
+#[cfg(feature = "brotli")]
+#[allow(
+    dead_code,
+    reason = "only the unit tests use it, until the filter has dcb"
+)]
+pub mod brotli_dictionary;
 #[cfg(feature = "zstd")]
 pub mod dictionary;
 pub mod gzip;
+#[cfg(feature = "brotli")]
+#[allow(dead_code, reason = "as brotli_dictionary")]
+mod shared_brotli;
 #[cfg(feature = "zstd")]
 pub mod with_dictionary;
 #[cfg(feature = "zstd")]
