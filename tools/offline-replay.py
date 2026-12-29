@@ -65,6 +65,7 @@ class Config(NamedTuple):
     # In the order that wins a near-tie, "all" and its exclusions resolved.
     codings: tuple
     dcz: bool
+    dcb: bool
     prefer: str
     min_length: int
 
@@ -129,11 +130,17 @@ def parse_codings(text, names):
     for word in words[every:]:
         exclude = word.startswith("-")
         name = word.removeprefix("-")
-        if name not in (*names, "dcz") or exclude != every and not (name == "dcz" and exclude):
+        if (
+            name not in (*names, "dcz", "dcb")
+            or exclude != every
+            and not (name == "dcz" and exclude)
+        ):
             raise InputError("autocompress_codings has a name that it cannot take there")
         if name in excluded or name in chosen or name == "dcz" and (dcz or no_dcz):
             raise InputError("autocompress_codings has a name twice")
-        if name == "dcz":
+        if name == "dcb" and not exclude:
+            chosen.append(name)
+        elif name == "dcz":
             no_dcz, dcz = exclude, not exclude
         elif exclude:
             excluded.add(name)
@@ -143,18 +150,29 @@ def parse_codings(text, names):
         return tuple(name for name in names if name not in excluded), not no_dcz
     if no_dcz and "zstd" not in chosen:
         raise InputError('autocompress_codings has "-dcz" without "zstd"')
+    chosen = [name for name in chosen if name != "dcb"]
     return tuple(chosen), dcz or "zstd" in chosen and not no_dcz
+
+
+def offers_dcb(text):
+    """Whether a value that parse_codings() took offers dcb: "all" does unless it leaves
+    out dcb, br or dictionaries, a list only if it names it."""
+    words = text.lower().split()
+    if words[0] == "all":
+        return not {"-dcb", "-br", "-dcz"} & set(words)
+    return "dcb" in words
 
 
 def parse_config(value, what, names):
     known = ("autocompress_codings", "autocompress_prefer", "gzip_min_length")
     fields(value, what, (), known)
-    codings, dcz = parse_codings(value.get("autocompress_codings", "all"), names)
+    text = value.get("autocompress_codings", "all")
+    codings, dcz = parse_codings(text, names)
     prefer = value.get("autocompress_prefer", "balanced")
     if prefer not in PREFER:
         raise InputError(f"{what}: autocompress_prefer is not smaller, balanced or faster")
     length = integer(value.get("gzip_min_length", MIN_LENGTH), f"{what}: gzip_min_length", 0)
-    return Config(codings, dcz, prefer, length)
+    return Config(codings, dcz, offers_dcb(text), prefer, length)
 
 
 def parse_configs(value, names):
@@ -343,7 +361,8 @@ def policy_of(result, config, names):
         if found is None:
             continue
         try:
-            if parse_config(found, "a policy", names) == config:
+            # The workloads of the matrix have no dictionary for dcb, so it makes no difference.
+            if parse_config(found, "a policy", names)._replace(dcb=config.dcb) == config:
                 return name
         except InputError:
             continue
@@ -456,8 +475,10 @@ def run(options, helper):
     baseline, canaries = parse_configs(files["configuration"], names)
     buckets = parse_buckets(files["buckets"], names, steps)
     notes = []
-    if any(config.dcz != baseline.dcz for config in canaries.values()):
-        notes.append("dictionary responses (dcz) are not replayed; a change of dcz shows none")
+    if any((c.dcz, c.dcb) != (baseline.dcz, baseline.dcb) for c in canaries.values()):
+        notes.append(
+            "dictionary responses (dcz, dcb) are not replayed; a change of them shows none"
+        )
     report = {
         "model_estimate": replay(baseline, canaries, buckets, helper),
         "notes": notes,
