@@ -673,15 +673,26 @@ establishes a particular behavior.
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
-| Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
+| Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
-| Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
-| Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
+| Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
+| Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
+| The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
+| The test stage fails when the settings matrix does not run, without a server build | `test_matrix_ran.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
+
+`test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
+test no longer loads or is marked to skip, or a case did not run. With `TEST_PROFILE=quick` it runs only its
+own cases and prints which part of `ci/run.sh` runs the others. The full profile runs those too, so it needs
+the filter modules of `ci/tools/build-filter.sh zstd brotli incompatible incompatible-order`.
+
+The matrix cannot report that nothing runs it, so the test stage of `ci/run.sh` does, in both profiles: the
+matrix writes how many scenarios passed a case to `.build/matrix-ran`, and the stage fails without a number
+above zero there.
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
 controls with deliberately incorrect encoders. Unit tests also cover weight parsing, modeled choice ordering,
