@@ -248,6 +248,7 @@ stage_fuzz() {
     fuzz_target compressor .build/corpus ci/fuzz/regressions "$seconds"
     fuzz_target brotli .build/corpus-brotli ci/fuzz/regressions/brotli "$seconds"
     fuzz_target zstd .build/corpus-zstd ci/fuzz/regressions/zstd "$seconds"
+    fuzz_target decode .build/corpus-decode ci/fuzz/regressions/decode "$seconds"
     # Small parsers, for which ten minutes is enough. The compressor also reads the files
     # in the subdirectories, which does no harm.
     [ "$seconds" -le 600 ] || seconds=600

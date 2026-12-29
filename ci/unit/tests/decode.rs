@@ -128,6 +128,25 @@ fn every_split_gives_the_body() {
     }
 }
 
+/// Fails if a decoder asks for more input while it still has output: a body that comes slowly
+/// would reach the client later than it could.
+#[test]
+fn output_does_not_wait_for_more_input() {
+    let plain = text(3000);
+    for &format in FORMATS {
+        // zstd gives a block at a time, and none is larger than the window.
+        let packed = pack(format, 5, 10, &plain);
+        let mut early = 0;
+        for cut in 0..packed.len() {
+            let (right, _) = unpack(format, [&packed[..cut]], 4096);
+            let (got, _) = unpack(format, [&packed[..cut]], 1);
+            assert!(got == right, "{format:?}, cut at {cut}: {}", got.len());
+            early += usize::from(!got.is_empty());
+        }
+        assert!(early > 0, "{format:?}: nothing comes before the end");
+    }
+}
+
 #[test]
 fn every_level_gives_the_body() {
     let plain = text(300_000);

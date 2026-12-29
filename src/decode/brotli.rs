@@ -3,16 +3,31 @@
 
 //! Brotli (RFC 7932) with Google's decoder. That refuses the windows over 16 MiB, which are not
 //! in the RFC.
+//!
+//! This calls the library itself, and not brotlic's decoder: that one panics if there is no
+//! memory for a new decoder, which takes two requests, so no check before it can tell.
 
-use core::hint::black_box;
+use core::ptr::{self, NonNull};
 
-use brotlic::BrotliDecoder;
-use brotlic::decode::{DecodeError, DecoderInfo};
+use brotlic_sys::{
+    BrotliDecoderCreateInstance, BrotliDecoderDecompressStream, BrotliDecoderDestroyInstance,
+    BrotliDecoderErrorCode,
+    BrotliDecoderErrorCode_BROTLI_DECODER_ERROR_ALLOC_BLOCK_TYPE_TREES as NO_BLOCK_TYPE_TREES,
+    BrotliDecoderErrorCode_BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MAP as NO_CONTEXT_MAP,
+    BrotliDecoderErrorCode_BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES as NO_CONTEXT_MODES,
+    BrotliDecoderErrorCode_BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1 as NO_RING_BUFFER_1,
+    BrotliDecoderErrorCode_BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_2 as NO_RING_BUFFER_2,
+    BrotliDecoderErrorCode_BROTLI_DECODER_ERROR_ALLOC_TREE_GROUPS as NO_TREE_GROUPS,
+    BrotliDecoderGetErrorCode, BrotliDecoderHasMoreOutput,
+    BrotliDecoderResult_BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT as NEEDS_INPUT,
+    BrotliDecoderResult_BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT as NEEDS_OUTPUT,
+    BrotliDecoderResult_BROTLI_DECODER_RESULT_SUCCESS as SUCCESS, BrotliDecoderState,
+};
 
 use super::{Error, State, Step};
 
 pub struct Brotli {
-    decoder: BrotliDecoder,
+    decoder: NonNull<BrotliDecoderState>,
     /// The largest window that the body can have, and once it has begun, the one it has.
     window: u8,
     begun: bool,
@@ -21,9 +36,10 @@ pub struct Brotli {
 
 impl Brotli {
     pub fn new(window: u8) -> Result<Self, Error> {
-        check_memory()?;
+        // SAFETY: without functions of our own it uses malloc and free, and no third argument.
+        let decoder = unsafe { BrotliDecoderCreateInstance(None, None, ptr::null_mut()) };
         Ok(Self {
-            decoder: BrotliDecoder::new(),
+            decoder: NonNull::new(decoder).ok_or(Error::NoMemory)?,
             window,
             begun: false,
             ended: false,
@@ -48,20 +64,49 @@ impl Brotli {
             state: State::Done,
         };
         if !self.ended {
-            let result = self.decoder.decompress(input, out).map_err(error)?;
-            (step.read, step.written) = (result.bytes_read, result.bytes_written);
-            step.state = match result.info {
-                DecoderInfo::Finished => State::Done,
-                // It can ask for more input while it still has output.
-                DecoderInfo::NeedsMoreInput if !self.decoder.has_output() => State::NeedInput,
-                _ => State::OutputFull,
-            };
+            (step.read, step.written, step.state) = self.decompress(input, out)?;
             self.ended = step.state == State::Done;
         }
         if self.ended && step.read < input.len() {
             return Err(Error::Trailing);
         }
         Ok(step)
+    }
+
+    /// Gives what it read, what it wrote, and what it waits for.
+    fn decompress(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize, State), Error> {
+        let (mut unread, mut from) = (input.len(), input.as_ptr());
+        let (mut room, mut to) = (out.len(), out.as_mut_ptr());
+        let decoder = self.decoder.as_ptr();
+        // SAFETY: the decoder is there until `drop()`. It reads no more than the length of
+        // `input` and writes no more than that of `out`. The total may be null.
+        let result = unsafe {
+            BrotliDecoderDecompressStream(
+                decoder,
+                &mut unread,
+                &mut from,
+                &mut room,
+                &mut to,
+                ptr::null_mut(),
+            )
+        };
+        let state = match result {
+            SUCCESS => State::Done,
+            // It can ask for more input while it still has output.
+            // SAFETY: as above.
+            NEEDS_INPUT if unsafe { BrotliDecoderHasMoreOutput(decoder) } == 0 => State::NeedInput,
+            NEEDS_INPUT | NEEDS_OUTPUT => State::OutputFull,
+            // SAFETY: as above.
+            _ => return Err(error(unsafe { BrotliDecoderGetErrorCode(decoder) })),
+        };
+        Ok((input.len() - unread, out.len() - room, state))
+    }
+}
+
+impl Drop for Brotli {
+    fn drop(&mut self) {
+        // SAFETY: it is from `BrotliDecoderCreateInstance()`, and nothing uses it after this.
+        unsafe { BrotliDecoderDestroyInstance(self.decoder.as_ptr()) }
     }
 }
 
@@ -94,26 +139,10 @@ pub fn most_memory(window: u8) -> usize {
 }
 
 #[cold]
-fn error(error: DecodeError) -> Error {
-    match error {
-        DecodeError::AllocContextModes
-        | DecodeError::AllocTreeGroups
-        | DecodeError::AllocContextMap
-        | DecodeError::AllocRingBuffer1
-        | DecodeError::AllocRingBuffer2
-        | DecodeError::AllocBlockTypeTrees => Error::NoMemory,
+fn error(code: BrotliDecoderErrorCode) -> Error {
+    match code {
+        NO_CONTEXT_MODES | NO_TREE_GROUPS | NO_CONTEXT_MAP | NO_RING_BUFFER_1
+        | NO_RING_BUFFER_2 | NO_BLOCK_TYPE_TREES => Error::NoMemory,
         _ => Error::Damaged,
     }
-}
-
-/// An error if there is no memory for a new decoder, for which brotlic panics. As for the
-/// compressor in src/codec/brotli.rs: this asks for more than it needs and gives it back.
-fn check_memory() -> Result<(), Error> {
-    let mut block = Vec::<u8>::new();
-    block
-        .try_reserve_exact(16 * 1024)
-        .map_err(|_| Error::NoMemory)?;
-    // Or the compiler can leave the allocation out.
-    black_box(&mut block);
-    Ok(())
 }

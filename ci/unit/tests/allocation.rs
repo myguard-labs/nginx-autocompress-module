@@ -598,22 +598,16 @@ fn a_refused_window_takes_no_memory() {
 fn a_decoder_without_memory_gives_an_error() {
     // Large enough for Brotli to make its window larger on the way.
     let plain = [text(200_000), noise(100_000)].concat();
-    for (format, least) in [(Format::Brotli, 5), (Format::Zstd, 3)] {
+    // libzstd has one request for the decoder, and one for the window and the input together.
+    for (format, least) in [(Format::Brotli, 5), (Format::Zstd, 2)] {
         let kind = packer(format, 9, 19);
+        // Or what the last round did not come to refuse is refused here.
+        start(None);
         let packed = compress(&mut Encoder::new(kind).unwrap(), &plain, PIECE).unwrap();
         let mut refused = 0;
         for n in 0.. {
             start(Some(n));
-            let Ok(result) = catch_unwind(|| unpack(&packed, format, 7000)) else {
-                // As for the compressor: only if malloc refuses less than it just gave.
-                assert_eq!((format, n), (Format::Brotli, 1));
-                SEEN.set(Seen {
-                    on: false,
-                    ..SEEN.get()
-                });
-                refused += 1;
-                continue;
-            };
+            let result = unpack(&packed, format, 7000);
             if !SEEN.get().refused {
                 assert!(result.as_ref() == Ok(&plain), "{format:?}");
                 break;
