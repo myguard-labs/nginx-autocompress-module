@@ -40,7 +40,7 @@ Zstandard files, and dynamic Zstandard dictionaries. It works with nginx and
 Angie. `gzip on;` alone keeps the legacy gzip mode; adaptive selection stays
 off until you enable `autocompress on;`. It leaves a body that is already
 compressed as it is, unless you enable
-[`autocompress_decompress on;`](#an-upstream-that-sends-brotli-or-zstd-to-everyone).
+[`autocompress_decompress on;`](#an-upstream-that-sends-brotli-or-zstandard-to-everyone).
 
 ## Build and load
 
