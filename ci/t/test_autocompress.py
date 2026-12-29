@@ -928,6 +928,11 @@ class Refused(unittest.TestCase):
             "autocompress_codings -dcz ZsTd;",
             "autocompress_codings dcz;",
             "autocompress_codings zstd dcz;",
+            "autocompress_codings dcb;",
+            "autocompress_codings DCB br;",
+            "autocompress_codings all -DCB;",
+            "autocompress_codings zstd dcb -dcz;",
+            "autocompress_codings all -zstd -br -gzip -deflate -dcz -dcb;",
             "autocompress_prefer smaller;",
             "autocompress_prefer Balanced;",
             "autocompress_prefer faster;",
@@ -1022,13 +1027,18 @@ class Refused(unittest.TestCase):
             ("gzip -dcz", "-dcz", 'requires "zstd" in an allowlist'),
             ("-dcz", "-dcz", 'requires "zstd" in an allowlist'),
             ("zstd dcz -dcz", "-dcz", 'conflicts with "dcz"'),
+            ("dcb DCB", "DCB", "is there twice"),
+            ("all -dcb -DCB", "-DCB", "is there twice"),
+            ("all dcb", "dcb", 'must be an exclusion after "all"'),
+            ("gzip -dcb", "-dcb", 'may be excluded only after "all"'),
+            ("-dcb", "-dcb", 'may be excluded only after "all"'),
         ):
             with self.subTest(arguments):
                 self.assertEqual(
                     self.message(f"autocompress_codings {arguments};"),
                     f'coding "{token}" in "autocompress_codings" {reason}',
                 )
-        for arguments in ("all", "dcz", "all -zstd -br -gzip -deflate -dcz"):
+        for arguments in ("all", "dcz", "dcb", "all -zstd -br -gzip -deflate -dcz -dcb"):
             with self.subTest(arguments):
                 self.assertEqual(
                     self.message(f"autocompress_codings {arguments}; autocompress_codings gzip;"),
