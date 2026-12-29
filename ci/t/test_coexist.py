@@ -1,6 +1,7 @@
 """Next to stock gzip, the text filters, zstd and brotli, gunzip and the log."""
 
 import gzip
+import json
 import os
 import re
 import signal
@@ -8,6 +9,7 @@ import subprocess
 import unittest
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from unittest import mock
 
 import harness
 from harness import GZIP, Nginx, Upstream, fetch, gunzip, wait_for, web_root
@@ -346,6 +348,59 @@ class DescriptorCompatibility(unittest.TestCase):
 class TwoWorkerNginx(Nginx):
     def _config(self, *args):
         return super()._config(*args).replace("worker_processes 1;", "worker_processes 2;")
+
+
+class ReportOwnership(unittest.TestCase):
+    """What AUTOCOMPRESS_REPORT=1 nginx -t says of the standalone filters."""
+
+    def report(self, modules, http, outer):
+        """The server, and the records by location."""
+        root = web_root({"page.html": LINES}, self.addCleanup)
+        with load_order(*modules):
+            server = Nginx(http.format(root=root), root, self.addCleanup, outer=outer)
+        with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
+            result = config_test(server.work, server.work / "nginx.conf", "stderr", check=True)
+        return server, {r["location"]: r for r in map(json.loads, result.stdout.splitlines())}
+
+    def test_owner_of_each_filter(self):
+        http = """
+            location /auto/ {{ autocompress on; alias {root}/; }}
+            location /legacy/ {{ alias {root}/; }}
+            location /off/ {{ gzip off; brotli off; zstd off; alias {root}/; }}
+        """
+        server, found = self.report(
+            (ZSTD_SO, BROTLI_SO, harness.MODULE_SO), http, "gzip on; brotli on; zstd on;"
+        )
+        ours = {"gzip": "suppressed", "brotli": "suppressed", "zstd": "suppressed"}
+        theirs = {"gzip": "replaced", "brotli": "active", "zstd": "active"}
+        off = {"gzip": "off", "brotli": "off", "zstd": "off"}
+        self.assertEqual(
+            {location: r["filters"] for location, r in found.items()},
+            {None: theirs, "/auto/": ours, "/legacy/": theirs, "/off/": off},
+        )
+        legacy = found["/legacy/"]
+        self.assertEqual(legacy["codings"], ["gzip"])
+        self.assertEqual(legacy["switches"]["brotli"], None)
+        self.assertEqual(
+            {name: legacy["excluded"][name] for name in ("dcz", "zstd", "br")},
+            dict.fromkeys(("dcz", "zstd", "br"), "other-module"),
+        )
+        self.assertEqual(found["/auto/"]["codings"], ["zstd", "br", "gzip", "deflate"])
+        for path, coding, served in (
+            ("/legacy/", "br", "br"),
+            ("/legacy/", "zstd", "zstd"),
+            ("/off/", "br", None),
+            ("/off/", "zstd", None),
+        ):
+            with self.subTest(path=path, coding=coding):
+                response = fetch(server.port, f"{path}page.html", {"Accept-Encoding": coding})
+                self.assertEqual(response.headers.get("content-encoding"), served)
+
+    def test_filter_that_cannot_be_read(self):
+        _, found = self.report((INCOMPATIBLE_SO, harness.MODULE_SO), "autocompress off;", "")
+        self.assertEqual(
+            found[None]["filters"], {"gzip": "off", "brotli": "absent", "zstd": "unrecognized"}
+        )
 
 
 class CompressionOwnership(Case):

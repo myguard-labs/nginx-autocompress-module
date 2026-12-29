@@ -9,21 +9,24 @@
 
 mod json;
 
-use core::ffi::CStr;
+use core::cell::Cell;
+use core::ffi::{CStr, c_void};
 use core::mem::size_of;
 use core::ptr;
 use std::env;
 use std::io::{self, Write as _};
 
 use nginx_sys::{
-    NGX_CONF_UNSET, ngx_conf_t, ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t,
-    ngx_http_core_module, ngx_http_core_srv_conf_t, ngx_http_location_queue_t, ngx_palloc,
-    ngx_queue_t, ngx_str_t, ngx_test_config,
+    NGX_CONF_UNSET, NGX_HTTP_LOC_CONF_OFFSET, ngx_conf_t, ngx_flag_t, ngx_http_conf_ctx_t,
+    ngx_http_core_loc_conf_t, ngx_http_core_module, ngx_http_core_srv_conf_t,
+    ngx_http_location_queue_t, ngx_module_t, ngx_palloc, ngx_queue_t, ngx_str_t, ngx_test_config,
+    ngx_uint_t,
 };
 
 use crate::choose::Coding;
 use crate::legacy::values::{Origin, Set};
 use crate::legacy::{self, Settings};
+use crate::static_files::ngx_http_autocompress_static_module as STATIC_MODULE;
 use crate::{Codings, Directives, LocConf, Mode, built_in, current_conf};
 
 /// The environment variable. Empty and `0` are no.
@@ -75,7 +78,30 @@ pub struct Entry {
     codings: Codings,
     /// Why the others are not there, in the order of `NAMES`.
     excluded: [Option<&'static str>; NAMES.len()],
+    /// The block's array of module configurations.
+    location: *mut *mut c_void,
+    /// What `gzip_static` says. The static module takes that over when it merges, after this.
+    gzip_static: &'static str,
+    /// Set by settle().
+    settled: Cell<Option<Settled>>,
 }
+
+/// What is final only when nginx has merged the blocks of all modules.
+#[derive(Clone, Copy)]
+struct Settled {
+    brotli_static: &'static str,
+    zstd_static: &'static str,
+    dictionary_bypass: bool,
+    /// In the order of `FILTERS`.
+    filters: [&'static str; FILTERS.len()],
+}
+
+/// The dynamic filters that autocompress takes over, with their enabling directives.
+const FILTERS: [(&str, &str, &str); 3] = [
+    ("gzip", "ngx_http_gzip_filter_module", "gzip"),
+    ("brotli", "ngx_http_brotli_filter_module", "brotli"),
+    ("zstd", "ngx_http_zstd_filter_module", "zstd"),
+];
 
 /// All codings that a response can have.
 const NAMES: [&str; 5] = ["dcz", "zstd", "br", "gzip", "deflate"];
@@ -266,6 +292,10 @@ pub unsafe fn record(
             }
         };
 
+        let location = (*ctx).loc_conf;
+        // A module that is built in has merged all its blocks by now.
+        let gzip_static = module(cf, "ngx_http_gzip_static_module")
+            .and_then(|module| directive::<ngx_uint_t>(location, module, "gzip_static"));
         let old = legacy::settings(cf);
         let recognized = legacy::recognized_filters(cf);
         let codings = codings(conf, old, recognized);
@@ -293,11 +323,106 @@ pub unsafe fn record(
                 codings_from: origin(written.codings, prev.own.codings.is_some()),
                 codings,
                 excluded: excluded(conf, old, recognized, &codings),
+                location,
+                gzip_static: static_word(gzip_static),
+                settled: Cell::new(None),
             });
             *list = new;
         }
     }
     Some(())
+}
+
+/// nginx's module of this name, if it has it.
+///
+/// # Safety
+/// `cf` must be live.
+unsafe fn module<'a>(cf: *mut ngx_conf_t, name: &str) -> Option<&'a ngx_module_t> {
+    // SAFETY: see above; the list ends with a null pointer, and every module has a name.
+    unsafe {
+        let list = (*(*cf).cycle).modules;
+        (0..)
+            .map_while(|place| (*list.add(place)).as_ref())
+            .find(|module| CStr::from_ptr(module.name).to_bytes() == name.as_bytes())
+    }
+}
+
+/// What the location directive `name` of `module` has stored in this block.
+///
+/// # Safety
+/// `location` must be the loc_conf array of a live block, `module` one that nginx has loaded,
+/// and `T` the type that the directive stores.
+unsafe fn directive<T: Copy>(
+    location: *mut *mut c_void,
+    module: &ngx_module_t,
+    name: &str,
+) -> Option<T> {
+    // SAFETY: see above; nginx has allocated the configuration before it read the block.
+    unsafe {
+        let command = legacy::commands(module).find(|command| {
+            command.name.as_bytes() == name.as_bytes() && command.conf == NGX_HTTP_LOC_CONF_OFFSET
+        })?;
+        let conf: *const c_void = *location.add(module.ctx_index);
+        (!conf.is_null()).then(|| conf.byte_add(command.offset).cast::<T>().read())
+    }
+}
+
+/// The values of the static directives, which nginx's gzip_static and ours share.
+fn static_word(value: Option<ngx_uint_t>) -> &'static str {
+    match value {
+        Some(1) => "on",
+        Some(2) => "always",
+        _ => "off",
+    }
+}
+
+/// Reads what the other modules have only now. Call it before the dynamic filters are turned
+/// off in the blocks with `autocompress on`.
+///
+/// # Safety
+/// `cf` and `list` must be of the same live configuration, with all its blocks merged.
+pub unsafe fn settle(cf: *mut ngx_conf_t, list: *const Entry) {
+    // SAFETY: see above.
+    unsafe {
+        let ours = &*&raw const STATIC_MODULE;
+        let recognized = legacy::recognized_filters(cf);
+        let modules = FILTERS.map(|(_, name, _)| module(cf, name));
+        for entry in entries(list) {
+            let conf = &*entry.conf;
+            let value = |name| static_word(directive(entry.location, ours, name));
+            let elsewhere = [
+                false,
+                conf.old().brotli.elsewhere,
+                conf.old().zstd.elsewhere,
+            ];
+            let mut filters = ["absent"; FILTERS.len()];
+            for (place, word) in filters.iter_mut().enumerate() {
+                // gzip is part of nginx. The other two can be replaced only if recognized.
+                let known = place == 0 || recognized[place - 1];
+                let flag = modules[place].filter(|_| known).and_then(|module| {
+                    directive::<ngx_flag_t>(entry.location, module, FILTERS[place].2)
+                });
+                *word = match flag {
+                    Some(1) if conf.own.autocompress == 1 => "suppressed",
+                    Some(1) if place == 0 => "replaced",
+                    Some(1) => "active",
+                    Some(_) => "off",
+                    None if elsewhere[place] => "unrecognized",
+                    None => "absent",
+                };
+            }
+            entry.settled.set(Some(Settled {
+                brotli_static: value("brotli_static"),
+                zstd_static: value("zstd_static"),
+                dictionary_bypass: directive::<ngx_flag_t>(
+                    entry.location,
+                    ours,
+                    "zstd_static_dict_bypass",
+                ) == Some(1),
+                filters,
+            }));
+        }
+    }
 }
 
 /// The last one first.
@@ -498,8 +623,19 @@ unsafe fn line(out: &mut String, entry: &Entry) {
         .filter_map(|(name, why)| why.map(|why| format!("\"{name}\":\"{why}\"")))
         .collect();
     out.push_str(&format!(
-        "}},\"codings\":[{}],\"codings_from\":{from},\"excluded\":{{{}}}}}\n",
+        "}},\"codings\":[{}],\"codings_from\":{from},\"excluded\":{{{}}}",
         codings.join(","),
         excluded.join(","),
     ));
+    let settled = entry.settled.get().expect("settle() has run");
+    out.push_str(&format!(
+        ",\"static\":{{\"gzip\":\"{}\",\"br\":\"{}\",\"zstd\":\"{}\",\"dictionary_bypass\":{}}}",
+        entry.gzip_static, settled.brotli_static, settled.zstd_static, settled.dictionary_bypass,
+    ));
+    let filters: Vec<String> = FILTERS
+        .iter()
+        .zip(settled.filters)
+        .map(|((name, ..), word)| format!("\"{name}\":\"{word}\""))
+        .collect();
+    out.push_str(&format!(",\"filters\":{{{}}}}}\n", filters.join(",")));
 }

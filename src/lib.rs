@@ -998,6 +998,8 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
     unsafe {
         let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
         let main: *mut MainConf = main_conf(ctx).cast();
+        // Before the filters that it reports are turned off.
+        report::settle(cf, (*main).report);
         let mut automatic = (*main).automatic;
         let mut guarded_automatic = false;
         while let Some(location) = automatic.as_ref() {

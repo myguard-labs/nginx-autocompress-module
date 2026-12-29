@@ -228,9 +228,15 @@ def stdout_to(file):
         os.close(saved)
 
 
-def records(table):
+def static(gzip="off", br="off", zstd="off", bypass=False):
+    """What a report must say of the static controls of a block."""
+    return {"gzip": gzip, "br": br, "zstd": zstd, "dictionary_bypass": bypass}
+
+
+def records(table, replaced=()):
     """What a report must say, from one line for each block. A `*` is every coding, and
-    a `-` nothing, or for a switch that there is no directive."""
+    a `-` nothing, or for a switch that there is no directive. No block has a static
+    control. In those of `replaced`, gzip is on and this module does its work."""
 
     def record(location, block, mode, *rest):
         *switches, codings, codings_from, excluded = rest
@@ -251,6 +257,12 @@ def records(table):
                 name: why
                 for names, _, why in (group.partition("=") for group in reasons.split(";"))
                 for name in names.split(",")
+            },
+            "static": static(),
+            "filters": {
+                "gzip": "replaced" if location in replaced else "off",
+                "brotli": "absent",
+                "zstd": "absent",
             },
         }
 
@@ -301,10 +313,10 @@ class Report(unittest.TestCase):
             self.assertIn("server {", lines[int(line) - 1])
         return records
 
-    def check(self, table, arguments=None):
+    def check(self, table, arguments=None, replaced=()):
         """Compares the records with the literal ones, and each with real responses.
         `arguments` has what makes an "if" block hold, by location."""
-        found, wanted = self.report(), records(table)
+        found, wanted = self.report(), records(table, replaced)
         for record in found:
             self.assertEqual(record.pop("server"), "tested")
         self.assertEqual([r["location"] for r in found], [r["location"] for r in wanted])
@@ -377,8 +389,53 @@ class Report(unittest.TestCase):
             /gzip/ location gzip   - on:above off:here -       gzip    - dcz,zstd,br,deflate=not-enabled
             /both/ location legacy - off:here on:above on:here zstd,br - dcz=no-dictionary;gzip,deflate=not-enabled
             /none/ location off    - off:here off:here -       -       - *=not-enabled
+            """,
+            replaced=("-", "/gzip/"),
+        )
+
+    def test_static_controls(self):
+        """What the static module serves, merged, against real responses. Nothing compresses
+        here, so a coding comes from a sidecar or not at all."""
+        frame = b"\x28\xb5\x2f\xfd\x20\x02\x11\x00\x00hi"
+        sidecars = {"page.html": PAGE, "page.html.gz": b"gz", "page.html.br": b"br"}
+        self.root = web_root({**sidecars, "page.html.zst": frame}, self.addCleanup)
+        wanted = {
+            None: static(),
+            "/gzip/": static(gzip="on"),
+            "/gzip/in/": static(gzip="on"),
+            "/br/": static(gzip="on", br="on"),
+            "/zstd/": static(zstd="on", bypass=True),
+            "/zstd/in/": static(bypass=True),
+            "/always/": static(br="always"),
+        }
+        alias = f"alias {self.root}/;"
+        self.start(
+            f"""
+            server_name tested;
+            location /gzip/ {{
+                {alias} gzip_static on;
+                location /gzip/in/ {{ {alias} }}
+            }}
+            location /br/ {{ {alias} gzip_static on; brotli_static on; }}
+            location /zstd/ {{
+                {alias} zstd_static on; zstd_static_dict_bypass on;
+                location /zstd/in/ {{ {alias} zstd_static off; }}
+            }}
+            location /always/ {{ {alias} brotli_static always; }}
             """
         )
+        found = self.report()
+        self.assertEqual({r["location"]: r["static"] for r in found}, wanted)
+        for location, controls in wanted.items():
+            for coding in ("gzip", "br", "zstd"):
+                with self.subTest(location=location, coding=coding):
+                    path = f"{location or '/'}page.html"
+                    response = fetch(self.nginx.port, path, {"Accept-Encoding": coding})
+                    self.assertEqual(response.status, 200)
+                    served = "br" if controls["br"] == "always" else None
+                    if controls[coding] == "on":
+                        served = coding
+                    self.assertEqual(response.headers.get("content-encoding"), served)
 
     def test_places(self):
         """Each kind of location and block, in the order of the file."""
