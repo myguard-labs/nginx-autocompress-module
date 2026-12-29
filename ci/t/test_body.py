@@ -704,6 +704,60 @@ class NoBuffer(unittest.TestCase):
         self.assertTrue(unpack(body) == NOISE[:size])
         self.assertNotIn("[alert]", self.nginx.log_text())
 
+    def static_servers(self, page, settings, **options):
+        """A server for this page with gzip_no_buffer, once with the released module and once
+        with the one for the tests, which a configuration with its directive loads."""
+        root = web_root({"page.html": page}, self.addCleanup)
+        for name, more in (
+            ("release", ""),
+            ("test-directive", "location /fixed/ { autocompress_test step=0; }"),
+        ):
+            with self.subTest(name):
+                yield Nginx(
+                    f"gzip on; gzip_no_buffer on; {settings} {more}",
+                    root,
+                    self.addCleanup,
+                    **options,
+                )
+
+    @only_gzip
+    def test_a_buffer_filled_to_the_end_goes_out_once(self):
+        """Noise fills one small buffer after another, with input left and also at the end of
+        the input. Such a buffer is queued already and must not be queued again."""
+        # More than zlib takes into its window at once.
+        page = NOISE[: 256 << 10]
+        for nginx in self.static_servers(page, "gzip_buffers 4 1k; output_buffers 1 128k;"):
+            response = fetch(nginx.port, "/page.html", ACCEPT)
+            self.assertEqual(response.headers["content-encoding"], "gzip")
+            self.assertTrue(unpack(response.body) == page)
+            self.assertEqual(set(nginx.output_buffers()), {1024})
+
+    @only_gzip
+    def test_the_end_waits_for_a_buffer_after_the_time_slice(self):
+        """Each piece of a file is compressed in one step and fills one output buffer, and there
+        is one buffer fewer than pieces. All of that happens before nginx's event loop goes on,
+        and takes longer than the time slice. No buffer is free for the end of the file then: a
+        long header fills the sockets to a client that reads nothing yet. The end is work that
+        is left, so the response pauses."""
+        piece, pieces = 64 << 10, 32
+        page = NOISE[: pieces * piece]
+        pad = "".join(f'add_header X-Pad-{n} "{"x" * 4000}";' for n in range(16))
+        settings = (
+            f"gzip_comp_level 9; output_buffers 1 {piece}; gzip_buffers {pieces - 1} 128k; {pad}"
+        )
+        for nginx in self.static_servers(page, settings, listen="sndbuf=4k"):
+            with connect(nginx.port, "/page.html", ACCEPT, receive_buffer=4096) as sock:
+                wait_for(
+                    lambda log=nginx.module_log: any(
+                        line.startswith("pause after") for line in log()
+                    ),
+                    "the pause",
+                )
+                self.assertEqual(nginx.output_buffers(), [128 << 10] * (pieces - 1))
+                response = harness.Response(read_all(sock))
+            self.assertEqual(response.headers["content-encoding"], "gzip")
+            self.assertTrue(unpack(response.body) == page)
+
 
 class SlowClient(unittest.TestCase):
     def cpu_wanted(self):
