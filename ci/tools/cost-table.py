@@ -3,6 +3,9 @@
 
     ci/tools/cost-table.py           write the table into src/choose.rs
     ci/tools/cost-table.py --check   only compare; exit 1 if it is out of date
+    ci/tools/cost-table.py --data FILE [--class NAME]
+                                     print the table of other measurements, for each class
+                                     that they have, or for one; nothing is written
 
 A measurement on another CPU needs the same columns, the date and the CPU in the first
 lines, and for each coding and level the same bodies.
@@ -33,8 +36,9 @@ def mean(values):
     return math.exp(sum(map(math.log, values)) / len(values))
 
 
-def read(lines):
-    """The facts of the first lines, and per coding, level and body the measured values."""
+def read(lines, kind=None):
+    """The facts of the first lines, and per coding, level and body the measured values.
+    With `kind`, only the rows of this class of body."""
     facts, rows = {}, []
     for line in lines:
         if line.startswith("#"):
@@ -44,12 +48,49 @@ def read(lines):
             rows.append(line)
     costs = collections.defaultdict(dict)
     for row in csv.DictReader(rows):
+        if kind is not None and row.get("class") != kind:
+            continue
+        if kind is None and "class" in row:
+            raise SystemExit("error: the measurements have classes, choose one")
         option = costs[row["coding"], int(row["level"])]
         body = option.setdefault((int(row["size"]), int(row["known"])), {})
         if row["file"] in body:
             raise SystemExit(f"error: measured twice: {row}")
         body[row["file"]] = (float(row["us"]), int(row["out"]))
+    if not costs:
+        raise SystemExit(f"error: no measurement of class {kind}")
     return facts, costs
+
+
+def classes(lines):
+    """The classes of body that the measurements have, none for those of one table."""
+    rows = csv.DictReader(line for line in lines if not line.startswith("#"))
+    return sorted({row["class"] for row in rows if "class" in row})
+
+
+def with_deflate(costs):
+    for coding, level in list(costs):
+        if coding == "gzip":
+            costs["deflate", level] = {
+                body: {name: (us, out - DEFLATE_SAVES) for name, (us, out) in files.items()}
+                for body, files in costs[coding, level].items()
+            }
+    return costs
+
+
+def show(data, kind):
+    """The tables of the measurements in `data`, for one class or each that they have."""
+    lines = data.read_text(encoding="ascii").splitlines(keepends=True)
+    found = classes(lines)
+    if kind is not None and kind not in found:
+        raise SystemExit(f"error: no measurement of class {kind}")
+    for name in [kind] if kind is not None else found or [None]:
+        facts, costs = read(lines, name)
+        if name is not None:
+            print(f"// class {name}")
+        if "trial" in facts:
+            print("// TRIAL: these figures mean nothing")
+        print(table(facts, with_deflate(costs)), end="")
 
 
 def table(facts, costs):
@@ -78,16 +119,16 @@ def table(facts, costs):
 
 
 def main(arguments):
+    if arguments[:1] == ["--data"] and len(arguments) in (2, 4):
+        if len(arguments) == 4 and arguments[2] != "--class":
+            raise SystemExit(__doc__)
+        show(Path(arguments[1]), arguments[3] if len(arguments) == 4 else None)
+        return
     if arguments not in ([], ["--check"]):
         raise SystemExit(__doc__)
     with open(DATA, encoding="ascii") as file:
         facts, costs = read(file)
-    for coding, level in list(costs):
-        if coding == "gzip":
-            costs["deflate", level] = {
-                body: {name: (us, out - DEFLATE_SAVES) for name, (us, out) in files.items()}
-                for body, files in costs[coding, level].items()
-            }
+    with_deflate(costs)
     source = SOURCE.read_text(encoding="utf-8")
     before, begin, rest = source.partition(BEGIN)
     _, end, after = rest.partition(END)

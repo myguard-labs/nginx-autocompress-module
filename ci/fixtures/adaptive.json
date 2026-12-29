@@ -1,0 +1,14 @@
+{
+  "train/json/list.json": "e9d594159ff7c2196c7aa2ace1faaa8a67cf164df36dde6da62d71e3d55444d1",
+  "train/json/detail.json": "ee8917738a9151a9f7bb618ba69f87831d25bcf5951622d5b1e4af9235221192",
+  "train/html/article.html": "a214728eaab34d82d1d8bc1fa5d31cb9abd6b3f6ce063292f36f492098a67489",
+  "train/html/listing.html": "45f7f0c1af484f50ebf7aec861cd2aa70353b32c70bb5e1c77d932e73d1010e2",
+  "train/jscss/app.js": "e94911fe6c16591322e2276f0cffc9bfe4b801e45ed97571e533f12a01da9641",
+  "train/jscss/site.css": "84d9b4554d30c5fc1615d379b63f6ce6eaf73214c9a0e9b80dd65f1c35559f6a",
+  "holdout/json/list.json": "42b47fd1fe103fe36cd4332cff7619514f1c0dde1d9be9733b9bf80c0204e122",
+  "holdout/json/detail.json": "6a04b9f6dc5abb1faf05e1b31f9868b00aa793c1306be7b4555478ed6145984c",
+  "holdout/html/article.html": "81369e91a5fc654b26fc898a2cd11ba3a763c3ddf1ff70c8b06ebc5b02300974",
+  "holdout/html/listing.html": "8febb057d6de242767dc3f4b45e096ed587b5db2d93e1b306fdce80e2a0b3a3c",
+  "holdout/jscss/app.js": "07e989eeeaccffa07aadb9ddd4cc8481c38ed65e986e264bdc30b6ebe3b71816",
+  "holdout/jscss/site.css": "fdbbc9d1723c4b9ae47b79c41b912ecf39dbfbd699f9a7861cdde02c68fcb6ec"
+}

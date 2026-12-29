@@ -9,6 +9,9 @@ import sys
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+import adaptive_corpus
 from compare_verdict import BASELINE, BURST, CONTROL, FULL, QUIET, RECOVERY, expected_codings
 
 KIB = 1024
@@ -46,6 +49,22 @@ WORKLOADS = {
     "json-br-gzip": ({"json": 1}, "br-gzip", ("explore",)),
     "json-zstd-gzip": ({"json": 1}, "zstd-gzip", ("explore",)),
     "json-dcz": ({"json": 1}, "dictionary", ("explore", "holdout")),
+}
+
+# The fixed held-out documents of the adaptive selection, see ci/tools/adaptive_corpus.py.
+# Only --dimension adaptive takes them, and their bytes do not come from `made`.
+ADAPTIVE = {
+    "adaptive-json": ({"json": 1}, "mixed", ("holdout",)),
+    "adaptive-html": ({"html": 1}, "mixed", ("holdout",)),
+    "adaptive-jscss": ({"js": 3, "css": 2}, "mixed", ("holdout",)),
+}
+WORKLOADS.update(ADAPTIVE)
+# Which documents of the class stand for a type.
+DOCUMENTS = {
+    "json": ("list.json", "detail.json"),
+    "html": ("article.html", "listing.html"),
+    "js": ("app.js",),
+    "css": ("site.css",),
 }
 
 _TYPES = "text/css text/plain application/javascript application/json image/svg+xml"
@@ -114,7 +133,11 @@ RECOVERY_SPAN = 3
 # What a --dimension takes of the workloads and policies; "sizes" takes all of them.
 DIMENSIONS = {
     "sizes": {
-        "workloads": [name for name, (_, offer, _) in WORKLOADS.items() if offer != "dictionary"],
+        "workloads": [
+            name
+            for name, (_, offer, _) in WORKLOADS.items()
+            if offer != "dictionary" and name not in ADAPTIVE
+        ],
         "policies": [name for name in POLICIES if name not in DCZ_POLICIES | STATIC_POLICIES],
     },
     "http2": {"workloads": ["json", "html"], "policies": SHORTLIST},
@@ -137,11 +160,28 @@ DIMENSIONS = {
         "workloads": ["json-dcz"],
         "policies": [CONTROL, BASELINE, "auto-balanced", *DCZ_POLICIES],
     },
+    # Judged by ci/t/compare_selector.py against a run with another module, not here.
+    "adaptive": {
+        "workloads": list(ADAPTIVE),
+        "splits": ["holdout"],
+        "policies": ["auto-balanced", "auto-smaller", "auto-faster"],
+        "loads": {
+            QUIET: (QUIET,),
+            FULL: (FULL,),
+            BURST: (BURST, RECOVERY),
+            "full-c16-mem1m": ("full-c16-mem1m",),
+        },
+    },
 }
 # What a smoke run takes instead, where SMOKE would leave nothing of the dimension.
 DIMENSION_SMOKE = {
     "static": {"policies": [BASELINE, *STATIC_POLICIES]},
     "dcz": {"workloads": ["json-dcz"], "policies": [BASELINE, f"dcz-{BASELINE}"]},
+    "adaptive": {
+        "workloads": ["adaptive-json"],
+        "policies": ["auto-balanced"],
+        "splits": ["holdout"],
+    },
 }
 RECORDS_POLICY = "auto-balanced"
 
@@ -150,9 +190,18 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def sliced(kind, size, rng):
+    """A body of this type and size from a fixed held-out document."""
+    data = adaptive_corpus.document("holdout", rng.choice(DOCUMENTS[kind]))
+    at = rng.randrange(len(data) - size + 1)
+    return data[at : at + size]
+
+
 def corpus(root, workload, split, made):
     """Writes the files of a workload and returns the requests, the offers and the hash."""
     types, offer, _ = WORKLOADS[workload]
+    if workload in ADAPTIVE:
+        made = sliced
     rng = random.Random(SPLITS[split])
     digest = hashlib.sha256(f"{CORPUS_VERSION} {workload} {split}".encode())
     for kind in types:
