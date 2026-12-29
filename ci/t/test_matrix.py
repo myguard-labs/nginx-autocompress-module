@@ -114,11 +114,12 @@ CASES = [
     ),
     *cases(
         "protocol-cache",
-        "HEAD, 304, If-Range, no-transform, proxy cache, sidecar files, HTTP/2",
+        "HEAD, 304, If-Range, no-transform, digest headers, proxy cache, sidecar files, HTTP/2",
         "validators, cache keys and bytes fit the representation",
         "test_protocol.Head.test_as_get_and_as_nginx",
         "test_protocol.NotModified.test_page_that_is_compressed",
         "test_protocol.NotModified.test_if_range",
+        "test_protocol.NotModified.test_status_dependent_digest_keeps_its_validator",
         "test_protocol.NotModified.test_revalidated_cache",
         "test_header.Unchanged.test_upstream",
         "test_proxy_cache.ProxyCache.test_gzip_client_first",

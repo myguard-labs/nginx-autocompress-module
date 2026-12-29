@@ -1,6 +1,7 @@
 """Test servers and a raw HTTP client, standard library only."""
 
 import atexit
+import contextlib
 import os
 import re
 import resource
@@ -166,13 +167,19 @@ http {{
         # A master that ended, or never gets a worker: the caller tries another port.
         while not self._exited() and time.monotonic() <= deadline:
             try:
-                if self._probe(deadline) and self.worker():
+                if self._listens() and self._probe(deadline) and self.worker():
                     return True
             except OSError:
                 pass
             time.sleep(0.02)
         self._kill()
         return False
+
+    def _listens(self):
+        """Whether the port is this nginx's: it writes its pid file once it has bound that.
+        Until then the port can be that of another test, which took it after free_port(). A
+        probe would leave a line in that server's log, and nginx tries to bind for seconds."""
+        return (self.work / "nginx.pid").read_text().strip() == str(self.process.pid)
 
     def _probe(self, deadline):
         """Opens a connection, sends nothing, and waits until nginx has closed it.
@@ -246,6 +253,16 @@ http {{
                 and not any(text in line for text in self.expected_log)
             ]
 
+    def _at_rest(self):
+        """Whether every worker waits for events: it has seen all that its clients did."""
+        for pid in self.workers():
+            # One that has just ended.
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                stat = Path(f"/proc/{pid}/stat").read_text()
+                if stat.rpartition(")")[2].split()[0] != "S":
+                    return False
+        return True
+
     def stop(self, seconds=None):
         """Stops nginx and removes its directory, then fails if it did not stop cleanly
         or its error log has a bad line. While another exception is on its way, that is
@@ -254,9 +271,23 @@ http {{
         # A reaped master was already looked at.
         if self.process and self.process.returncode is None:
             if not self._exited():
-                # Not terminate(): that reaps a master which has just ended.
-                os.kill(self.process.pid, signal.SIGTERM)
-                deadline = time.monotonic() + (STOP_SECONDS if seconds is None else seconds)
+                seconds = STOP_SECONDS if seconds is None else seconds
+                deadline = time.monotonic() + seconds
+                # A busy worker ends at a SIGTERM without a look at what is new. It leaves the
+                # memory of a connection behind then that its client has closed already. One
+                # that stays busy still gets half of the time to end.
+                busy_until = deadline - seconds / 2
+                while not (self._exited() or self._at_rest()) and time.monotonic() < busy_until:
+                    time.sleep(0.02)
+                # After a SIGTERM to the master, that kills a worker which needs more than 1.5
+                # seconds to end, as a leak check on a busy host can. After a SIGQUIT it does
+                # not. The workers still get a SIGTERM, and first, so that they do not wait for
+                # connections. If the master starts another worker then, the SIGQUIT ends it.
+                for pid in self.workers():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGTERM)
+                # Not send_signal(): that reaps a master which has just ended.
+                os.kill(self.process.pid, signal.SIGQUIT)
                 while not self._exited() and time.monotonic() < deadline:
                     time.sleep(0.02)
             self._kill()

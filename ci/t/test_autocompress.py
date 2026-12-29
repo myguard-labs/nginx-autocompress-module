@@ -433,6 +433,7 @@ class Memory(Case):
             """
             location /on/ { ROOT autocompress on; autocompress_test level=3; }
             location /gzip/ { ROOT gzip on; }
+            location /ssi/ { ROOT gzip on; ssi on; }
             location /quiet/ {
                 ROOT autocompress on; autocompress_test level=3; error_log quiet.log error;
             }
@@ -440,7 +441,9 @@ class Memory(Case):
                 ROOT autocompress on; autocompress_test level=3; error_log loud.log warn;
             }
             """,
-            "autocompress_memory 4m;",
+            # With the default of 60 s nginx can close the held response on a slow host while a
+            # test still needs it, and then there is room again.
+            "autocompress_memory 4m; send_timeout 1h;",
         )
 
     def test_plain_while_others_hold_it(self):
@@ -494,6 +497,12 @@ class Memory(Case):
         sock.close()
         self.given_back(start)
         self.assertEqual(self.get("/on/large.html", self.ZSTD, body=self.LARGE), "zstd")
+
+    def test_gzip_of_a_body_that_is_all_here(self):
+        # SSI takes the length away and passes a small file on in one call. The level for a
+        # small body is chosen there; without the length it began at 2.
+        facts = self.facts("/ssi/256.html")
+        self.assertEqual((facts["coding"], facts["level"]), ("gzip", "1"))
 
     def test_gzip_on_counts_but_is_never_refused(self):
         """About 340 KiB each, so 12 of them fit."""

@@ -633,9 +633,12 @@ class CompressionOwnership(Case):
                     "a worker in the process with no http block",
                 )
             finally:
-                process.terminate()
+                # Not a SIGTERM: after that the master kills a worker which needs more than 1.5
+                # seconds to end, as a leak check on a busy host can. This one has no
+                # connections to wait for.
+                process.send_signal(signal.SIGQUIT)
                 try:
-                    process.wait(timeout=10)
+                    process.wait(timeout=harness.STOP_SECONDS)
                 except subprocess.TimeoutExpired:
                     with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)

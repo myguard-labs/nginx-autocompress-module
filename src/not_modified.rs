@@ -136,17 +136,18 @@ unsafe fn headers_probe_slot(r: *mut ngx_http_request_t) -> *mut *mut c_void {
     }
 }
 
-const NO_TRANSFORM: ngx_uint_t = 1;
+/// The headers of the 200 allow no other body, see `filter::has_fixed_header()`.
+const FIXED: ngx_uint_t = 1;
 const CACHE_TURBO_VETO: ngx_uint_t = 2;
 
-unsafe extern "C" fn inspect_headers(r: *mut ngx_http_request_t) -> ngx_uint_t {
+/// All that the choice of a coding reads from the headers of a 200, as bits.
+unsafe extern "C" fn read_header_policy(r: *mut ngx_http_request_t) -> ngx_uint_t {
     // SAFETY: the probe calls this with the replayed 200 headers still installed.
     unsafe {
-        let no_transform = crate::filter::has_no_transform(r);
+        let fixed = crate::filter::has_fixed_header(r);
         let cache_turbo_veto = (*crate::filter::loc_conf(r)).mode == crate::Mode::On
             && crate::filter::cache_turbo_header_veto(r);
-        (NO_TRANSFORM * ngx_uint_t::from(no_transform))
-            | (CACHE_TURBO_VETO * ngx_uint_t::from(cache_turbo_veto))
+        (FIXED * ngx_uint_t::from(fixed)) | (CACHE_TURBO_VETO * ngx_uint_t::from(cache_turbo_veto))
     }
 }
 
@@ -164,7 +165,7 @@ unsafe extern "C" fn before_headers(r: *mut ngx_http_request_t) -> ngx_int_t {
                 let result = autocompress_probe_headers(
                     r,
                     HEADERS,
-                    inspect_headers,
+                    read_header_policy,
                     &mut policy,
                     bypass_state(r),
                 );
@@ -271,6 +272,7 @@ struct Page {
     content_type: ngx_str_t,
     type_len: usize,
     bypass_state: *mut c_void,
+    /// From `read_header_policy()`. None before the probe, or if there is none.
     header_policy: Cell<Option<ngx_uint_t>>,
 }
 
@@ -342,10 +344,11 @@ pub unsafe fn bypass_state(r: *mut ngx_http_request_t) -> *mut c_void {
     unsafe { (*(*place(r)).cast::<Page>()).bypass_state }
 }
 
-/// The nginx headers filter's Cache-Control policy for the 200, used within with_page().
-pub unsafe fn no_transform(r: *mut ngx_http_request_t) -> Option<bool> {
+/// Whether a header of the replayed 200 forbids compression, used within with_page(). None
+/// if there was no replay.
+pub unsafe fn fixed(r: *mut ngx_http_request_t) -> Option<bool> {
     // SAFETY: r is live and with_page() uses the snapshot in the synchronous header chain.
-    unsafe { header_policy(r).map(|policy| policy & NO_TRANSFORM != 0) }
+    unsafe { header_policy(r).map(|policy| policy & FIXED != 0) }
 }
 
 /// Whether the replayed 200 headers disallow compression on a Cache Turbo route.

@@ -1,0 +1,394 @@
+"""Fail a change that loses source coverage, or adds production code that no test runs.
+
+    coverage_compare.py base
+        Print the commit that the checked out one is compared with: the first parent
+        of a pull request's merge commit, else the merge base with the default branch.
+    coverage_compare.py compare [--suite unit] --base DIR --base-sha SHA
+                                --head DIR --head-sha SHA
+        Compare the reports of the mainline profiles, as coverage.py collected them:
+        all of them, or with --suite unit only those of the unit tests.
+        Exit 0: nothing lost. 1: coverage lost or missing. 2: could not compare.
+
+A line or branch outcome that a profile ran on the base must still run in that profile
+on the head. Code that the base did not measure must run in at least one profile: a
+profile builds or tests only a part of the module. Lines are followed through edits and
+moves by their text; what cannot be followed counts as new, which is the stricter rule.
+Code that no profile compiles is not measured, and so not judged. The unit tests compile
+only a part of the module: with --suite unit, a changed file that no profile measures on
+either side is named and left to the comparison of all profiles.
+"""
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+import coverage
+
+CODECS = ("default", "brotli", "zstd", "minimal")
+PROFILES = frozenset(
+    {("unit", f"{codecs}/debug") for codecs in CODECS}
+    | {
+        ("real-server", f"mainline/{codecs}/{mode}")
+        for codecs in CODECS
+        for mode in ("release", "test-directive")
+    }
+)
+SUITES = {"all": PROFILES, "unit": frozenset(p for p in PROFILES if p[0] == "unit")}
+# What has to be the same on both sides for their counts to mean the same.
+TOOLCHAIN = ("llvm_profdata", "llvm_cov", "gcov", "gcc")
+VERSIONS = ".github/versions.env"
+# One spelling for each number: two keys must not name the same line.
+NUMBER = r"(0|[1-9][0-9]*)"
+RUST_BRANCH = re.compile(rf"{NUMBER}:{NUMBER}-{NUMBER}:{NUMBER}:(true|false)")
+C_BRANCH = re.compile(rf"{NUMBER}:([^:]+):.+:([0-9]+)")
+# A function with a body, so something to run; a declaration ends in ";" first.
+RUST_BODY = re.compile(r"\bfn\s+\w+[^;{]*\{")
+C_BODY = re.compile(r"\)\s*\{")
+NOT_CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.DOTALL)
+
+
+class Incomparable(ValueError):
+    """The reports cannot be compared, so nothing is known about the change."""
+
+
+def git(*args):
+    return coverage.run("git", "-C", coverage.ROOT, *args)
+
+
+def base_commit(environ):
+    if environ.get("GITHUB_EVENT_NAME") == "pull_request":
+        parents = git("rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+        if len(parents) != 2:
+            raise Incomparable("a pull request is tested as a merge commit; HEAD is not one")
+        return parents[0]
+    branch = environ.get("DEFAULT_BRANCH")
+    if not branch:
+        raise Incomparable("DEFAULT_BRANCH is not set")
+    return git("merge-base", f"refs/remotes/origin/{branch}", "HEAD").strip()
+
+
+def sources(commit):
+    """{path: text} of the production sources of a commit."""
+    names = git("ls-tree", "-r", "-z", "--name-only", commit, "--", "src").split("\0")
+    return {name: git("show", f"{commit}:{name}") for name in names if name.endswith((".rs", ".c"))}
+
+
+def has_body(path, text):
+    text = NOT_CODE.sub(" ", text)
+    if path.endswith(".c"):
+        return bool(C_BODY.search(text))
+    # The ";" of an array type, such as [u8; 4], ends no signature.
+    found = 1
+    while found:
+        text, found = re.subn(r"\[[^][]*\]", "", text)
+    return bool(RUST_BODY.search(text))
+
+
+def check_report(report, label, commit, hashes, lengths):
+    if report["commit"] != commit:
+        raise Incomparable(f"{label}: built from {report['commit']}, not {commit}")
+    if report["source_sha256"] != hashes:
+        raise Incomparable(f"{label}: measured sources differ from those of {commit}")
+    inputs = report["build_inputs_sha256"]
+    if not isinstance(inputs, dict):
+        raise Incomparable(f"{label}: malformed build input hashes")
+    if VERSIONS not in inputs:
+        raise Incomparable(f"{label}: no {VERSIONS} among the build inputs")
+    server = report["server"]
+    if not isinstance(report["rustc"], str):
+        raise Incomparable(f"{label}: malformed compiler identity")
+    if not isinstance(report["tools"], dict) or not (server is None or isinstance(server, dict)):
+        raise Incomparable(f"{label}: malformed tools or server identity")
+    for path, record in report["files"].items():
+        if path not in hashes or set(record) != {"lines", "branches"}:
+            raise Incomparable(f"{label}: unexpected record for {path}")
+        pattern = RUST_BRANCH if path.endswith(".rs") else C_BRANCH
+        for kind, values in record.items():
+            for key, count in values.items():
+                match = (re.compile(NUMBER) if kind == "lines" else pattern).fullmatch(key)
+                if not match or not 0 < int(match[1]) <= lengths[path]:
+                    raise Incomparable(f"{label}: bad {kind} location {path}:{key}")
+                if pattern is RUST_BRANCH and kind == "branches":
+                    if not int(match[1]) <= int(match[3]) <= lengths[path]:
+                        raise Incomparable(f"{label}: bad {kind} location {path}:{key}")
+                if type(count) is not int or count < 0:
+                    raise Incomparable(f"{label}: bad count at {path}:{key}")
+    if report["counts"] != coverage.counts(report["files"]):
+        raise Incomparable(f"{label}: counts disagree with the measurements")
+    coverage.require_measurements(report)
+
+
+def load(directory, commit, texts, profiles=PROFILES):
+    """{(suite, profile): report} of one side, complete and from that commit."""
+    hashes = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in texts.items()}
+    lengths = {name: len(split(text)) for name, text in texts.items()}
+    reports = {}
+    for path in sorted(directory.glob("*.json")):
+        try:
+            report = json.loads(path.read_text())
+            identity = (report["suite"], report["profile"])
+            if not all(isinstance(value, str) for value in identity):
+                raise Incomparable(f"{path}: suite and profile must be strings")
+            if identity in reports:
+                raise Incomparable(f"duplicate coverage profile: {' '.join(identity)}")
+            check_report(report, f"{path.name} ({commit[:12]})", commit, hashes, lengths)
+        except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as error:
+            raise Incomparable(f"{path}: malformed coverage report: {error!r}") from error
+        reports[identity] = report
+    if reports.keys() != profiles:
+        missing = sorted(" ".join(key) for key in profiles - reports.keys())
+        extra = sorted(" ".join(key) for key in reports.keys() - profiles)
+        raise Incomparable(
+            f"wrong coverage profiles in {directory}: missing {missing}, unexpected {extra}"
+        )
+    inputs = [report["build_inputs_sha256"] for report in reports.values()]
+    if any(item != inputs[0] for item in inputs):
+        raise Incomparable(f"reports of {commit} were built from different build inputs")
+    return reports
+
+
+def check_environment(base, head):
+    for identity in sorted(base):
+        old, new = base[identity], head[identity]
+        label = " ".join(identity)
+        pairs = {"rustc": (old["rustc"], new["rustc"])}
+        pairs.update((name, (old["tools"].get(name), new["tools"].get(name))) for name in TOOLCHAIN)
+        pairs["server"] = tuple((report["server"] or {}).get("name") for report in (old, new))
+        pairs[VERSIONS] = tuple(report["build_inputs_sha256"][VERSIONS] for report in (old, new))
+        for name, (before, after) in pairs.items():
+            if before != after:
+                raise Incomparable(f"{label}: {name} differs: {before!r} and {after!r}")
+
+
+def split(text):
+    # Not splitlines(): that also splits where the compilers count no line.
+    return text.removesuffix("\n").split("\n")
+
+
+def significant(line):
+    line = line.strip()
+    return any(char.isalnum() for char in line) and not line.startswith("//")
+
+
+def ignored(line):
+    """Blank and comment lines: llvm-cov maps them along with the code around them."""
+    line = line.strip()
+    return not line or line.startswith("//")
+
+
+def line_map(base, head):
+    """{(path, line) on the base: (path, line) on the head}; lines count from 1."""
+    old = {path: split(text) for path, text in base.items()}
+    new = {path: split(text) for path, text in head.items()}
+    matches = {}
+    for path in old.keys() & new.keys():
+        matcher = difflib.SequenceMatcher(None, old[path], new[path], autojunk=False)
+        for start, target, size in matcher.get_matching_blocks():
+            for offset in range(size):
+                matches[path, start + offset + 1] = (path, target + offset + 1)
+
+    # A renamed file, however short: the same text under one path less and one more.
+    gone = {path: base[path] for path in old.keys() - new.keys()}
+    came = {path: head[path] for path in new.keys() - old.keys()}
+    for path, text in gone.items():
+        targets = [target for target, other in came.items() if other == text]
+        if len(targets) == 1 and list(gone.values()).count(text) == 1:
+            for number in range(1, len(old[path]) + 1):
+                matches[path, number] = (targets[0], number)
+
+    # Moved code: a line that was removed once and added once, and its neighbours.
+    taken = set(matches.values())
+
+    def free(files, used):
+        found = {}
+        for path, lines in files.items():
+            for number, line in enumerate(lines, 1):
+                if (path, number) not in used and significant(line):
+                    found.setdefault(line, []).append((path, number))
+        return found
+
+    removed, added = free(old, matches), free(new, taken)
+
+    def block(source, target):
+        pairs = [(source, target)]
+        for step in (-1, 1):
+            (path, number), (to_path, to_number) = source, target
+            while True:
+                number, to_number = number + step, to_number + step
+                if not (0 < number <= len(old[path]) and 0 < to_number <= len(new[to_path])):
+                    break
+                if (path, number) in matches or (to_path, to_number) in taken:
+                    break
+                if old[path][number - 1] != new[to_path][to_number - 1]:
+                    break
+                pairs.append(((path, number), (to_path, to_number)))
+        return pairs
+
+    for line, origins in removed.items():
+        targets = added.get(line, [])
+        if len(origins) != 1 or len(targets) != 1:
+            continue
+        source, target = origins[0], targets[0]
+        if source in matches or target in taken:
+            continue
+        pairs = block(source, target)
+        # One line that looks alike in another file is no evidence of a move.
+        size = sum(significant(old[path][number - 1]) for (path, number), _ in pairs)
+        if source[0] != target[0] and size < 3:
+            continue
+        for before, after in pairs:
+            matches[before] = after
+            taken.add(after)
+    return matches
+
+
+def locations(report):
+    """{(path, line, last line, branch or None): count} of one report."""
+    found = {}
+    for path, record in report["files"].items():
+        # A C branch needs its function's name only where one line has several: else a
+        # rename would look like lost coverage.
+        functions = {}
+        if path.endswith(".c"):
+            for key in record["branches"]:
+                line, function, _ = C_BRANCH.fullmatch(key).groups()
+                functions.setdefault(line, set()).add(function)
+        for key, count in record["lines"].items():
+            found[path, int(key), int(key), None] = count
+        for key, count in record["branches"].items():
+            if path.endswith(".rs"):
+                line, column, last, end, outcome = RUST_BRANCH.fullmatch(key).groups()
+                branch = f"columns {column}-{end} {outcome}"
+            else:
+                line, function, index = C_BRANCH.fullmatch(key).groups()
+                last, branch = line, f"outcome {index}"
+                if len(functions[line]) > 1:
+                    branch = f"{function} {branch}"
+            location = (path, int(line), int(last), branch)
+            found[location] = max(found.get(location, 0), count)
+    return found
+
+
+def moved(location, matches):
+    """Where a base location is on the head, or None when its lines are not all there."""
+    path, first, last, branch = location
+    start = matches.get((path, first))
+    if not start:
+        return None
+    for offset in range(1, last - first + 1):
+        if matches.get((path, first + offset)) != (start[0], start[1] + offset):
+            return None
+    return start[0], start[1], start[1] + last - first, branch
+
+
+def compare(base, head, base_texts, head_texts, left=None):
+    """Findings, each a dict; the two sides are what load() returned, with the same
+    profiles. Where those are only a part of all, "left" gets the changed files that
+    they cannot judge."""
+    matches = line_map(base_texts, head_texts)
+    lines = {path: split(text) for path, text in head_texts.items()}
+
+    def skip(location):
+        return location[3] is None and ignored(lines[location[0]][location[1] - 1])
+
+    findings = []
+
+    def finding(reason, profile, location, old=None):
+        path, line, _, branch = location
+        findings.append(
+            {
+                "reason": reason,
+                "profile": profile,
+                "path": path,
+                "line": line,
+                "branch": branch,
+                "base": f"{old[0]}:{old[1]}" if old else None,
+            }
+        )
+
+    known, hits, measured = set(), Counter(), {}
+    for identity in sorted(head):
+        profile = " ".join(identity)
+        after = locations(head[identity])
+        for location, count in after.items():
+            hits[location] += count
+            measured.setdefault(location, []).append(profile)
+        for old, count in locations(base[identity]).items():
+            new = moved(old, matches)
+            if not new or skip(new):
+                continue
+            known.add(new)
+            if count and not after.get(new):
+                reason = "lost coverage" if new in after else "no longer measured"
+                finding(reason, profile, new, old)
+    for location, profiles in measured.items():
+        if location not in known and not hits[location] and not skip(location):
+            finding("new and not covered", ", ".join(profiles), location)
+
+    measured_paths = {location[0] for location in measured}
+    for path, text in head_texts.items():
+        if path in measured_paths or base_texts.get(path) == text:
+            continue
+        # A file of declarations only has nothing to run.
+        if not has_body(path, text):
+            continue
+        if left is not None and not any(path in report["files"] for report in base.values()):
+            left.append(path)
+            continue
+        finding("changed file is not measured", "all", (path, 0, 0, None))
+    return sorted(findings, key=lambda item: (item["path"], item["line"], item["profile"]))
+
+
+def describe(item):
+    branch = f" branch {item['branch']}" if item["branch"] else ""
+    old = f" (base {item['base']})" if item["base"] else ""
+    return f"{item['path']}:{item['line']}{branch}: {item['reason']}{old} [{item['profile']}]"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("base")
+    comparison = commands.add_parser("compare")
+    for side in ("base", "head"):
+        comparison.add_argument(f"--{side}", type=Path, required=True)
+        comparison.add_argument(f"--{side}-sha", required=True)
+    comparison.add_argument("--output", type=Path)
+    comparison.add_argument("--suite", choices=sorted(SUITES), default="all")
+    args = parser.parse_args()
+    result = {"error": None, "findings": [], "not_judged": []}
+    try:
+        if args.command == "base":
+            print(base_commit(os.environ))
+            return 0
+        result.update(base=args.base_sha, head=args.head_sha)
+        base_texts, head_texts = sources(args.base_sha), sources(args.head_sha)
+        profiles = SUITES[args.suite]
+        base = load(args.base, args.base_sha, base_texts, profiles)
+        head = load(args.head, args.head_sha, head_texts, profiles)
+        check_environment(base, head)
+        left = None if profiles == PROFILES else result["not_judged"]
+        result["findings"] = compare(base, head, base_texts, head_texts, left)
+    except (OSError, ValueError) as error:
+        result["error"] = str(error)
+    if args.command == "compare" and args.output:
+        coverage.write(args.output, result)
+    if result["error"]:
+        print(f"coverage comparison: {result['error']}", file=sys.stderr)
+        return 2
+    for path in sorted(result["not_judged"]):
+        print(f"{path}: changed, not measured by these profiles; CI Deep compares all of them")
+    for item in result["findings"]:
+        print(describe(item))
+    print(f"coverage comparison: {len(result['findings'])} finding(s)")
+    return 1 if result["findings"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
