@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use zstd_safe::zstd_sys::{
     ZSTD_CCtx_refCDict, ZSTD_CCtx_setParameter, ZSTD_cParameter, ZSTD_compress2, ZSTD_createCCtx,
     ZSTD_createCDict_advanced, ZSTD_customMem, ZSTD_dictContentType_e, ZSTD_dictLoadMethod_e,
-    ZSTD_freeCCtx, ZSTD_freeCDict, ZSTD_getCParams, ZSTD_isError,
+    ZSTD_estimateCDictSize, ZSTD_freeCCtx, ZSTD_freeCDict, ZSTD_getCParams, ZSTD_isError,
 };
 use zstd_safe::{
     DCtx, DParameter, DictContentType, FrameHeader, FrameHeaderStatus, get_error_name,
@@ -709,4 +709,35 @@ fn the_room_for_a_dcz_body_has_its_prologue() {
         assert!(written <= dcz_room, "{length} bytes: {written}");
         assert_eq!(undcz(&out[..written], TRAINED), (body, true));
     }
+}
+
+/// Fails if `prepare` refuses what takes exactly the room that is left, or takes more.
+#[test]
+fn a_dictionary_is_prepared_if_it_takes_no_more_than_the_room() {
+    let bytes = noise(30_000);
+    // SAFETY: it only calculates with these two numbers.
+    let estimate = unsafe { ZSTD_estimateCDictSize(bytes.len(), 3) };
+    let room = estimate - bytes.len();
+    let dictionary = dcz(&bytes);
+    assert_eq!(dictionary.prepare(3, room - 1), Ok(None));
+    assert!(matches!(dictionary.prepare(3, room), Ok(Some(_))));
+}
+
+/// Fails if `most_memory` takes a body of 8 KiB for one that libzstd copies the prepared
+/// tables for: it searches them where they are up to that length.
+#[test]
+fn prepared_tables_are_searched_in_place_up_to_8_kib() {
+    let dictionary = prepared(dcz(&noise(30_000)), &[19]);
+    let at = |length| dictionary.most_memory(19, 23, Some(length));
+    assert_eq!(at(8192), at(8191));
+    assert!(at(8192) < at(8193), "{} {}", at(8192), at(8193));
+}
+
+/// Fails if the large tables are foreseen already for a dictionary that, with the 513 bytes
+/// that libzstd adds for an unknown length, is 256 KiB and no more.
+#[test]
+fn a_dictionary_of_256_kib_has_the_small_tables_for_an_unknown_length() {
+    let at = |size| dcz(&noise(size)).most_memory(19, 23, None);
+    let largest = (256 << 10) - 513;
+    assert!(at(largest) < at(largest + 1));
 }

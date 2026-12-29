@@ -765,3 +765,70 @@ fn a_dictionary_way_is_chosen_only_if_it_fits() {
         );
     }
 }
+
+/// Fails if `fit` picks a window that does not hold the body, or a larger one than it
+/// needs: a window has 16 bytes less than its power of two, and 1 KiB is the least.
+#[test]
+fn the_window_of_a_known_length_is_the_least_that_holds_it() {
+    let brotli = Kind {
+        codec: Codec::Brotli,
+        ..gzip_kind(3, 22)
+    };
+    for (length, window) in [(0, 10), (1008, 10), (1009, 11), (4080, 12), (4081, 13)] {
+        for certain in [false, true] {
+            let mut kind = brotli;
+            let mut known = None;
+            kind.fit(&mut known, length, certain);
+            assert_eq!(kind.window, window, "{length} bytes");
+            assert_eq!(known, certain.then_some(length as u64));
+        }
+    }
+}
+
+/// Fails if `most_output` forgets gzip's frame at level 1: zlib-ng takes 9 bits for each
+/// of these bytes and finds no match in them, the most that a body can grow.
+#[test]
+fn the_body_that_grows_most_at_level_1_fits_in_the_room() {
+    let worst: Vec<u8> = noise(65_536).iter().map(|byte| 144 + byte % 112).collect();
+    let kind = gzip_kind(1, 15);
+    for length in [1000, 5000, 65_536] {
+        // The end with the input, or in a call of its own: that makes a second block.
+        for first in [Op::End, Op::Run] {
+            let mut encoder = codec::Encoder::new(kind).expect("no compressor");
+            let mut out = vec![0; kind.most_output(length)];
+            let step = encoder.step(&worst[..length], &mut out, first).unwrap();
+            assert_eq!(step.read, length);
+            if first == Op::Run {
+                let rest = &mut out[step.written..];
+                let step = encoder.step(&[], rest, Op::End).unwrap();
+                assert!(step.done, "{length} bytes, two calls");
+            } else {
+                assert!(step.done, "{length} bytes, one call");
+            }
+        }
+    }
+}
+
+/// Fails if the one idle longest is kept although exactly `FREE_EVERY` responses did not
+/// need it, or is freed one response earlier.
+#[test]
+fn a_compressor_is_unneeded_after_exactly_free_every_responses() {
+    // The response that brings the compressor of level 2 back, and how many are idle
+    // after the second time that `put` looks for one to free.
+    for (came_back, left) in [(FREE_EVERY, 1), (FREE_EVERY + 1, 2)] {
+        // A thread of its own, so that the count of responses starts at 0.
+        let idle_then = std::thread::spawn(move || {
+            for _ in 1..came_back {
+                at_once(&[3]);
+            }
+            at_once(&[2]);
+            for _ in came_back..2 * FREE_EVERY {
+                at_once(&[3]);
+            }
+            idle()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(idle_then, left, "back as response {came_back}");
+    }
+}
