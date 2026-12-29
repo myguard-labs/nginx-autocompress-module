@@ -139,8 +139,9 @@ with_filters() {
 
 stage_cache_turbo() {
     local cache_turbo="$ROOT/.build/cache-turbo"
-    ./ci/tools/build-filter.sh cache-turbo zstd brotli
+    ./ci/tools/build-filter.sh cache-turbo cache-turbo-misordered zstd brotli
     CACHE_TURBO_SO="$cache_turbo/ngx_http_cache_turbo_module.so" \
+        CACHE_TURBO_MISORDERED_SO="$cache_turbo-misordered/ngx_http_cache_turbo_module.so" \
         CACHE_TURBO_GUIDE="$cache_turbo/autocompress.md" python3 ci/t/test_cache_turbo.py
 }
 
@@ -190,7 +191,8 @@ stage_test() {
         fi
         parts+=("env CODING=${name%:*} python3 ci/t/test_${name#*:}.py")
     done
-    parts+=("python3 ci/t/test_cdn_check.py" "python3 ci/t/test_dashboard.py")
+    parts+=("python3 ci/t/test_cdn_check.py" "python3 ci/t/test_dashboard.py"
+        "python3 ci/t/test_matrix_ran.py")
     if [ "$profile" = full ]; then
         # The settings matrix runs the named tests of other files too, with the filters.
         parts+=("with_filters python3 ci/t/test_matrix.py")
@@ -209,6 +211,12 @@ stage_test() {
     beside=()
     parts+=(./ci/t/test-config.sh "python3 ci/t/bench.py --rounds 0")
 
+    # The matrix cannot report that nothing runs it, so this stage does: the matrix
+    # writes here how many of its scenarios passed a case.
+    local ran="$ROOT/.build/matrix-ran"
+    mkdir -p "$ROOT/.build"
+    rm -f "$ran"
+
     FAILED=()
     jobs="$(python3 ci/tools/memcheck.py --jobs "$PART_MIB")"
     echo "== ${#parts[@]} parts, $jobs at a time"
@@ -216,7 +224,8 @@ stage_test() {
     # other modules, clippy and unit). Side by side each gets half the jobs, rounded up.
     compile="$CARGO_BUILD_JOBS"
     [ "$jobs" -eq 1 ] || compile=$(((compile + 1) / 2))
-    CARGO_BUILD_JOBS="$compile" run_parts "$jobs" "${parts[@]}"
+    MATRIX_RAN="$ran" CARGO_BUILD_JOBS="$compile" run_parts "$jobs" "${parts[@]}"
+    grep -qsx '[1-9][0-9]*' "$ran" || FAILED+=("settings matrix: no scenario ran")
     if [ "${#FAILED[@]}" -gt 0 ]; then
         printf 'failed: %s\n' "${FAILED[@]}" >&2
         return 1

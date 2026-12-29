@@ -396,6 +396,47 @@ class NotModified(unittest.TestCase):
                             (tag, full.headers.get("vary")),
                         )
 
+    def test_fixed_header_in_a_later_part_of_the_list(self):
+        """nginx keeps the headers in parts of 20. "expires" rewrites Cache-Control where it
+        is, so the headers that a 304 is judged by must be found in every part."""
+
+        def origin(request):
+            headers = {f"X-Filler-{number}": "public" for number in range(30)}
+            headers |= {"Content-Type": "text/html", "ETag": '"page"'}
+            request.reply(PAGE, headers | {"Cache-Control": "no-transform"})
+
+        root = web_root({}, self.addCleanup)
+        upstream = Upstream({"page": origin}, self.addCleanup)
+        server = Nginx(
+            f"""{ON}
+            location / {{
+                proxy_pass http://127.0.0.1:{upstream.port};
+                proxy_cache pages;
+                proxy_cache_valid 200 1h;
+                expires $expiry;
+            }}""",
+            root,
+            self.addCleanup,
+            outer=f"""
+                proxy_cache_path {root}/later keys_zone=pages:1m;
+                map $status $expiry {{ 200 epoch; default off; }}
+            """,
+        )
+        full = fetch(server.port, "/page", ACCEPT)
+        self.assertEqual(full.status, 200)
+        # The 200 has no "no-transform" any more, so it is compressed.
+        self.assertEqual(full.headers["cache-control"], "no-cache")
+        self.assertEqual(full.headers["content-encoding"], CODING)
+        self.assertEqual(unpack(full.body), PAGE)
+        self.assertEqual(full.headers["x-filler-29"], "public")
+        tag = full.headers["etag"]
+        self.assertEqual(tag, 'W/"page"')
+        response = fetch(server.port, "/page", {**ACCEPT, "If-None-Match": tag})
+        self.assertEqual((response.status, response.wire), (304, b""))
+        self.assertEqual(response.headers["etag"], tag)
+        self.assertEqual(response.headers["cache-control"], "no-transform")
+        self.assertEqual(response.headers["x-filler-29"], "public")
+
     def test_status_dependent_expires_preserves_different_cache_control(self):
         def origin(request):
             request.reply(
