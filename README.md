@@ -297,8 +297,9 @@ real window. Raise the budget if many slow responses start at once.
 
 The headers have left before the body is known to be good. If it turns out to be
 damaged or cut off, to need a window over 8 MiB, or to be a bomb (over 64 MiB,
-and over 1032 times its packed size), the error log says so and nginx closes the
-connection without completing the response. An HTTP/1.0 client cannot tell that from the end of the body.
+and over 1032 times its packed size), the error log says so and the response
+ends without being completed: nginx closes the connection, or in HTTP/2 resets
+only that stream. An HTTP/1.0 client cannot tell that from the end of the body.
 
 The [configuration reference and behavior details](docs/README.md) cover
 inheritance, cache keys, dictionaries, static files, logs, the breach guard,

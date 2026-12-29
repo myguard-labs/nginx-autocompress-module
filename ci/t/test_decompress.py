@@ -298,11 +298,6 @@ class Choice(Case):
         self.expect_plain(self.get("/gzip", "br"))
         self.assertEqual(self.get("/gzip", "gzip").headers["content-encoding"], "gzip")
 
-    def test_a_range_gets_the_whole_page(self):
-        """nginx would cut the range out of the plain body, which has another length."""
-        response = self.get("/packed/br", headers=[("Range", "bytes=0-9")])
-        self.expect_plain(response)
-
     def test_head(self):
         for accept in ("br", "gzip"):
             with self.subTest(accept=accept):
@@ -384,6 +379,12 @@ def broken(request):
     request.reply(BROKEN[request.argument][0], headers_of(request.argument.partition("-")[0]))
 
 
+def zeros(request):
+    """/zeros/<coding>/<MiB>: a few bytes or KiB, for as many MiB of zeros."""
+    coding, size = request.argument.split("/")
+    request.reply(PACK[coding](bytes(int(size) << 20)), headers_of(coding))
+
+
 def stuck(request):
     """/stuck/<name>: a body of BROKEN, and its end only when the test wants it."""
     coding = request.argument.partition("-")[0]
@@ -408,6 +409,7 @@ class Body(Case):
         "empty": empty,
         "steps": steps,
         "broken": broken,
+        "zeros": zeros,
     }
     MORE = """
     location /unbuffered/ {
@@ -416,6 +418,10 @@ class Body(Case):
         proxy_pass http://127.0.0.1:%(port)d/;
     }
     """
+
+    def refusals(self, start):
+        """What the log says since then about responses that cannot be unpacked."""
+        return [line for line in self.nginx.module_log(start) if line.startswith("cannot unpack")]
 
     def test_long(self):
         for place in ("", "/unbuffered"):
@@ -479,13 +485,52 @@ class Body(Case):
                     self.assertNotIn("content-encoding", response.headers)
                     with self.assertRaisesRegex(AssertionError, "cut short"):
                         _ = response.body
-                lines = [
-                    line
-                    for line in self.nginx.module_log(start)
-                    if line.startswith("cannot unpack")
-                ]
-                self.assertEqual(lines, [f"cannot unpack the response: {reason}"])
+                self.assertEqual(self.refusals(start), [f"cannot unpack the response: {reason}"])
         self.expect_plain(self.get("/packed/br"))
+
+    def test_http_1_0(self):
+        """The end of the connection is the end of the body, whole or not. Such a client can
+        only be told nothing wrong: there is no length."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                whole = self.get(f"/long/{coding}", version="1.0")
+                self.expect_plain(whole, LONG)
+                start = len(self.nginx.module_log())
+                cut = self.get(f"/broken/{coding}-cut-long", version="1.0")
+                self.assertEqual(self.refusals(start), [f"cannot unpack the response: {CUT_OFF}"])
+                self.assertLess(len(cut.body), len(LONG))
+                self.assertTrue(LONG.startswith(cut.body))
+                for response in (whole, cut):
+                    response.headers.pop("date")
+                    self.assertNotIn("content-length", response.headers)
+                    self.assertNotIn("transfer-encoding", response.headers)
+                self.assertEqual((cut.status, cut.headers), (whole.status, whole.headers))
+
+    def count_zeros(self, coding, size):
+        """How many of so many MiB arrive, and the last bytes of the response. Nothing else in
+        a response is a zero."""
+        count, end = 0, b""
+        with connect(self.nginx.port, f"/zeros/{coding}/{size}") as sock:
+            while part := sock.recv(1 << 18):
+                count += part.count(0)
+                end = (end + part)[-5:]
+        return count, end
+
+    def test_a_bomb(self):
+        """64 MiB are allowed, and 1032 times what the upstream sent on top of that."""
+        last_chunk = b"0\r\n\r\n"
+        for coding, pack in PACK.items():
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                self.assertEqual(self.count_zeros(coding, 63), (63 << 20, last_chunk))
+                self.assertEqual(self.refusals(start), [])
+                count, end = self.count_zeros(coding, 70)
+                self.assertLessEqual(count, (64 << 20) + 1032 * len(pack(bytes(70 << 20))))
+                self.assertLess(count, 70 << 20)
+                self.assertNotEqual(end, last_chunk)
+                self.assertEqual(
+                    self.refusals(start), ["cannot unpack the response: the body becomes too large"]
+                )
 
 
 # A page of SSI, packed as well. nginx asks for both parts at once, and the second one waits
@@ -790,7 +835,13 @@ class Files(Case):
     """A file that is there in one coding only, for clients of every kind."""
 
     MORE = """
-    location /files/ { brotli_static always; zstd_static always; alias %(files)s/; }
+    # With sendfile, nginx leaves a file on the disk if no filter asks for its bytes.
+    location /files/ {
+        sendfile on;
+        brotli_static always;
+        zstd_static always;
+        alias %(files)s/;
+    }
     """
 
     @classmethod
@@ -820,6 +871,16 @@ class Files(Case):
                     self.assertEqual((same.status, same.wire), (304, b""))
                     self.assertEqual(same.headers["etag"], tag)
                     self.assertEqual(same.headers["vary"], "Accept-Encoding")
+
+    def test_a_range(self):
+        """Of a file nginx sends ranges. One of the packed body says nothing of the plain one."""
+        span = [("Range", "bytes=0-9")]
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                path = f"/files/page.{coding}"
+                self.expect_plain(self.get(path, headers=span))
+                response = self.get(path, coding, headers=span)
+                self.assertEqual((response.status, response.wire), (206, PACKED[coding][:10]))
 
 
 class Memory(Case):

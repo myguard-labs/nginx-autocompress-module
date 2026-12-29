@@ -10,13 +10,14 @@ import unittest
 
 from codings import CODING, TUNED, decoder, unpack
 from harness import Flushes, Nginx, Upstream, wait_for, web_root
+from test_cdn_check import brotli, zstd
 
 # Frame types and flags, RFC 9113 section 6.
 DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6, 7, 8
 END_STREAM = ACK = 0x1
 END_HEADERS = 0x4
 INITIAL_WINDOW_SIZE = 4
-CANCEL = 8
+INTERNAL_ERROR, CANCEL = 2, 8
 WINDOW = 65535  # the protocol's default
 
 # Long enough for a loaded host under Valgrind.
@@ -26,7 +27,18 @@ NOISE = random.Random(3).randbytes(1 << 20)
 # Each is its own page, and much more than the buffers of its location hold.
 STREAMS = {f"/few/{n}.html": random.Random(10 + n).randbytes(60_000) for n in range(6)}
 
+# In a coding that this client does not take. Without its last byte it is cut off.
+OTHER, pack = ("zstd", zstd) if CODING == "br" else ("br", brotli)
+PLAIN = NOISE.hex().encode()
+PACKED = pack(PLAIN)
+
 flushes = Flushes(NOISE, PATIENCE)
+
+
+def other(request):
+    """/other/whole or /other/cut"""
+    body = PACKED if request.argument == "whole" else PACKED[:-1]
+    request.reply(body, {"Content-Encoding": OTHER})
 
 
 def literal(index, value):
@@ -40,6 +52,14 @@ def field(name, value):
     """A header without the dynamic table, its name written out."""
     assert len(name) < 127 and len(value) < 127
     return b"\0" + bytes([len(name)]) + name.encode() + bytes([len(value)]) + value.encode()
+
+
+class Reset(AssertionError):
+    """nginx gave up a stream of which the client still wants the rest."""
+
+    def __init__(self, stream, code):
+        super().__init__(f"nginx reset stream {stream} with error {code}")
+        self.stream, self.code = stream, code
 
 
 class H2:
@@ -93,8 +113,10 @@ class H2:
                 self.send(SETTINGS, ACK, 0)
             elif kind == PING and not flags & ACK:
                 self.send(PING, ACK, 0, payload)
-            elif kind == GOAWAY or (kind == RST_STREAM and not state.get("reset")):
-                raise AssertionError(f"frame {kind} on stream {stream}: {payload!r}")
+            elif kind == GOAWAY:
+                raise AssertionError(f"nginx ends the connection: {payload!r}")
+            elif kind == RST_STREAM and not state.get("reset"):
+                raise Reset(stream, int.from_bytes(payload, "big"))
             elif kind == HEADERS:
                 if not flags & END_HEADERS:
                     raise AssertionError("response headers in more than one frame")
@@ -143,7 +165,7 @@ def setUpModule():
     (root / "few").mkdir()
     for path, body in STREAMS.items():
         (root / path[1:]).write_bytes(body)
-    upstream = Upstream({"flushes": flushes}, unittest.addModuleCleanup)
+    upstream = Upstream({"flushes": flushes, "other": other}, unittest.addModuleCleanup)
     rate_log = root / "rate.log"
     ratio = "$gzip_ratio" if CODING == "gzip" else "$autocompress_ratio"
     nginx = Nginx(
@@ -158,6 +180,10 @@ def setUpModule():
         }}
         location /few/ {{ gzip_buffers 4 1k; }}
         location /flushes {{ proxy_pass http://127.0.0.1:{upstream.port}; proxy_buffering off; }}
+        location /other/ {{
+            autocompress_decompress on;
+            proxy_pass http://127.0.0.1:{upstream.port};
+        }}
         """,
         root,
         unittest.addModuleCleanup,
@@ -304,6 +330,29 @@ class Http2(unittest.TestCase):
         self.assertTrue(client.body(after) == STREAMS["/few/2.html"])
         # Brotli's compressors are used once.
         self.assertEqual(self.events(start)[2], "created" if CODING == "br" else "reused")
+
+    def test_a_body_that_cannot_be_unpacked(self):
+        """Only its own stream ends, and not as a whole response. The one next to it is in the
+        middle then, and goes on."""
+        client = self.connect(window=100)
+        beside = client.request("/few/3.html")
+        _, first = client.next_data()
+        whole = client.request("/other/whole")
+        client.grant(whole, WINDOW)
+        client.finish(whole)
+        self.assertTrue(client.body(whole) == PLAIN)
+        cut = client.request("/other/cut")
+        client.grant(cut, WINDOW)
+        with self.assertRaises(Reset) as caught:
+            client.finish(cut)
+        self.assertEqual((caught.exception.stream, caught.exception.code), (cut, INTERNAL_ERROR))
+        self.assertTrue(client.streams[cut]["body"])
+        self.assertFalse(client.streams[beside]["done"])
+        client.grant(beside, len(first))
+        after = client.request("/few/4.html")
+        client.finish(beside, after)
+        self.assertTrue(client.body(beside) == STREAMS["/few/3.html"])
+        self.assertTrue(client.body(after) == STREAMS["/few/4.html"])
 
 
 if __name__ == "__main__":
