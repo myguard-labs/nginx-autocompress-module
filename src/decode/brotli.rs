@@ -31,7 +31,6 @@ pub struct Brotli {
     /// The largest window that the body can have, and once it has begun, the one it has.
     window: u8,
     begun: bool,
-    ended: bool,
 }
 
 impl Brotli {
@@ -42,7 +41,6 @@ impl Brotli {
             decoder: NonNull::new(decoder).ok_or(Error::NoMemory)?,
             window,
             begun: false,
-            ended: false,
         })
     }
 
@@ -63,19 +61,16 @@ impl Brotli {
             }
             (self.window, self.begun) = (window, true);
         }
-        let mut step = Step {
-            read: 0,
-            written: 0,
-            state: State::Done,
-        };
-        if !self.ended {
-            (step.read, step.written, step.state) = self.decompress(input, out)?;
-            self.ended = step.state == State::Done;
-        }
-        if self.ended && step.read < input.len() {
+        let (read, written, state) = self.decompress(input, out)?;
+        // After the end it reads nothing, and says again that it is done.
+        if state == State::Done && read < input.len() {
             return Err(Error::Trailing);
         }
-        Ok(step)
+        Ok(Step {
+            read,
+            written,
+            state,
+        })
     }
 
     /// Gives what it read, what it wrote, and what it waits for.

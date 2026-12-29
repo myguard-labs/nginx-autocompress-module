@@ -213,6 +213,10 @@ impl Decoder {
         &mut self,
         input: &[u8],
         out: &mut [u8],
+        #[cfg_attr(
+            not(feature = "zstd"),
+            expect(unused_variables, reason = "Brotli never asks")
+        )]
         may_take: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Step, Error> {
         let room = out.len().min(MAX_OUTPUT);
