@@ -680,7 +680,8 @@ that its format can take, about 15 MiB for br and 8 MiB for zstd, from `autocomp
 goes out. Without room for that the response goes on as it came, with its `Content-Encoding`, and the error log
 has a warning. A subrequest cannot do that, because the page around it does not have that header: the page is
 cut off there, like one with a bad body. Once the window of the body is known, the decoder counts for its real
-size.
+size. In zstd a later frame can have a larger window than the first. If there is no room for that, the response
+is cut off, so many that were small when they began cannot grow past the limit together.
 
 The headers are out before the body is read, so a bad body can only be cut off. The error log says
 `cannot unpack the response` and the reason, and the client never gets the end of the body: no last chunk in

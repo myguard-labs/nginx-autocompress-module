@@ -10,6 +10,7 @@ import random
 import re
 import threading
 import unittest
+from pathlib import Path
 
 from codings import function, unpack
 from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
@@ -888,6 +889,50 @@ def around(request):
     request.reply(b'start <!--# include virtual="/%s" --> end' % request.argument.encode())
 
 
+# The first frame needs little memory. The next one, of the same five bytes, has a window of
+# 8 MiB. After so many small ones libzstd gives that back.
+LARGE_FRAME = bytes.fromhex("28b52ffd 0068 290000") + b"hello"
+GROWS = [b"small ", b"hello", b"x" * 200, b" end"]
+GROWS_PACKED = [zstd(GROWS[0]), LARGE_FRAME, zstd(b"x") * 200, zstd(GROWS[3])]
+
+
+class Growing:
+    """/growing/<number>: a client, and the upstream that sends it GROWS part by part."""
+
+    every = []
+
+    def __init__(self, port):
+        self.turn, self.raw, self.parts = threading.Semaphore(0), b"", iter(GROWS)
+        self.every.append(self)
+        self.sock = connect(port, f"/growing/{len(self.every) - 1}")
+
+    @classmethod
+    def answer(cls, request):
+        turn = cls.every[int(request.argument)].turn
+        request.start(headers=headers_of("zstd", Transfer_Encoding="chunked"))
+        for part in GROWS_PACKED:
+            if not turn.acquire(timeout=20):
+                request.close_connection = True
+                return
+            request.chunk(part)
+        request.chunk(b"")
+
+    def go_on(self):
+        """Whether the next part came."""
+        part = next(self.parts)
+        self.turn.release()
+        while part not in self.raw:
+            data = self.sock.recv(1 << 16)
+            if not data:
+                return False
+            self.raw += data
+        return True
+
+    def end(self):
+        self.raw += read_all(self.sock)
+        return Response(self.raw)
+
+
 class Memory(Case):
     """A response counts for autocompress_memory while its decoder is there."""
 
@@ -899,8 +944,14 @@ class Memory(Case):
         "stuck": stuck,
         "kept": kept,
         "around": around,
+        "growing": Growing.answer,
     }
     MORE = """
+    location /growing/ {
+        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
     location /stuck/ {
         proxy_cache pages;
         proxy_cache_valid 1h;
@@ -1009,6 +1060,72 @@ class Memory(Case):
                 finally:
                     stuck.go_on.release()
                 self.assertTrue(stuck.ended.acquire(timeout=20))
+
+    def in_use(self):
+        """What responses count for, which the log only tells of one without room: a Brotli
+        body that has not begun leaves none for a part of a page."""
+        with connect(self.nginx.port, "/steps/br") as sock:
+            raw = b""
+            while b"\r\n\r\n" not in raw:
+                raw += sock.recv(1 << 16)
+            start = len(self.nginx.module_log())
+            read_all(connect(self.nginx.port, "/around/packed/br"))
+            (line,) = self.nginx.module_log(start)
+            for _ in range(len(PIECES) + 1):
+                steps.go_on()
+            read_all(sock)
+        return int(re.search("([0-9]+) bytes are in use", line)[1])
+
+    def serves(self, client):
+        """Whether nginx has not closed its end of the connection from this port. It does that
+        after the request and its memory are gone."""
+        ends = [f":{port:04X}" for port in (self.nginx.port, client)]
+        for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            _, local, remote, state, *_ = line.split()
+            if [local[-5:], remote[-5:]] == ends:
+                return state in ("01", "08")  # ESTABLISHED, CLOSE_WAIT
+        return False
+
+    def test_a_body_that_needs_more_later(self):
+        """Two that were small when they began must not grow to more than the limit together.
+        The second one is cut off, and the first one does not notice. As soon as that one
+        needs less, for whatever reason, there is room for another."""
+        nothing_else = self.in_use()
+        no_room = '^cannot unpack the response: "autocompress_memory" has no room for a larger'
+        for ending in ("finished", "small again", "client gone"):
+            with self.subTest(ending=ending):
+                start = len(self.nginx.module_log())
+                # There is room for one more only after the first part of the one before it.
+                clients = []
+                for _ in range(3):
+                    clients.append(Growing(self.nginx.port))
+                    self.assertTrue(clients[-1].go_on())
+                    self.assertNotIn(b"Content-Encoding", clients[-1].raw)
+                one, two, three = clients
+                self.assertTrue(one.go_on())
+                self.assertFalse(two.go_on(), "both have grown")
+                with self.assertRaisesRegex(AssertionError, "cut short"):
+                    _ = two.end().body
+                (line,) = self.nginx.module_log(start)
+                self.assertRegex(line, no_room)
+
+                if ending == "client gone":
+                    port = one.sock.getsockname()[1]
+                    one.sock.close()
+                    wait_for(lambda port=port: not self.serves(port), "the end of the first one")
+                else:
+                    self.assertTrue(one.go_on())
+                    if ending == "finished":
+                        self.assertTrue(one.go_on())
+                        self.expect_plain(one.end(), b"".join(GROWS))
+                self.assertTrue(three.go_on())
+                if ending == "small again":
+                    self.assertTrue(one.go_on())
+                    self.expect_plain(one.end(), b"".join(GROWS))
+                for _ in GROWS[2:]:
+                    self.assertTrue(three.go_on())
+                self.expect_plain(three.end(), b"".join(GROWS))
+                self.assertEqual(self.in_use(), nothing_else)
 
     def test_the_memory_comes_back(self):
         """16 MiB is not enough for two that have not begun."""

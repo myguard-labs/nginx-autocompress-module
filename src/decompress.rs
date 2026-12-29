@@ -587,9 +587,19 @@ impl Ctx {
             let step = decoder
                 .step(input, room)
                 .map_err(|error| self.fail(error))?;
-            // A later frame can need more than the first.
-            if decoder.has_window() {
-                self.share.set(decoder.size());
+            // A later frame can need more than the first. Many responses that were small when
+            // they began must not grow past the limit together, so this one may end here. The
+            // decoder has the memory already, but only until this returns, and a worker has no
+            // second one that does the same at that moment.
+            if decoder.has_window() && !self.share.resize(decoder.size(), (*loc_conf(r)).memory) {
+                log_line!(
+                    NGX_LOG_ERR,
+                    self.log,
+                    "autocompress: cannot unpack the response: \"autocompress_memory\" has no \
+                     room for a larger window, {} bytes are in use",
+                    cache::in_use()
+                );
+                return Err(Failed);
             }
             self.decoder = Some(decoder);
             self.again = step.state == State::OutputFull;

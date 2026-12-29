@@ -295,7 +295,9 @@ an SSI page cannot stay as it came, because the page does not have that header:
 without room the page is cut off there, and the error log says so. Before the
 first byte of a body arrives a Brotli response counts for almost 15 MiB, so the
 default of 64 MiB admits four at that moment. After that byte it counts for its
-real window. Raise the budget if many slow responses start at once.
+real window. A Zstandard body can have several frames. If a later one needs more
+memory than there is room for, the response is cut off, and the error log says
+so. Raise the budget if many slow responses start at once.
 
 The headers have left before the body is known to be good. If it turns out to be
 damaged or cut off, to need a window over 8 MiB, or to be a bomb (over 64 MiB,

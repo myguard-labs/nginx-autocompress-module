@@ -82,6 +82,17 @@ impl Share {
         IN_USE.set(IN_USE.get() - self.0 + bytes);
         self.0 = bytes;
     }
+
+    /// As `set()`, but false and no change if it asks for more and that does not stay within
+    /// the budget. Idle compressors make room for it, as in `reserve()`.
+    pub fn resize(&mut self, bytes: usize, budget: usize) -> bool {
+        let others = in_use() - self.0;
+        if bytes > self.0 && !make_room(others.saturating_add(bytes), budget) {
+            return false;
+        }
+        self.set(bytes);
+        true
+    }
 }
 
 impl Drop for Share {
@@ -90,12 +101,11 @@ impl Drop for Share {
     }
 }
 
-/// Counts this many bytes for a response, if that stays within the budget. If it does not,
-/// idle compressors are freed first, those idle longest before the others.
-pub fn reserve(bytes: usize, budget: usize) -> Option<Share> {
-    let used = in_use().saturating_add(bytes);
+/// Whether the responses under way can count for this much in all. Idle compressors that are
+/// in the way are freed, those idle longest before the others.
+fn make_room(used: usize, budget: usize) -> bool {
     if used > budget {
-        return None;
+        return false;
     }
     IDLE.with(|idle| {
         let mut idle = idle.borrow_mut();
@@ -103,9 +113,14 @@ pub fn reserve(bytes: usize, budget: usize) -> Option<Share> {
             idle.free_oldest();
         }
     });
+    true
+}
+
+/// Counts this many bytes for a response, if that stays within the budget, without the idle
+/// compressors if need be.
+pub fn reserve(bytes: usize, budget: usize) -> Option<Share> {
     let mut share = Share::default();
-    share.set(bytes);
-    Some(share)
+    share.resize(bytes, budget).then_some(share)
 }
 
 /// A compressor at the start of a body, and whether it was used before. An idle
