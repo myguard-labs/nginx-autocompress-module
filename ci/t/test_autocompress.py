@@ -462,8 +462,7 @@ class Memory(Case):
             "autocompress_memory 4m; send_timeout 1h;",
         )
 
-    def test_plain_while_others_hold_it(self):
-        # The report names this where it happens.
+    def test_the_report_names_the_memory(self):
         config = self.nginx.work / "nginx.conf"
         with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
             report = config_test(self.nginx.work, config, "stderr", check=True).stdout
@@ -472,6 +471,8 @@ class Memory(Case):
         }
         self.assertIn("memory", words["/on/"])
         self.assertNotIn("memory", words["/gzip/"])
+
+    def test_plain_while_others_hold_it(self):
         sock = self.hold("/on/large.html", self.ZSTD)
         for _ in range(3):
             # Vary as always, or a cache would give the plain body to everybody.
