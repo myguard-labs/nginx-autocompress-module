@@ -746,7 +746,45 @@ recommended for that workload.
   A run in which the sidecars were not served is invalid. The files are in the page cache; a cold one and
   reloads are not measured.
 
-Not measured yet: HTTP/3, bandwidth shaping, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
+Not measured yet: HTTP/3, bandwidth shaping, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts, and offline algorithms other than bzip2 below.
+
+#### bzip2 as an offline reference
+
+The module does not serve bzip2, and neither it nor its dependencies include it. The
+[IANA HTTP Content Coding Registry](https://www.iana.org/assignments/http-parameters/http-parameters.xhtml#content-coding)
+registers no bzip2 coding (checked on 2026-12-29). Its entries are `aes128gcm`, `br`, `compress`, `dcb`,
+`dcz`, `deflate`, `exi`, `gzip`, `identity`, `pack200-gzip`, `x-compress`, `x-gzip` and `zstd`.
+
+The table is a one-time offline measurement, without a server, of the 49 distinct files of the explore
+fixtures of the `json`, `html`, `jscss` and `media` workloads in `ci/t/compare_matrix.py`, 2,447,984 bytes.
+Seven of them are random bytes named `.png`. Each file is compressed whole, without a flush. Bytes and
+CPU times are sums over the files; times are the median of 31 rounds of one thread, with the first and third
+quartile in parentheses. The codecs took turns in each round.
+
+| Codec and level | Compressed bytes | Encoder CPU, ms | Decoder CPU, ms | CPU to first decoded byte, ms | Input needed for first output: all files / 256 KiB files |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bzip2 -9 | 721,579 | 236 (231-250) | 80 (77-85) | 84 (81-89) | 100% / 100% |
+| bzip2 -1 | 747,433 | 237 (229-247) | 78 (77-83) | 45 (44-48) | 55% / 38% |
+| gzip 6 | 914,810 | 103 (100-107) | 9.3 (9.0-9.7) | 0.27 (0.26-0.29) | 0.4% / 0.1% |
+| zstd 3 | 931,081 | 12 (11-13) | 2.9 (2.7-3.3) | 3.6 (3.4-3.8) | 40% / 32% |
+| br 5 | 902,411 | 67 (64-72) | 8.2 (8.0-8.6) | 2.1 (2.1-2.2) | 0.6% / 0.2% |
+
+The input share is compressed bytes fed, 64 at a time, until the decoder gave output, over all compressed
+bytes. It does not depend on the host's speed. The CPU time to the first byte includes those calls, so it
+is not a part of the decoder CPU column. Every stream decoded to its fixture; a stream with one changed
+byte, a cut stream and the stream of another file each failed that check for every codec.
+
+Host: Intel i9-14900HX, one performance core, shared with other work (1-minute load about 25 to 30), so only
+large differences count: the two bzip2 levels do not differ in encoder or decoder CPU. Versions, in
+`eilandert/goldenimage:ci`: Python 3.14.4 with its `bz2`, zlib 1.3.1, libzstd 1.6.0 and Brotli 1.2.1.
+Brotli and zstd use the module's window of 512 KiB. gzip 6 is zlib, as in nginx's own gzip; the module's
+zlib-ng was not measured.
+
+**Decision: bzip2 is not served.** No registered coding would carry it. On these files bzip2 -9 was 20% to 23%
+smaller than br 5, gzip 6 and zstd 3, but took about 20 times the encoder CPU of zstd 3 (3.5 times br 5) and
+about 27 times its decoder CPU (10 times br 5). At -9 its 900 kB block is larger than any of these files, so
+the client gets no byte before the whole body arrived; -1 still needed more than a third of the 256 KiB
+files.
 
 ### CI and releases
 
