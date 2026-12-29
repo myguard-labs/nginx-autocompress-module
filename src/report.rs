@@ -28,8 +28,9 @@ use nginx_sys::{
 use crate::choose::Coding;
 use crate::legacy::values::{Origin, Set};
 use crate::legacy::{self, Settings, ngx_http_autocompress_legacy_module};
+use crate::ngx_http_autocompress_filter_module as AUTOCOMPRESS_MODULE;
 use crate::static_files::ngx_http_autocompress_static_module as STATIC_MODULE;
-use crate::{Codings, Directives, LocConf, Mode, UNSET_LIST, built_in, current_conf};
+use crate::{Codings, Directives, LocConf, Mode, SrvConf, UNSET_LIST, built_in, current_conf};
 
 unsafe extern "C" {
     /// In src/request.c.
@@ -92,6 +93,8 @@ pub struct Entry {
     location: *mut *mut c_void,
     /// What `gzip_static` says. The static module takes that over when it merges, after this.
     gzip_static: &'static str,
+    /// Whether the server has one.
+    cpu_budget: bool,
     /// Set by settle().
     settled: Cell<Option<Settled>>,
 }
@@ -301,6 +304,9 @@ pub unsafe fn record(
         // A module that is built in has merged all its blocks by now.
         let gzip_static = module(cf, "ngx_http_gzip_static_module")
             .and_then(|module| directive::<ngx_uint_t>(location, module, "gzip_static"));
+        // nginx has merged the server's own configuration before that of its locations.
+        let own: *const SrvConf = (*(*ctx).srv_conf.add(AUTOCOMPRESS_MODULE.ctx_index)).cast();
+        let cpu_budget = (*own).budget.is_set();
         let old = legacy::settings(cf);
         let recognized = legacy::recognized_filters(cf);
         let codings = codings(conf, old, recognized);
@@ -331,6 +337,7 @@ pub unsafe fn record(
                 excluded: excluded(conf, old, recognized, &codings),
                 location,
                 gzip_static: static_word(gzip_static),
+                cpu_budget,
                 settled: Cell::new(None),
             });
             *list = new;
@@ -586,6 +593,8 @@ fn depends_on_request(entry: &Entry, conf: &LocConf, settled: &Settled) -> Vec<&
             automatic || unpacks || has(Coding::Zstd) || has(Coding::Br),
         ),
         ("load", automatic),
+        ("upstream-hint", automatic && conf.reads_hint()),
+        ("cpu-budget", automatic && entry.cpu_budget),
         ("dictionary", entry.codings.dcz),
         // Whether nginx takes this block at all.
         ("block", matches!(entry.block, "if" | "limit_except")),
