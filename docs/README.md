@@ -662,9 +662,11 @@ Dictionaries are off until a `zstd_dcz_dict_file` line names one. The two recipe
 server with this module behind an nginx cache that terminates HTTPS. Both show the middle of a
 rollout, with version 2 introduced and version 1 still served.
 
-The cache does not compress and does not need the module. It accepts HTTPS only, which is why the
-server behind it may say `zstd_dcz_assume_secure_transport on;`. That server listens on loopback so
-that nothing else can reach it.
+The cache does not compress and does not need the module, but it must be nginx 1.23.0 or later.
+Older versions use only the last `Vary` line of a response, so they could send a compressed copy to a
+client that cannot read it. The cache accepts HTTPS only, which is why the server behind it may say
+`zstd_dcz_assume_secure_transport on;`. That server listens on loopback so that nothing else can
+reach it.
 
 ```nginx
 # Dictionary cache in front
@@ -733,7 +735,8 @@ server {
 ```
 
 The cache keeps an API response only as long as the application's own `Cache-Control` or `Expires`
-allows.
+allows. A response for one user must say `Cache-Control: private` or `no-store`: the default cache
+key has no cookie and no `Authorization` in it, so another user would get the same copy.
 
 For versioned JavaScript and CSS, an earlier release is the dictionary for the next one. A
 returning visitor already has that file, so there is nothing extra to download. Keep a copy of each
@@ -770,10 +773,11 @@ To introduce a new version:
    `location` under `/dictionaries/`. Run `nginx -t`, then reload, on every server behind the cache.
 2. Only then publish it: point the `Link` header at the new dictionary, or the pages at the new
    release. Clients with the old, the new and no dictionary are all served.
-3. Keep an old version for at least the `max-age` of its response, counted from the last time you
-   offered it. Then remove its line, and its `location` for JSON, and reload. A client that still has
-   it gets the current codings. Copies in the cache that were made with it stay correct for that
-   client, so nothing has to be purged.
+3. Keep an old version for at least the `max-age` of its response, counted from the last time it was
+   offered. The cache in front can offer it after your change too, until its copies of the old
+   `Link` header and of the old dictionary or release expire. Then remove its line, and its
+   `location` for JSON, and reload. A client that still has it gets the current codings. Copies in
+   the cache that were made with it stay correct for that client, so nothing has to be purged.
 
 To roll back, point the `Link` header or the pages at the old version again, and reload. Leave both
 lines in place: clients that already fetched the new one can still use it. If the new version must
