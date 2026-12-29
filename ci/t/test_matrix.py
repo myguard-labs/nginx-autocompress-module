@@ -5,8 +5,8 @@ already. Each prints its settings, what is expected and what came out. Those of 
 in every profile. With TEST_PROFILE=quick, the named tests of other files only have to load,
 and the part of ci/run.sh that runs them is printed. The full profile runs them here too.
 
-It fails when a scenario has no case, a named test does not load, and when a case or a
-scenario did not run where it should have. No case depends on how fast the machine is.
+It fails when a scenario has no case, a named test does not load or is marked to skip, and
+when a case or a scenario did not run where it should have. No case depends on how fast the machine is.
 """
 
 import os
@@ -407,7 +407,7 @@ class Types(Case):
             "zstd": built_in | {"custom"},
         }
         for location, eligible in expected.items():
-            for coding in ("gzip", "br"):
+            for coding in CODINGS:
                 with self.subTest(location=location, coding=coding):
                     got = {
                         suffix
@@ -540,6 +540,13 @@ def main():
             deferred[name] = f"loads; this profile runs it in {module}.py"
         else:
             selected[name] = next(iter(suite))
+
+    # A skip decided at import shows without a run. It fails in every profile.
+    for name in deferred:
+        test = next(iter(unittest.TestLoader().loadTestsFromName(name)))
+        for part in (test, getattr(test, name.rpartition(".")[2])):
+            if getattr(part, "__unittest_skip__", False):
+                problems.append(f"{name}: skip: {part.__unittest_skip_why__}")
 
     ordered = sorted(selected, key=lambda name: name.rpartition(".")[0])
     runner = unittest.TextTestRunner(resultclass=Result, verbosity=2)

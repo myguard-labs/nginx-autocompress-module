@@ -662,9 +662,9 @@ establishes a particular behavior.
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 `test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
-test no longer loads or a case did not run. With `TEST_PROFILE=quick` it runs only its own cases and prints
-which part of `ci/run.sh` runs the others. The full profile runs those too, so it needs the filter modules of
-`ci/tools/build-filter.sh zstd brotli incompatible incompatible-order`.
+test no longer loads or is marked to skip, or a case did not run. With `TEST_PROFILE=quick` it runs only its
+own cases and prints which part of `ci/run.sh` runs the others. The full profile runs those too, so it needs
+the filter modules of `ci/tools/build-filter.sh zstd brotli incompatible incompatible-order`.
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
 controls with deliberately incorrect encoders. Unit tests also cover weight parsing, modeled choice ordering,
