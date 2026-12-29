@@ -6,7 +6,7 @@ name: Notify scheduled failure
 
 on: # zizmor: ignore[dangerous-triggers] runs nothing from the reported run
   workflow_run:
-    workflows: [CI Deep, Bump versions]
+    workflows: [CI Deep, Bump versions, Compression benchmark]
     types: [completed]
 
 concurrency:

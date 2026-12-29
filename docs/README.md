@@ -831,6 +831,7 @@ establishes a particular behavior.
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
+| Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
@@ -839,9 +840,13 @@ establishes a particular behavior.
 | Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
+| The offline replay of a configuration change against the real selector, with a changed table as its control, without a server build | `test_offline_replay.py` |
 | The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
 | The test stage fails when the settings matrix does not run, without a server build | `test_matrix_ran.py` |
+| The benchmark refuses a CPU pair that is not two IDs before it starts a server, without a server build | `test_bench.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
+| Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
+| The verdict on a new cost table, its documents and its limits, without a server | `test_selector.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 `test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
@@ -852,6 +857,14 @@ the filter modules of `ci/tools/build-filter.sh zstd brotli incompatible incompa
 The matrix cannot report that nothing runs it, so the test stage of `ci/run.sh` does, in both profiles: the
 matrix writes how many scenarios passed a case to `.build/matrix-ran`, and the stage fails without a number
 above zero there.
+
+`ci/run.sh http3` is the only part that uses HTTP/3. It builds a second nginx with `--with-http_v3_module`
+in `.build/<release>-quic`, leaving the other builds as they are, a module against it, and a virtual
+environment with the client, aioquic, pinned by version and hash in `ci/t/http3-requirements.txt`. It needs
+`python3 -m venv` and access to PyPI. `test_http3.py` writes first-record and record-to-record times over
+HTTP/3 and HTTP/2, both over TLS, to `target/http3-latency.json`; CI Deep keeps that file of each server.
+The numbers carry no pass or fail verdict. A cancelled HTTP/3 response gives its compressor back when nginx
+next writes to it, while a reset HTTP/2 stream does so at once.
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
 controls with deliberately incorrect encoders. Unit tests also cover weight parsing, modeled choice ordering,
@@ -875,18 +888,165 @@ count, host conditions and the modeled link speed. Allow the worker controller t
 sustained load. See the [64 KiB comparison and local load trial](#what-the-measurements-show) for the context
 of the figures in this guide.
 
+#### Comparison matrix
+
+`ci/t/compare-modes.py --matrix full --out DIR` measures the policies in `ci/t/compare_matrix.py` (automatic
+modes, fixed gzip, Brotli and zstd levels, and a compression-free control) over JSON, HTML, JS/CSS and other
+fixtures, on a quiet and a full server, over HTTP/1.1. Time over the link is modeled. It writes `result.json`
+(figures per round and the inputs to run it again) and `summary.md`. `--matrix smoke` is a run of seconds
+without a performance verdict. The [Compression benchmark](../.github/workflows/compare.yml) workflow runs the
+full set monthly and by hand.
+
+A performance verdict compares each policy with zstd 3 with a gzip 1 fallback. There is none if a response did
+not decode, the baseline is not that one or did not send the codings, the worker of the full server was under
+90% busy or the quiet server got under 90% of the requests, the rounds spread more than 10% or their
+differences more than their median is away from the 5% margin, there are fewer than five rounds, or the host
+is not named `--dedicated`. GitHub's runners are shared, so the scheduled run gives measurements and output
+sizes only. A recommendation says whether the held-out fixtures confirm it, and none of them changes a
+default. Each kind of response (file, `Accept-Encoding`, coding) is decoded once per policy and load, not
+every response. Smaller output is claimed only if the output under load is not more than 2% larger than the
+baseline's. A policy whose verdict under full load is "does not hold" on either set of fixtures is not
+recommended for that workload.
+
+`--dimension` says what varies, and the workflow runs each one into a directory of its own:
+
+- `sizes` (the default): the response sizes over HTTP/1.1.
+- `http2`: a shortlist of the policies with several streams of each connection in flight. It also streams
+  NDJSON records through `auto-balanced`, whatever `--policy` says, over HTTP/1.1 and HTTP/2, each sent only
+  after the client decoded the one before, and writes `records` in `result.json`: the time to the first
+  record, from record to record and from the upstream to the client, without a verdict. It needs the Python
+  package `hpack`.
+- `stream`: the shortlist on responses of unknown length. A small upstream sends each fixture chunked, and nginx
+  proxies it unbuffered; a response with a length makes the run invalid. The upstream is a Python program, so
+  under full load it can be the limit, and then there is no verdict.
+- `dcz`: fixed zstd 3 and the automatic mode, each with and without a dictionary, for a mix of clients with
+  and without it. The dictionary is a separate sample of the JSON the fixtures are made of, so the gain is an
+  upper case for data that repeats like this. Each kind of dcz body is decoded, as above, and a run in which
+  the dictionary policy sent none is invalid. TLS is not measured: `zstd_dcz_assume_secure_transport` is on.
+- `burst`: the shortlist with one client at the quiet rate all along, and `--clients` more for `--seconds` in
+  the middle. The table `burst` is what those got. The table `recovery` is what the one client got in three
+  times `--seconds` after it, with `recovery ms`: the time from the end of the burst to the first response
+  that was within 10% of the time and 2% of the size of the same request before it, and so were the 20 from it
+  on, by the median of their times and the mean of their sizes. Only requests that were also sent before the
+  burst count. A run that never got there gives `not in every round` and no verdict. The verdict of `recovery`
+  compares the response times after the burst, not `recovery ms`. On loopback an idle worker is back at once
+  unless the load controller still holds a lighter level.
+- `sweep`: the automatic modes and zstd 3 on a full server with 2 and 16 connections, and with 16 under
+  `autocompress_memory 1m`. Under the budget a policy gets no verdict if its share of plain responses differs
+  from the baseline's by more than 1%. Few responses are in flight at once on loopback, so whether the budget
+  was reached shows in the fallbacks, bytes and peak RSS of the table, not in the setting. The shortlist is
+  fixed in `ci/t/compare_matrix.py`, not taken from an earlier run.
+- `static`: zstd 3 and the automatic modes against `.zst`, `.br` and `.gz` sidecars that
+  `tools/precompress.py` wrote at its levels before the server started, so their CPU time has no encoding in it.
+  A run in which the sidecars were not served is invalid. The files are in the page cache; a cold one and
+  reloads are not measured.
+
+Not measured yet: HTTP/3, bandwidth shaping, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts, and offline algorithms other than bzip2 below.
+
+#### bzip2 as an offline reference
+
+The module does not serve bzip2, and neither it nor its dependencies include it. The
+[IANA HTTP Content Coding Registry](https://www.iana.org/assignments/http-parameters/http-parameters.xhtml#content-coding)
+registers no bzip2 coding (checked on 2026-12-29). Its entries are `aes128gcm`, `br`, `compress`, `dcb`,
+`dcz`, `deflate`, `exi`, `gzip`, `identity`, `pack200-gzip`, `x-compress`, `x-gzip` and `zstd`.
+
+The table is a one-time offline measurement, without a server, of the 49 distinct files of the explore
+fixtures of the `json`, `html`, `jscss` and `media` workloads in `ci/t/compare_matrix.py`, 2,447,984 bytes.
+Seven of them are random bytes named `.png`. Each file is compressed whole, without a flush. Bytes and
+CPU times are sums over the files; times are the median of 31 rounds of one thread, with the first and third
+quartile in parentheses. The codecs took turns in each round.
+
+| Codec and level | Compressed bytes | Encoder CPU, ms | Decoder CPU, ms | CPU to first decoded byte, ms | Input needed for first output: all files / 256 KiB files |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bzip2 -9 | 721,579 | 236 (231-250) | 80 (77-85) | 84 (81-89) | 100% / 100% |
+| bzip2 -1 | 747,433 | 237 (229-247) | 78 (77-83) | 45 (44-48) | 55% / 38% |
+| gzip 6 | 914,810 | 103 (100-107) | 9.3 (9.0-9.7) | 0.27 (0.26-0.29) | 0.4% / 0.1% |
+| zstd 3 | 931,081 | 12 (11-13) | 2.9 (2.7-3.3) | 3.6 (3.4-3.8) | 40% / 32% |
+| br 5 | 902,411 | 67 (64-72) | 8.2 (8.0-8.6) | 2.1 (2.1-2.2) | 0.6% / 0.2% |
+
+The input share is compressed bytes fed, 64 at a time, until the decoder gave output, over all compressed
+bytes. It does not depend on the host's speed. The CPU time to the first byte includes those calls, so it
+is not a part of the decoder CPU column. Every stream decoded to its fixture; a stream with one changed
+byte, a cut stream and the stream of another file each failed that check for every codec.
+
+Host: Intel i9-14900HX, one performance core, shared with other work (1-minute load about 25 to 30), so only
+large differences count: the two bzip2 levels do not differ in encoder or decoder CPU. Versions, in
+`eilandert/goldenimage:ci`: Python 3.14.4 with its `bz2`, zlib 1.3.1, libzstd 1.6.0 and Brotli 1.2.1.
+Brotli and zstd use the module's window of 512 KiB. gzip 6 is zlib, as in nginx's own gzip; the module's
+zlib-ng was not measured.
+
+**Decision: bzip2 is not served.** No registered coding would carry it. On these files bzip2 -9 was 20% to 23%
+smaller than br 5, gzip 6 and zstd 3, but took about 20 times the encoder CPU of zstd 3 (3.5 times br 5) and
+about 27 times its decoder CPU (10 times br 5). At -9 its 900 kB block is larger than any of these files, so
+the client gets no byte before the whole body arrived; -1 still needed more than a third of the 256 KiB
+files.
+
+#### Refresh of the adaptive selection
+
+The cost table in `src/choose.rs` comes from measurements of one CPU and one set of documents. These tools
+measure them again and decide whether a new table is better than the current one. They change no table, and no
+new figures are part of the repository yet.
+
+- `ci/tools/adaptive_corpus.py` makes six training and six held-out documents of API JSON, HTML and JS/CSS, each
+  264 KiB. `ci/fixtures/adaptive.json` fixes their hashes, and a run of 64 bytes that both sets have is refused.
+  Curves come from the training set; the held-out set only judges.
+- `ci/tools/measure-costs.py --out DIR` builds `ci/tools/codec_costs.rs`, which uses the encoders of the module,
+  and measures the CPU time, output and encoder memory of each coding and level on one CPU. `cost-table.py
+  --data DIR/costs.csv` prints the table of each class and refuses measurements of the held-out set.
+  `--trial` only shows that it runs.
+- `ci/t/compare-modes.py --matrix full --dimension adaptive` measures the held-out documents end to end with the
+  three `autocompress_prefer` settings: on a quiet and a full server, in a burst and the recovery after it, and
+  full under `autocompress_memory 1m`. The scheduled workflow does not run it.
+- `ci/t/compare_selector.py` compares the runs of the current and the candidate module of one host, taken in
+  turn, and with `--hosts` joins the verdicts of two different CPU types.
+
+Each class of body gets `win`, `no-go` or `no verdict`. A win means that no limit is passed in latency, CPU,
+bytes, memory or recovery, and that the default setting clearly gains at least 2% in bytes or 5% in CPU time
+under full load. A table that only keeps within the limits is no reason for a change. A cell that cannot be
+judged (a shared runner, fewer than five rounds, noise, a server that was not busy or not fast enough) rules
+out a win, and a class goes into the selector only with a win on both CPU types.
+
+The limits are the candidate over the current figure, fixed in `ci/t/compare_selector.py` before any
+measurement:
+
+| Figure | Limit | Reason |
+| --- | --- | --- |
+| Median response time, modeled time over the link | 1.05 | the margin that the comparison matrix already accepts as no change |
+| 95th and 99th percentile of the response time | 1.10 and 1.15 | few responses make up the tail, so it varies more |
+| Requests per second (current over candidate), CPU time per response | 1.05 | as for the median |
+| Bytes sent | 1.02 | they do not depend on the host; 2% is what the matrix calls no difference in size |
+| Peak worker memory | 1.05 | about what one level costs |
+| Responses sent plain | 0.01 more | another 1% without compression is a loss of its own |
+| Recovery after a burst | 10% of the current time later, at least 200 ms | two requests of a probe at 100 requests/s and the 20 responses the measure is taken over |
+
+Run it on each of the two CPU types, on a quiet host, with `A` the current module and `B` the candidate.
+Build the two module `.so` files once and copy the same two files to both hosts: `--hosts` joins the
+verdicts on their sha256 and refuses other modules or other run settings. Give each `result.json` once.
+
+```sh
+ci/tools/measure-costs.py --out curves --cpu CPU
+# Three times each, in the order A B, B A, A B, with OUT one of A1 to A3 and B1 to B3.
+MODULE_SO=MODULE NGINX_BIN=NGINX python3 ci/t/compare-modes.py --matrix full --dimension adaptive \
+  --dedicated --rounds 2 --seconds 5 --out OUT
+python3 ci/t/compare_selector.py --current A1/result.json A2/result.json A3/result.json \
+  --candidate B1/result.json B2/result.json B3/result.json --out HOST.json
+# With the verdicts of both hosts.
+python3 ci/t/compare_selector.py --hosts HOST1.json HOST2.json
+```
+
 ### CI and releases
 
 | Where | What runs |
 | --- | --- |
 | Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
-| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
+| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe, HTTP/3 on all four servers and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
+| Monthly on the 20th and on demand | `compare.yml` measures the comparison matrix and keeps the result as an artifact. It is not a required check. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 
 `ci/run.sh` provides the `build`, `clippy`, `unit`, `test`, `cache_turbo`, `comparison`,
-`valgrind`, `asan`, `fuzz`, `coverage` and `clang` stages. `ci/linter/run-all.sh` selects the local checkers.
+`http3`, `valgrind`, `asan`, `fuzz`, `coverage` and `clang` stages. `ci/linter/run-all.sh` selects the local checkers.
 The GitHub workflows specify the toolchain, server matrix, permissions and dispatch behavior. See
 [CONTRIBUTING](../CONTRIBUTING.md) for the pinned inputs, exceptions, and the release procedure.
 
@@ -940,6 +1100,7 @@ These scripts are in `ci/tools/`.
 | Coverage builds, source maps and the comparison with the base | `coverage.sh`, `coverage.py`, `coverage_compare.py` |
 | Rust coverage compiler flags | `coverage-rustc.sh` |
 | Memory checking and choice table | `memcheck.py`, `test_memcheck_env.py`, `cost-table.py` |
+| Refresh of the adaptive selection | `adaptive_corpus.py`, `measure-costs.py` |
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
@@ -974,6 +1135,107 @@ followed, and proxy environment variables are ignored. `--timeout` (seconds per 
 A run makes at most 26 requests; name lookup and connecting come before the
 per-request time and are bounded by the system and per address. A warm cache that holds only the identity response passes with
 `sent unencoded`, so read the lines, not only the result.
+
+### Replay a configuration change offline
+
+`tools/offline-replay.py` says what a change of settings would do before a canary gets it. It needs no
+server. It asks the selector of this checkout: it builds `ci/unit/examples/replay-choose.rs`, which holds
+`src/choose.rs`, with `rustc`, so a new cost table counts at once. It needs Python 3.11 or newer and
+Rust. Run it from the checkout of the version that serves the site.
+
+```sh
+tools/offline-replay.py config.json buckets.json
+tools/offline-replay.py config.json buckets.json --measured result.json --json
+```
+
+The configuration names the settings of today and each canary with the directives that decide the choice:
+`autocompress_codings`, `autocompress_prefer` and `gzip_min_length`. One that is left out has its default.
+If the site sets `brotli_min_length` or `zstd_min_length`, write the shortest of the three lengths that are
+set as `gzip_min_length`, as the module does.
+
+```json
+{"schema": "autocompress-replay-config/1",
+ "baseline": {},
+ "canaries": {"faster": {"autocompress_prefer": "faster"},
+              "no-br": {"autocompress_codings": "all -br"}}}
+```
+
+A bucket counts alike requests: the MIME class (`json`, `html`, `css`, `js`, `svg`, `xml`, `text`, `image`
+or `binary`), the body size in bytes or `"unknown"`, the codings that the client takes, the load step and
+how many there were. Nothing else is accepted, so an identifier cannot travel along.
+
+```json
+{"schema": "autocompress-replay-buckets/1",
+ "buckets": [{"mime": "json", "size": 4096, "codings": ["zstd", "br", "gzip"], "step": 1, "count": 120}]}
+```
+
+For each canary the report lists the buckets whose coding or level changes, with the CPU and the bytes
+that the change costs, and the totals. A canary without a difference says so. These figures are a
+**MODEL ESTIMATE**: the cost table has one body per size class, measured on one CPU, and the tool scales
+its CPU time and bytes linearly to the size of the bucket. Use them for the direction and the rough size
+of a change. With `--measured`, the report adds **MEASURED** figures from a `result.json` of the
+[comparison matrix](#comparison-matrix) for the policies that have the same settings as your baseline and
+canary. Those are medians over the workloads of the matrix for your MIME classes, not over your buckets,
+and there are none if the matrix has no such policy.
+
+The replay counts every client coding as equally wanted, and it does not model dictionaries, memory
+pressure, `autocompress_bypass`, `gzip_breach_guard`, `gzip_types` or other modules. It takes the MIME
+classes from the built-in types. The exit status is 0 with or without differences, 2 for an input that
+it refuses and 1 if it could not build or ask the selector. `ci/t/test_offline_replay.py` tests the tool,
+with a changed cost table as its control.
+
+#### Buckets from the access log
+
+Log the class, not the type, and no address, URL, host or header. `$autocompress_accept` is the list of
+codings that the module read, not the header. Define both in `http` and add the log where you want the
+sample:
+
+```nginx
+# Autocompress replay log format
+map $sent_http_content_type $autocompress_mime {
+    default "";
+    ~*^application/json json;
+    ~*^text/html html;
+    ~*^text/css css;
+    ~*^(application|text)/javascript js;
+    ~*^image/svg\+xml svg;
+    ~*^(application|text)/xml xml;
+    ~*^text/plain text;
+    ~*^image/ image;
+    ~*^application/octet-stream binary;
+}
+
+log_format autocompress_replay escape=json
+    '{"status":"$status",'
+    '"mime":"$autocompress_mime",'
+    '"bytes_in":"$autocompress_bytes_in",'
+    '"sent":"$body_bytes_sent",'
+    '"codings":"$autocompress_accept",'
+    '"step":"$autocompress_step"}';
+```
+
+This turns such a log into buckets. It drops responses that are not 200, have no class or sent no body. A
+plain response reports no step, so it counts as step 0. Sizes over 1 KiB are rounded up to a power of
+two, which keeps the size class and says less about a single page. Responses that an upstream encoded
+count with the size as sent.
+
+```python
+# Buckets from the replay log, read from standard input.
+import collections, json, sys
+
+counts = collections.Counter()
+for line in sys.stdin:
+    entry = json.loads(line)
+    size = int(entry["bytes_in"] or entry["sent"])
+    if entry["status"] != "200" or not entry["mime"] or size < 1:
+        continue
+    size = size if size <= 1024 else 1 << (size - 1).bit_length()
+    codings = tuple(filter(None, entry["codings"].split(",")))
+    counts[entry["mime"], size, codings, int(entry["step"] or 0)] += 1
+names = ("mime", "size", "codings", "step", "count")
+buckets = [dict(zip(names, (*key, count))) for key, count in sorted(counts.items())]
+json.dump({"schema": "autocompress-replay-buckets/1", "buckets": buckets}, sys.stdout)
+```
 
 ### Check a change
 

@@ -18,9 +18,14 @@ base64 = { version = "0.23.1", default-features = false }
 flate2 = { version = "1.1.3", default-features = false, features = ["zlib-ng"] }
 brotlic = "0.8.4"
 brotlic-sys = "0.2.5"
-rustix = { version = "1.1.7", default-features = false, features = ["fs", "process", "std"] }
+rustix = { version = "1.1.7", default-features = false, features = ["fs", "process", "std", "time"] }
 sha2 = { version = "0.11.0", default-features = false }
 zstd-safe = { version = "8.5.0", default-features = false, features = ["alloc", "experimental"] }
+
+# The measurement of ci/tools/measure-costs.py, built here to get the module's compressors.
+[[example]]
+name = "codec-costs"
+path = "../tools/codec_costs.rs"
 
 [dev-dependencies]
 cc = "1.15.0"
