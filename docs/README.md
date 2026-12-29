@@ -543,6 +543,7 @@ establishes a particular behavior.
 | Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
+| The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
@@ -570,9 +571,9 @@ of the figures in this guide.
 
 | Where | What runs |
 | --- | --- |
-| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml`, `security-scanners.yml` and `codeql.yml`. Build and test use the pinned server matrix. The linter self-test includes failure cases. |
+| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
-| Monthly and on demand | `ci-deep.yml` dispatches the ordinary checks plus `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison and coverage, including the clang recipe. `codeql.yml` also has its own schedule. |
+| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe and the ordinary checks. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 
@@ -632,6 +633,33 @@ These scripts are in `ci/tools/`.
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
 The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
+
+### Compare a CDN with its origin
+
+`tools/cdn-check.py` takes the URL of one stable resource at the origin and its URL at the CDN.
+It needs Python 3.11 or newer; br and zstd also need the system libraries `libbrotlidec` and `libzstd`.
+
+```sh
+tools/cdn-check.py https://origin.example/app.js https://cdn.example/app.js
+```
+
+Both URLs are asked for identity, gzip, br and zstd with GET, HEAD and a conditional GET that carries
+that endpoint's own validator. Each endpoint and coding gets one line, and the decoded bytes are compared
+with the origin's identity response.
+
+| Verdict | Meaning | Exit status |
+| --- | --- | --- |
+| `pass` | Legal coding and headers, same decoded bytes, validator honoured | 0 |
+| `expected-transformation` | The CDN sent another coding, other encoded bytes or another ETag | 0 |
+| `mismatch` | Coding the client did not ask for, missing `Vary`, other or damaged body, unexpected status, ignored validator | 1 |
+| `inconclusive` | Timeout, connection or TLS failure, redirect, 408, 429, 502 to 504, size limit, missing decoder or validator, or a resource that changed during the check | 3 |
+
+A usage error exits with 2. Only the two given URLs are contacted: redirects are reported and not
+followed, and proxy environment variables are ignored. `--timeout` (seconds per request, default 10),
+`--max-bytes` (body as sent, default 16 MiB) and `--max-decoded` (default 64 MiB) bound the work.
+A run makes at most 26 requests; name lookup and connecting come before the
+per-request time and are bounded by the system and per address. A warm cache that holds only the identity response passes with
+`sent unencoded`, so read the lines, not only the result.
 
 ### Check a change
 
