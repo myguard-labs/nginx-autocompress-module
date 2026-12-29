@@ -12,6 +12,7 @@ buffer under about 4 KB is part of a larger block, and an overflow goes unseen.
 For asan the module must be built with AddressSanitizer too.
 """
 
+import importlib
 import os
 import re
 import runpy
@@ -98,7 +99,7 @@ NATIVE_ONLY = {
 
 
 def run_test(slowdown, path, *args):
-    """One test file, with pauses that many times longer."""
+    """One test file, with pauses and the limits of wait_for() that many times longer."""
     sleep = time.sleep
 
     def slow_sleep(seconds):
@@ -106,12 +107,21 @@ def run_test(slowdown, path, *args):
 
     time.sleep = slow_sleep
 
+    sys.path.insert(0, str(TESTS))
+    # Before the test file imports it from there.
+    harness = importlib.import_module("harness")
+    wait_for = harness.wait_for
+
+    def slow_wait_for(condition, what, seconds=10):
+        wait_for(condition, what, int(slowdown) * seconds)
+
+    harness.wait_for = slow_wait_for
+
     names = unittest.TestLoader.getTestCaseNames
     unittest.TestLoader.getTestCaseNames = lambda loader, case: [
         name for name in names(loader, case) if name not in NATIVE_ONLY
     ]
     sys.argv = [path, *args]
-    sys.path.insert(0, str(TESTS))
     runpy.run_path(path, run_name="__main__")
 
 

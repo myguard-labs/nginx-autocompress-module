@@ -1,7 +1,8 @@
-"""The profile stays available to tests but is not passed to nginx."""
+"""What a test and nginx get from memcheck.py: their environment, and more time."""
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,6 +52,46 @@ class ServerEnvironment(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(os.environ["NGINX"], "stable")
+
+
+class SlowerRun(unittest.TestCase):
+    # The condition is true after 0.4 seconds, twice the limit.
+    TEST = """
+import time
+import unittest
+
+from harness import wait_for
+
+
+class Late(unittest.TestCase):
+    def test_late(self):
+        end = time.monotonic() + 0.4
+        wait_for(lambda: time.monotonic() > end, "a slow server", seconds=0.2)
+
+
+unittest.main()
+"""
+
+    def run_with(self, slowdown):
+        with tempfile.TemporaryDirectory() as directory:
+            test = Path(directory) / "test_late.py"
+            test.write_text(self.TEST)
+            return subprocess.run(
+                [sys.executable, memcheck.__file__, "--run", slowdown, test],
+                env={**os.environ, "NGINX_BIN": "unused", "MODULE_SO": "unused"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+    def test_waits_as_many_times_longer_as_the_tool_is_slower(self):
+        result = self.run_with("10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_wait_still_has_an_end(self):
+        result = self.run_with("1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("timed out waiting for a slow server", result.stderr)
 
 
 if __name__ == "__main__":
