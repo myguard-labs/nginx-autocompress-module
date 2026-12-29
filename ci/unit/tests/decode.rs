@@ -10,7 +10,6 @@
 #[expect(dead_code, reason = "only makes the bodies here")]
 mod codec;
 #[path = "../../../src/decode/mod.rs"]
-#[expect(dead_code, reason = "allocation.rs asks for the memory")]
 mod decode;
 
 use codec::{Codec, Encoder, Kind, Op, Wrapper};
@@ -287,6 +286,25 @@ fn data_after_the_body_is_an_error() {
             let (_, end) = unpack(format, whole.chunks(1), 3);
             assert_eq!(end, Err(Error::Trailing), "{format:?}, {after:?}");
         }
+    }
+}
+
+/// What the error log says about each error.
+#[test]
+fn every_error_has_its_own_text() {
+    for (error, text) in [
+        (Error::Damaged, "the body is damaged"),
+        (Error::CutOff, "the body is cut off"),
+        (Error::Trailing, "there is data after the body"),
+        (Error::Window, "the body needs too large a window"),
+        (Error::TooLarge, "the body becomes too large"),
+        (
+            Error::NoRoom,
+            "the body needs more memory than there is room for",
+        ),
+        (Error::NoMemory, "no memory for a decoder"),
+    ] {
+        assert_eq!(error.text(), text, "{error:?}");
     }
 }
 

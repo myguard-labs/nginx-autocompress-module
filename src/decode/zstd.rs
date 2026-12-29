@@ -35,9 +35,10 @@ pub struct Zstd {
 impl Zstd {
     pub fn new(window: u8) -> Result<Self, Error> {
         let mut context = DCtx::try_create().ok_or(Error::NoMemory)?;
+        // Decoder::new() has checked the range, so libzstd takes every value that comes here.
         context
             .set_parameter(DParameter::WindowLogMax(window.into()))
-            .map_err(|_| Error::Window)?;
+            .or(Err(Error::Window))?;
         Ok(Self {
             context,
             window: 1 << window,
