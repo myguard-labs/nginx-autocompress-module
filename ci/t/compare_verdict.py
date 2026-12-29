@@ -227,7 +227,8 @@ def markdown(result):
         "# Compression comparison",
         "",
         f"commit {inputs['commit']}, {inputs['server']}, {inputs['runner']} runner,"
-        f" {inputs['rounds']} rounds of {inputs['seconds']} s, HTTP/1.1, link"
+        f" {inputs['rounds']} rounds of {inputs['seconds']} s,"
+        f" {inputs.get('protocol', 'http/1.1')}, link"
         f" {inputs['link']} Mbit/s modeled, baseline {BASELINE}",
         "",
     ]
@@ -254,6 +255,20 @@ def markdown(result):
                 f" {median(rows, 'peak'):.0f} | {median(rows, 'fallbacks'):.1%} |"
                 f" {rps_spread:.0%} |"
             )
+        lines.append("")
+    if records := result.get("records"):
+        lines += [
+            "## Streamed records, medians in ms",
+            "",
+            "| protocol | policy | coding | first record | between records | upstream to client |",
+            "|---|---|---|---|---|---|",
+        ]
+        lines += [
+            f"| {row['protocol']} | {row['policy']} | {row['coding']} |"
+            f" {row['first_record_median_ms']} | {row['inter_record_median_ms']} |"
+            f" {row['record_latency_median_ms']} |"
+            for row in records
+        ]
         lines.append("")
     lines += ["## Verdicts against the baseline", ""]
     for item in result["verdicts"]:

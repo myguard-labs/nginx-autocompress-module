@@ -9,15 +9,18 @@ import os
 import runpy
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
+# harness.py and compare-modes.py takes both from ci/run.sh; nothing here starts them.
+os.environ.setdefault("NGINX_BIN", "nginx")
+os.environ.setdefault("MODULE_SO", "module.so")
+
 import compare_matrix
+import compare_streams
 import compare_verdict
 from compare_verdict import BASELINE, FULL, QUIET
 
-# compare-modes.py takes both from ci/run.sh; nothing here starts them.
-os.environ.setdefault("NGINX_BIN", "nginx")
-os.environ.setdefault("MODULE_SO", "module.so")
 modes = runpy.run_path(str(Path(__file__).with_name("compare-modes.py")))
 
 AUTO = "auto-balanced"
@@ -179,7 +182,7 @@ class Recommendations(unittest.TestCase):
 class FailedDecoding(unittest.TestCase):
     """A run of run_matrix() with a measurement that answers from the files."""
 
-    def run_matrix(self, damage):
+    def run_matrix(self, damage, selected=compare_matrix.SMOKE):
         def measure_one(root, directives, requests, scenario, number):
             path, accept = requests[0]
             body = gzip.compress((root / path[1:]).read_bytes() + damage)
@@ -206,7 +209,6 @@ class FailedDecoding(unittest.TestCase):
             dedicated=True,
             order_seed=0,
         )
-        selected = compare_matrix.SMOKE
         # A client that takes gzip, so that the coding of the answer is allowed.
         offers = compare_matrix.OFFERS["mixed"]
         saved = dict(offers)
@@ -239,11 +241,119 @@ class FailedDecoding(unittest.TestCase):
                 )
             self.assertIn("Invalid run, no verdict", (out / "summary.md").read_text())
 
+    def test_missing_cells_make_the_run_invalid(self):
+        for selected in (
+            {**compare_matrix.SMOKE, "workloads": []},
+            {**compare_matrix.SMOKE, "splits": []},
+        ):
+            found = self.run_matrix(b"", selected)
+            self.assertEqual(found["status"], "invalid", found)
+            self.assertIn("missing cells", found["error"])
+
     def test_right_body_gives_verdicts(self):
         found = self.run_matrix(b"")
         self.assertEqual(found["status"], "ok", found["error"])
         self.assertEqual(len(found["verdicts"]), 2)
         self.assertEqual(len(found["cells"][0]["policies"][BASELINE]), 2)
+
+
+def frame(kind, flags, stream, payload=b""):
+    head = len(payload).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big")
+    return head + payload
+
+
+class Wire:
+    """A socket with what a server has sent."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def sendall(self, data):
+        pass
+
+    def recv(self, size):
+        part, self.data = self.data[:size], self.data[size:]
+        return part
+
+
+class Heads:
+    """A header decoder that gives these headers."""
+
+    def __init__(self, **headers):
+        self.headers = {":status": "200", **headers}
+
+    def decode(self, payload):
+        return list(self.headers.items())
+
+
+class Http2Client(unittest.TestCase):
+    def get(self, *frames, **headers):
+        connection = compare_streams.Connection(
+            0, decode=Heads(**headers), sock=Wire(b"".join(frames))
+        )
+        return connection.get("/x", "gzip")
+
+    def test_response(self):
+        head = frame(1, 4, 1, b"h")
+        found = self.get(head, frame(0, 0, 1, b"ab"), frame(0, 1, 1, b"c"))
+        self.assertEqual(found, (None, b"abc", 9 + 1 + 9 + 2 + 9 + 1))
+
+    def test_refused_responses(self):
+        head, data = frame(1, 4, 1, b"h"), frame(0, 1, 1, b"abc")
+        for why, frames, headers in (
+            ("status 500", (head, data), {":status": "500"}),
+            ("truncated", (head, data), {"content-length": "4"}),
+            ("without response headers", (data,), {}),
+            ("frame 3", (head, frame(3, 0, 1, bytes(4))), {}),
+            ("closed", (head,), {}),
+        ):
+            with self.subTest(why), self.assertRaisesRegex(AssertionError, why):
+                self.get(*frames, **headers)
+
+
+class Records(unittest.TestCase):
+    def run_records(self, damage=lambda body: body, rounds=2):
+        records = compare_streams.Records()
+
+        def fetch(port, path, accept, reader):
+            response = records.responses[path.rpartition("/")[2]]
+            body = b"".join(records.lines)
+            if accept == "gzip":
+                body = gzip.compress(body)
+            response["sent"] += [0.0] * len(records.lines)
+            # Only gzip and identity have a decoder that every host has.
+            reader.coding = "gzip" if accept == "gzip" else None
+            reader.unpack = zlib.decompressobj(31).decompress if reader.coding else bytes
+            reader.decoder = reader.unpack.__self__ if reader.coding else None
+            reader.feed(damage(body) if reader.coding else body)
+
+        return compare_streams.measure_records(0, records, AUTO, rounds, {"h2": fetch})
+
+    def test_rows(self):
+        rows = self.run_records()
+        self.assertEqual([row["coding"] for row in rows], ["gzip", "br", "zstd", "identity"])
+        for row in rows:
+            self.assertEqual(len(row["first_record_ms"]), 2)
+            self.assertEqual(len(row["inter_record_ms"]), 2 * (compare_streams.RECORDS - 1))
+            self.assertEqual(len(row["record_latency_ms"]), 2 * compare_streams.RECORDS)
+
+    def test_missing_end_and_wrong_record(self):
+        for why, damage in (
+            ("has no end", lambda body: body[:-8]),
+            ("of 20 records", lambda body: body[: len(body) // 2]),
+            ("differs", lambda body: gzip.compress(b"{}\n")),
+        ):
+            with self.subTest(why), self.assertRaisesRegex(AssertionError, why):
+                self.run_records(damage)
+
+    def test_failed_records_make_the_run_invalid(self):
+        def failed():
+            raise AssertionError("record 0 differs")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            found = modes["add_records"](result(cell(rows())), failed)
+        self.assertEqual((found["status"], found["cells"], found["verdicts"]), ("invalid", [], []))
+        self.assertIn("record 0", found["error"])
 
 
 if __name__ == "__main__":

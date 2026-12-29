@@ -27,6 +27,7 @@ BUILD_INPUTS = (
     "ci/t/codings.py",
     "ci/t/compare-modes.py",
     "ci/t/compare_matrix.py",
+    "ci/t/compare_streams.py",
     "ci/t/compare_verdict.py",
     "ci/t/harness.py",
     "ci/t/malloc_trace.c",

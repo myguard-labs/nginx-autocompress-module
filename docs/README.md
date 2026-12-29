@@ -703,7 +703,15 @@ differences span the 5% margin, there are fewer than five rounds, or the host is
 GitHub's runners are shared, so the scheduled run gives measurements and output sizes only. A recommendation
 says whether the held-out fixtures confirm it, and none of them changes a default.
 
-Not measured yet: HTTP/2 and HTTP/3, bandwidth shaping, burst and recovery, `dcz`, unknown-length streaming,
+`--dimension` says what varies, and the workflow runs each one into a directory of its own:
+
+- `sizes` (the default): the response sizes over HTTP/1.1.
+- `http2`: a shortlist of the policies with several streams of each connection in flight. It also streams
+  NDJSON records over HTTP/1.1 and HTTP/2, each sent only after the client decoded the one before, and writes
+  `records` in `result.json`: the time to the first record, from record to record and from the upstream to the
+  client, without a verdict. It needs the Python package `hpack`.
+
+Not measured yet: HTTP/3, bandwidth shaping, burst and recovery, `dcz`, unknown-length streaming under load,
 precompressed files, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
 
 ### CI and releases

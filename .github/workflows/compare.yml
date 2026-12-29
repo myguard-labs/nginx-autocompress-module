@@ -43,16 +43,27 @@ jobs:
         with:
           persist-credentials: false
       - run: ./ci/tools/install-tools.sh packages stable
+      # The client of the HTTP/2 dimension decodes response headers with it.
+      - run: sudo apt-get install --yes --no-install-recommends python3-hpack
       - run: ./ci/run.sh build
       - name: Measure
         shell: bash
         run: |
           source ci/tools/env.sh
           export NGINX_BIN MODULE_SO
-          python3 ci/t/compare-modes.py --matrix full --out compare-result --rounds "$ROUNDS"
+          failed=
+          for dimension in sizes http2; do
+            python3 ci/t/compare-modes.py --matrix full --dimension "$dimension" \
+              --out "compare-result/$dimension" --rounds "$ROUNDS" || failed="$failed $dimension"
+            test -f "compare-result/$dimension/result.json" || failed="$failed $dimension:no-result"
+          done
+          test -z "$failed" || { echo "::error::failed or missing:$failed"; exit 1; }
       - name: Show the tables
         if: ${{ !cancelled() }}
-        run: test ! -f compare-result/summary.md || cat compare-result/summary.md >>"$GITHUB_STEP_SUMMARY"
+        run: |
+          for summary in compare-result/*/summary.md; do
+            test ! -f "$summary" || cat "$summary" >>"$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

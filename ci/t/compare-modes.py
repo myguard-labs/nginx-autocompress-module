@@ -27,7 +27,9 @@ Exit status: 0 holds, or nothing to judge; 1 does not hold; 2 no conclusion;
 With --matrix no FILE is taken: the workloads and policies of compare_matrix.py are
 measured, and result.json and summary.md go to --out. Verdicts are those of
 compare_verdict.py, against the equal-work baseline of AC-54, and only on a --dedicated
-runner. The exit status is 0 for any complete run, and 3 for one that failed.
+runner. --dimension sizes is the response sizes over HTTP/1.1, http2 the shortlisted
+policies with several streams of a connection, and the latency of streamed records.
+ The exit status is 0 for any complete run, and 3 for one that failed.
 """
 
 import argparse
@@ -48,6 +50,7 @@ import zlib
 from pathlib import Path
 
 import compare_matrix
+import compare_streams
 import compare_verdict
 from bench import html_page, load, pick_cpus
 from harness import MAX_RESPONSE, MODULE_SO, NGINX_BIN, Nginx, gunzip, wait_for
@@ -58,6 +61,8 @@ MARGIN = 1.05
 # the clients were the limit.
 BUSY = 0.9
 QUIET, FULL = "quiet", "full"
+# In the server block of a run over HTTP/2, which still answers HTTP/1.1.
+HTTP2 = "http2 on;\n"
 
 # Size and type of a response, and how often each is asked for.
 SIZES = {1 * KIB: 25, 4 * KIB: 30, 16 * KIB: 25, 64 * KIB: 15, 256 * KIB: 5}
@@ -282,8 +287,8 @@ def check(bodies, root, unpack, checked):
         checked.add((path, accept, coding))
 
 
-def start_nginx(root, directives):
-    nginx = Nginx(COMMON + directives, root)
+def start_nginx(root, directives, more=""):
+    nginx = Nginx(COMMON + directives + more, root)
     try:
         # The harness logs at debug level, which would be measured too.
         config = nginx.work / "nginx.conf"
@@ -308,9 +313,9 @@ def percentiles(values, name):
     return {f"{name}{p}": ordered[len(ordered) * p // 100] for p in (50, 95, 99)}
 
 
-def measure(pool, root, directives, requests, scenario, options, number):
+def measure(pool, root, directives, requests, scenario, options, number, send=client, more=""):
     """One measurement of one configuration."""
-    nginx = start_nginx(root, directives)
+    nginx = start_nginx(root, directives, more)
     try:
         worker = nginx.worker()
         os.sched_setaffinity(worker, {options.worker_cpu})
@@ -325,7 +330,7 @@ def measure(pool, root, directives, requests, scenario, options, number):
             for n in range(clients)
         ]
         running = pool.starmap_async(
-            client,
+            send,
             [(nginx.port, requests, first, begin, counted, end, interval) for first in firsts],
             chunksize=1,
         )
@@ -421,13 +426,13 @@ def summarized(row):
     return row
 
 
-def size_of(root, directives, requests):
+def size_of(root, directives, requests, connect=Connection, more=""):
     """The mean response size over the whole request sequence, sent once to an idle
     server, and the bodies. Unlike a timed window it has the same requests for every
     policy."""
-    nginx = start_nginx(root, directives)
+    nginx = start_nginx(root, directives, more)
     try:
-        connection = Connection(nginx.port)
+        connection = connect(nginx.port)
         total, bodies = 0, {}
         for path, accept in requests:
             coding, body, wire = connection.get(path, accept)
@@ -517,7 +522,56 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
         result["error"] = f"{type(error).__name__}: {error}"
         result["cells"] = []
     result["inputs"]["load_end"] = load()
+    wanted = {
+        (workload, split, scenario)
+        for workload in selected["workloads"]
+        for split in selected["splits"]
+        if split in compare_matrix.WORKLOADS[workload][2]
+        for scenario in (QUIET, FULL)
+    }
+    found = {(cell["workload"], cell["split"], cell["load"]) for cell in result["cells"]}
+    if result["status"] == "ok" and (missing := wanted - found or not wanted):
+        result["status"] = "invalid"
+        result["error"] = f"missing cells: {sorted(missing) if wanted else 'none were selected'}"
+        result["cells"] = []
     return compare_verdict.judge(result)
+
+
+def records_of(options, selected):
+    """The record latency of the automatic mode, over HTTP/1.1 and HTTP/2."""
+    records = compare_streams.Records()
+    cleanup = []
+    try:
+        origin = compare_streams.upstream(records, cleanup.append)
+        location = (
+            f"location /records/ {{ proxy_pass http://127.0.0.1:{origin.port};"
+            " proxy_buffering off; }"
+        )
+        with tempfile.TemporaryDirectory(prefix="autocompress-compare-") as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            name = compare_matrix.RECORDS_POLICY
+            nginx = start_nginx(root, compare_matrix.POLICIES[name], HTTP2 + location)
+            try:
+                return compare_streams.measure_records(nginx.port, records, name, options.rounds)
+            finally:
+                nginx.stop()
+    finally:
+        for stop in cleanup:
+            stop()
+
+
+def add_records(result, measured):
+    """Adds the record latency, and makes the run invalid without it."""
+    if result["status"] != "ok":
+        return result
+    try:
+        result["records"] = measured()
+    except Exception as error:
+        traceback.print_exc()
+        result.update(status="invalid", error=f"{type(error).__name__}: {error}")
+        result.update(cells=[], verdicts=[], recommendations=[])
+    return result
 
 
 def write_result(result, out):
@@ -535,6 +589,7 @@ def matrix(options, parser):
         "policies": list(compare_matrix.POLICIES),
         "splits": list(compare_matrix.SPLITS),
     }
+    selected.update(compare_matrix.DIMENSIONS[options.dimension])
     if options.matrix == "smoke":
         selected.update(compare_matrix.SMOKE)
     for key, given, known in (
@@ -547,12 +602,22 @@ def matrix(options, parser):
             selected[key] = given
     pin(options)
     facts = compare_matrix.inputs(NGINX_BIN, MODULE_SO, options.worker_cpu)
+    facts["dimension"] = options.dimension
+    send, connect, more = client, Connection, ""
+    if options.dimension == "http2":
+        send, connect, more = compare_streams.client, compare_streams.Connection, HTTP2
+        facts.update(protocol="h2", streams=compare_streams.STREAMS)
     with multiprocessing.get_context("fork").Pool(options.clients) as pool:
 
         def measure_one(root, directives, requests, scenario, number):
-            return measure(pool, root, directives, requests, scenario, options, number)
+            return measure(pool, root, directives, requests, scenario, options, number, send, more)
 
-        result = run_matrix(measure_one, size_of, decoders(), options, selected, facts)
+        def size_one(root, directives, requests):
+            return size_of(root, directives, requests, connect, more)
+
+        result = run_matrix(measure_one, size_one, decoders(), options, selected, facts)
+    if options.dimension == "http2":
+        result = add_records(result, lambda: records_of(options, selected))
     return write_result(result, options.out)
 
 
@@ -586,6 +651,12 @@ def main():
     parser.add_argument("--clients", type=int, default=6, help="connections, full server")
     parser.add_argument("--link", type=float, default=50, help="Mbit/s of each client")
     parser.add_argument("--matrix", choices=("smoke", "full"), help="the extended matrix")
+    parser.add_argument(
+        "--dimension",
+        choices=list(compare_matrix.DIMENSIONS),
+        default="sizes",
+        help="what the matrix varies, --matrix",
+    )
     parser.add_argument("--out", type=Path, help="directory for result.json and summary.md")
     parser.add_argument("--dedicated", action="store_true", help="no other load on this host")
     parser.add_argument("--order-seed", type=int, default=0, help="round order, --matrix")

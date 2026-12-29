@@ -83,6 +83,16 @@ POLICIES = {
 SMOKE = {"workloads": ["json"], "policies": [BASELINE, "auto-balanced"], "splits": ["explore"]}
 
 
+# What is left of the policies for the further dimensions.
+SHORTLIST = [CONTROL, BASELINE, "auto-balanced", "auto-smaller", "auto-faster", "gzip1"]
+# What a --dimension takes of the workloads and policies; "sizes" takes all of them.
+DIMENSIONS = {
+    "sizes": {},
+    "http2": {"workloads": ["json", "html"], "policies": SHORTLIST},
+}
+RECORDS_POLICY = "auto-balanced"
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
