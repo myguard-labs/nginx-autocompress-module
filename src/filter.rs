@@ -1847,9 +1847,14 @@ unsafe extern "C" fn filter_body(
             if replace(&mut ctx.failed, true) {
                 return Err(Failed);
             }
-            let rc = ctx.filter(r, input)?;
-            ctx.failed = false;
-            Ok(rc)
+            let result = ctx.filter(r, input);
+            if result.is_ok() {
+                ctx.failed = false;
+            } else {
+                // The request can go on for long: nginx reads the rest for its cache.
+                ctx.release();
+            }
+            result
         })
     }
 }
