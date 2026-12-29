@@ -68,7 +68,19 @@ impl Location {
         false
     }
 
+    pub fn has_dcz(&self) -> bool {
+        false
+    }
+
     pub fn has_dcb(&self) -> bool {
+        false
+    }
+
+    pub fn can_dcb(&self) -> bool {
+        false
+    }
+
+    pub fn dcb_first(&self) -> bool {
         false
     }
 

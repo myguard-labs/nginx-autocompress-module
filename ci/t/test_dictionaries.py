@@ -999,6 +999,38 @@ class Budget(Case):
         self.assertIn(coding, ("br", "gzip"))
         self.coded(response, coding)
 
+    def test_a_cpu_budget(self):
+        """It lowers the level of a dcz body too, and in the end there is a plain one."""
+        root = web_root({"a.dict": DICTIONARY, "page.html": PAGE}, self.addCleanup)
+        log = root / "access.log"
+        # Room for 100 ms, and every response counts for 50 ms.
+        nginx = Nginx(
+            f"""
+            autocompress_cpu_budget 10%;
+            access_log {log} facts;
+            location / {{
+                alias {root}/;
+                autocompress on;
+                autocompress_test step=0 cpu=50000 clock=1000;
+                zstd_dcz_dict_file {root}/a.dict;
+                zstd_dcz_assume_secure_transport on;
+            }}
+            """,
+            root,
+            self.addCleanup,
+            outer="log_format facts '$autocompress_coding $autocompress_step"
+            " $autocompress_cpu_budget $autocompress_reason';",
+        )
+        headers = headers_of("zstd, dcz", [HAS])
+        for _ in range(2):
+            self.dcz(fetch(nginx.port, "/page.html", headers))
+        self.ordinary(fetch(nginx.port, "/page.html", headers), None)
+        wait_for(lambda: log.read_text().count("\n") == 3, "the log lines")
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["dcz 0 - -", "dcz 1 cheaper -", "- - plain cpu-budget"],
+        )
+
 
 class WholeAtOnce(Case):
     """A page of unknown length that is all there at the first step. The frame can announce its

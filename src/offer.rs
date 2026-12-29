@@ -42,7 +42,13 @@ unsafe extern "C" {
 pub const WINDOW: u8 = 23;
 
 /// The dictionaries for dcz and dcb that the directives in one block name.
-pub type List = Dictionaries;
+#[derive(Default)]
+pub struct List {
+    dictionaries: Dictionaries,
+    /// How many they are.
+    #[cfg(feature = "brotli")]
+    files: usize,
+}
 
 /// All dictionaries of one configuration.
 #[derive(Default)]
@@ -109,7 +115,8 @@ impl Store {
                     }
                     let hash = (!file.hash.is_empty()).then(|| file.hash.as_bytes());
                     let list = list.as_mut().ok_or("no memory")?;
-                    let added = list.add(&mut store.loader, path(&file.path), hash)?;
+                    let dictionaries = &mut list.dictionaries;
+                    let added = dictionaries.add(&mut store.loader, path(&file.path), hash)?;
                     if added.exceeds_window() {
                         ngx_conf_log_error!(
                             NGX_LOG_WARN,
@@ -118,6 +125,10 @@ impl Store {
                              its start is never used",
                             file.path
                         );
+                    }
+                    #[cfg(feature = "brotli")]
+                    {
+                        list.files += 1;
                     }
                     Ok(())
                 }
@@ -130,10 +141,11 @@ impl Store {
         self.loader.hashed()
     }
 
-    /// Prepares the dictionaries of a location for dcb, unless another location did.
+    /// Prepares the dictionaries of a location for dcb, unless another location did. Whether
+    /// Brotli has one of them now.
     #[cfg(feature = "brotli")]
-    fn prepare_brotli(&mut self, cf: *mut ngx_conf_t, list: &List) -> Result<(), String> {
-        let left_out = list.prepare_brotli(&mut self.loader)?;
+    fn prepare_brotli(&mut self, cf: *mut ngx_conf_t, list: &List) -> Result<bool, String> {
+        let left_out = list.dictionaries.prepare_brotli(&mut self.loader)?;
         if let Some(path) = left_out.first().filter(|_| !self.warned_brotli) {
             self.warned_brotli = true;
             ngx_conf_log_error!(
@@ -145,13 +157,13 @@ impl Store {
                 path.display()
             );
         }
-        Ok(())
+        Ok(left_out.len() < list.files)
     }
 
     /// A build without Brotli has no dcb.
     #[cfg(not(feature = "brotli"))]
-    fn prepare_brotli(&mut self, _: *mut ngx_conf_t, _: &List) -> Result<(), String> {
-        Ok(())
+    fn prepare_brotli(&mut self, _: *mut ngx_conf_t, _: &List) -> Result<bool, String> {
+        Ok(false)
     }
 
     /// Prepares the dictionaries of a location for every level that its responses can have, and
@@ -180,6 +192,7 @@ impl Store {
             dcz: false,
             dcb: false,
             dcb_first,
+            brotli: false,
             plain: None,
             assume_tls,
             window,
@@ -195,7 +208,8 @@ impl Store {
             let store = Self::get(place, (*cf).pool).ok_or("no memory")?;
             if let Some(list) = list.as_ref() {
                 for level in levels.iter().filter(|_| dcz) {
-                    let left_out = list.prepare(&mut store.loader, (*level).into())?;
+                    let loader = &mut store.loader;
+                    let left_out = list.dictionaries.prepare(loader, (*level).into())?;
                     if let Some(path) = left_out.first().filter(|_| !store.warned) {
                         store.warned = true;
                         ngx_conf_log_error!(
@@ -210,7 +224,7 @@ impl Store {
                     }
                 }
                 if dcb {
-                    store.prepare_brotli(cf, list)?;
+                    location.brotli = store.prepare_brotli(cf, list)?;
                 }
                 location.list = Some(NonNull::from(list));
                 (location.dcz, location.dcb) = (dcz, dcb);
@@ -269,6 +283,8 @@ pub struct Location {
     dcz: bool,
     dcb: bool,
     dcb_first: bool,
+    /// Whether Brotli has one of the dictionaries in `list`.
+    brotli: bool,
     plain: Option<NonNull<Dictionary>>,
     assume_tls: bool,
     window: u8,
@@ -290,8 +306,24 @@ impl Location {
         self.list.is_some()
     }
 
+    /// Whether zstd has the dictionaries for dcz here.
+    pub fn has_dcz(&self) -> bool {
+        self.dcz
+    }
+
     pub fn has_dcb(&self) -> bool {
         self.dcb
+    }
+
+    /// Whether some client can get dcb here: not if Brotli has none of the dictionaries, see
+    /// `Offer::for_brotli()`.
+    pub fn can_dcb(&self) -> bool {
+        self.dcb && self.brotli
+    }
+
+    /// Whether dcb goes before dcz for a client that likes both as much.
+    pub fn dcb_first(&self) -> bool {
+        self.dcb_first
     }
 
     /// The dictionary for the coding that the client likes best of dcz and dcb, by their
@@ -302,7 +334,7 @@ impl Location {
     pub unsafe fn best(&self, r: *mut ngx_http_request_t, dcz: u16, dcb: u16) -> Option<Offer> {
         // SAFETY: see above.
         let [with_zstd, with_brotli] = unsafe { self.named(r, dcz, dcb) };
-        if dcb > dcz || (dcb == dcz && self.dcb_first) {
+        if dcb > dcz || (dcb == dcz && self.dcb_first()) {
             with_brotli.or(with_zstd)
         } else {
             with_zstd.or(with_brotli)
@@ -357,7 +389,7 @@ impl Location {
                 lines("Available-Dictionary"),
                 lines("Sec-Fetch-Site"),
             )?;
-            let dictionary = list.as_ref().find(&hash)?;
+            let dictionary = list.as_ref().dictionaries.find(&hash)?;
             Some(Offer {
                 dictionary: NonNull::from(dictionary),
                 window: self.window,
