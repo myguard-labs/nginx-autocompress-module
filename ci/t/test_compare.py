@@ -8,7 +8,9 @@ import http.client
 import io
 import os
 import runpy
+import socket
 import tempfile
+import types
 import unittest
 import zlib
 from pathlib import Path
@@ -352,9 +354,10 @@ class Wire:
 
     def __init__(self, data):
         self.data = data
+        self.sent = b""
 
     def sendall(self, data):
-        pass
+        self.sent += data
 
     def recv(self, size):
         part, self.data = self.data[:size], self.data[size:]
@@ -382,6 +385,13 @@ class Http2Client(unittest.TestCase):
         head = frame(1, 4, 1, b"h")
         found = self.get(head, frame(0, 0, 1, b"ab"), frame(0, 1, 1, b"c"))
         self.assertEqual(found, (None, b"abc", 9 + 1 + 9 + 2 + 9 + 1))
+
+    def test_connection_window_is_opened(self):
+        wire = Wire(b"")
+        compare_streams.Connection(0, decode=Heads(), sock=wire)
+        # WINDOW_UPDATE for the connection, up to the window of the streams.
+        more = (compare_streams.WINDOW - 65535).to_bytes(4, "big")
+        self.assertIn(frame(8, 0, 0, more), wire.sent)
 
     def test_refused_responses(self):
         head, data = frame(1, 4, 1, b"h"), frame(0, 1, 1, b"abc")
@@ -475,6 +485,20 @@ class Records(unittest.TestCase):
             self.assertEqual(len(row["first_record_ms"]), 2)
             self.assertEqual(len(row["inter_record_ms"]), 2 * (compare_streams.RECORDS - 1))
             self.assertEqual(len(row["record_latency_ms"]), 2 * compare_streams.RECORDS)
+
+    def test_records_are_sent_without_delay(self):
+        records = compare_streams.Records()
+        records.open("k")
+        records.responses["k"]["release"].release(compare_streams.RECORDS)
+        options = []
+        request = types.SimpleNamespace(
+            argument="k",
+            connection=types.SimpleNamespace(setsockopt=lambda *args: options.append(args)),
+            start=lambda **kwargs: None,
+            chunk=lambda data: None,
+        )
+        records(request)
+        self.assertIn((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1), options)
 
     def test_missing_end_and_wrong_record(self):
         for why, damage in (

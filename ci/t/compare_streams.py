@@ -37,6 +37,7 @@ from test_http2 import (
 STREAMS = 8
 # Large enough that no stream of a response of the corpus waits for a window.
 WINDOW = 1 << 24
+DEFAULT_WINDOW = 65535
 RECORDS = 20
 # Seconds a client waits for a record. The server sends the next one only after that.
 PATIENCE = 30
@@ -82,6 +83,8 @@ class Connection(H2):
         self.first = None
         self.sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
         self.send(SETTINGS, 0, 0, struct.pack("!HI", INITIAL_WINDOW_SIZE, WINDOW))
+        # That setting is for streams; the window of the connection grows by an update.
+        self.send(WINDOW_UPDATE, 0, 0, struct.pack("!I", WINDOW - DEFAULT_WINDOW))
 
     def request(self, path, accept):
         number, self.next_id = self.next_id, self.next_id + 2
@@ -198,6 +201,8 @@ class Records:
 
     def __call__(self, request):
         response = self.responses[request.argument]
+        # A record must not wait for the acknowledgment of the one before.
+        request.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         request.start(headers={"Transfer-Encoding": "chunked", "Content-Type": "application/json"})
         for line in self.lines:
             response["sent"].append(time.monotonic())
