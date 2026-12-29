@@ -259,10 +259,20 @@ def measure(clients, rounds):
     return missed
 
 
+def cpu_pair(value):
+    """The type of --cpus: the worker's and the client's CPU ID."""
+    ids = value.split(",")
+    if len(ids) != 2 or not all(part.isascii() and part.isdigit() for part in ids):
+        raise argparse.ArgumentTypeError(f"must be two CPU IDs, WORKER,CLIENT, not {value!r}")
+    return int(ids[0]), int(ids[1])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     parser.add_argument("--rounds", type=int, default=200, help="0 checks only the sizes")
-    parser.add_argument("--cpus", help="WORKER,CLIENT; default: the two most idle cores")
+    parser.add_argument(
+        "--cpus", type=cpu_pair, help="WORKER,CLIENT; default: the two most idle cores"
+    )
     parser.add_argument("--html", type=Path, help="cut the bodies from this file")
     parser.add_argument(
         "--level", type=int, help="the module's gzip_comp_level, to see a target missed"
@@ -285,7 +295,7 @@ def main():
     # Sizes do not depend on the processor, so checking them needs no particular cores.
     cpus = None
     if options.rounds or options.profile:
-        cpus = tuple(map(int, options.cpus.split(","))) if options.cpus else pick_cpus()
+        cpus = options.cpus or pick_cpus()
 
     with tempfile.TemporaryDirectory(prefix="autocompress-bench-") as root:
         for size, body in pages.items():

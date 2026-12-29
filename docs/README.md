@@ -806,6 +806,7 @@ establishes a particular behavior.
 | The offline replay of a configuration change against the real selector, with a changed table as its control, without a server build | `test_offline_replay.py` |
 | The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
 | The test stage fails when the settings matrix does not run, without a server build | `test_matrix_ran.py` |
+| The benchmark refuses a CPU pair that is not two IDs before it starts a server, without a server build | `test_bench.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
 | Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
 | The verdict on a new cost table, its documents and its limits, without a server | `test_selector.py` |
