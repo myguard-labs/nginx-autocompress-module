@@ -3,15 +3,19 @@
     coverage_compare.py base
         Print the commit that the checked out one is compared with: the first parent
         of a pull request's merge commit, else the merge base with the default branch.
-    coverage_compare.py compare --base DIR --base-sha SHA --head DIR --head-sha SHA
-        Compare the reports of the mainline profiles, as coverage.py collected them.
+    coverage_compare.py compare [--suite unit] --base DIR --base-sha SHA
+                                --head DIR --head-sha SHA
+        Compare the reports of the mainline profiles, as coverage.py collected them:
+        all of them, or with --suite unit only those of the unit tests.
         Exit 0: nothing lost. 1: coverage lost or missing. 2: could not compare.
 
 A line or branch outcome that a profile ran on the base must still run in that profile
 on the head. Code that the base did not measure must run in at least one profile: a
 profile builds or tests only a part of the module. Lines are followed through edits and
 moves by their text; what cannot be followed counts as new, which is the stricter rule.
-Code that no profile compiles is not measured, and so not judged.
+Code that no profile compiles is not measured, and so not judged. The unit tests compile
+only a part of the module: with --suite unit, a changed file that no profile measures on
+either side is named and left to the comparison of all profiles.
 """
 
 import argparse
@@ -35,6 +39,7 @@ PROFILES = frozenset(
         for mode in ("release", "test-directive")
     }
 )
+SUITES = {"all": PROFILES, "unit": frozenset(p for p in PROFILES if p[0] == "unit")}
 # What has to be the same on both sides for their counts to mean the same.
 TOOLCHAIN = ("llvm_profdata", "llvm_cov", "gcov", "gcc")
 VERSIONS = ".github/versions.env"
@@ -115,7 +120,7 @@ def check_report(report, label, commit, hashes, lengths):
     coverage.require_measurements(report)
 
 
-def load(directory, commit, texts):
+def load(directory, commit, texts, profiles=PROFILES):
     """{(suite, profile): report} of one side, complete and from that commit."""
     hashes = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in texts.items()}
     lengths = {name: len(split(text)) for name, text in texts.items()}
@@ -132,9 +137,9 @@ def load(directory, commit, texts):
         except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as error:
             raise Incomparable(f"{path}: malformed coverage report: {error!r}") from error
         reports[identity] = report
-    if reports.keys() != PROFILES:
-        missing = sorted(" ".join(key) for key in PROFILES - reports.keys())
-        extra = sorted(" ".join(key) for key in reports.keys() - PROFILES)
+    if reports.keys() != profiles:
+        missing = sorted(" ".join(key) for key in profiles - reports.keys())
+        extra = sorted(" ".join(key) for key in reports.keys() - profiles)
         raise Incomparable(
             f"wrong coverage profiles in {directory}: missing {missing}, unexpected {extra}"
         )
@@ -145,7 +150,7 @@ def load(directory, commit, texts):
 
 
 def check_environment(base, head):
-    for identity in sorted(PROFILES):
+    for identity in sorted(base):
         old, new = base[identity], head[identity]
         label = " ".join(identity)
         pairs = {"rustc": (old["rustc"], new["rustc"])}
@@ -269,8 +274,10 @@ def moved(location, matches):
     return start[0], start[1], start[1] + last - first, branch
 
 
-def compare(base, head, base_texts, head_texts):
-    """Findings, each a dict; the two sides are what load() returned."""
+def compare(base, head, base_texts, head_texts, left=None):
+    """Findings, each a dict; the two sides are what load() returned, with the same
+    profiles. Where those are only a part of all, "left" gets the changed files that
+    they cannot judge."""
     matches = line_map(base_texts, head_texts)
     lines = {path: split(text) for path, text in head_texts.items()}
 
@@ -293,7 +300,7 @@ def compare(base, head, base_texts, head_texts):
         )
 
     known, hits, measured = set(), Counter(), {}
-    for identity in sorted(PROFILES):
+    for identity in sorted(head):
         profile = " ".join(identity)
         after = locations(head[identity])
         for location, count in after.items():
@@ -316,8 +323,12 @@ def compare(base, head, base_texts, head_texts):
         if path in measured_paths or base_texts.get(path) == text:
             continue
         # A file of declarations only has nothing to run.
-        if has_body(path, text):
-            finding("changed file is not measured", "all", (path, 0, 0, None))
+        if not has_body(path, text):
+            continue
+        if left is not None and not any(path in report["files"] for report in base.values()):
+            left.append(path)
+            continue
+        finding("changed file is not measured", "all", (path, 0, 0, None))
     return sorted(findings, key=lambda item: (item["path"], item["line"], item["profile"]))
 
 
@@ -336,18 +347,21 @@ def main():
         comparison.add_argument(f"--{side}", type=Path, required=True)
         comparison.add_argument(f"--{side}-sha", required=True)
     comparison.add_argument("--output", type=Path)
+    comparison.add_argument("--suite", choices=sorted(SUITES), default="all")
     args = parser.parse_args()
-    result = {"error": None, "findings": []}
+    result = {"error": None, "findings": [], "not_judged": []}
     try:
         if args.command == "base":
             print(base_commit(os.environ))
             return 0
         result.update(base=args.base_sha, head=args.head_sha)
         base_texts, head_texts = sources(args.base_sha), sources(args.head_sha)
-        base = load(args.base, args.base_sha, base_texts)
-        head = load(args.head, args.head_sha, head_texts)
+        profiles = SUITES[args.suite]
+        base = load(args.base, args.base_sha, base_texts, profiles)
+        head = load(args.head, args.head_sha, head_texts, profiles)
         check_environment(base, head)
-        result["findings"] = compare(base, head, base_texts, head_texts)
+        left = None if profiles == PROFILES else result["not_judged"]
+        result["findings"] = compare(base, head, base_texts, head_texts, left)
     except (OSError, ValueError) as error:
         result["error"] = str(error)
     if args.command == "compare" and args.output:
@@ -355,6 +369,8 @@ def main():
     if result["error"]:
         print(f"coverage comparison: {result['error']}", file=sys.stderr)
         return 2
+    for path in sorted(result["not_judged"]):
+        print(f"{path}: changed, not measured by these profiles; CI Deep compares all of them")
     for item in result["findings"]:
         print(describe(item))
     print(f"coverage comparison: {len(result['findings'])} finding(s)")

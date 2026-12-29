@@ -68,15 +68,15 @@ class Tree(unittest.TestCase):
         git(self.root, "commit", "-q", "--allow-empty", "-m", "c")
         return git(self.root, "rev-parse", "HEAD")
 
-    def reports(self, commit, files=None, change=None):
-        """Write the twelve reports; change(report) may alter or drop (False) one."""
+    def reports(self, commit, files=None, change=None, profiles=coverage_compare.PROFILES):
+        """Write the reports of the profiles; change(report) may alter or drop (False) one."""
         files = FILES if files is None else files
         directory = Path(tempfile.mkdtemp(dir=self.work))
         hashes = {
             name: hashlib.sha256(text.encode()).hexdigest()
             for name, text in coverage_compare.sources(commit).items()
         }
-        for number, (suite, profile) in enumerate(sorted(coverage_compare.PROFILES)):
+        for number, (suite, profile) in enumerate(sorted(profiles)):
             real = suite == "real-server"
             measured = json.loads(
                 json.dumps(
@@ -101,7 +101,7 @@ class Tree(unittest.TestCase):
             (directory / f"{number}.json").write_text(json.dumps(report))
         return directory
 
-    def run_compare(self, head, base_dir, head_dir, base_sha=None):
+    def run_compare(self, head, base_dir, head_dir, base_sha=None, suite=None):
         output = self.work / "comparison.json"
         # The module reads coverage.ROOT, so the command runs from a copy of the tools.
         tools = self.root / "ci/tools"
@@ -111,7 +111,8 @@ class Tree(unittest.TestCase):
         done = subprocess.run(
             [sys.executable, "-B", tools / "coverage_compare.py", "compare",
              "--base", base_dir, "--base-sha", base_sha or self.base,
-             "--head", head_dir, "--head-sha", head, "--output", output],
+             "--head", head_dir, "--head-sha", head, "--output", output,
+             *(["--suite", suite] if suite else [])],
             capture_output=True, text=True, check=False, timeout=60,
         )  # fmt: skip
         return done.returncode, done.stdout + done.stderr, json.loads(output.read_text())
@@ -275,6 +276,95 @@ class Coverage(Tree):
                 (self.root / "src/new.rs").unlink(missing_ok=True)
                 self.assertEqual(len(self.findings({name: text})[0]), count)
                 (self.root / name).unlink()
+
+
+class UnitSuite(Tree):
+    """--suite unit: the four profiles of the unit tests, which measure no C here."""
+
+    def unit(self, texts=None, head_files=None):
+        head = self.commit(texts or {})
+        profiles = coverage_compare.SUITES["unit"]
+        status, out, result = self.run_compare(
+            head,
+            self.reports(self.base, profiles=profiles),
+            self.reports(head, head_files, profiles=profiles),
+            suite="unit",
+        )
+        self.assertIsNone(result["error"], out)
+        self.assertEqual(status, 1 if result["findings"] else 0, out)
+        return result, out
+
+    def test_unit_profiles_only(self):
+        self.assertEqual(len(coverage_compare.SUITES["unit"]), 4)
+        self.assertEqual({suite for suite, _ in coverage_compare.SUITES["unit"]}, {"unit"})
+        self.assertEqual(self.unit()[0]["findings"], [])
+
+    def test_removed_test_is_a_finding(self):
+        result, out = self.unit(head_files=edit("src/lib.rs", "lines", **{"3": 0}))
+        self.assertEqual({item["line"] for item in result["findings"]}, {3}, out)
+        self.assertIn("lost coverage", out)
+
+    def test_new_uncovered_branch_is_a_finding(self):
+        files = edit("src/lib.rs", "branches", **{"5:5-5:14:true": 0})
+        result, out = self.unit(head_files=files)
+        self.assertEqual(
+            [item["reason"] for item in result["findings"]], ["new and not covered"], out
+        )
+
+    def test_dropped_measurement_is_a_finding(self):
+        result, out = self.unit(head_files=edit("src/lib.rs", "lines", **{"3": None}))
+        self.assertEqual(
+            {item["reason"] for item in result["findings"]}, {"no longer measured"}, out
+        )
+
+    def test_file_that_the_unit_tests_do_not_compile_is_left_to_ci_deep(self):
+        texts = {"src/request.c": C.replace("return 1", "return 2"), "src/new.rs": "fn a() {}\n"}
+        result, out = self.unit(texts)
+        self.assertEqual(result["findings"], [], out)
+        self.assertEqual(sorted(result["not_judged"]), ["src/new.rs", "src/request.c"])
+        self.assertIn("src/request.c: changed, not measured by these profiles", out)
+        # With every profile the same files are findings.
+        head = self.commit({})
+        status, out, result = self.run_compare(head, self.reports(self.base), self.reports(head))
+        self.assertEqual(status, 1, out)
+        self.assertEqual(result["not_judged"], [])
+
+    def test_file_that_the_head_stops_measuring_is_not_left(self):
+        self.base = self.commit({"src/other.rs": RUST})
+        head = self.commit({"src/other.rs": RUST.replace("value - 1", "value - 0")})
+        profiles = coverage_compare.SUITES["unit"]
+        both = FILES | {"src/other.rs": FILES["src/lib.rs"]}
+        status, out, result = self.run_compare(
+            head,
+            self.reports(self.base, both, profiles=profiles),
+            self.reports(head, profiles=profiles),
+            suite="unit",
+        )
+        self.assertEqual(status, 1, out)
+        self.assertEqual(result["not_judged"], [], out)
+        self.assertEqual(
+            {item["reason"] for item in result["findings"]},
+            {"changed file is not measured", "no longer measured"},
+            out,
+        )
+
+    def test_wrong_profiles_are_rejected(self):
+        head = self.commit({})
+        profiles = coverage_compare.SUITES["unit"]
+        for base, after, suite, text in (
+            (profiles, sorted(profiles)[1:], "unit", "missing ['unit brotli/debug']"),
+            (profiles, coverage_compare.PROFILES, "unit", "unexpected ['real-server"),
+            (profiles, profiles, None, "missing ['real-server"),
+        ):
+            with self.subTest(text=text):
+                status, out, result = self.run_compare(
+                    head,
+                    self.reports(self.base, profiles=base),
+                    self.reports(head, profiles=after),
+                    suite=suite,
+                )
+                self.assertEqual(status, 2, out)
+                self.assertIn(text, result["error"])
 
 
 class FailClosed(Tree):

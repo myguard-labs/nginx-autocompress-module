@@ -614,7 +614,7 @@ class CoverageGate(unittest.TestCase):
         root = SCRIPT.parents[2]
         flow = yaml.safe_load((root / ".github/workflows/build-test.yml").read_text())
         self.jobs = flow["jobs"]
-        self.steps = self.jobs["mainline"]["steps"]
+        self.steps = self.jobs["test"]["steps"]
 
     def step(self, text):
         found = [step for step in self.steps if text in step.get("run", "")]
@@ -622,7 +622,7 @@ class CoverageGate(unittest.TestCase):
         return found[0]
 
     def test_mainline_runs_and_fails_without_the_coverage(self):
-        mainline = self.jobs["mainline"]
+        mainline = self.jobs["test"]
         self.assertEqual(mainline["name"], "Build and test (mainline)")
         self.assertEqual(mainline["needs"], ["coverage"])
         self.assertEqual(mainline["if"], "${{ always() }}")
@@ -648,15 +648,32 @@ class CoverageGate(unittest.TestCase):
 
     def test_compare_and_collection_have_the_same_condition(self):
         condition = self.jobs["coverage"]["if"]
-        self.assertEqual(self.jobs["mainline"]["env"]["COMPARE"], condition)
-        self.assertIn("github.event_name == 'pull_request'", condition)
+        self.assertEqual(self.jobs["test"]["env"]["COMPARE"], condition)
+        self.assertIn("inputs.quick && (github.event_name == 'pull_request'", condition)
         self.assertEqual(self.jobs["coverage"]["strategy"]["matrix"], {"side": ["base", "head"]})
 
-    def test_required_names(self):
-        servers = [leg["nginx"] for leg in self.jobs["test"]["strategy"]["matrix"]["include"]]
-        self.assertEqual(self.jobs["test"]["name"], "Build and test (${{ matrix.nginx }})")
-        self.assertEqual(servers, ["stable", "oldest", "angie"])
-        self.assertNotIn("needs", self.jobs["test"])
+    def test_quick_gate_collects_and_compares_only_the_unit_profiles(self):
+        steps = self.jobs["coverage"]["steps"]
+        (collect,) = [step for step in steps if "run_coverage" in step.get("run", "")]
+        self.assertIn("coverage_requests() { :; }\nrun_coverage", collect["run"])
+        compare = self.step("coverage_compare.py compare")
+        self.assertIn("compare --suite unit ", compare["run"])
+
+    def test_required_name(self):
+        self.assertEqual(list(self.jobs), ["coverage", "test"])
+        self.assertEqual(self.jobs["test"]["name"], "Build and test (mainline)")
+
+    def test_ci_deep_compares_every_mainline_profile(self):
+        root = SCRIPT.parents[2]
+        flow = yaml.safe_load((root / ".github/workflows/ci-deep.yml").read_text())
+        steps = flow["jobs"]["coverage"]["steps"]
+        self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
+        (compare,) = [s for s in steps if "coverage_compare.py compare" in s.get("run", "")]
+        self.assertEqual(compare["if"], "github.ref_name != github.event.repository.default_branch")
+        self.assertEqual(compare["shell"], "bash")
+        self.assertNotIn("continue-on-error", compare)
+        self.assertNotIn("--suite", compare["run"])
+        self.assertIn("NGINX=mainline", compare["run"])
 
 
 if __name__ == "__main__":

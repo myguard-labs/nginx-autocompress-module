@@ -592,41 +592,122 @@ case_ 2 "a failing git diff --cached is exit 2, not clean" \
     env LINT_MODE=staged "PATH=$names/bin:$PATH" ci/linter/lint-sh.sh
 
 # The checks that bump-pr.sh wants to be required are the jobs that ci.yml runs. A
-# renamed job would leave its old name required, and no pull request could merge.
+# renamed job would leave its old name required, and no pull request could merge. Any
+# other job is a helper: it passes only if a required job needs it, runs whatever its
+# result, and fails when that is not success.
 # required_ <tree>
 required_() {
     WORKFLOW_POLICY_ROOT="$1" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
-import json, sys
+import json, re, sys
 
 sys.path.insert(0, "ci/linter")
 import workflow_policy as policy
 
-ran = set()
-for _, call in policy.jobs(policy.load(policy.WORKFLOWS / "ci.yml")):
-    member = policy.load(policy.WORKFLOWS / call["uses"].rpartition("/")[2])
-    ran |= {
-        f"{call['name']} / "
-        + job["name"].replace("${{ matrix.nginx }}", str(leg.get("nginx", "")))
-        for _, job in policy.jobs(member)
-        for leg in policy._legs(job)
-    }
 with open("ci/tools/required-checks.json") as f:
     rules = json.load(f)["rules"]
 wanted = {c["context"] for r in rules for c in r["parameters"]["required_status_checks"]}
+
+
+def gates(required, key, helper):
+    """The required job fails unless the helper job "key" succeeded."""
+    needs = required.get("needs", [])
+    if key not in ([needs] if isinstance(needs, str) else needs):
+        return False
+    if required.get("if") not in ("always()", "${{ always() }}"):
+        return False
+    if "continue-on-error" in required or "continue-on-error" in helper:
+        return False
+    for step in required.get("steps", []):
+        test = re.fullmatch(r'test "\$(\w+)" = success', str(step.get("run", "")).strip())
+        if not test or "continue-on-error" in step:
+            continue
+        if step.get("env", {}).get(test[1]) != "${{ needs.%s.result }}" % key:
+            continue
+        # A condition on the step has to be the one on which the helper runs.
+        if "if" not in step:
+            return True
+        flag = re.fullmatch(r"env\.(\w+) == 'true'", step["if"])
+        if flag and "if" in helper and required.get("env", {}).get(flag[1]) == helper["if"]:
+            return True
+    return False
+
+
+ran = set()
+for _, call in policy.jobs(policy.load(policy.WORKFLOWS / "ci.yml")):
+    member = policy.load(policy.WORKFLOWS / call["uses"].rpartition("/")[2])
+    named = [
+        (
+            key,
+            job,
+            {
+                f"{call['name']} / "
+                + job["name"].replace("${{ matrix.nginx }}", str(leg.get("nginx", "")))
+                for leg in policy._legs(job)
+            },
+        )
+        for key, job in policy.jobs(member)
+    ]
+    required = [job for _, job, names in named if names <= wanted]
+    for key, job, names in named:
+        if names <= wanted or not any(gates(other, key, job) for other in required):
+            ran |= names
 for name in sorted(ran ^ wanted):
     print("only", "in ci.yml:" if name in ran else "in required-checks.json:", name)
 sys.exit(ran != wanted)
 PY
 }
-case_ 0 "required checks: the same as the jobs of ci.yml" required_ .
-renamed="$badroot/renamed"
-mkdir -p "$renamed/.github"
-cp -r .github/workflows "$renamed/.github/"
-sed -i 's/^    name: Semgrep, C scanners, cargo-deny$/    name: Renamed/' \
-    "$renamed/.github/workflows/security-scanners.yml"
 export -f required_
-case_ 1 "required checks: a renamed job is noticed" \
-    says_ "only in ci.yml: Security Scanners / Renamed" bash -c 'required_ "$1"' _ "$renamed"
+case_ 0 "required checks: the same as the jobs of ci.yml" required_ .
+# gate_ <text of the report> <description> <workflow> <text> <replacement>
+gate_() {
+    local tree
+    tree="$(mktemp -d "$badroot/gate.XXXXXX")"
+    mkdir -p "$tree/.github"
+    cp -r .github/workflows "$tree/.github/"
+    case_ 0 "required checks: $2, the edit applies" python3 - "$tree/.github/workflows/$3" "$4" "$5" <<'PY'
+import sys
+from pathlib import Path
+
+path, text, replacement = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+content = path.read_text()
+assert content.count(text) == 1, content.count(text)
+path.write_text(content.replace(text, replacement))
+PY
+    case_ 1 "required checks: $2" says_ "$1" bash -c 'required_ "$1"' _ "$tree"
+}
+gate_ "only in ci.yml: Security Scanners / Renamed" "a renamed job is noticed" \
+    security-scanners.yml "name: Semgrep, C scanners, cargo-deny" "name: Renamed"
+gate_ "only in required-checks.json: Security Scanners /" "a missing job is noticed" \
+    ci.yml "
+  security-scanners:
+    name: Security Scanners
+    uses: \$/.github/workflows/security-scanners.yml" ""
+gate_ "only in ci.yml: Build&Test / Extra" "a job that nothing needs is extra" \
+    build-test.yml "
+jobs:
+" "
+jobs:
+  extra:
+    name: Extra
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+"
+helper="only in ci.yml: Build&Test / Coverage"
+gate_ "$helper" "a helper that is not needed" build-test.yml "needs: [coverage]" "needs: []"
+gate_ "$helper" "a required job that a failed helper skips" build-test.yml \
+    'if: ${{ always() }}' 'if: ${{ !cancelled() }}'
+gate_ "$helper" "a required job that does not test the result" build-test.yml \
+    'run: test "$RESULT" = success' 'run: echo "$RESULT"'
+gate_ "$helper" "a required job that tests another result" build-test.yml \
+    'RESULT: ${{ needs.coverage.result }}' 'RESULT: success'
+gate_ "$helper" "a result that is tested on another condition" build-test.yml \
+    'COMPARE: ${{ inputs.quick &&' 'COMPARE: ${{ !inputs.quick &&'
+gate_ "$helper" "a result that may be ignored" build-test.yml \
+    'run: test "$RESULT" = success' 'run: test "$RESULT" = success
+        continue-on-error: true'
+gate_ "$helper" "a helper that may fail" build-test.yml \
+    'name: Coverage (${{ matrix.side }})' 'name: Coverage (${{ matrix.side }})
+    continue-on-error: true'
 
 # bump-pr.sh, in a repository of its own with a stub for GitHub, which makes the commit
 # from what it is sent and refuses auto-merge as GitHub does. That GitHub waits for a
@@ -778,12 +859,18 @@ deep_ 1 "job extra of ci.yml is not started by CI Deep" "a job of ci.yml that CI
     "printf '  extra:\n    name: Extra\n    uses: \$/.github/workflows/extra.yml\n' >> .github/workflows/ci.yml"
 deep_ 1 "stage asan is not run on angie" "a server that a workflow leaves out" \
     "sed -i 's/oldest, angie]/oldest]/' .github/workflows/asan.yml"
+deep_ 1 "stage test is not run on stable" "a missing compatibility build" \
+    "sed -i 's/\[stable, oldest, angie\]/[oldest, angie]/' .github/workflows/ci-deep.yml"
+deep_ 1 "stage test is not run on mainline" "quick mainline cannot stand in for full mainline" \
+    "sed -i '/build clippy unit test cache_turbo/d' .github/workflows/build-test.yml"
 deep_ 1 "stage test is not run on beta" "a new server" \
     "printf '    beta) NGINX_RELEASE=beta ;;\n' >> ci/tools/env.sh"
 deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a workflow that is no longer started" \
     "sed -i '/dispatch-run.sh asan.yml/d' .github/workflows/ci-deep.yml"
 deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete without a job" \
     "sed -i 's/coverage, ci]/coverage]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job complete of ci-deep.yml does not need compatibility" "the release gate omits compatibility" \
+    "sed -i '/coverage, ci]/s/build-test, compatibility/build-test/' .github/workflows/ci-deep.yml"
 deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
     "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
 
@@ -791,13 +878,64 @@ deep_ 2 "matrix exclude is not supported" "a server that a matrix excludes" \
     "sed -i 's/^\( *\)nginx: .*oldest, angie\]/&\n\1exclude:\n\1  - nginx: angie/' .github/workflows/asan.yml"
 
 deep_ 2 "matrix include next to other keys" "a matrix that mixes include and a key" \
-    "sed -i 's/^\( *\)include:$/\1other: [x]\n&/' .github/workflows/build-test.yml"
+    "sed -i '/nginx: \[stable, oldest, angie\]/a\        include: [{nginx: stable}]' .github/workflows/ci-deep.yml"
 deep_ 1 "stage asan is not run on angie" "a step that overrides the server of its job" \
     "sed -i 's/^\( *\)- run: .*ci\/run.sh asan$/&\n\1  env:\n\1    NGINX: mainline/' .github/workflows/asan.yml"
 deep_ 2 "a workflow-level env sets NGINX" "a server set for a whole workflow" \
     "sed -i 's/^jobs:$/env:\n  NGINX: mainline\n&/' .github/workflows/asan.yml"
 deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a stage that is only printed" \
     "sed -i 's/run: \(.*ci\/run.sh asan\)$/run: echo \1/' .github/workflows/asan.yml"
+
+# Exercise the real test scheduler with stubbed commands and no builds or downloads.
+profiles="$badroot/profiles"
+mkdir -p "$profiles"/{.github,bin,ci/t,ci/tools}
+cp .github/versions.env "$profiles/.github/"
+cp ci/run.sh "$profiles/ci/"
+cp ci/tools/{env.sh,versions-env.sh,coverage.sh} "$profiles/ci/tools/"
+printf '\nunpack_nginx() { :; }\n' >> "$profiles/ci/tools/env.sh"
+cat > "$profiles/bin/stub" <<'STUB'
+#!/usr/bin/env bash
+case "$0:$*" in
+    */test-flags.sh:--list) echo current ;;
+    */python3:ci/tools/memcheck.py*) echo 2 ;;
+    */python3:ci/t/test_header.py) exit "${HEADER_STATUS:-0}" ;;
+esac
+STUB
+chmod +x "$profiles/bin/stub"
+for name in rustc cargo python3; do
+    ln -s stub "$profiles/bin/$name"
+done
+for name in test-flags test-no-gzip test-defines test-config; do
+    ln -s ../../bin/stub "$profiles/ci/t/$name.sh"
+done
+ln -s ../../bin/stub "$profiles/ci/tools/build-filter.sh"
+case_ 0 "test profiles: full retains every quick part and the slow groups" bash -c '
+    set -e
+    cd "$1"
+    export PATH="$PWD/bin:$PATH"
+    TEST_PROFILE=quick ./ci/run.sh unit test > quick.out
+    TEST_PROFILE= ./ci/run.sh unit test > full.out
+    for profile in quick full; do
+        sed -n "s/^== \(.*\): .*exit status 0$/\1/p" "$profile.out" | sort > "$profile.parts"
+    done
+    test -z "$(comm -23 quick.parts full.parts)"
+    comm -13 quick.parts full.parts > deep.parts
+    grep -xF "stage unit" quick.parts
+    grep -xF "python3 ci/t/test_body.py" quick.parts
+    grep -xF "env CODING=br python3 ci/t/test_header.py" quick.parts
+    grep -xF "./ci/t/test-config.sh" quick.parts
+    for part in "python3 ci/t/test_memory.py" "python3 ci/t/test_readme.py" \
+        "env CODING=br python3 ci/t/test_body.py" "./ci/t/test-flags.sh current"; do
+        grep -xF "$part" deep.parts
+    done
+' _ "$profiles"
+for profile in quick full; do
+    case_ 1 "test profiles: $profile reports a failed request test" \
+        says_ "failed: python3 ci/t/test_header.py" env "PATH=$profiles/bin:$PATH" \
+        "TEST_PROFILE=$profile" HEADER_STATUS=42 "$profiles/ci/run.sh" test
+done
+case_ 2 "test profiles: unknown selection fails" says_ "TEST_PROFILE must be full or quick" \
+    env "PATH=$profiles/bin:$PATH" TEST_PROFILE=typo "$profiles/ci/run.sh" test
 
 # dispatch-run.sh with a stub for GitHub. It logs its arguments.
 run="$badroot/run"

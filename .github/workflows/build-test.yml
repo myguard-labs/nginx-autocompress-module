@@ -1,20 +1,16 @@
 name: Build&Test
 
-# Clippy, the build with the newest and the oldest supported Rust, the exported
-# symbols, the unit tests, and all request tests against nginx mainline. The build
-# and the request tests also against nginx stable, the oldest nginx and Angie. For a
-# branch, the mainline job also fails on lost or missing coverage against the base.
-# ci.yml calls this, and ci-deep.yml starts a run of it. It has no pull_request
-# trigger of its own, or it would run twice for one change.
+# Both runs build nginx mainline and check symbols and unit tests. CI calls the
+# quick request suite. A direct dispatch, including from CI Deep, runs the full
+# request suite, cache-turbo, Clippy and the oldest supported Rust check.
 
 on:
-  workflow_call: {}
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      max_parallel:
-        description: How many servers at once
-        type: number
-        default: 4
+      quick:
+        type: boolean
+        default: false
+  workflow_dispatch: {}
 
 concurrency:
   # A run that was started by hand or by CI Deep has a group of its own.
@@ -26,15 +22,16 @@ permissions:
   contents: read
 
 jobs:
-  # Coverage of the tested commit and of its base, side by side: one collection takes
-  # about as long as the mainline job may. Not on the default branch: it has no base.
-  # The base is measured with the tools and servers that the tested commit pins, so
-  # that a change of .github/versions.env compares like with like.
+  # The unit tests' coverage of the tested commit and of its base, side by side, for
+  # the CI call only. Only the unit profiles: the request tests take much longer and
+  # are in CI Deep. Not on the default branch: it has no base. The base is measured
+  # with the tools and servers that the tested commit pins, so that a change of
+  # .github/versions.env compares like with like.
   coverage:
     name: Coverage (${{ matrix.side }})
-    if: ${{ github.event_name == 'pull_request' || github.ref_name != github.event.repository.default_branch }}
+    if: ${{ inputs.quick && (github.event_name == 'pull_request' || github.ref_name != github.event.repository.default_branch) }}
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -58,12 +55,16 @@ jobs:
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       - run: ./ci/tools/install-tools.sh packages stable nightly
-      - name: Collect the mainline coverage
+      # run_coverage without the request suites.
+      - name: Collect the unit coverage
         shell: bash
         run: |
           source ci/tools/env.sh
+          source ci/tools/coverage.sh
+          cd "$ROOT"
           rustup component add llvm-tools --toolchain "$RUST_NIGHTLY"
-          ./ci/run.sh coverage
+          coverage_requests() { :; }
+          run_coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.side }}
@@ -74,10 +75,9 @@ jobs:
           overwrite: true
           retention-days: 14
 
-  # Apart from the other servers, so that only this one waits for the coverage. It
-  # carries the verdict, so it must run when that failed: a skipped required check
-  # counts as passed.
-  mainline:
+  # It carries the verdict, so it must run when the coverage failed: a skipped
+  # required check counts as passed.
+  test:
     name: Build and test (mainline)
     needs: [coverage]
     if: ${{ always() }}
@@ -85,8 +85,8 @@ jobs:
     timeout-minutes: 30
     env:
       NGINX: mainline
-      TOOLS: clippy
-      COMPARE: ${{ github.event_name == 'pull_request' || github.ref_name != github.event.repository.default_branch }}
+      TOOLS: ${{ inputs.quick && 'stable' || 'clippy' }}
+      COMPARE: ${{ inputs.quick && (github.event_name == 'pull_request' || github.ref_name != github.event.repository.default_branch) }}
     steps:
       - name: The run was cancelled
         if: needs.coverage.result == 'cancelled'
@@ -96,7 +96,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: ./ci/tools/install-tools.sh packages "$TOOLS"
-      - run: ./ci/run.sh build clippy unit test cache_turbo
+      - if: inputs.quick
+        run: TEST_PROFILE=quick ./ci/run.sh build unit test
+      - if: ${{ !inputs.quick }}
+        run: ./ci/run.sh build clippy unit test cache_turbo
       - run: python3 -B ci/linter/test_coverage_compare.py
       - name: Coverage was collected
         if: env.COMPARE == 'true'
@@ -117,7 +120,7 @@ jobs:
         if: env.COMPARE == 'true'
         shell: bash
         run: |
-          python3 -B ci/tools/coverage_compare.py compare \
+          python3 -B ci/tools/coverage_compare.py compare --suite unit \
               --base target/compare/base --base-sha "$(cat target/compare/base/base-commit.txt)" \
               --head target/compare/head --head-sha "$(git rev-parse HEAD)" \
               --output target/compare/comparison.json 2>&1 |
@@ -130,30 +133,3 @@ jobs:
           if-no-files-found: warn
           overwrite: true
           retention-days: 14
-
-  test:
-    name: Build and test (${{ matrix.nginx }})
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      # Six self-hosted runners are shared with other projects. A pull request also
-      # has the two coverage jobs.
-      max-parallel: ${{ fromJSON(inputs.max_parallel || github.event_name == 'pull_request' && 2 || 4) }}
-      matrix:
-        include:
-          - nginx: stable
-            tools: stable
-          - nginx: oldest
-            tools: stable
-          - nginx: angie
-            tools: stable
-    env:
-      NGINX: ${{ matrix.nginx }}
-      TOOLS: ${{ matrix.tools }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: ./ci/tools/install-tools.sh packages "$TOOLS"
-      - run: ./ci/run.sh build test
