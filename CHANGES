@@ -84,6 +84,16 @@ Changes with nginx-autocompress-module
        in a window above 512 KiB, which "brotli_window" allows, was up to 17%
        too low.
 
+    *) Change: the memory of a Brotli compressor at levels 10 and 11 is now
+       counted in full, which is far more for a longer body. The temporary
+       part counts once per worker. At the default of 64m, "brotli_comp_level
+       10" applies to bodies up to 32,510 bytes and 11 up to 16,384 bytes;
+       longer ones and those of unknown length get a lower level. A crafted
+       body can keep a worker busy at these levels, about 0.8 seconds for
+       32,511 bytes at 10 and far longer for larger bodies, which a higher
+       "autocompress_memory" lets reach them. Use them only for content that
+       you trust. The automatic mode never uses them.
+
     *) Change: a 304 response has the "Vary" that its 200 has, and the weak
        "ETag" if the client gets that 200 compressed. This is so for "gzip on"
        too. A 304 of an upstream is passed on as it is. With "add_header" and

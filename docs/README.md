@@ -260,13 +260,16 @@ There is one encoder accounting budget per worker. `autocompress_memory` is set 
 64 MiB, and accepts a minimum of 1 MiB. It covers reservations and encoder memory rather than everything the
 worker allocates. The reservation starts as a size estimate. Once the encoder has run, the accounting reflects
 its allocation or, for Brotli, its memory bound. Output and request buffers have separate controls.
+Brotli at levels 10 and 11 needs much more than the other levels and can keep a worker busy for a long time, see
+[Brotli levels 10 and 11](#brotli-levels-10-and-11).
 
 - **Automatic mode.** If the initial plan would take more than three quarters of the budget, the filter checks
   step-5 options of equally preferred codings and takes one only if it is lighter. It sends a plain response if
   admission still fails.
 - **Legacy Brotli and zstd.** The filter first tries the configured level and window within the remaining budget.
   It can reduce the window and then lower the level, or try the next coding. `zstd_max_cctx_memory`, when set
-  to a positive value, adds a per-encoder limit to that decision.
+  to a positive value, adds a per-encoder limit to that decision. For Brotli at 10 and 11 the length of the body
+  decides most of this, see [Brotli levels 10 and 11](#brotli-levels-10-and-11).
 - **Legacy gzip.** It counts when an encoder is in use, but bypasses budget admission. The budget limits the
   adaptive and legacy Brotli/zstd admission paths. Worker residency also includes gzip exceptions, buffers and
   other allocations.
@@ -290,6 +293,48 @@ Three codec details matter when changing the loop. zlib-ng uses a small intermed
 has very little room. Brotli checks for a latent allocation error with an empty follow-up call before reporting
 completion. Zstd receives a pledged length only when the filter can establish it. A transformation such as SSI
 can invalidate a length from the response headers.
+
+#### Brotli levels 10 and 11
+
+Only `brotli_comp_level 10` and `11` give these levels (`dcb` runs a level of 11 as 10). The automatic mode
+never uses them. Use them only for content that you trust.
+
+**Memory.** For a part of each compression step they need much more memory than the response keeps between steps,
+and the longer the body, the more. A worker does one step at a time, so this temporary part counts once in each
+worker, for the response that needs most of it, not once for each response. A level is used only if the whole
+need fits in what is left of `autocompress_memory`, so the announced length (`Content-Length`) of the body
+matters. With nothing else using the default of 64 MiB:
+
+| level | longest body that gets it |
+| --- | --- |
+| 10 | 32,510 bytes |
+| 11 | 16,384 bytes |
+
+A longer body, and a body of unknown length, gets a lower level. Other responses that use the budget can lower
+these limits. With a budget below about 40 MB, no body of 530 bytes or more gets level 10 or 11.
+
+**Time.** A crafted body can make the compressor at these levels very slow. A worker compresses in one call at a
+time and serves nothing else until that call returns. These times are for the compressor alone, not for a running
+server, on a shared and loaded host, for bodies made to be slow:
+
+| bytes | level 10 | level 11 |
+| --- | --- | --- |
+| 8,192 | 0.06 s | 0.04 s |
+| 32,511 | 0.81 s | 0.41 s |
+| 65,536 | 2.9 s | 0.83 s |
+| 131,072 | 9.4 s | 2.7 s |
+| 262,000 | 24 to 27 s | 5.6 to 5.7 s |
+| 524,288 | 54 to 63 s | 12 to 13 s |
+
+The longest single call was 27 s at level 10 and 5.7 s at level 11 for 262,000 bytes, and 33 s and 6.7 s for
+524,288 bytes. The figures for these two sizes were taken with a window of 256 KiB at a host load of 4 to 6,
+where ordinary JSON of the same size took 0.1 to 0.2 s at level 10 and 0.3 to 0.6 s at level 11. Level 9 took at
+most 0.016 s on the crafted bodies up to 131,072 bytes. Not measured: a running server, `dcb`, other windows for
+the two largest sizes, and larger bodies.
+
+At the default of 64 MiB, the limits above keep the bodies short, but a crafted body of 32,511 bytes, one byte
+more than level 10 takes, needed about 0.8 s at level 10. There is no separate limit on CPU time for these
+levels. A higher `autocompress_memory` lets longer bodies reach them and so raises this risk.
 
 ### Ready-made files
 
@@ -403,7 +448,7 @@ http {
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
 | `autocompress_upstream_hint` | `http`, `server` or `location`. `on` or `off`, default `off`. The upstream of the location may ask for low latency or for a plain response, see below. |
-| `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
+| `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. It also decides how long a body can be for [Brotli levels 10 and 11](#brotli-levels-10-and-11). |
 | `autocompress_cpu_budget` | `http` or `server`. A [CPU budget](#a-cpu-budget-for-each-server) for each server: `1%` to `100%` of a CPU per worker, or `off`, the default. |
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
@@ -481,7 +526,7 @@ Here are the compatibility directives and the parts of their behavior that matte
 | Directives | What the module does |
 | --- | --- |
 | `brotli`, `brotli_types`, `brotli_min_length` | Enable and define eligibility for legacy Brotli. |
-| `brotli_comp_level`, `brotli_window`, `brotli_buffers` | Apply level and window in legacy mode. `brotli_buffers` is accepted for compatibility and has no effect on legacy output buffering. |
+| `brotli_comp_level`, `brotli_window`, `brotli_buffers` | Apply level and window in legacy mode. `brotli_buffers` is accepted for compatibility and has no effect on legacy output buffering. Read [Brotli levels 10 and 11](#brotli-levels-10-and-11) before you set 10 or 11. |
 | `zstd`, `zstd_types`, `zstd_min_length`, `zstd_max_length`, `zstd_bypass`, `zstd_bypass_vary` | Enable and define eligibility and client-dependent bypass for legacy zstd. |
 | `zstd_comp_level`, `zstd_window_log`, `zstd_long`, `zstd_target_cblock_size` | For legacy zstd, level 0 means the default level 3. Parsed values can be wider than runtime values. Runtime clamps levels to -7 through 19 and window size to 8 MiB. The long-distance and target block options have no effect. |
 | `zstd_buffers`, `zstd_buffers_unsafe`, `zstd_max_cctx_memory` | Buffer settings and a context limit for legacy zstd. The budget can force a lower level or another coding. |
@@ -791,7 +836,7 @@ The client's weights go first. At equal weight a dictionary coding goes before a
 before `dcb`, unless an allowlist names `dcb` before both `zstd` and `dcz`.
 
 Brotli with a dictionary runs at levels 5 to 10: a lower configured or chosen level becomes 5, and
-11 becomes 10. A busy worker therefore still spends level 5 on `dcb`. The prepared Brotli
+11 becomes 10 (see [Brotli levels 10 and 11](#brotli-levels-10-and-11)). A busy worker therefore still spends level 5 on `dcb`. The prepared Brotli
 dictionaries have a 64 MiB limit of their own, next to the one for `dcz`, and the same file named in
 two blocks counts twice. A dictionary that does not fit gives no `dcb` (nginx warns once at
 configuration time); it still serves `dcz`.
@@ -970,7 +1015,7 @@ establishes a particular behavior.
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
-| Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
+| Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs`, `ci/unit/tests/share.rs` |
 | Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
@@ -1038,7 +1083,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Automatic selection applies its cost model after selecting the highest eligible coding weight. | `src/accept.rs`, `src/choose.rs`, `src/filter.rs` | `ci/unit/tests/accept.rs`, `ci/unit/tests/choose.rs`, `ci/t/test_automatic.py` |
 | Dynamic negotiation sets Vary on the eligible code paths, including a negotiated plain response. Check transformed metadata, conditional responses and static handling separately. | `src/filter.rs`, `src/request.c`, `src/static_files.rs` | `ci/t/test_header.py`, `ci/t/test_proxy_cache.py`, `ci/t/test_static.py` |
 | The dynamic filter bypasses protected bodies. Stock gzip must see the same decision when the module suppresses it. | `src/filter.rs`, `src/request.c` | `ci/t/test_header.py`, `ci/t/test_breach_guard.py` |
-| Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, `ci/t/test_legacy.py`, `ci/unit/tests/reserve.rs` |
+| Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, `ci/t/test_legacy.py`, `ci/unit/tests/reserve.rs`, `ci/unit/tests/share.rs` |
 | Preserve the legacy directives that affect eligibility, distinguish explicit and inherited settings, and exercise each runtime limit and startup notice. | `src/lib.rs`, `src/legacy.rs`, `src/legacy/values.rs` | `ci/t/test_legacy.py`, `ci/unit/tests/legacy.rs` |
 | The dynamic zstd encoder stays within an 8 MiB window. The static path rejects disallowed windows and known dictionary IDs in the first data frame. | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/unit/tests/zstd_frame.rs`, `ci/t/test_static.py` |
 | Preserve the build's symbol isolation and allocation failure controls. | `build.rs`, `deny.toml`, `src/lib.rs` | `ci/tools/check-symbols.sh`, `ci/unit/tests/allocation.rs` |

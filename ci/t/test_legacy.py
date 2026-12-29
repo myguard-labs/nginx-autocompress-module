@@ -1042,7 +1042,8 @@ class DropIn(Case):
     def test_large_levels_stay_in_the_budget(self):
         """At level 19 zstd takes 90 MiB for a body of unknown length, and Brotli at 11 with
         16 MiB of window more. Fails if such a response is refused, or if a short one does not
-        get the level that is set."""
+        get the level that is set. At 16 MiB of budget a short page does not fit Brotli at 11
+        and gets 9."""
         long = PAGE * 90
         self.assertGreater(len(long), 1 << 19)
         upstream = Upstream({"long": lambda request: request.chunks([long])}, self.addCleanup)
@@ -1052,7 +1053,7 @@ class DropIn(Case):
             "location /limit/ { ROOT zstd_max_cctx_memory 2m; }"
             "location /none/ { ROOT zstd_max_cctx_memory 1k; }",
             "brotli on; brotli_comp_level 11; brotli_window 16m;"
-            "zstd on; zstd_comp_level 19; autocompress_memory 16m;",
+            "zstd on; zstd_comp_level 19; autocompress_memory 64m;",
         )
         for accepted, highest in (("zstd", 19), ("br", 11)):
             with self.subTest(accepted):
@@ -1067,6 +1068,30 @@ class DropIn(Case):
         self.assertTrue(limited[0] == "zstd" and 0 < limited[1] < 19, limited)
         self.assertEqual(self.coding("/none/page.html", "zstd"), "memory")
         self.assertEqual(self.coding("/none/page.html", "zstd, br"), ("br", 11))
+        self.start(
+            "location / { ROOT }",
+            "brotli on; brotli_comp_level 11; brotli_window 16m; autocompress_memory 16m;",
+        )
+        self.assertEqual(self.coding("/page.html", "br"), ("br", 9))
+
+    def test_levels_10_and_11_for_short_bodies_only(self):
+        """Brotli at 10 and 11 takes far more memory for a long body than for a short one.
+        Fails if a body that fits in 64 MiB does not get the level that is set, or if a longer
+        one gets it."""
+        for level, fits, longer in ((10, 32_000, 40_000), (11, 16_000, 20_000)):
+            self.start(
+                "location / { ROOT }",
+                f"brotli on; brotli_comp_level {level}; autocompress_memory 64m;",
+            )
+            for size in (fits, longer):
+                with self.subTest(level=level, size=size):
+                    (self.root / f"{size}b.html").write_bytes((PAGE * 7)[:size])
+                    coding, chosen = self.coding(f"/{size}b.html", "br")
+                    self.assertEqual(coding, "br")
+                    if size == fits:
+                        self.assertEqual(chosen, level)
+                    else:
+                        self.assertLess(chosen, level)
 
     def test_a_full_budget(self):
         """gzip steps in, which is never refused, and without gzip the page is plain."""

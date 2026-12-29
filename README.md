@@ -368,6 +368,15 @@ plain. `autocompress_memory` is a per-worker encoder admission budget, with a
 default of 64 MiB. Buffers and other worker allocations are accounted for
 separately.
 
+`brotli_comp_level 10` and `11` (the automatic mode never uses them) need much more
+memory than the other levels. At 64 MiB only bodies up to 32,510 bytes get level 10
+and up to 16,384 bytes level 11; longer ones, and those of unknown length, get a
+lower level. A crafted body can keep a worker busy, during which it serves nothing
+else: about 0.8 s for 32,511 bytes at level 10, and far longer for larger bodies,
+which a higher `autocompress_memory` lets reach these levels. Use them only for
+content that you trust. See
+[Brotli levels 10 and 11](docs/README.md#brotli-levels-10-and-11).
+
 `autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that the
 compressors of one server use in each worker. It is off by default and soft: as
 the budget fills, new responses get cheaper codings and then a plain body. See
