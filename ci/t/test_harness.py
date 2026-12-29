@@ -1,6 +1,7 @@
 """The test harness itself: what it leaves behind, and what it accepts."""
 
 import contextlib
+import errno
 import gzip
 import io
 import os
@@ -257,6 +258,100 @@ class Lifecycle(unittest.TestCase):
     def test_sigterm_ends_a_paused_master_in_time(self):
         """Within what ci/run.sh gives a part, although STOP_SECONDS is longer."""
         self.check_signalled_test_run(signal.SIGTERM, pause=True)
+
+
+# A test run that claims the only port there is, says which, and waits to be killed.
+CLAIMANT = """
+import time, harness
+harness.PORTS = range({port}, {port} + 1)
+print(harness.free_port(), flush=True)
+time.sleep(60)
+"""
+
+
+def claimed(port):
+    """Whether some process has the claim on the port."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind(f"\0autocompress-test-port-{port}")
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            return True
+    return False
+
+
+class Ports(unittest.TestCase):
+    def only_port(self):
+        """Makes a port that was just free the only one that free_port() can give."""
+        port = free_port()
+        # Not held by this test yet.
+        if claim := getattr(harness, "_claims", {}).pop(port, None):
+            claim.close()
+        patch = mock.patch.object(harness, "PORTS", range(port, port + 1), create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return port
+
+    def claimant(self, port):
+        process = subprocess.Popen(
+            [sys.executable, "-c", CLAIMANT.format(port=port)],
+            cwd=Path(__file__).parent,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        self.enterContext(killed_at_end(process))
+        return process
+
+    def test_outside_the_ephemeral_range(self):
+        text = Path("/proc/sys/net/ipv4/ip_local_port_range").read_text()
+        low, high = map(int, text.split())
+        if harness.PORTS == range(10000, 65536):
+            self.skipTest("the kernel gives out nearly every port")
+        for _ in range(20):
+            self.assertNotIn(free_port(), range(low, high + 1))
+
+    def test_pool_for_each_kernel_range(self):
+        for text, ports in (
+            ("32768\t60999\n", range(10000, 32768)),
+            ("1024\t4999\n", range(10000, 65536)),
+            ("10500\t60999\n", range(61000, 65536)),
+            ("1024\t65535\n", range(10000, 65536)),
+        ):
+            with self.subTest(text), mock.patch.object(Path, "read_text", return_value=text):
+                self.assertEqual(harness._ports(), ports)
+
+    def test_one_process_at_a_time(self):
+        port = self.only_port()
+        first = self.claimant(port)
+        self.assertEqual(first.stdout.readline(), b"%d\n" % port)
+        second = self.claimant(port)
+        self.assertEqual(second.stdout.readline(), b"", "both processes got the port")
+        self.assertIn(b"no free port", second.stderr.read())
+        with self.assertRaisesRegex(RuntimeError, "no free port"):
+            free_port()
+        first.kill()
+        first.wait(10)
+        self.assertEqual(free_port(), port)
+
+    def test_no_port_that_has_a_server(self):
+        for address in ("127.0.0.1", "0.0.0.0"):
+            with self.subTest(address):
+                port = self.only_port()
+                with (
+                    socket.create_server((address, port)),
+                    self.assertRaisesRegex(RuntimeError, "no free port"),
+                ):
+                    free_port()
+                self.assertFalse(claimed(port))
+
+    def test_claim_lasts_as_long_as_the_server(self):
+        nginx = Nginx("", web_root({}, self.addCleanup))
+        self.addCleanup(nginx.stop)
+        self.assertTrue(claimed(nginx.port))
+        nginx.stop()
+        self.assertFalse(claimed(nginx.port))
 
 
 class ErrorLog(unittest.TestCase):
