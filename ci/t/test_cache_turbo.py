@@ -205,6 +205,7 @@ class CacheTurbo(unittest.TestCase):
             with self.subTest(order=order):
                 self.requests.clear()
                 nginx = self.combined(order)
+                asked = Counter()
                 # None: no Accept-Encoding at all. "unasked" is first requested without gzip.
                 for path, accept in (
                     ("upstream", "gzip"),
@@ -224,6 +225,9 @@ class CacheTurbo(unittest.TestCase):
                         if accept is not None:
                             headers["Accept-Encoding"] = accept
                         response = fetch(nginx.port, f"/pages/{path}", headers)
+                        # An encoded response is not stored: the origin answers every time.
+                        asked[path] += 1
+                        self.assertEqual(self.requests[f"/page/{path}"], asked[path])
                         self.assertEqual(response.status, 200)
                         head = response.raw.partition(b"\r\n\r\n")[0].lower()
                         self.assertEqual(head.count(b"\r\ncontent-encoding:"), 1)

@@ -604,7 +604,7 @@ Configuration contract for a recipe that uses both modules:
   the cache key.
 - Keep the upstream on identity, with `proxy_set_header Accept-Encoding "";`.
   A response that arrives encoded passes through unchanged, also to clients
-  that did not ask for that coding.
+  that did not ask for that coding, and Cache Turbo does not store it.
 - Use `cache_turbo off;`, the bypass and no-store predicates, or
   `Cache-Control: private`, `no-store` or `no-transform` for responses that
   have to stay plain.
