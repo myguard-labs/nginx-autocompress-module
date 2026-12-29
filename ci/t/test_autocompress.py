@@ -950,6 +950,49 @@ class Refused(unittest.TestCase):
             with self.subTest(directives):
                 self.assertIsNone(self.message(directives))
 
+    def test_where_and_how_often(self):
+        """The blocks that take a directive, and how often one of them does."""
+        here = "directive is not allowed here"
+        for directives, expected in (
+            *(
+                (
+                    f"server {{ location / {{ if ($arg_x) {{ {line} }} }} }}",
+                    f'"{line.split()[0]}" {here}',
+                )
+                for line in (
+                    "autocompress_codings gzip;",
+                    "autocompress_prefer faster;",
+                    "autocompress_bypass $arg_a;",
+                    "autocompress_memory 1m;",
+                )
+            ),
+            ("server { autocompress_memory 1m; }", f'"autocompress_memory" {here}'),
+            (
+                "autocompress_memory 1m; autocompress_memory 2m;",
+                '"autocompress_memory" directive is duplicate',
+            ),
+            (
+                "autocompress_bypass;",
+                'invalid number of arguments in "autocompress_bypass" directive',
+            ),
+            (
+                "gzip_breach_guard yes;",
+                'invalid value "yes" in "gzip_breach_guard" directive, it must be "on" or "off"',
+            ),
+            (
+                "gzip_breach_guard on; gzip_breach_guard off;",
+                '"gzip_breach_guard" directive is duplicate',
+            ),
+        ):
+            with self.subTest(directives):
+                self.assertEqual(self.message(directives), expected)
+        # The two that a location's "if" does take, asked in the same way.
+        for directive in ("autocompress on;", "gzip_breach_guard off;"):
+            with self.subTest(directive):
+                self.assertIsNone(
+                    self.message(f"server {{ location / {{ if ($arg_x) {{ {directive} }} }} }}")
+                )
+
     def test_readme(self):
         """Check the published gzip recipe, its adaptive settings, and logging."""
         blocks = re.findall(r"^```nginx\n(.*?)^```$", README.read_text(), re.MULTILINE | re.DOTALL)
@@ -1079,6 +1122,94 @@ class Refused(unittest.TestCase):
         ):
             with self.subTest(config):
                 self.assertEqual(Path(module_for(config)), testing)
+
+
+class CacheVariants(unittest.TestCase):
+    """One object in a proxy_cache serves clients of every kind, on the miss and on each hit."""
+
+    CODINGS = ("gzip", "br", "zstd", "deflate", None)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.asked = []
+        cls.stored = gzip.compress(PAGE, mtime=0)
+
+        def page(request):
+            cls.asked.append(request.path)
+            # nginx gives a hit its ranges only where the upstream offered them.
+            headers = {"ETag": '"v1"', "Cache-Control": "max-age=600", "Accept-Ranges": "bytes"}
+            if request.argument.startswith("encoded"):
+                request.reply(cls.stored, headers | {"Content-Encoding": "gzip"})
+            else:
+                request.reply(PAGE, headers)
+
+        root = web_root({}, cls.addClassCleanup)
+        upstream = Upstream({"page": page}, cls.addClassCleanup)
+        cls.nginx = Nginx(
+            f"""
+            autocompress on;
+            location / {{
+                proxy_pass http://127.0.0.1:{upstream.port};
+                proxy_cache pages;
+                proxy_cache_key $uri;
+                autocompress_bypass $arg_plain;
+                add_header X-Cache $upstream_cache_status;
+            }}
+            """,
+            root,
+            cls.addClassCleanup,
+            outer=f"proxy_cache_path {root}/cache keys_zone=pages:1m;",
+        )
+
+    def fetch(self, path, coding, **more):
+        headers = {"Accept-Encoding": coding} if coding else {}
+        return fetch(self.nginx.port, path, headers | more.pop("headers", {}), **more)
+
+    def test_every_coding_and_range_from_one_object(self):
+        """A compressed answer has no ranges, a plain one from the same object has."""
+        before = len(self.asked)
+        first = True
+        for coding in (*self.CODINGS, *reversed(self.CODINGS)):
+            with self.subTest(coding=coding, first=first):
+                response = self.fetch("/page/plain", coding, headers={"Range": "bytes=5-14"})
+                self.assertEqual(response.headers["x-cache"], "MISS" if first else "HIT")
+                self.assertEqual(response.headers.get("content-encoding"), coding)
+                self.assertIn("Accept-Encoding", response.headers["vary"])
+                if coding:
+                    self.assertEqual(response.status, 200)
+                    self.assertNotIn("content-range", response.headers)
+                    self.assertNotIn("accept-ranges", response.headers)
+                    self.assertEqual(response.headers["etag"], 'W/"v1"')
+                    self.assertEqual(unpack(response.body, coding), PAGE)
+                    head = self.fetch("/page/plain", coding, method="HEAD")
+                    self.assertEqual(head.wire, b"")
+                    self.assertEqual(head.headers["content-encoding"], coding)
+                    self.assertEqual(head.headers["etag"], 'W/"v1"')
+                    # The bypass is for this request, not for the object.
+                    skipped = self.fetch("/page/plain?plain=1", coding)
+                    self.assertEqual(skipped.headers["x-cache"], "HIT")
+                    self.assertNotIn("content-encoding", skipped.headers)
+                    self.assertEqual(skipped.body, PAGE)
+                else:
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.headers["content-range"], f"bytes 5-14/{len(PAGE)}")
+                    self.assertEqual(response.headers["etag"], '"v1"')
+                    self.assertEqual(response.body, PAGE[5:15])
+            first = False
+        self.assertEqual(self.asked[before:], ["/page/plain"])
+
+    def test_a_stored_coding_is_never_changed(self):
+        """What the upstream encoded goes on as it is, also to a client of another coding."""
+        before = len(self.asked)
+        for number, coding in enumerate(("br", "zstd", "deflate", "gzip", None, "br")):
+            with self.subTest(number=number, coding=coding):
+                response = self.fetch("/page/encoded", coding)
+                self.assertEqual(response.headers["x-cache"], "HIT" if number else "MISS")
+                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertEqual(response.headers["etag"], '"v1"')
+                self.assertEqual(response.body, self.stored)
+                self.assertEqual(unpack(response.body, "gzip"), PAGE)
+        self.assertEqual(self.asked[before:], ["/page/encoded"])
 
 
 class Variables(Case):
