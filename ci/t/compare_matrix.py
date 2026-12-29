@@ -86,9 +86,7 @@ POLICIES = {
 # Stands for the dictionary file of the run.
 _DCZ = " zstd_dcz_dict_file DICTIONARY; zstd_dcz_assume_secure_transport on;"
 # Each is the policy of the name after "dcz-", with the dictionary.
-DCZ_POLICIES = {
-    f"dcz-{name}": POLICIES[name] + _DCZ for name in (BASELINE, "auto-balanced")
-}
+DCZ_POLICIES = {f"dcz-{name}": POLICIES[name] + _DCZ for name in (BASELINE, "auto-balanced")}
 POLICIES.update(DCZ_POLICIES)
 
 # Sidecars that are there before the server starts: the codings of the baseline and Brotli.
