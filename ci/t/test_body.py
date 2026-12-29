@@ -737,21 +737,21 @@ class NoBuffer(unittest.TestCase):
         self.assertTrue(unpack(body) == NOISE[:size])
         self.assertNotIn("[alert]", self.nginx.log_text())
 
-    def static_servers(self, page, settings, **options):
-        """A server for this page with gzip_no_buffer, once with the released module and once
-        with the one for the tests, which a configuration with its directive loads."""
+    def static_servers(self, page, settings, no_buffer="on", **options):
+        """A server for this page, by default with gzip_no_buffer, once with the released module
+        and once with the one for the tests, which a configuration with its directive loads."""
         root = web_root({"page.html": page}, self.addCleanup)
         for name, more in (
             ("release", ""),
             ("test-directive", "location /fixed/ { autocompress_test step=0; }"),
         ):
-            with self.subTest(name):
-                yield Nginx(
-                    f"gzip on; gzip_no_buffer on; {settings} {more}",
-                    root,
-                    self.addCleanup,
-                    **options,
-                )
+            server = Nginx(
+                f"gzip on; gzip_no_buffer {no_buffer}; {settings} {more}",
+                root,
+                self.addCleanup,
+                **options,
+            )
+            yield name, server
 
     @only_gzip
     def test_a_buffer_filled_to_the_end_goes_out_once(self):
@@ -759,11 +759,12 @@ class NoBuffer(unittest.TestCase):
         the input. Such a buffer is queued already and must not be queued again."""
         # More than zlib takes into its window at once.
         page = NOISE[: 256 << 10]
-        for nginx in self.static_servers(page, "gzip_buffers 4 1k; output_buffers 1 128k;"):
-            response = fetch(nginx.port, "/page.html", ACCEPT)
-            self.assertEqual(response.headers["content-encoding"], "gzip")
-            self.assertTrue(unpack(response.body) == page)
-            self.assertEqual(set(nginx.output_buffers()), {1024})
+        for name, nginx in self.static_servers(page, "gzip_buffers 4 1k; output_buffers 1 128k;"):
+            with self.subTest(name):
+                response = fetch(nginx.port, "/page.html", ACCEPT)
+                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertTrue(unpack(response.body) == page)
+                self.assertEqual(set(nginx.output_buffers()), {1024})
 
     @only_gzip
     def test_the_end_waits_for_a_buffer_after_the_time_slice(self):
@@ -778,18 +779,35 @@ class NoBuffer(unittest.TestCase):
         settings = (
             f"gzip_comp_level 9; output_buffers 1 {piece}; gzip_buffers {pieces - 1} 128k; {pad}"
         )
-        for nginx in self.static_servers(page, settings, listen="sndbuf=4k"):
-            with connect(nginx.port, "/page.html", ACCEPT, receive_buffer=4096) as sock:
-                wait_for(
-                    lambda log=nginx.module_log: any(
-                        line.startswith("pause after") for line in log()
-                    ),
-                    "the pause",
-                )
-                self.assertEqual(nginx.output_buffers(), [128 << 10] * (pieces - 1))
-                response = harness.Response(read_all(sock))
-            self.assertEqual(response.headers["content-encoding"], "gzip")
-            self.assertTrue(unpack(response.body) == page)
+        for name, nginx in self.static_servers(page, settings, listen="sndbuf=4k"):
+            with self.subTest(name):
+                with connect(nginx.port, "/page.html", ACCEPT, receive_buffer=4096) as sock:
+                    wait_for(
+                        lambda log=nginx.module_log: any(
+                            line.startswith("pause after") for line in log()
+                        ),
+                        "the pause",
+                    )
+                    self.assertEqual(nginx.output_buffers(), [128 << 10] * (pieces - 1))
+                    response = harness.Response(read_all(sock))
+                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertTrue(unpack(response.body) == page)
+
+    @only_gzip
+    def test_no_pause_after_the_time_slice_without_work_left(self):
+        """The pieces of a file are compressed before nginx's event loop goes on, one step
+        each, which together takes longer than the time slice. A step takes all of its piece,
+        so the response must not pause between two pieces. One output buffer holds all of the
+        output, so nothing is sent before the end."""
+        page = NOISE[: 8 * (64 << 10)]
+        settings = "gzip_comp_level 9; output_buffers 1 64k; gzip_buffers 2 1m;"
+        for name, nginx in self.static_servers(page, settings, no_buffer="off"):
+            with self.subTest(name):
+                response = fetch(nginx.port, "/page.html", ACCEPT)
+                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertTrue(unpack(response.body) == page)
+                self.assertEqual(len(nginx.output_buffers()), 1)
+                self.assertEqual([line for line in nginx.module_log() if "pause after" in line], [])
 
 
 class SlowClient(unittest.TestCase):
