@@ -592,41 +592,122 @@ case_ 2 "a failing git diff --cached is exit 2, not clean" \
     env LINT_MODE=staged "PATH=$names/bin:$PATH" ci/linter/lint-sh.sh
 
 # The checks that bump-pr.sh wants to be required are the jobs that ci.yml runs. A
-# renamed job would leave its old name required, and no pull request could merge.
+# renamed job would leave its old name required, and no pull request could merge. Any
+# other job is a helper: it passes only if a required job needs it, runs whatever its
+# result, and fails when that is not success.
 # required_ <tree>
 required_() {
     WORKFLOW_POLICY_ROOT="$1" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
-import json, sys
+import json, re, sys
 
 sys.path.insert(0, "ci/linter")
 import workflow_policy as policy
 
-ran = set()
-for _, call in policy.jobs(policy.load(policy.WORKFLOWS / "ci.yml")):
-    member = policy.load(policy.WORKFLOWS / call["uses"].rpartition("/")[2])
-    ran |= {
-        f"{call['name']} / "
-        + job["name"].replace("${{ matrix.nginx }}", str(leg.get("nginx", "")))
-        for _, job in policy.jobs(member)
-        for leg in policy._legs(job)
-    }
 with open("ci/tools/required-checks.json") as f:
     rules = json.load(f)["rules"]
 wanted = {c["context"] for r in rules for c in r["parameters"]["required_status_checks"]}
+
+
+def gates(required, key, helper):
+    """The required job fails unless the helper job "key" succeeded."""
+    needs = required.get("needs", [])
+    if key not in ([needs] if isinstance(needs, str) else needs):
+        return False
+    if required.get("if") not in ("always()", "${{ always() }}"):
+        return False
+    if "continue-on-error" in required or "continue-on-error" in helper:
+        return False
+    for step in required.get("steps", []):
+        test = re.fullmatch(r'test "\$(\w+)" = success', str(step.get("run", "")).strip())
+        if not test or "continue-on-error" in step:
+            continue
+        if step.get("env", {}).get(test[1]) != "${{ needs.%s.result }}" % key:
+            continue
+        # A condition on the step has to be the one on which the helper runs.
+        if "if" not in step:
+            return True
+        flag = re.fullmatch(r"env\.(\w+) == 'true'", step["if"])
+        if flag and "if" in helper and required.get("env", {}).get(flag[1]) == helper["if"]:
+            return True
+    return False
+
+
+ran = set()
+for _, call in policy.jobs(policy.load(policy.WORKFLOWS / "ci.yml")):
+    member = policy.load(policy.WORKFLOWS / call["uses"].rpartition("/")[2])
+    named = [
+        (
+            key,
+            job,
+            {
+                f"{call['name']} / "
+                + job["name"].replace("${{ matrix.nginx }}", str(leg.get("nginx", "")))
+                for leg in policy._legs(job)
+            },
+        )
+        for key, job in policy.jobs(member)
+    ]
+    required = [job for _, job, names in named if names <= wanted]
+    for key, job, names in named:
+        if names <= wanted or not any(gates(other, key, job) for other in required):
+            ran |= names
 for name in sorted(ran ^ wanted):
     print("only", "in ci.yml:" if name in ran else "in required-checks.json:", name)
 sys.exit(ran != wanted)
 PY
 }
-case_ 0 "required checks: the same as the jobs of ci.yml" required_ .
-renamed="$badroot/renamed"
-mkdir -p "$renamed/.github"
-cp -r .github/workflows "$renamed/.github/"
-sed -i 's/^    name: Semgrep, C scanners, cargo-deny$/    name: Renamed/' \
-    "$renamed/.github/workflows/security-scanners.yml"
 export -f required_
-case_ 1 "required checks: a renamed job is noticed" \
-    says_ "only in ci.yml: Security Scanners / Renamed" bash -c 'required_ "$1"' _ "$renamed"
+case_ 0 "required checks: the same as the jobs of ci.yml" required_ .
+# gate_ <text of the report> <description> <workflow> <text> <replacement>
+gate_() {
+    local tree
+    tree="$(mktemp -d "$badroot/gate.XXXXXX")"
+    mkdir -p "$tree/.github"
+    cp -r .github/workflows "$tree/.github/"
+    case_ 0 "required checks: $2, the edit applies" python3 - "$tree/.github/workflows/$3" "$4" "$5" <<'PY'
+import sys
+from pathlib import Path
+
+path, text, replacement = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+content = path.read_text()
+assert content.count(text) == 1, content.count(text)
+path.write_text(content.replace(text, replacement))
+PY
+    case_ 1 "required checks: $2" says_ "$1" bash -c 'required_ "$1"' _ "$tree"
+}
+gate_ "only in ci.yml: Security Scanners / Renamed" "a renamed job is noticed" \
+    security-scanners.yml "name: Semgrep, C scanners, cargo-deny" "name: Renamed"
+gate_ "only in required-checks.json: Security Scanners /" "a missing job is noticed" \
+    ci.yml "
+  security-scanners:
+    name: Security Scanners
+    uses: \$/.github/workflows/security-scanners.yml" ""
+gate_ "only in ci.yml: Build&Test / Extra" "a job that nothing needs is extra" \
+    build-test.yml "
+jobs:
+" "
+jobs:
+  extra:
+    name: Extra
+    runs-on: ubuntu-latest
+    steps: [{run: 'true'}]
+"
+helper="only in ci.yml: Build&Test / Coverage"
+gate_ "$helper" "a helper that is not needed" build-test.yml "needs: [coverage]" "needs: []"
+gate_ "$helper" "a required job that a failed helper skips" build-test.yml \
+    'if: ${{ always() }}' 'if: ${{ !cancelled() }}'
+gate_ "$helper" "a required job that does not test the result" build-test.yml \
+    'run: test "$RESULT" = success' 'run: echo "$RESULT"'
+gate_ "$helper" "a required job that tests another result" build-test.yml \
+    'RESULT: ${{ needs.coverage.result }}' 'RESULT: success'
+gate_ "$helper" "a result that is tested on another condition" build-test.yml \
+    'COMPARE: ${{ inputs.quick &&' 'COMPARE: ${{ !inputs.quick &&'
+gate_ "$helper" "a result that may be ignored" build-test.yml \
+    'run: test "$RESULT" = success' 'run: test "$RESULT" = success
+        continue-on-error: true'
+gate_ "$helper" "a helper that may fail" build-test.yml \
+    'name: Coverage (${{ matrix.side }})' 'name: Coverage (${{ matrix.side }})
+    continue-on-error: true'
 
 # bump-pr.sh, in a repository of its own with a stub for GitHub, which makes the commit
 # from what it is sent and refuses auto-merge as GitHub does. That GitHub waits for a

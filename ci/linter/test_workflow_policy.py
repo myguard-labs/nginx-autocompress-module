@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 SCRIPT = pathlib.Path(__file__).resolve().with_name("workflow_policy.py")
 
 
@@ -603,6 +605,75 @@ class Unreadable(Case):
             timeout=60,
         )
         self.assertEqual((done.returncode, "wrong tree?" in done.stderr), (2, True), done.stderr)
+
+
+class CoverageGate(unittest.TestCase):
+    """The coverage verdict is in a required job that a failed prerequisite cannot skip."""
+
+    def setUp(self):
+        root = SCRIPT.parents[2]
+        flow = yaml.safe_load((root / ".github/workflows/build-test.yml").read_text())
+        self.jobs = flow["jobs"]
+        self.steps = self.jobs["test"]["steps"]
+
+    def step(self, text):
+        found = [step for step in self.steps if text in step.get("run", "")]
+        self.assertEqual(len(found), 1, text)
+        return found[0]
+
+    def test_mainline_runs_and_fails_without_the_coverage(self):
+        mainline = self.jobs["test"]
+        self.assertEqual(mainline["name"], "Build and test (mainline)")
+        self.assertEqual(mainline["needs"], ["coverage"])
+        self.assertEqual(mainline["if"], "${{ always() }}")
+        cancelled = self.steps[0]
+        self.assertEqual(cancelled["if"], "needs.coverage.result == 'cancelled'")
+        self.assertEqual(cancelled["run"], "exit 1")
+        collected = self.step('test "$RESULT" = success')
+        self.assertEqual(collected["env"]["RESULT"], "${{ needs.coverage.result }}")
+        compare = self.step("coverage_compare.py compare")
+        self.assertEqual(compare["shell"], "bash")  # pipefail, for the tee
+        for step in (collected, compare):
+            self.assertEqual(step["if"], "env.COMPARE == 'true'")
+            self.assertNotIn("continue-on-error", step)
+
+    def test_compare_reads_the_base_that_was_measured(self):
+        steps = self.jobs["coverage"]["steps"]
+        (record,) = [step for step in steps if "base-commit.txt" in step.get("run", "")]
+        self.assertEqual(record["if"], "matrix.side == 'base'")
+        (upload,) = [step for step in steps if "upload-artifact" in step.get("uses", "")]
+        self.assertIn("target/coverage/mainline/*.txt", upload["with"]["path"])
+        compare = self.step("coverage_compare.py compare")
+        self.assertIn('--base-sha "$(cat target/compare/base/base-commit.txt)"', compare["run"])
+
+    def test_compare_and_collection_have_the_same_condition(self):
+        condition = self.jobs["coverage"]["if"]
+        self.assertEqual(self.jobs["test"]["env"]["COMPARE"], condition)
+        self.assertIn("inputs.quick && (github.event_name == 'pull_request'", condition)
+        self.assertEqual(self.jobs["coverage"]["strategy"]["matrix"], {"side": ["base", "head"]})
+
+    def test_quick_gate_collects_and_compares_only_the_unit_profiles(self):
+        steps = self.jobs["coverage"]["steps"]
+        (collect,) = [step for step in steps if "run_coverage" in step.get("run", "")]
+        self.assertIn("coverage_requests() { :; }\nrun_coverage", collect["run"])
+        compare = self.step("coverage_compare.py compare")
+        self.assertIn("compare --suite unit ", compare["run"])
+
+    def test_required_name(self):
+        self.assertEqual(list(self.jobs), ["coverage", "test"])
+        self.assertEqual(self.jobs["test"]["name"], "Build and test (mainline)")
+
+    def test_ci_deep_compares_every_mainline_profile(self):
+        root = SCRIPT.parents[2]
+        flow = yaml.safe_load((root / ".github/workflows/ci-deep.yml").read_text())
+        steps = flow["jobs"]["coverage"]["steps"]
+        self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
+        (compare,) = [s for s in steps if "coverage_compare.py compare" in s.get("run", "")]
+        self.assertEqual(compare["if"], "github.ref_name != github.event.repository.default_branch")
+        self.assertEqual(compare["shell"], "bash")
+        self.assertNotIn("continue-on-error", compare)
+        self.assertNotIn("--suite", compare["run"])
+        self.assertIn("NGINX=mainline", compare["run"])
 
 
 if __name__ == "__main__":
