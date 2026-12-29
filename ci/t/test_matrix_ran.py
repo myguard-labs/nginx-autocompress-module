@@ -102,7 +102,7 @@ class TestStage(unittest.TestCase):
     def test_real_matrix(self):
         for name, text in IMPORTS.items():
             self.put(f"ci/t/{name}.py", text)
-        shutil.copy(ROOT / "ci/t/test_matrix.py", self.tree / "ci/t/real_matrix.py")
+        shutil.copy(ROOT / "ci/t/test_matrix.py", self.tree / "ci/t" / "real_matrix.py")
         for profile in ("full", "quick"):
             with self.subTest(profile=profile):
                 done = self.stage(profile, ("config", "types"), REAL)
