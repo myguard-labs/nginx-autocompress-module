@@ -144,14 +144,17 @@ fn compare(format: Format, packed: &[u8], plain: &[u8], end: &End) {
     let length = match format {
         Format::Brotli => brotli(packed, &mut out),
         Format::Zstd => {
-            // It has all output at hand, and so accepts what refers to something before the
-            // window. No window is smaller than 1 KiB.
-            if plain.len() > 1024 {
-                return;
-            }
             // To it, nothing is a body without frames.
             let length = zstd_safe::decompress(&mut out[..], packed).ok();
-            length.filter(|_| !packed.is_empty())
+            let length = length.filter(|_| !packed.is_empty());
+            // It has all output at hand, and so accepts what refers to something before the
+            // window. No window is smaller than 1 KiB. A step that fails gives none of its
+            // output, so `plain` alone does not tell how long the body is.
+            let failed = matches!(end, End::Failed(_));
+            if plain.len() > 1024 || (failed && length.is_some_and(|length| length > 1024)) {
+                return;
+            }
+            length
         }
     };
     match (length, end) {

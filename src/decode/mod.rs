@@ -11,7 +11,8 @@
 //! 2. After `State::NeedInput` and `State::Done` all input is read and all output is out.
 //! 3. Where the input ends, `finish()` says whether the body is complete. Without its `Ok`
 //!    the output must not pass for a whole body.
-//! 4. After an error, every other call gives the same one.
+//! 4. A step that fails does not tell what it wrote. After an error, every other call gives
+//!    the same one.
 //!
 //! What a body can cost:
 //!
