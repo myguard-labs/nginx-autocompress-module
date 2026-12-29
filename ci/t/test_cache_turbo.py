@@ -183,7 +183,7 @@ class CacheTurbo(unittest.TestCase):
             with self.subTest(order=order):
                 self.requests.clear()
                 self.version = 0
-                nginx = self.combined(order, "cache_turbo_stale_mult 1;", valid="2s")
+                nginx = self.combined(order, "cache_turbo_stale_mult 1;", valid="5s")
                 headers = {"X-Test-Response": "versioned"}
                 first = PAGE + b"version 1\n"
                 for _ in range(2):
