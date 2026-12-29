@@ -76,6 +76,12 @@ Changes with nginx-autocompress-module
     *) Feature: with "autocompress on", a client that takes no gzip, or likes
        deflate better, gets deflate: the zlib format of RFC 1950.
 
+    *) Feature: the "autocompress_decompress" directive: a client that does not
+       accept Brotli or zstd gets a plain body where the upstream or a file
+       has one of them, as with nginx's "gunzip" for gzip. "sub_filter", SSI
+       and "autocompress on" then work on the plain body. It is off by
+       default, and its decoders count for "autocompress_memory".
+
     *) Feature: the variables $autocompress_coding, $autocompress_level,
        $autocompress_ratio, $autocompress_bytes_in, $autocompress_bytes_out,
        $autocompress_reason and $autocompress_accept.

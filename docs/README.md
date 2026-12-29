@@ -378,7 +378,7 @@ http {
 | `autocompress_codings` | `http`, `server` or `location`. Selects dynamic codings in adaptive mode. An unset child inherits its parent's selection. |
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
-| `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
+| `autocompress_memory` | `http` only. Sets the per-worker admission budget of encoders, and of the decoders of `autocompress_decompress`. |
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_decompress` | `http`, `server` or `location`. Off by default. Unpacks a br or zstd response for a client that does not accept that coding. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
@@ -607,11 +607,12 @@ paths as written. A location name can hold a token or another secret; check the 
 | `excluded` | For each coding that is not in `codings`, one reason: `gzip-off`, `brotli-off`, `zstd-off`, `not-built`, `other-module`, `not-listed`, `no-dictionary` or `not-enabled`. |
 | `static` | `gzip`, `br` and `zstd` say `off`, `on` or `always`; `dictionary_bypass` is `true` or `false`. If a static module that is loaded before this one has the directive, they say `other-module` and `null`: the report does not know what that module does here, and `depends_on_request` leaves it out. |
 | `filters` | For `gzip`, `brotli` and `zstd`: `suppressed` (on, but `autocompress on` takes over), `replaced` (gzip is on and this module does it), `active` (the standalone filter runs), `off`, `unrecognized` or `absent`. |
+| `decompress` | `autocompress_decompress`: `["on" or "off", origin]`, as in `switches`. |
 | `depends_on_request` | What a request or the state of the worker can change here, see below. |
 
 The words in `depends_on_request` are `status`, `type`, `length`, `headers` (headers of the response),
 `accept-encoding`, `bypass`, `breach-guard`, `gzip-conditions` (`gzip_http_version`, `gzip_proxied` and
-`gzip_disable`), `cache-turbo`, `memory` (the encoder budget), `load`, `dictionary` (the client's
+`gzip_disable`), `cache-turbo`, `memory` (`autocompress_memory`), `load`, `dictionary` (the client's
 `Available-Dictionary`) and `block` (whether nginx takes this `if` or `limit_except` block at all). The list
 names what can change the response; it does not say which value a given request gets. Use the log variables
 for that.
@@ -655,6 +656,29 @@ Configuration contract for a recipe that uses both modules:
 [`a6b4d25b`](https://github.com/myguard-labs/nginx-cache-turbo-module/commit/a6b4d25b06c11f8ca64c8b4bffe695b8e295a34a)
 (the pin in `ci/tools/build-filter.sh`) and the nginx mainline version in
 `.github/versions.env`, currently 1.31.11.
+
+#### Unpacking br and zstd
+
+`autocompress_decompress on;` puts a second filter of this module next to nginx's `gunzip`: after the caches,
+the header rules and `gunzip`, and before `sub_filter`, SSI and the compressor. Without a location that has it
+on, the filter is not in the chain. It takes a proxied or static response with one `Content-Encoding`, `br` or
+`zstd`, that the build can unpack.
+
+| Request | What it gets |
+| --- | --- |
+| The client accepts the coding, with any weight but 0 | The bytes and headers as they came, and `Vary: Accept-Encoding`. |
+| The client does not accept it | The plain body, or that body in another coding if `autocompress on` or `gzip on` chooses one. No `Content-Length` or `Accept-Ranges`, a weak `ETag`, and `Vary: Accept-Encoding`. |
+| A subrequest, such as an SSI include | The plain body, whatever the client accepts: the page around it has a coding of its own. |
+
+It leaves alone a 204, 206 or 304, an empty body, a part of a `slice` response, a response with several codings,
+and one with `no-transform` or a digest header. A decoder reserves the most that its format can take, about
+15 MiB for br and 8 MiB for zstd, from `autocompress_memory` before the header goes out. Without room for that
+the response goes on as it came, and the error log has a warning. Once the window of the body is known, the
+decoder counts for its real size.
+
+The headers are out before the body is read, so a bad body can only be cut off. The error log says
+`cannot unpack the response` and the reason, and the client never gets the end of the body: no last chunk in
+HTTP/1.1, a stream reset in HTTP/2.
 
 #### Dictionaries
 

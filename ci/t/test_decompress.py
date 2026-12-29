@@ -477,6 +477,157 @@ class Body(Case):
         self.expect_plain(self.get("/packed/br"))
 
 
+# A page of SSI, packed as well. nginx asks for both parts at once, and the second one waits
+# until the first one is out.
+PARTS = ("<p>first</p>", "<p>second</p>", "<p>end</p>")
+SSI_PAGE = """%s<!--# include virtual="/steps/%s" -->%s<!--# include virtual="/%s/%s" -->%s"""
+# A few bytes, once packed: the decoder has read all of them long before its output is out.
+FLAT = b"flat " * (1 << 20)
+FLAT_PACKED = {coding: pack(FLAT) for coding, pack in PACK.items()}
+second_is_sent = threading.Semaphore(0)
+
+
+def ssi(request):
+    """/ssi/<coding of the page>/<coding of the parts>/<path of the second part>"""
+    coding, part, path = request.argument.split("/", 2)
+    first, second, end = PARTS
+    page = (SSI_PAGE % (first, part, second, path, part, end)).encode()
+    if coding == "plain":
+        request.reply(page)
+    else:
+        request.reply(PACK[coding](page), headers_of(coding))
+
+
+def second_part(bodies):
+    def reply(request):
+        request.reply(bodies[request.argument], headers_of(request.argument))
+        second_is_sent.release()
+
+    return reply
+
+
+class Page(Case):
+    """The filters after this one get the plain body."""
+
+    ROUTES = {
+        "packed": packed,
+        "steps": steps,
+        "ssi": ssi,
+        "ssi-again": ssi,
+        **dict.fromkeys(("again", "legacy", "sub", "sub-again"), packed),
+        "long": second_part(LONG_PACKED),
+        "flat": second_part(FLAT_PACKED),
+    }
+    SECOND = {"long": LONG, "flat": FLAT, "unbuffered/long": LONG, "unbuffered/flat": FLAT}
+    MORE = """
+    location /ssi/ { ssi on; proxy_pass http://127.0.0.1:%(port)d; }
+    location /ssi-again/ { autocompress on; ssi on; proxy_pass http://127.0.0.1:%(port)d; }
+    location /again/ { autocompress on; proxy_pass http://127.0.0.1:%(port)d; }
+    location /legacy/ { gzip on; proxy_pass http://127.0.0.1:%(port)d; }
+    sub_filter_once off;
+    location /sub/ {
+        sub_filter "of the page" "of another page";
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /sub-again/ {
+        autocompress on;
+        sub_filter "of the page" "of another page";
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /unbuffered/ { proxy_buffering off; proxy_pass http://127.0.0.1:%(port)d/; }
+    """
+
+    def page(self, page, coding, second, accept, receive_buffer=None, place="ssi"):
+        """The response and the body that it must have. The second part of the page has come
+        before the first one goes on."""
+        path, headers = f"/{place}/{page}/{coding}/{second}", {"Accept-Encoding": accept}
+        sock = connect(self.nginx.port, path, headers, receive_buffer=receive_buffer)
+        with sock:
+            self.assertTrue(second_is_sent.acquire(timeout=20))
+            # One worker: it has seen what came before this.
+            self.expect_plain(self.get("/packed/br"))
+            for _ in range(len(PIECES) + 1):
+                steps.go_on()
+            response = Response(read_all(sock))
+        start, middle, end = (text.encode() for text in PARTS)
+        return response, b"".join((start, *PIECES, middle, self.SECOND[second], end))
+
+    def test_parts_of_a_page(self):
+        """They are plain, whatever the client accepts: the page around them is."""
+        for coding in PACK:
+            for second in self.SECOND:
+                with self.subTest(coding=coding, second=second):
+                    self.expect_plain(*self.page("plain", coding, second, f"gzip, {coding}"))
+
+    def test_a_slow_client(self):
+        """nginx does not end a part because the client has not taken all of it yet."""
+        for coding in PACK:
+            for second in self.SECOND:
+                with self.subTest(coding=coding, second=second):
+                    page = self.page("plain", coding, second, "gzip", receive_buffer=4096)
+                    self.expect_plain(*page)
+
+    def test_a_packed_page_with_parts(self):
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                self.expect_plain(*self.page(coding, coding, "long", "gzip"))
+
+    def test_a_page_that_is_compressed(self):
+        """Its parts are unpacked and the whole page is packed, also in the same coding."""
+        for coding in PACK:
+            for accept in ("br", "zstd", "gzip"):
+                with self.subTest(coding=coding, accept=accept):
+                    response, body = self.page("plain", coding, "long", accept, place="ssi-again")
+                    self.expect_packed(response, accept, body)
+
+    def test_another_coding(self):
+        """Packed again, once, with the headers of what is sent."""
+        for coding, other in (("br", "zstd"), ("zstd", "br")):
+            for place, accept in (
+                ("again", other),
+                ("again", "gzip"),
+                ("again", "deflate"),
+                ("legacy", "gzip"),
+            ):
+                with self.subTest(coding=coding, place=place, accept=accept):
+                    get, head = (
+                        self.get(f"/{place}/{coding}", accept, method=method)
+                        for method in ("GET", "HEAD")
+                    )
+                    self.expect_packed(get, accept)
+                    self.assertEqual(get.headers["etag"], f"W/{ETAG}")
+                    self.assertNotIn("content-length", get.headers)
+                    self.assertNotIn("accept-ranges", get.headers)
+                    self.assertEqual(get.raw.lower().count(b"\r\nvary: accept-encoding\r\n"), 1)
+                    self.assertEqual(get.raw.lower().count(b"\r\ncontent-encoding: "), 1)
+                    self.assertEqual(head.wire, b"")
+                    for name in ("content-encoding", "etag", "vary", "content-length"):
+                        self.assertEqual(head.headers.get(name), get.headers.get(name), name)
+
+    def test_not_packed_again(self):
+        """A client that accepts what the upstream sent gets just that, and one that accepts
+        nothing a plain body."""
+        for coding, packed_page in PACKED.items():
+            for place in ("again", "legacy"):
+                with self.subTest(coding=coding, place=place):
+                    response = self.get(f"/{place}/{coding}", f"{coding};q=0.1, gzip, deflate")
+                    self.assertEqual(response.headers["content-encoding"], coding)
+                    self.assertEqual(response.headers["content-length"], str(len(packed_page)))
+                    self.assertEqual(response.headers["etag"], ETAG)
+                    self.assertEqual(response.body, packed_page)
+                    self.expect_plain(self.get(f"/{place}/{coding}"))
+
+    def test_sub_filter(self):
+        """It works on the plain body, before that is packed again. What the client accepts as
+        it is stays as it is."""
+        changed = PAGE.replace(b"of the page", b"of another page")
+        for coding, other in (("br", "zstd"), ("zstd", "br")):
+            with self.subTest(coding=coding):
+                self.expect_plain(self.get(f"/sub/{coding}", "gzip"), changed)
+                self.expect_packed(self.get(f"/sub-again/{coding}", other), other, changed)
+                self.expect_packed(self.get(f"/sub/{coding}", coding), coding)
+
+
 class Memory(Case):
     """A response counts for autocompress_memory while its decoder is there."""
 

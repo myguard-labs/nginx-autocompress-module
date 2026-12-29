@@ -14,7 +14,9 @@ mod codec;
 mod decode;
 
 use codec::{Codec, Encoder, Kind, Op, Wrapper};
-use decode::{ALLOWANCE, Decoder, Error, Format, LARGEST_WINDOW, MAX_OUTPUT, RATIO, State};
+use decode::{
+    ALLOWANCE, Decoder, Error, Format, LARGEST_WINDOW, MAX_OUTPUT, RATIO, State, most_memory,
+};
 
 const FORMATS: &[Format] = &[
     #[cfg(feature = "brotli")]
@@ -181,6 +183,38 @@ fn an_empty_body_is_complete_and_no_body_is_not() {
         let nothing: [&[u8]; 2] = [&[], &[]];
         assert_eq!(unpack(format, nothing, 100), (vec![], Err(Error::CutOff)));
         assert_eq!(unpack(format, [], 100), (vec![], Err(Error::CutOff)));
+    }
+}
+
+/// Fails if a body tells its window too early, before the memory for it is there, or only
+/// later than its first output. The filter then counts too little, or too much for long.
+#[test]
+fn the_size_stays_once_the_window_is_known() {
+    let plain = text(200_000);
+    for &format in FORMATS {
+        let packed = pack(format, 5, 16, &plain);
+        let mut decoder = Decoder::new(format, LARGEST_WINDOW).expect("no decoder");
+        let mut out = vec![0; MAX_OUTPUT];
+        decoder.step(&[], &mut out).expect("nothing yet");
+        assert!(!decoder.has_window(), "{format:?} without a byte");
+        let (mut known, mut written) = (None, 0);
+        for piece in packed.chunks(1) {
+            let step = decoder.step(piece, &mut out).expect("a good body");
+            assert_eq!(step.read, 1);
+            written += step.written;
+            if decoder.has_window() {
+                let size = *known.get_or_insert(decoder.size());
+                assert_eq!(decoder.size(), size, "{format:?} after {written} bytes");
+            } else {
+                assert_eq!(written, 0, "{format:?}");
+            }
+        }
+        assert_eq!(written, plain.len(), "{format:?}");
+        let size = known.expect("the window is never known");
+        assert!(
+            size < most_memory(format, LARGEST_WINDOW),
+            "{format:?}: {size}"
+        );
     }
 }
 
