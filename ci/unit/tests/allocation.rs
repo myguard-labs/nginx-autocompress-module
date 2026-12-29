@@ -434,6 +434,7 @@ fn brotli_takes_no_more_than_its_size() {
     let noise = noise(1 << 22);
     let digit = |byte: &u8| b"0123456789abcdef"[usize::from(byte & 15)];
     let digits: Vec<u8> = noise.iter().map(digit).collect();
+    let unlike = unlike_before(1 << 22, 18);
     for (level, window) in (0..=11).flat_map(|level| [10, 16, 17, 19, 22].map(|w| (level, w))) {
         // The high levels take long, and 4 MiB does so at any level.
         let most = match level {
@@ -446,14 +447,15 @@ fn brotli_takes_no_more_than_its_size() {
             if length > most {
                 break;
             }
-            // Digits take the most at many levels, and noise at the others. A body in
-            // several small pieces takes a whole window at once.
+            // Digits take the most at many levels, two letters at level 11, and noise at the
+            // others. A body in several small pieces takes a whole window at once.
             let few = (length / 3 + 1).min(PIECE);
             let ways = [
                 (&digits, PIECE),
                 (&noise, 2 * PIECE),
                 (&digits, few),
                 (&text, few),
+                (&unlike, PIECE),
             ];
             let taken = ways
                 .map(|(body, piece)| brotli_takes(brotli(level, window), &body[..length], piece));
@@ -464,6 +466,111 @@ fn brotli_takes_no_more_than_its_size() {
             let too_much = size > 2 * peak + 150 * 1024;
             assert!(!too_much, "{case}: only {peak} bytes, not {size}");
         }
+    }
+}
+
+/// As `brotli_takes`, with a flush after the first bytes.
+fn brotli_takes_flushed(kind: Kind, plain: &[u8], first: usize) -> (usize, usize) {
+    start(None);
+    let mut encoder = watch(|| Encoder::new(kind)).expect("no compressor");
+    encoder.set_length(plain.len() as u64).unwrap();
+    let size = encoder.size();
+    let mut out = vec![0; plain.len() * 5 / 4 + 4096];
+    let step = watch(|| encoder.step(&plain[..first], &mut out, Op::Flush)).unwrap();
+    assert!(step.done, "{step:?}");
+    compress(&mut encoder, &plain[first..], PIECE).unwrap();
+    watch(|| drop(encoder));
+    let Seen { now, peak, .. } = SEEN.get();
+    assert_eq!(now, 0, "not all is given back");
+    (peak as usize, size)
+}
+
+/// A list of zeros and ones, as JSON has it.
+fn zeros_and_ones(length: usize) -> Vec<u8> {
+    let item = |byte: &u8| [b'0' + (byte & 1), b','];
+    let items = noise(length / 2 + 1);
+    items.iter().flat_map(item).take(length).collect()
+}
+
+/// Two letters, each the one that came least after what is before it: of its last 3 to `most`
+/// letters, most were followed by the other one. So there are many matches everywhere.
+fn unlike_before(length: usize, most: usize) -> Vec<u8> {
+    // For each context, with a one before it: which letter came last, 0 for none.
+    let mut last = vec![0_i8; 2 << most];
+    let mut before = 0;
+    let mut letter = |at: usize| {
+        let contexts = (3..=at.min(most)).map(|n| (1 << n) | (before & ((1 << n) - 1)));
+        let sum: i32 = contexts.clone().map(|c| i32::from(last[c])).sum();
+        let is_b = sum < 0;
+        for context in contexts {
+            last[context] = if is_b { 1 } else { -1 };
+        }
+        before = (before << 1) | usize::from(is_b);
+        b'a' + u8::from(is_b)
+    };
+    (0..length).map(&mut letter).collect()
+}
+
+/// Blocks of 256 KiB with the beginnings of many strings, and then one with the strings. The
+/// long beginnings come first, so the library notes a longer match with each one it looks at.
+fn beginnings(blocks: usize, is_noise: bool) -> Vec<u8> {
+    const BLOCK: usize = 1 << 18;
+    let mut strings = noise(BLOCK);
+    if !is_noise {
+        strings.iter_mut().for_each(|b| *b = b'a' + (*b >> 3 & 1));
+    }
+    let mut body = Vec::with_capacity((blocks + 1) * BLOCK);
+    'full: for end in (1..126).rev() {
+        for string in strings.chunks_exact(126) {
+            if body.len() + end + 1 > blocks * BLOCK {
+                break 'full;
+            }
+            body.extend_from_slice(&string[..end]);
+            // An a for a b, and a b for an a.
+            body.push(string[end] ^ 3);
+        }
+    }
+    body.resize(blocks * BLOCK, b'.');
+    body.extend_from_slice(&strings);
+    body
+}
+
+/// Level 11 notes every match of a block, in an array that it doubles when that is full. Fails
+/// if `size` counts fewer doublings than there are: two for these bodies in windows up to
+/// 1 MiB, and more if a larger window has laid out matches for a whole block.
+#[test]
+fn brotli_11_takes_no_more_than_its_size_with_many_matches() {
+    let json = zeros_and_ones(1 << 20);
+    let unlike = unlike_before(140_000, 18);
+    let with_flush = |body: &[u8], first| brotli_takes_flushed(brotli(11, 18), body, first);
+    let whole = |window, body: &[u8]| brotli_takes(brotli(11, window), body, PIECE);
+    let taken = [
+        ("14 bits, 64 KiB", whole(14, &unlike_before(1 << 16, 12))),
+        ("16 bits, 64 KiB", whole(16, &unlike[..1 << 16])),
+        ("18 bits, JSON", whole(18, &json)),
+        ("19 bits, JSON", whole(19, &json)),
+        ("a flush", with_flush(&json[..16_384 + 262_144], 16_384)),
+        // Then the encoder does not know how short the body is, and has tables for 256 KiB.
+        ("an early flush", with_flush(&unlike, 64)),
+        ("22 bits", whole(22, &beginnings(9, false))),
+        ("24 bits", whole(24, &beginnings(35, true))),
+    ];
+    for (case, (peak, size)) in taken {
+        assert!(peak <= size, "{case}: {peak} bytes, not {size}");
+        assert!(size < peak + peak / 4, "{case}: only {peak} bytes");
+    }
+}
+
+/// As the early flush at level 11. Fails if `size` takes it that the encoder knows the length:
+/// after a flush, it has room in its tree for a full window.
+#[test]
+fn brotli_10_takes_no_more_than_its_size_after_a_flush() {
+    let digit = |byte: &u8| b"0123456789abcdef"[usize::from(byte & 15)];
+    let digits: Vec<u8> = noise(140_000).iter().map(digit).collect();
+    for (window, length, first) in [(17, 66_000, 2062), (18, 131_073, 4096), (18, 140_000, 4375)] {
+        let (peak, size) = brotli_takes_flushed(brotli(10, window), &digits[..length], first);
+        assert!(peak <= size, "{length} bytes: {peak} bytes, not {size}");
+        assert!(size < peak + peak / 4, "{length} bytes: only {peak} bytes");
     }
 }
 
@@ -659,7 +766,7 @@ fn stairs(length: usize) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// As `brotli_takes_no_more_than_its_size`. Fails at level 11, which is why that has no
-/// dictionary: it keeps every match, and "stairs" takes more than three times as much there.
+/// dictionary: it keeps every match, and this one gives 32 more at each place of "stairs".
 #[test]
 fn brotli_with_a_dictionary_takes_no_more_than_its_size() {
     const MOST: usize = 1 << 20;

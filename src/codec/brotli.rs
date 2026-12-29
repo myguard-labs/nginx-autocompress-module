@@ -135,7 +135,10 @@ fn check(encoder: &mut impl Google) -> Result<(), CodecError> {
 /// `Brotli::size()` for a body of this length.
 ///
 /// These are measured numbers, a little above the body that took the most: random hex
-/// digits. A usual page takes about two thirds. ci/unit/tests/allocation.rs compares.
+/// digits, or at level 11 one with many matches. A usual page takes about two thirds, and
+/// less than half at level 11. ci/unit/tests/allocation.rs compares. A body of many short
+/// parts that share no letters takes more at levels 10 and 11, up to 37 MB: each part gets
+/// tables of its own at the end, and those are not counted.
 pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
     const KIB: usize = 1024;
     let window = 1 << window;
@@ -167,12 +170,13 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
         4..=8 => (10, 64 * KIB),
         9 => (10, 256 * KIB),
         10 => (25, 256 * KIB),
-        _ => (105, 256 * KIB),
+        _ => (matches(window, body), window.clamp(64 * KIB, 256 * KIB)),
     };
     let (block, tree) = match level {
         2 | 3 => (16 * KIB, 0),
         4..=9 => (64 * KIB, 0),
-        _ if body <= 256 * KIB => (64 * KIB, 8 * body.min(window)),
+        // After a flush it has room for a full window, which can be twice the body.
+        _ if body <= 256 * KIB => (64 * KIB, 8 * window.min(2 * body)),
         _ => (64 * KIB, 8 * window),
     };
     let kept = 2 * window.max(block);
@@ -186,6 +190,29 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
         0
     };
     tables * KIB + kept + ahead + each * held + first * held.min(up_to) + waiting + tree
+}
+
+/// What level 11 takes for each byte of a block of up to 256 KiB, besides the usual.
+///
+/// It notes all matches of a block, 8 bytes for each, in an array with room for 4 at each byte.
+/// That doubles when it is full, and the old one is there until the new one has its contents:
+/// 96 bytes the first time, 192 the second, 384 the third and 768 the fourth. The other 9 are
+/// for the number of matches and for the commands.
+///
+/// How often it doubles was measured, with bodies made for it. Two random letters are enough
+/// for the second time. For the third and the fourth, a body must lay out its matches in the
+/// blocks before, and each of those gives at most about one more at each byte. The library
+/// only stops at 128 matches for a byte, or 1536 bytes. No body that needs them is known, and
+/// no budget has room for them.
+fn matches(window: usize, body: usize) -> usize {
+    const KIB: usize = 1024;
+    let array = match window.min(body).div_ceil(KIB) {
+        _ if window <= 8 * KIB || body <= 16 * KIB => 96,
+        0..=1024 => 192,
+        1025..=8192 => 384,
+        _ => 768,
+    };
+    array + 9
 }
 
 pub(super) const FAILED: CodecError = CodecError("brotli: no memory, or a wrong call");
