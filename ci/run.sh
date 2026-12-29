@@ -143,6 +143,11 @@ stage_cache_turbo() {
     CACHE_TURBO_SO="$cache_turbo/ngx_http_cache_turbo_module.so" \
         CACHE_TURBO_MISORDERED_SO="$cache_turbo-misordered/ngx_http_cache_turbo_module.so" \
         CACHE_TURBO_GUIDE="$cache_turbo/autocompress.md" python3 ci/t/test_cache_turbo.py
+    # The evaluation of reuse in docs/README.md: its servers, and what the comparison counts.
+    local name
+    for name in variant_reuse compare_reuse; do
+        CACHE_TURBO_SO="$cache_turbo/ngx_http_cache_turbo_module.so" python3 "ci/t/test_$name.py"
+    done
 }
 
 stage_test() {

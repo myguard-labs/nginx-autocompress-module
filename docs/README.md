@@ -687,6 +687,7 @@ establishes a particular behavior.
 | Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
 | The go/no-go verdict of the evaluation of compressed response reuse, without a server | `test_reuse_verdict.py` |
 | The prototype that keeps compressed Cache Turbo responses, for its evaluation | `test_variant_reuse.py` |
+| The comparison of that prototype with compression of each response | `test_compare_reuse.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 `test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
@@ -781,7 +782,9 @@ holds a prototype configuration that keeps the compressed bytes too, to find out
 no default, and it is not a recipe for production.
 
 **Who owns what.** Cache Turbo owns the source object: the identity body, its lifetime and its purge. The
-compressed variants are in a `proxy_cache` in front of it, behind a loopback hop. A variant has no lifetime of
+compressed variants are in a `proxy_cache` in front of it, behind a loopback hop. The hop comes back to the
+same `server` and `location` on a second listener, because Cache Turbo gives a page only to requests for the
+place that it was made for. A variant has no lifetime of
 its own. It is stored as already expired, so each use first asks the source with `If-None-Match`, and only a 304
 releases it. The source gets a new `ETag` each time it is filled from the origin. So a variant ends with the
 source object it was made from: on expiry, on a purge, and when the origin changes the body but not its `ETag`.
@@ -801,7 +804,7 @@ partial and origin-encoded responses never meet that condition.
 **Bounds.** `keys_zone` limits the number of variants, and nginx evicts the least recently used one when it is
 full. `max_size` limits their bytes, which nginx checks periodically and so can exceed for a short time.
 
-The comparison is between four servers with the same requests and the same total cache size:
+`ci/t/compare_reuse.py` compares four servers with the same requests and the same total cache size:
 
 | Server | What a hit does |
 | --- | --- |
@@ -809,6 +812,21 @@ The comparison is between four servers with the same requests and the same total
 | `recompress` | Cache Turbo hit, compressed per request. The baseline. |
 | `reuse` | The prototype. |
 | `ceiling` | Cache Turbo sends stored compressed bytes that are not tied to the source. Unsafe to use. It is the most that a version without the hop could gain. |
+
+It measures these cells. The clients of all but `mixed` are browsers, in the shares of `compare-modes.py`: only
+they can have a variant.
+
+| Cell | Requests |
+| --- | --- |
+| `warm-quiet`, `warm-full` | 64 JSON pages of 1 to 256 KiB that all are in the caches. |
+| `cold-quiet` | Pages that nobody asked for before, each twice: the first fills the source, the second makes the variant. |
+| `private-credentials`, `private-anonymous` | Private responses, to requests with `Authorization` and to requests that look public. |
+| `churn-100`, `churn-20`, `churn-5` | The warm pages. Each connection purges one after so many requests. |
+| `mixed` | All clients of `compare-modes.py`, one in five asking for a private page. No criterion. |
+| `wide` | 400 pages, more than the source zone holds next to variants. No criterion. |
+
+Each response is decoded and compared with the page that this user must get at that time. After each `churn`
+measurement the origin gets new pages, and none of the old ones may come back after a purge.
 
 The criteria were fixed before the first measurement. They are in `ci/t/reuse_verdict.py`, which computes the
 verdict. Ratios are against `recompress`, by the median of the rounds.

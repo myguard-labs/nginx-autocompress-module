@@ -185,13 +185,24 @@ class VariantReuse(unittest.TestCase):
     def test_other_requests_go_past_the_variants(self):
         nginx = self.start()
         self.fill(nginx, "/page/past", "zstd, br, gzip")
-        for accept in ("gzip;q=0.5, br", "zstd;q=0", "*", "identity", "xgzip", "gzip, dcz", ""):
+        for accept, coding in (
+            ("gzip;q=0.5, br", "br"),
+            ("zstd;q=0", None),
+            ("*", "zstd"),
+            ("identity", None),
+            ("xgzip", None),
+            ("gzip, dcz", "gzip"),
+            ("", None),
+        ):
             with self.subTest(accept):
                 response = fetch(nginx.port, "/page/past", {"Accept-Encoding": accept})
                 self.assertNotIn("x-variant", response.headers)
-                self.assertNotEqual(response.headers.get("content-encoding"), "zstd")
+                self.assertNotIn("x-accel-expires", response.headers)
+                self.assertEqual(response.headers.get("content-encoding"), coding)
         head = fetch(nginx.port, "/page/past", {"Accept-Encoding": "gzip"}, method="HEAD")
         self.assertNotIn("x-variant", head.headers)
+        # They have the same source as the variants, and the variant is still there.
+        self.assertEqual(self.get(nginx, "/page/past", "zstd, br, gzip"), "REVALIDATED")
         self.assertEqual(self.requests["/page/past"], 1)
 
     def test_vary_on_another_header_keeps_the_responses_apart(self):
@@ -203,6 +214,8 @@ class VariantReuse(unittest.TestCase):
                 self.assertNotEqual(
                     self.get(nginx, "/page/origins", body=body, Origin=name), "REVALIDATED"
                 )
+        # Not even a copy that the source would turn down each time.
+        self.assertEqual(self.kept(), [])
 
     def test_number_of_variants_stays_within_the_bound(self):
         # The smallest zone, 8 pages of 4 KiB, with at least 128 bytes for each variant.

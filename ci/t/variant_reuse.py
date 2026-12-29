@@ -1,13 +1,13 @@
 """Servers for the evaluation of compressed response reuse. Not a recipe for production.
 
-docs/README.md explains the design. A request goes through at most three servers in one
-nginx: the front, the source and the fill.
+docs/README.md explains the design. All hops are in one nginx.
 
-    client -> front -> source: Cache Turbo with the identity body
-              front -> variants: proxy_cache -> hop -> source
+    client -> source: Cache Turbo with the identity body, if the request has no variant
+    client -> variants: proxy_cache -> hop -> source
     source on a miss -> fill -> origin
 
-The fill replaces the origin's ETag by one per fill. A variant is stored as expired, so nginx
+The hop is a second address of the same server, not a server of its own: Cache Turbo gives a
+page only to requests for the server and location that it was made for. The fill replaces the origin's ETag by one per fill. A variant is stored as expired, so nginx
 asks the source with that ETag before each use, and the source alone decides how long it lives.
 """
 
@@ -60,8 +60,12 @@ def maps():
     return f"""
         {accept_map()}
         map $accept_set $accept_offer {{ default ""; {offers} }}
-        map $request_method:$http_available_dictionary{alone} $variant_request {{
-            default ""; "GET:" 1;
+        # The hop is the only client on a unix socket. Its requests go to the source, and the
+        # expiry of what it stores is in the past: 1 is a second after 1970.
+        map $remote_addr $client {{ default remote; "unix:" hop; }}
+        map $client $hop_expires {{ default ""; hop @1; }}
+        map $client:$request_method:$http_available_dictionary{alone} $variant_request {{
+            default ""; "remote:GET:" 1;
         }}
         map $variant_request:$accept_set $variant {{
             default ""; "~^1:(?<variant_set>.+)$" $variant_set;
@@ -69,12 +73,16 @@ def maps():
         map $upstream_http_vary $variant_vary {{
             default other; "~*^accept-encoding(?:, *accept-encoding)*$" ok;
         }}
-        map $upstream_status:$upstream_http_content_encoding:$upstream_http_x_variant_source:$variant_vary
-            $variant_refused {{ default 1; "~^200:(?:zstd|br|gzip):FRESH:ok$" ""; }}
+        map $upstream_http_content_encoding:$upstream_http_x_variant_source $variant_source {{
+            default other; "~^(?:zstd|br|gzip):FRESH$" ok;
+        }}
+        map $upstream_status:$variant_source:$variant_vary $variant_refused {{
+            default 1; "200:ok:ok" "";
+        }}
     """
 
 
-def source(work, limits, *, compress, purge=False):
+def source(limits, *, compress):
     """The location that owns the pages: Cache Turbo, and this module for each response."""
     return f"""
         cache_turbo pages;
@@ -83,7 +91,7 @@ def source(work, limits, *, compress, purge=False):
         cache_turbo_beta 10;
         cache_turbo_bypass $http_authorization $http_cookie;
         cache_turbo_no_store $http_authorization $http_cookie;
-        {"cache_turbo_purge on;" if purge else ""}
+        cache_turbo_purge on;
         autocompress {"on" if compress else "off"};
         add_header X-Variant-Source $cache_turbo_serve_reason;
         proxy_http_version 1.1;
@@ -135,6 +143,7 @@ def ceiling(limits):
         cache_turbo_auto_vary on;
         cache_turbo_key_encoded_origin on;
         cache_turbo_no_store $variant_refused;
+        add_header X-Variant $cache_turbo_serve_reason;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
@@ -176,10 +185,10 @@ def config(arm, origin, work, limits=None):
             }}
         }}
     """
-    log = f"access_log {work}/encodings.log encodings;"
-    front = source(work, limits, compress=compress, purge=True) + log
+    pages = source(limits, compress=compress)
+    pages += f"access_log {work}/encodings.log encodings;"
     if not keeps:
-        return outer, f"location / {{ {front} }}"
+        return outer, f"location / {{ {pages} }}"
     if arm == REUSE:
         stored = variants()
         outer += f"""
@@ -189,29 +198,23 @@ def config(arm, origin, work, limits=None):
     else:
         stored = ceiling(limits)
         outer += f"cache_turbo_zone encoded {limits.variants};"
-    # The source stores an expiry in the past for the variants: 1 is a second after 1970.
-    hop = source(work, limits, compress=compress) + "add_header X-Accel-Expires @1;"
-    outer += f"""
-        {maps()}
-        server {{
-            listen unix:{work}/source.sock;
-            location / {{ {hop} {log} }}
-        }}
-    """
     http = f"""
+        listen unix:{work}/source.sock;
         location / {{
             error_page 418 = @variants;
             if ($variant) {{ return 418; }}
-            {front}
+            {pages}
+            add_header X-Accel-Expires $hop_expires;
         }}
         location @variants {{ {stored} }}
     """
-    return outer, http
+    return outer + maps(), http
 
 
-def encodings(work):
-    """The URIs of the responses that ran an encoder, in order."""
-    path = os.path.join(work, "encodings.log")
-    with open(path) as log:
-        lines = [line.split() for line in log]
-    return [uri for _, _, consumed, uri in lines if consumed.isdigit() and int(consumed) > 0]
+def encodings(work, start=0, end=None):
+    """The URIs of the responses that ran an encoder, in order, from these bytes of the log."""
+    with open(os.path.join(work, "encodings.log"), "rb") as log:
+        log.seek(start)
+        lines = log.read(None if end is None else end - start).decode().splitlines()
+    fields = [line.split() for line in lines]
+    return [uri for _, _, consumed, uri in fields if consumed.isdigit() and int(consumed) > 0]
