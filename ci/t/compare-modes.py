@@ -23,6 +23,11 @@ clients did not keep the worker of the full server busy.
 
 Exit status: 0 holds, or nothing to judge; 1 does not hold; 2 no conclusion;
 3 an error, such as a wrong response.
+
+With --matrix no FILE is taken: the workloads and policies of compare_matrix.py are
+measured, and result.json and summary.md go to --out. Verdicts are those of
+compare_verdict.py, against the equal-work baseline of AC-54, and only on a --dedicated
+runner. The exit status is 0 for any complete run, and 3 for one that failed.
 """
 
 import argparse
@@ -42,8 +47,10 @@ import traceback
 import zlib
 from pathlib import Path
 
+import compare_matrix
+import compare_verdict
 from bench import html_page, load, pick_cpus
-from harness import MAX_RESPONSE, Nginx, gunzip, wait_for
+from harness import MAX_RESPONSE, MODULE_SO, NGINX_BIN, Nginx, gunzip, wait_for
 
 KIB = 1024
 MARGIN = 1.05
@@ -167,6 +174,8 @@ class Connection:
         header = f"Accept-Encoding: {accept}\r\n" if accept else ""
         self.sock.sendall(f"GET {path} HTTP/1.1\r\nHost: test\r\n{header}\r\n".encode())
         status = self.stream.readline(KIB)
+        # When the first byte of the response was there.
+        self.first = time.monotonic()
         if not status.startswith(b"HTTP/1.1 200 "):
             raise AssertionError(f"{path}: {status!r}")
         wire, headers = len(status), {}
@@ -220,7 +229,8 @@ def client(port, requests, first, begin, counted, end, interval):
         done = time.monotonic()
         bodies.setdefault((path, accept, coding), body)
         if start >= counted and done <= end:
-            results.append((done - start, wire))
+            fallback = coding is None and accept is not None
+            results.append((done - start, wire, connection.first - start, fallback))
 
 
 def external(*command):
@@ -293,6 +303,11 @@ def worker_times(pid):
     return int(ran), int(waited)
 
 
+def percentiles(values, name):
+    ordered = sorted(values)
+    return {f"{name}{p}": ordered[len(ordered) * p // 100] for p in (50, 95, 99)}
+
+
 def measure(pool, root, directives, requests, scenario, options, number):
     """One measurement of one configuration."""
     nginx = start_nginx(root, directives)
@@ -326,14 +341,16 @@ def measure(pool, root, directives, requests, scenario, options, number):
     results = [result for part, _ in done for result in part]
     if not results:
         raise AssertionError("no response in the time that counts; give more --seconds")
-    link = [ttlb + wire * 8 / (options.link * 1e6) for ttlb, wire in results]
+    link = [ttlb + wire * 8 / (options.link * 1e6) for ttlb, wire, _, _ in results]
     ran, waited = (now - old for old, now in zip(before, after, strict=True))
     bodies = {kind: body for _, part in done for kind, body in part.items()}
     return {
         "rps": len(results) / options.seconds,
-        "ttlb": [ttlb for ttlb, _ in results],
+        "ttlb": [ttlb for ttlb, _, _, _ in results],
+        "ttfb": [ttfb for _, _, ttfb, _ in results],
+        "fallbacks": sum(fallback for *_, fallback in results) / len(results),
         "link": statistics.median(link),
-        "bytes": statistics.fmean(wire for _, wire in results),
+        "bytes": statistics.fmean(wire for _, wire, _, _ in results),
         "cpu": ran / len(results) / 1000,
         "busy": (ran + waited) / 1e9 / options.seconds,
         "peak": peak,
@@ -396,6 +413,161 @@ def judge(results, auto):
     return 1 if 1 in verdicts else max(verdicts)
 
 
+def summarized(row):
+    """A measurement with percentiles in place of every time."""
+    times = {name: row.pop(name) for name in ("ttlb", "ttfb")}
+    for name, values in times.items():
+        row.update(percentiles(values, name))
+    return row
+
+
+def size_of(root, directives, requests):
+    """The mean response size over the whole request sequence, sent once to an idle
+    server, and the bodies. Unlike a timed window it has the same requests for every
+    policy."""
+    nginx = start_nginx(root, directives)
+    try:
+        connection = Connection(nginx.port)
+        total, bodies = 0, {}
+        for path, accept in requests:
+            coding, body, wire = connection.get(path, accept)
+            total += wire
+            bodies.setdefault((path, accept, coding), body)
+        connection.sock.close()
+    finally:
+        nginx.stop()
+    return total / len(requests), bodies
+
+
+def run_matrix(measure_one, size_one, unpack, options, selected, facts):
+    """Measures the selected cells and returns the result. A wrong or failed response
+    makes the whole run invalid: it has no figures to compare then."""
+    policies = {
+        name: {"directives": text, "sha256": compare_matrix.sha256(text.encode())}
+        for name, text in compare_matrix.POLICIES.items()
+        if name in selected["policies"]
+    }
+    keys = ("rounds", "seconds", "warm", "rate", "clients", "link")
+    result = {
+        "schema": compare_verdict.SCHEMA,
+        "status": "ok",
+        "error": None,
+        "inputs": {
+            **facts,
+            **{key: getattr(options, key) for key in keys},
+            "runner": "dedicated" if options.dedicated else "shared",
+            "seed": compare_matrix.SPLITS,
+            "tolerances": compare_verdict.TOLERANCES,
+            "policies": policies,
+            "workloads": {},
+            "load_start": load(),
+        },
+        "cells": [],
+    }
+    order = random.Random(options.order_seed)
+    result["inputs"]["order_seed"] = options.order_seed
+    try:
+        for workload in selected["workloads"]:
+            for split in selected["splits"]:
+                if split not in compare_matrix.WORKLOADS[workload][2]:
+                    continue
+                with tempfile.TemporaryDirectory(prefix="autocompress-compare-") as directory:
+                    root = Path(directory)
+                    root.chmod(0o755)
+                    requests, offers, digest = compare_matrix.corpus(root, workload, split, made)
+                    result["inputs"]["workloads"][f"{workload}/{split}"] = digest
+                    cells = {
+                        scenario: {
+                            "workload": workload,
+                            "split": split,
+                            "load": scenario,
+                            "offers": offers,
+                            "policies": {name: [] for name in policies},
+                            "codings": {name: [] for name in policies},
+                        }
+                        for scenario in (QUIET, FULL)
+                    }
+                    runs = [(name, scenario) for name in policies for scenario in (QUIET, FULL)]
+                    checked = {name: set() for name in policies}
+                    sizes = {}
+                    for name in policies:
+                        sizes[name], bodies = size_one(root, policies[name]["directives"], requests)
+                        check(bodies, root, unpack, set())
+                    for cell in cells.values():
+                        cell["size"] = sizes
+                    for number in range(options.rounds):
+                        for name, scenario in order.sample(runs, len(runs)):
+                            row, bodies = measure_one(
+                                root,
+                                policies[name]["directives"],
+                                requests,
+                                scenario,
+                                number,
+                            )
+                            check(bodies, root, unpack, checked[name])
+                            cells[scenario]["policies"][name].append(summarized(row))
+                            cells[scenario]["codings"][name] = sorted(
+                                {*cells[scenario]["codings"][name]}
+                                | {coding for _, _, coding in bodies if coding}
+                            )
+                    result["cells"] += cells.values()
+    except Exception as error:
+        traceback.print_exc()
+        result["status"] = "invalid"
+        result["error"] = f"{type(error).__name__}: {error}"
+        result["cells"] = []
+    result["inputs"]["load_end"] = load()
+    return compare_verdict.judge(result)
+
+
+def write_result(result, out):
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "result.json").write_text(json.dumps(result, indent=1) + "\n")
+    text = compare_verdict.markdown(result)
+    (out / "summary.md").write_text(text)
+    print(text)
+    return 0 if result["status"] == "ok" else 3
+
+
+def matrix(options, parser):
+    selected = {
+        "workloads": list(compare_matrix.WORKLOADS),
+        "policies": list(compare_matrix.POLICIES),
+        "splits": list(compare_matrix.SPLITS),
+    }
+    if options.matrix == "smoke":
+        selected.update(compare_matrix.SMOKE)
+    for key, given, known in (
+        ("workloads", options.workload, compare_matrix.WORKLOADS),
+        ("policies", options.policy, compare_matrix.POLICIES),
+    ):
+        if given:
+            if unknown := set(given) - set(known):
+                parser.error(f"no such {key}: {', '.join(sorted(unknown))}")
+            selected[key] = given
+    pin(options)
+    facts = compare_matrix.inputs(NGINX_BIN, MODULE_SO, options.worker_cpu)
+    with multiprocessing.get_context("fork").Pool(options.clients) as pool:
+
+        def measure_one(root, directives, requests, scenario, number):
+            return measure(pool, root, directives, requests, scenario, options, number)
+
+        result = run_matrix(measure_one, size_of, decoders(), options, selected, facts)
+    return write_result(result, options.out)
+
+
+def pin(options):
+    """Gives the worker a core of its own, which the clients do not use."""
+    options.worker_cpu, _ = pick_cpus()
+    siblings = Path(
+        f"/sys/devices/system/cpu/cpu{options.worker_cpu}/topology/thread_siblings_list"
+    ).read_text()
+    # Such as "0,16" or "0-1".
+    ends = [[int(cpu) for cpu in part.split("-")] for part in siblings.split(",")]
+    own = {cpu for part in ends for cpu in range(part[0], part[-1] + 1)}
+    os.sched_setaffinity(0, os.sched_getaffinity(0) - own)
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         # Not 2, which is "no conclusion".
@@ -413,7 +585,21 @@ def main():
     parser.add_argument("--rate", type=float, default=100, help="requests/s, quiet server")
     parser.add_argument("--clients", type=int, default=6, help="connections, full server")
     parser.add_argument("--link", type=float, default=50, help="Mbit/s of each client")
+    parser.add_argument("--matrix", choices=("smoke", "full"), help="the extended matrix")
+    parser.add_argument("--out", type=Path, help="directory for result.json and summary.md")
+    parser.add_argument("--dedicated", action="store_true", help="no other load on this host")
+    parser.add_argument("--order-seed", type=int, default=0, help="round order, --matrix")
+    parser.add_argument("--workload", action="append", help="only this one, --matrix")
+    parser.add_argument("--policy", action="append", help="only this one, --matrix")
     options = parser.parse_args()
+    if options.matrix:
+        if options.files or options.auto or not options.out:
+            parser.error("--matrix takes --out, and no FILE or --auto")
+        if options.rounds < 2 or options.clients < 1:
+            parser.error("--rounds must be 2 or more, --clients 1 or more")
+        if min(options.seconds, options.rate, options.link) <= 0 or options.warm < 0:
+            parser.error("--seconds, --rate and --link must be more than 0, --warm not less")
+        return matrix(options, parser)
     files = options.files + ([options.auto] if options.auto else [])
     names = [file.stem for file in files]
     if not files or len(set(names)) != len(names):
@@ -426,14 +612,7 @@ def main():
         parser.error("--seconds, --rate and --link must be more than 0, --warm not less")
     directives = {file.stem: file.read_text() for file in files}
 
-    options.worker_cpu, _ = pick_cpus()
-    siblings = Path(
-        f"/sys/devices/system/cpu/cpu{options.worker_cpu}/topology/thread_siblings_list"
-    ).read_text()
-    # Such as "0,16" or "0-1".
-    ends = [[int(cpu) for cpu in part.split("-")] for part in siblings.split(",")]
-    own = {cpu for part in ends for cpu in range(part[0], part[-1] + 1)}
-    os.sched_setaffinity(0, os.sched_getaffinity(0) - own)
+    pin(options)
     print(
         f"{options.rounds} rounds of {options.seconds} s after {options.warm} s, worker on"
         f" CPU {options.worker_cpu}, link {options.link} Mbit/s, load {load()}"

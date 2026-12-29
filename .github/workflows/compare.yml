@@ -1,0 +1,62 @@
+name: Compression benchmark
+
+# The extended comparison matrix of ci/t/compare-modes.py, monthly and by hand. It
+# runs on GitHub's runners, so it takes nothing from the self-hosted runners of the
+# required checks. A shared runner gives measurements, but no performance verdict:
+# only the output sizes are certain there. The result is the artifact compare-result.
+
+on:
+  schedule:
+    - cron: "30 4 20 * *"
+  workflow_dispatch:
+    inputs:
+      nginx:
+        description: Server to measure
+        type: choice
+        default: mainline
+        options:
+          - mainline
+          - stable
+          - angie
+      rounds:
+        description: Rounds per case; fewer than 5 give no verdict
+        type: number
+        default: 5
+
+concurrency:
+  group: compression-benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Comparison matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      NGINX: ${{ inputs.nginx || 'mainline' }}
+      ROUNDS: ${{ inputs.rounds || 5 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./ci/tools/install-tools.sh packages stable
+      - run: ./ci/run.sh build
+      - name: Measure
+        shell: bash
+        run: |
+          source ci/tools/env.sh
+          export NGINX_BIN MODULE_SO
+          python3 ci/t/compare-modes.py --matrix full --out compare-result --rounds "$ROUNDS"
+      - name: Show the tables
+        if: ${{ !cancelled() }}
+        run: test ! -f compare-result/summary.md || cat compare-result/summary.md >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: compare-result
+          path: compare-result
+          if-no-files-found: error
+          retention-days: 90

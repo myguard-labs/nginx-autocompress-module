@@ -1,0 +1,167 @@
+"""The workloads, policies and reproduction inputs of "compare-modes.py --matrix"."""
+
+import hashlib
+import os
+import platform
+import random
+import subprocess
+import zlib
+from pathlib import Path
+
+from compare_verdict import BASELINE, CONTROL
+
+KIB = 1024
+# Raise it when the bytes of a corpus or the request sequence change.
+CORPUS_VERSION = 1
+REQUESTS = 500
+# The explore corpus and the held-out one, which confirms a recommendation.
+SPLITS = {"explore": 0, "holdout": 1}
+# Sizes spanning the classes of the module's decision table, and one below any threshold.
+SIZES = {16: 2, 512: 3, 1 * KIB: 20, 4 * KIB: 30, 16 * KIB: 25, 64 * KIB: 15, 256 * KIB: 5}
+
+OFFERS = {
+    "mixed": {
+        "gzip, deflate, br, zstd": 70,
+        "gzip, deflate": 15,
+        "gzip": 5,
+        "deflate": 3,
+        "gzip;q=0.5, br": 3,
+        None: 4,
+    },
+    "gzip": {"gzip": 1},
+    "br-gzip": {"br, gzip": 1},
+    "zstd-gzip": {"zstd, gzip": 1},
+}
+
+# name: types with their shares, offer, splits.
+WORKLOADS = {
+    "json": ({"json": 1}, "mixed", ("explore", "holdout")),
+    "html": ({"html": 1}, "mixed", ("explore", "holdout")),
+    "jscss": ({"js": 3, "css": 2}, "mixed", ("explore", "holdout")),
+    "media": ({"svg": 1, "png": 1, "txt": 1}, "mixed", ("explore", "holdout")),
+    "json-gzip": ({"json": 1}, "gzip", ("explore",)),
+    "json-br-gzip": ({"json": 1}, "br-gzip", ("explore",)),
+    "json-zstd-gzip": ({"json": 1}, "zstd-gzip", ("explore",)),
+}
+
+_TYPES = "text/css text/plain application/javascript application/json image/svg+xml"
+_GZIP = "gzip on; gzip_comp_level {};"
+
+
+def _auto(codings="", prefer=""):
+    words = ["autocompress on;"]
+    if codings:
+        words.append(f"autocompress_codings {codings};")
+    if prefer:
+        words.append(f"autocompress_prefer {prefer};")
+    return " ".join(words)
+
+
+def _fixed(name, directive, level):
+    """A fixed level of zstd or Brotli, with the same gzip fallback as the baseline."""
+    return (
+        f"{directive} on; {directive}_comp_level {level}; {directive}_types {_TYPES};"
+        f" {_GZIP.format(1)}"
+    )
+
+
+POLICIES = {
+    CONTROL: "gzip off;",
+    "auto-balanced": _auto(prefer="balanced"),
+    "auto-smaller": _auto(prefer="smaller"),
+    "auto-faster": _auto(prefer="faster"),
+    "auto-gzip": _auto("gzip"),
+    "auto-br-gzip": _auto("br gzip"),
+    "auto-zstd-gzip": _auto("zstd gzip"),
+    "gzip1": _GZIP.format(1),
+    "gzip6": _GZIP.format(6),
+    **{f"br{n}-gzip1": _fixed("br", "brotli", n) for n in (3, 5, 8)},
+    **{f"zstd{n}-gzip1": _fixed("zstd", "zstd", n) for n in (1, 3, 6)},
+}
+
+# The smallest run that goes through every part. No verdict can come from it.
+SMOKE = {"workloads": ["json"], "policies": [BASELINE, "auto-balanced"], "splits": ["explore"]}
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def corpus(root, workload, split, made):
+    """Writes the files of a workload and returns the requests, the offers and the hash."""
+    types, offer, _ = WORKLOADS[workload]
+    rng = random.Random(SPLITS[split])
+    digest = hashlib.sha256(f"{CORPUS_VERSION} {workload} {split}".encode())
+    for kind in types:
+        for size in SIZES:
+            body = made(kind, size, rng)
+            (root / f"{size}.{kind}").write_bytes(body)
+            digest.update(sha256(body).encode())
+
+    def draw(weights):
+        return rng.choices(list(weights), list(weights.values()), k=REQUESTS)
+
+    paths = [f"/{size}.{kind}" for size, kind in zip(draw(SIZES), draw(types), strict=True)]
+    accepts = draw(OFFERS[offer])
+    requests = list(zip(paths, accepts, strict=True))
+    digest.update(repr(requests).encode())
+    return requests, sorted(OFFERS[offer], key=str), digest.hexdigest()
+
+
+def output(*command):
+    """The first line a command says, or "unknown"."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+    except OSError:
+        return "unknown"
+    lines = (done.stdout or done.stderr).strip().splitlines()
+    return lines[0] if done.returncode == 0 and lines else "unknown"
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return "unknown"
+
+
+def inputs(nginx, module, worker_cpu):
+    """What is needed to run the same again."""
+    cpuinfo = read("/proc/cpuinfo").splitlines()
+    model = next((line.split(":", 1)[1].strip() for line in cpuinfo if "model name" in line), "")
+    governor = read(f"/sys/devices/system/cpu/cpu{worker_cpu}/cpufreq/scaling_governor")
+    root = str(Path(__file__).resolve().parents[2])
+    git = ("git", "-c", f"safe.directory={root}", "-C", root)
+    try:
+        status = subprocess.run(
+            (*git, "status", "--porcelain", "--untracked-files=no"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+        dirty = bool(status.strip())
+    except (OSError, subprocess.SubprocessError):
+        dirty = None
+    return {
+        "commit": os.environ.get("GITHUB_SHA") or output(*git, "rev-parse", "HEAD"),
+        # Whether tracked files differed from that commit; None if git cannot say.
+        "dirty": dirty,
+        "server": output(nginx, "-v"),
+        "module_sha256": sha256(Path(module).read_bytes()),
+        "rustc": output("rustc", "--version"),
+        "zstd": output("zstd", "--version"),
+        "brotli": output("brotli", "--version"),
+        "zlib": zlib.ZLIB_RUNTIME_VERSION,
+        "python": platform.python_version(),
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "cpu_model": model or "unknown",
+        "cpus": len(os.sched_getaffinity(0)),
+        "cpu_quota": read("/sys/fs/cgroup/cpu.max"),
+        "governor": governor,
+        "worker_cpu": worker_cpu,
+        "corpus_version": CORPUS_VERSION,
+        "protocol": "http/1.1",
+        "shaping": "none; time over the link is modeled",
+    }

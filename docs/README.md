@@ -659,6 +659,7 @@ establishes a particular behavior.
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
 | The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
+| Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 `test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
@@ -687,6 +688,24 @@ count, host conditions and the modeled link speed. Allow the worker controller t
 sustained load. See the [64 KiB comparison and local load trial](#what-the-measurements-show) for the context
 of the figures in this guide.
 
+#### Comparison matrix
+
+`ci/t/compare-modes.py --matrix full --out DIR` measures the policies in `ci/t/compare_matrix.py` (automatic
+modes, fixed gzip, Brotli and zstd levels, and a compression-free control) over JSON, HTML, JS/CSS and other
+fixtures, on a quiet and a full server, over HTTP/1.1. Time over the link is modeled. It writes `result.json`
+(figures per round and the inputs to run it again) and `summary.md`. `--matrix smoke` is a run of seconds.
+The [Compression benchmark](../.github/workflows/compare.yml) workflow runs the full set monthly and by hand.
+
+A performance verdict compares each policy with zstd 3 with a gzip 1 fallback. There is none if a response
+did not decode, the baseline is not that one or did not send the codings, the worker of the full server was
+under 90% busy or the quiet server got under 90% of the requests, the rounds spread more than 10% or their
+differences span the 5% margin, there are fewer than five rounds, or the host is not named `--dedicated`.
+GitHub's runners are shared, so the scheduled run gives measurements and output sizes only. A recommendation
+says whether the held-out fixtures confirm it, and none of them changes a default.
+
+Not measured yet: HTTP/2 and HTTP/3, bandwidth shaping, burst and recovery, `dcz`, unknown-length streaming,
+precompressed files, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
+
 ### CI and releases
 
 | Where | What runs |
@@ -694,6 +713,7 @@ of the figures in this guide.
 | Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
 | Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
+| Monthly on the 20th and on demand | `compare.yml` measures the comparison matrix and keeps the result as an artifact. It is not a required check. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 

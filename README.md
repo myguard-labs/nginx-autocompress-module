@@ -10,6 +10,7 @@
 
 See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
 [CI Deep](.github/workflows/ci-deep.yml), [CodeQL](.github/workflows/codeql.yml),
+[Compression benchmark](.github/workflows/compare.yml),
 [Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
 [Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
 
