@@ -2,7 +2,8 @@
 # The module may export only ngx_* symbols, must not import any function of zlib, libzstd
 # or Brotli, and must carry native zlib-ng (zng_*), not the compat names. It has the
 # decoders of libzstd and Brotli for "autocompress_decompress", but not those for the
-# formats of libzstd before 1.0: a response from an upstream must not reach them.
+# formats of libzstd before 1.0: a response from an upstream must not reach them. So this is
+# for a module with the default features: one without "zstd" or "brotli" lacks a decoder.
 # It does not have the directive of the tests, src/forced.rs. Without an argument it checks
 # what "ci/run.sh build" made, and needs the module with the directive in testing/ too, to
 # show that the search finds it. With a path that module may be missing, and it says so.

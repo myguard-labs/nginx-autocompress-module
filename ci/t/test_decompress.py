@@ -499,18 +499,23 @@ class Body(Case):
             with self.subTest(coding=coding):
                 sock = connect(self.nginx.port, f"/steps/{coding}", {"Accept-Encoding": "gzip"})
                 with sock:
-                    raw = read_until(sock, HEADERS_END)
+                    # Less than the upstream waits for go_on(), after which it gives up.
+                    sock.settimeout(10)
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    self.assertIsNone(response.getheader("content-encoding"))
                     for piece in PIECES:
                         steps.go_on()
-                        got = 0
-                        while got < len(piece):
-                            part = sock.recv(1 << 16)
-                            self.assertTrue(part, "the response ended")
-                            got += len(part)
-                            raw += part
+                        got = b""
+                        # Only the body counts, not what is around each chunk of it.
+                        while len(got) < len(piece):
+                            data = response.read1(1 << 16)
+                            self.assertTrue(data, "the response ended")
+                            got += data
+                        self.assertEqual(got, piece)
                     steps.go_on()
-                    raw += read_all(sock)
-                self.expect_plain(Response(raw), b"".join(PIECES))
+                    self.assertEqual(response.read(), b"")
 
     def test_low_latency(self):
         """The upstream asks for low latency: each piece is unpacked, compressed in gzip and
@@ -789,7 +794,8 @@ class Cached(Case):
     proxy_cache_path cache keys_zone=pages:1m;
     map $status $digest { 200 "sha-256=:AAAA:"; }
     """
-    CACHE = "proxy_cache pages; add_header X-Cache $upstream_cache_status;"
+    # With sendfile, nginx leaves a page of the cache on the disk if no filter asks for its bytes.
+    CACHE = "sendfile on; proxy_cache pages; add_header X-Cache $upstream_cache_status;"
     PLACES = ("only", "again", "legacy")
     ROUTES = {
         **dict.fromkeys((*PLACES, "without", "ruled", "guarded"), kept),
