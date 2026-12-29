@@ -89,6 +89,7 @@ SHORTLIST = [CONTROL, BASELINE, "auto-balanced", "auto-smaller", "auto-faster", 
 DIMENSIONS = {
     "sizes": {},
     "http2": {"workloads": ["json", "html"], "policies": SHORTLIST},
+    "stream": {"workloads": ["json", "html"], "policies": SHORTLIST},
 }
 RECORDS_POLICY = "auto-balanced"
 

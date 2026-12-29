@@ -711,9 +711,11 @@ under full load is "does not hold" on either set of fixtures is not recommended 
   NDJSON records over HTTP/1.1 and HTTP/2, each sent only after the client decoded the one before, and writes
   `records` in `result.json`: the time to the first record, from record to record and from the upstream to the
   client, without a verdict. It needs the Python package `hpack`.
+- `stream`: the shortlist on responses of unknown length. A small upstream sends each fixture chunked, and nginx
+  proxies it unbuffered; a response with a length makes the run invalid. The upstream is a Python program, so
+  under full load it can be the limit, and then there is no verdict.
 
-Not measured yet: HTTP/3, bandwidth shaping, burst and recovery, `dcz`, unknown-length streaming under load,
-precompressed files, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
+Not measured yet: HTTP/3, bandwidth shaping, burst and recovery, `dcz`, precompressed files, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
 
 ### CI and releases
 

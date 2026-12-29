@@ -12,6 +12,7 @@ import statistics
 import struct
 import threading
 import time
+from pathlib import Path
 
 from codings import decoder
 from harness import MAX_RESPONSE, Upstream
@@ -313,6 +314,45 @@ def measure_records(port, records, policy, rounds, fetch=None):
             row["record_latency_ms"], row["record_latency_median_ms"] = timing(latency)
             rows.append(row)
     return rows
+
+
+# Bytes of each chunk of a proxied file.
+CHUNK = 4096
+# Those of the server block of compare-modes.py, which the policies compress.
+CONTENT_TYPES = {
+    "html": "text/html",
+    "json": "application/json",
+    "js": "application/javascript",
+    "css": "text/css",
+    "svg": "image/svg+xml",
+    "txt": "text/plain",
+    "png": "image/png",
+}
+
+
+def file_route(request):
+    """Answers /file/NAME with the file of the directory in X-Root, chunked."""
+    name = request.argument
+    body = (Path(request.headers["X-Root"]) / name).read_bytes()
+    # Otherwise the end of a response can wait for an acknowledgment.
+    request.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    kind = CONTENT_TYPES[name.rpartition(".")[2]]
+    request.start(headers={"Transfer-Encoding": "chunked", "Content-Type": kind})
+    for at in range(0, len(body), CHUNK):
+        request.chunk(body[at : at + CHUNK])
+    request.chunk(b"")
+
+
+def files_upstream(add_cleanup):
+    return Upstream({"file": file_route}, add_cleanup)
+
+
+def proxied(port):
+    """The directives that have every response come from that upstream, as it arrives."""
+    return (
+        f"location / {{ proxy_pass http://127.0.0.1:{port}/file/; proxy_buffering off;"
+        " proxy_http_version 1.1; proxy_set_header X-Root $document_root; }\n"
+    )
 
 
 def upstream(records, add_cleanup):

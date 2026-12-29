@@ -28,11 +28,13 @@ With --matrix no FILE is taken: the workloads and policies of compare_matrix.py 
 measured, and result.json and summary.md go to --out. Verdicts are those of
 compare_verdict.py, against the equal-work baseline of AC-54, and only on a --dedicated
 runner. --dimension sizes is the response sizes over HTTP/1.1, http2 the shortlisted
-policies with several streams of a connection, and the latency of streamed records.
+policies with several streams of a connection, and the latency of streamed records, and
+stream the shortlisted policies on proxied responses that have no length.
  The exit status is 0 for any complete run, and 3 for one that failed.
 """
 
 import argparse
+import contextlib
 import json
 import multiprocessing
 import os
@@ -191,7 +193,8 @@ class Connection:
             name, _, value = line.decode("latin-1").partition(":")
             headers[name.lower()] = value.strip()
         wire += 2
-        if headers.get("transfer-encoding") == "chunked":
+        self.chunked = headers.get("transfer-encoding") == "chunked"
+        if self.chunked:
             parts, total = [], 0
             while True:
                 line = self.stream.readline(KIB)
@@ -211,6 +214,16 @@ class Connection:
             body = self.exactly(int(headers["content-length"]))
             wire += len(body)
         return headers.get("content-encoding"), body, wire
+
+
+class Unlengthed(Connection):
+    """A connection that refuses a response with a length, for --dimension stream."""
+
+    def get(self, path, accept):
+        found = super().get(path, accept)
+        if not self.chunked:
+            raise AssertionError(f"{path}: the response has a length")
+        return found
 
 
 def client(port, requests, first, begin, counted, end, interval):
@@ -583,6 +596,17 @@ def write_result(result, out):
     return 0 if result["status"] == "ok" else 3
 
 
+@contextlib.contextmanager
+def closing():
+    """A list of functions, which are all called at the end."""
+    cleanup = []
+    try:
+        yield cleanup
+    finally:
+        for stop in cleanup:
+            stop()
+
+
 def matrix(options, parser):
     selected = {
         "workloads": list(compare_matrix.WORKLOADS),
@@ -607,7 +631,12 @@ def matrix(options, parser):
     if options.dimension == "http2":
         send, connect, more = compare_streams.client, compare_streams.Connection, HTTP2
         facts.update(protocol="h2", streams=compare_streams.STREAMS)
-    with multiprocessing.get_context("fork").Pool(options.clients) as pool:
+    with multiprocessing.get_context("fork").Pool(options.clients) as pool, closing() as cleanup:
+        if options.dimension == "stream":
+            # Started after the clients forked: it has threads.
+            origin = compare_streams.files_upstream(cleanup.append)
+            connect, more = Unlengthed, compare_streams.proxied(origin.port)
+            facts.update(length="unknown", upstream_chunk=compare_streams.CHUNK)
 
         def measure_one(root, directives, requests, scenario, number):
             return measure(pool, root, directives, requests, scenario, options, number, send, more)

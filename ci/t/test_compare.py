@@ -4,6 +4,7 @@ figures are made up, and the run of the failed decoding has a measurement of its
 import argparse
 import contextlib
 import gzip
+import http.client
 import io
 import os
 import runpy
@@ -316,6 +317,45 @@ class Http2Client(unittest.TestCase):
         ):
             with self.subTest(why), self.assertRaisesRegex(AssertionError, why):
                 self.get(*frames, **headers)
+
+
+class Unlengthed(unittest.TestCase):
+    def test_only_responses_without_length(self):
+        def lengthed(request):
+            request.reply(b"abc")
+
+        cleanup = []
+        origin = compare_streams.Upstream(
+            {"chunked": lambda request: request.chunks([b"ab", b"c"]), "lengthed": lengthed},
+            cleanup.append,
+        )
+        try:
+            connection = modes["Unlengthed"](origin.port)
+            self.assertEqual(connection.get("/chunked", None)[1], b"abc")
+            with self.assertRaisesRegex(AssertionError, "has a length"):
+                connection.get("/lengthed", None)
+            connection.sock.close()
+        finally:
+            for stop in cleanup:
+                stop()
+
+    def test_the_upstream_of_files(self):
+        cleanup = []
+        origin = compare_streams.files_upstream(cleanup.append)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                body = bytes(range(256)) * 40
+                (Path(directory) / "a.json").write_bytes(body)
+                connection = http.client.HTTPConnection("127.0.0.1", origin.port, timeout=30)
+                connection.request("GET", "/file/a.json", headers={"X-Root": directory})
+                found = connection.getresponse()
+                self.assertEqual(found.read(), body)
+                self.assertEqual(found.getheader("Transfer-Encoding"), "chunked")
+                self.assertEqual(found.getheader("Content-Type"), "application/json")
+                connection.close()
+        finally:
+            for stop in cleanup:
+                stop()
 
 
 class Records(unittest.TestCase):
