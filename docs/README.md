@@ -298,6 +298,44 @@ cannot detect a dictionary whose ID was omitted. It does not validate the compre
 later data frames in a concatenated file. Prepare and validate the sidecars when publishing them.
 [HTTP zstd window sizing](https://www.rfc-editor.org/rfc/rfc9659.html#section-3)
 
+#### Writing the sidecars at deploy time
+
+`tools/precompress.py` writes `.br`, `.zst` and `.gz` files for every regular file of a tree. It needs
+Python 3.11 or later and the `brotli`, `zstd` and `gzip` programs.
+
+```sh
+tools/precompress.py /srv/www/assets
+tools/precompress.py --check /srv/www/assets
+```
+
+Point it at a tree of static assets only. Every regular file is a source, and the location rules that
+guard a script or a hidden file by its name may not match the name of its sidecar: nginx would then send
+what that file holds.
+
+The levels are Brotli 11 with a 4 MiB window, zstd 19 on one thread and gzip 9. The same input and the
+same program versions give the same bytes. Each sidecar takes the modification time, the permission bits
+and the POSIX access control list of its source, and the group where the group bits differ from those
+for others. Run as root, the command also gives each one the owner of the source. Another user cannot,
+so the sidecars of a source that only its owner may read are then readable to the deploying user alone.
+Each sidecar is decoded and compared with the source, and then replaces the old one by a rename. A
+variant that is not smaller than the source gets no file. Names that end in `.br`, `.zst` or `.gz` are
+never treated as sources. Symlinks in the tree are not followed. If a source is a symlink, it gets no
+sidecars.
+
+`.precompress.json` in the tree records the source, encoder and sidecar hashes. A sidecar is the command's
+own only while its bytes match that record. The command never replaces or removes any other sidecar. It
+reports one that does not decode to its source. Keep the record with the tree, or the sidecars count as
+somebody else's. It lists file names, so only its owner can read it. If nginx runs as that user, deny
+access to it, or keep it elsewhere with `--manifest PATH`. The command refuses a record that belongs to
+neither the running user nor root: run it as the same user every time.
+
+Use one manifest for each tree. A run that is killed can leave `.precompress.<hex>.tmp` files: the next
+run reports them, and you can remove them. Do not change the tree during a run: the command reports a
+source or sidecar that it sees changed, but its lock does not hold off other programs.
+
+`--check` writes nothing. In either mode, exit status 1 means that a sidecar is stale or missing, and 2
+means that the command could not do its work. Run one command at a time on a tree.
+
 ### Configuration
 
 #### Adaptive recipe
@@ -539,6 +577,7 @@ establishes a particular behavior.
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
+| `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
 | Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |

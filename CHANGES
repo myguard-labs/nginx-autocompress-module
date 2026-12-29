@@ -46,6 +46,11 @@ Changes with nginx-autocompress-module
        weights in Accept-Encoding. A .zst file that needs a window over 8 MB,
        or a dictionary, is not sent.
 
+    *) Feature: "tools/precompress.py" writes the .br, .zst and .gz files for
+       these directives when a site is deployed, and "--check" fails if one is
+       stale or missing. It does not touch files that it did not write. The
+       README has the details.
+
     *) Feature: the "autocompress_memory" directive limits the memory of all
        compressors of a worker, 64m by default. With "autocompress on",
        above three quarters of the budget the module looks for a lighter
