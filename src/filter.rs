@@ -478,6 +478,15 @@ impl Charge {
     }
 }
 
+/// The time for a budget, in milliseconds.
+fn budget_clock(conf: &LocConf) -> usize {
+    match conf.forced().clock {
+        Some(clock) => clock as usize,
+        // SAFETY: nginx's event loop sets it, on this thread.
+        None => unsafe { ngx_current_msec },
+    }
+}
+
 /// The CPU budget of the server of this request, if it has one.
 ///
 /// # Safety
@@ -489,15 +498,6 @@ unsafe fn cpu_budget<'a>(r: *mut ngx_http_request_t) -> Option<&'a Budget> {
         &*(*(*r).srv_conf.add(index)).cast::<SrvConf>()
     };
     conf.budget.is_set().then_some(&conf.budget)
-}
-
-/// The time for a budget, in milliseconds.
-fn budget_clock(conf: &LocConf) -> usize {
-    match conf.forced().clock {
-        Some(clock) => clock as usize,
-        // SAFETY: nginx's event loop sets it, on this thread.
-        None => unsafe { ngx_current_msec },
-    }
 }
 
 /// Whether the location may evaluate a bypass for a locally generated 304.
@@ -1918,12 +1918,13 @@ impl Ctx {
                 total: (0, 0),
                 facts: &raw mut (*shared).facts,
             };
+            let cheaper = plan.charge.is_some_and(|charge| charge.cheaper);
             let facts = Facts {
                 coding: plan.coding,
                 dcz: plan.kind.wrapper == Wrapper::Dcz,
                 level: None,
                 step,
-                cheaper: plan.charge.is_some_and(|charge| charge.cheaper),
+                cheaper,
                 sizes: (0, 0),
             };
             shared.write(Shared { ctx, facts });
