@@ -579,6 +579,15 @@ def main():
         if not here and not (PROFILE == "quick" and scenario in FULL_ONLY):
             problems.append(f"scenario {scenario}: no part of this profile runs it")
 
+    # ci/run.sh fails its test stage without this count, see stage_test there.
+    if ran := os.environ.get("MATRIX_RAN"):
+        passed = {
+            scenario
+            for scenario, name, _, _ in CASES
+            if name in selected and result.outcomes.get(selected[name].id()) == "pass"
+        }
+        Path(ran).write_text(f"{len(passed)}\n")
+
     for problem in sorted(set(problems)):
         print(f"matrix problem: {problem}", file=sys.stderr)
     print(f"matrix: {len(SCENARIOS)} scenarios, {len(CASES)} cases, {len(selected)} run here")

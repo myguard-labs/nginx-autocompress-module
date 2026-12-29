@@ -658,6 +658,7 @@ establishes a particular behavior.
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
 | The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
+| The test stage fails when the settings matrix does not run, without a server build | `test_matrix_ran.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
 | Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
@@ -666,6 +667,10 @@ establishes a particular behavior.
 test no longer loads or is marked to skip, or a case did not run. With `TEST_PROFILE=quick` it runs only its
 own cases and prints which part of `ci/run.sh` runs the others. The full profile runs those too, so it needs
 the filter modules of `ci/tools/build-filter.sh zstd brotli incompatible incompatible-order`.
+
+The matrix cannot report that nothing runs it, so the test stage of `ci/run.sh` does, in both profiles: the
+matrix writes how many scenarios passed a case to `.build/matrix-ran`, and the stage fails without a number
+above zero there.
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
 controls with deliberately incorrect encoders. Unit tests also cover weight parsing, modeled choice ordering,
