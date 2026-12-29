@@ -104,12 +104,15 @@ fn built_in(coding: Coding) -> bool {
     }
 }
 
-/// The plain codings of a location, preferred first, and whether it offers dcz.
+/// The plain codings of a location, preferred first, and whether it offers dcz and dcb.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Codings {
     list: [Coding; Coding::ALL.len()],
     len: usize,
     dcz: bool,
+    dcb: bool,
+    /// Whether dcb goes first for a client that likes dcz as much.
+    dcb_first: bool,
 }
 
 impl Codings {
@@ -117,12 +120,16 @@ impl Codings {
         list: [Coding::Gzip; Coding::ALL.len()],
         len: 0,
         dcz: false,
+        dcb: false,
+        dcb_first: false,
     };
 
     const ALL: Self = Self {
         list: Coding::ALL,
         len: Coding::ALL.len(),
         dcz: true,
+        dcb: true,
+        dcb_first: false,
     };
 
     fn as_slice(&self) -> &[Coding] {
@@ -389,6 +396,11 @@ unsafe extern "C" fn set_autocompress(
     }
 }
 
+/// Whether dcb is there: the directives for dictionaries are those for zstd.
+fn has_dcb() -> bool {
+    built_in(Coding::Br) && built_in(Coding::Zstd)
+}
+
 /// `autocompress_codings all [-<coding> ...] | <coding> ... [-dcz]`.
 unsafe extern "C" fn set_codings(
     cf: *mut ngx_conf_t,
@@ -449,18 +461,27 @@ fn parse_codings(values: &[ngx_str_t]) -> Result<Codings, (&ngx_str_t, &'static 
             }
             continue;
         }
-        let Some(coding) = Coding::ALL
+        let coding = Coding::ALL
             .into_iter()
-            .find(|coding| name.eq_ignore_ascii_case(coding.name().as_bytes()))
-        else {
+            .find(|coding| name.eq_ignore_ascii_case(coding.name().as_bytes()));
+        if coding.is_none() && !name.eq_ignore_ascii_case(b"dcb") {
             return Err((value, "is unknown"));
-        };
+        }
         if exclude && !all {
             return Err((value, "may be excluded only after \"all\""));
         }
-        if !exclude && !built_in(coding) {
+        if !exclude && !coding.map_or(has_dcb(), built_in) {
             return Err((value, "is not built in"));
         }
+        let Some(coding) = coding else {
+            if codings.dcb {
+                return Err((value, "is there twice"));
+            }
+            codings.dcb = true;
+            // "zstd" stands for dcz too.
+            codings.dcb_first = !codings.dcz && !codings.as_slice().contains(&Coding::Zstd);
+            continue;
+        };
         if codings.as_slice().contains(&coding) {
             return Err((value, "is there twice"));
         }
@@ -470,6 +491,8 @@ fn parse_codings(values: &[ngx_str_t]) -> Result<Codings, (&ngx_str_t, &'static 
     if all {
         let mut allowed = Codings {
             dcz: !codings.dcz,
+            // Lists from before dcb say "-br" for no Brotli and "-dcz" for no dictionaries.
+            dcb: !codings.dcb && !codings.dcz && !codings.as_slice().contains(&Coding::Br),
             ..Codings::NONE
         };
         for coding in Coding::ALL {
@@ -488,7 +511,8 @@ fn parse_codings(values: &[ngx_str_t]) -> Result<Codings, (&ngx_str_t, &'static 
             return Err((value, "requires \"zstd\" in an allowlist"));
         }
     } else {
-        // Old allowlists with zstd also offered eligible dictionary compression.
+        // Old allowlists with zstd also offered eligible dictionary compression. They did not
+        // offer dcb, so that has to be named.
         codings.dcz |= zstd;
     }
     Ok(codings)
@@ -732,14 +756,17 @@ impl Directives {
     fn offered(&self, old: &Settings, [brotli, zstd]: [bool; 2]) -> Codings {
         let allowed = self.codings.unwrap_or(Codings::ALL);
         let zstd_out = self.zstd_out || (old.zstd.elsewhere && !zstd);
+        let brotli_out = self.brotli_out || (old.brotli.elsewhere && !brotli);
         let mut codings = Codings {
             dcz: allowed.dcz && built_in(Coding::Zstd) && !zstd_out,
+            dcb: allowed.dcb && has_dcb() && !brotli_out,
+            dcb_first: allowed.dcb_first,
             ..Codings::NONE
         };
         for &coding in allowed.as_slice() {
             let out = match coding {
                 Coding::Zstd => zstd_out,
-                Coding::Br => self.brotli_out || (old.brotli.elsewhere && !brotli),
+                Coding::Br => brotli_out,
                 Coding::Gzip | Coding::Deflate => false,
             };
             if built_in(coding) && !out {
@@ -776,6 +803,7 @@ impl MainConf {
             let mut limits = choose::Settings {
                 codings: codings.as_slice(),
                 dcz: codings.dcz,
+                dcb: codings.dcb,
                 prefer,
                 ..choose::Settings::default()
             };
@@ -912,10 +940,12 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
                 let prefer = conf.own.prefer.unwrap_or(Prefer::Balanced);
                 let filters = legacy::recognized_filters(cf);
                 let codings = conf.own.offered(old, filters);
-                let plain = codings.as_slice().contains(&Coding::Zstd);
-                // Plain zstd already supplies the table's row for dictionary levels.
+                let plain = |coding| codings.as_slice().contains(&coding);
+                // The plain coding already supplies the table's row for dictionary levels.
                 let table_codings = Codings {
-                    dcz: codings.dcz && !plain,
+                    dcz: codings.dcz && !plain(Coding::Zstd),
+                    dcb: codings.dcb && !plain(Coding::Br),
+                    dcb_first: false,
                     ..codings
                 };
                 let settings = (table_codings, prefer, conf.forced().level);
@@ -924,8 +954,7 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
                 levels.sort_unstable();
                 levels.dedup();
                 let window = conf.forced().window;
-                conf.dictionaries =
-                    legacy::dictionaries(cf, &levels, window, true, [plain, codings.dcz])?;
+                conf.dictionaries = legacy::dictionaries(cf, &levels, window, true, &codings)?;
             }
         } else if old.brotli.on.value || old.zstd.on.value {
             for (on, coding) in [(old.brotli.on, Coding::Br), (old.zstd.on, Coding::Zstd)] {
@@ -948,7 +977,14 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
             };
             // Without a directive it is that of the dictionary, and not of the level.
             let window = Some(old.zstd.window.value).filter(|window| *window != 0);
-            conf.dictionaries = legacy::dictionaries(cf, levels, window, false, [true, true])?;
+            let mut offered = Codings {
+                dcz: true,
+                // The dictionaries are for zstd, so they do nothing where that is off.
+                dcb: has_dcb() && old.brotli.on.value && old.zstd.on.value,
+                ..Codings::NONE
+            };
+            offered.push(Coding::Zstd);
+            conf.dictionaries = legacy::dictionaries(cf, levels, window, false, &offered)?;
         } else if conf.gzip_on {
             conf.mode = Mode::Gzip;
         }

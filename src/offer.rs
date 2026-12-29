@@ -1,8 +1,8 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! The dictionaries of a configuration, and which one a response gets: for the coding dcz
-//! that of `zstd_dcz_dict_file` which the client has, and for zstd that of `zstd_dict_file`.
+//! The dictionaries of a configuration, and which one a response gets: for the codings dcz and
+//! dcb that of `zstd_dcz_dict_file` which the client has, and for zstd that of `zstd_dict_file`.
 //!
 //! src/dictionaries.rs reads the files and src/dcz.rs the headers. This connects them to
 //! nginx. A build without zstd has src/no_offer.rs in its place.
@@ -25,8 +25,9 @@ use nginx_sys::{
 use ngx::http::list_iterator;
 use ngx::{ngx_conf_log_error, ngx_string};
 
+use crate::choose::Coding;
 use crate::codec::dictionary::Dictionary;
-use crate::codec::{CodecError, Encoder, Kind, Wrapper};
+use crate::codec::{Codec, CodecError, Encoder, Kind, Wrapper};
 use crate::dcz::Request;
 use crate::dictionaries::{Dictionaries, Loader};
 use crate::filter::has_response_header;
@@ -40,7 +41,7 @@ unsafe extern "C" {
 /// The largest window for dcz, as a power of two: every client has to allow 8 MiB.
 pub const WINDOW: u8 = 23;
 
-/// The dictionaries for dcz that the directives in one block name.
+/// The dictionaries for dcz and dcb that the directives in one block name.
 pub type List = Dictionaries;
 
 /// All dictionaries of one configuration.
@@ -54,6 +55,9 @@ pub struct Store {
     plain: Option<Box<Dictionary>>,
     /// A line in the log says that some are not prepared.
     warned: bool,
+    /// The same for dcb.
+    #[cfg(feature = "brotli")]
+    warned_brotli: bool,
 }
 
 /// The path of a directive, for as long as the configuration.
@@ -126,6 +130,30 @@ impl Store {
         self.loader.hashed()
     }
 
+    /// Prepares the dictionaries of a location for dcb, unless another location did.
+    #[cfg(feature = "brotli")]
+    fn prepare_brotli(&mut self, cf: *mut ngx_conf_t, list: &List) -> Result<(), String> {
+        let left_out = list.prepare_brotli(&mut self.loader)?;
+        if let Some(path) = left_out.first().filter(|_| !self.warned_brotli) {
+            self.warned_brotli = true;
+            ngx_conf_log_error!(
+                NGX_LOG_WARN,
+                cf,
+                "the dictionaries for dcb take more than 64 MiB once they are prepared, so \
+                 \"{}\" is not, and maybe others: no response is dcb with it. Fewer or \
+                 smaller dictionaries need less",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// A build without Brotli has no dcb.
+    #[cfg(not(feature = "brotli"))]
+    fn prepare_brotli(&mut self, _: *mut ngx_conf_t, _: &List) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Prepares the dictionaries of a location for every level that its responses can have, and
     /// reads that of `zstd_dict_file` if the location is the first one that uses it.
     ///
@@ -139,18 +167,26 @@ impl Store {
     ) -> Result<Location, String> {
         let Rules {
             list,
+            dcz,
+            dcb,
+            dcb_first,
             plain,
             levels,
             window,
             assume_tls,
         } = rules;
         let mut location = Location {
-            dcz: None,
+            list: None,
+            dcz: false,
+            dcb: false,
+            dcb_first,
             plain: None,
             assume_tls,
             window,
         };
-        if levels.is_empty() || (list.is_null() && plain.is_empty()) {
+        let dcz = dcz && !levels.is_empty();
+        let list = if dcz || dcb { list } else { ptr::null_mut() };
+        if list.is_null() && (levels.is_empty() || plain.is_empty()) {
             return Ok(location);
         }
         // SAFETY: see above. The list is one of this Store, which nothing changes now, and
@@ -158,7 +194,7 @@ impl Store {
         unsafe {
             let store = Self::get(place, (*cf).pool).ok_or("no memory")?;
             if let Some(list) = list.as_ref() {
-                for level in levels {
+                for level in levels.iter().filter(|_| dcz) {
                     let left_out = list.prepare(&mut store.loader, (*level).into())?;
                     if let Some(path) = left_out.first().filter(|_| !store.warned) {
                         store.warned = true;
@@ -173,9 +209,13 @@ impl Store {
                         );
                     }
                 }
-                location.dcz = Some(NonNull::from(list));
+                if dcb {
+                    store.prepare_brotli(cf, list)?;
+                }
+                location.list = Some(NonNull::from(list));
+                (location.dcz, location.dcb) = (dcz, dcb);
             }
-            if !plain.is_empty() {
+            if !levels.is_empty() && !plain.is_empty() {
                 let dictionary = match &store.plain {
                     Some(dictionary) => dictionary,
                     None => {
@@ -206,6 +246,11 @@ unsafe extern "C" fn free(store: *mut c_void) {
 pub struct Rules<'a> {
     /// Those of `zstd_dcz_dict_file`, null without one.
     pub list: *mut List,
+    /// Whether responses can get dcz, and dcb.
+    pub dcz: bool,
+    pub dcb: bool,
+    /// dcb goes before dcz for a client that likes both as much.
+    pub dcb_first: bool,
     /// That of `zstd_dict_file`, with its full path. Empty if it is not for this location.
     pub plain: &'a ngx_str_t,
     /// All levels at which a response can get zstd or dcz. Empty if neither is offered.
@@ -219,8 +264,11 @@ pub struct Rules<'a> {
 /// What a location has. Zeroed memory is a location without a dictionary.
 #[derive(Clone, Copy)]
 pub struct Location {
-    /// Only if a response here can be dcz.
-    dcz: Option<NonNull<List>>,
+    /// Only if a response here can be dcz or dcb.
+    list: Option<NonNull<List>>,
+    dcz: bool,
+    dcb: bool,
+    dcb_first: bool,
     plain: Option<NonNull<Dictionary>>,
     assume_tls: bool,
     window: u8,
@@ -230,24 +278,66 @@ pub struct Location {
 #[derive(Clone, Copy)]
 pub struct Offer {
     dictionary: NonNull<Dictionary>,
-    /// The largest window, as a power of two.
+    /// The largest window, as a power of two. Only zstd needs to have the dictionary in it.
     window: u8,
+    /// For Brotli and the coding dcb. If not, it is for zstd.
+    brotli: bool,
 }
 
 impl Location {
-    /// Whether a response can be dcz here, for some client.
-    pub fn has_dcz(&self) -> bool {
-        self.dcz.is_some()
+    /// Whether a response can be dcz or dcb here, for some client.
+    pub fn has_named(&self) -> bool {
+        self.list.is_some()
     }
 
-    /// The dictionary for the coding dcz, if the client has one of this location and may have the
-    /// body with it. `weight` is that of dcz in its Accept-Encoding.
+    pub fn has_dcb(&self) -> bool {
+        self.dcb
+    }
+
+    /// The dictionary for the coding that the client likes best of dcz and dcb, by their
+    /// weights: 0 for one that is out of the question.
+    ///
+    /// # Safety
+    /// As for `named()`.
+    pub unsafe fn best(&self, r: *mut ngx_http_request_t, dcz: u16, dcb: u16) -> Option<Offer> {
+        // SAFETY: see above.
+        let [with_zstd, with_brotli] = unsafe { self.named(r, dcz, dcb) };
+        if dcb > dcz || (dcb == dcz && self.dcb_first) {
+            with_brotli.or(with_zstd)
+        } else {
+            with_zstd.or(with_brotli)
+        }
+    }
+
+    /// The dictionary for dcz and that for dcb, if the client has one of this location and may
+    /// have the body with it. It is the same one. The weights are those in its Accept-Encoding.
     ///
     /// # Safety
     /// `r` must be live, in the location of `self`.
-    pub unsafe fn dcz(&self, r: *mut ngx_http_request_t, weight: u16) -> Option<Offer> {
+    pub unsafe fn named(
+        &self,
+        r: *mut ngx_http_request_t,
+        dcz: u16,
+        dcb: u16,
+    ) -> [Option<Offer>; 2] {
+        let dcz = if self.dcz { dcz } else { 0 };
+        let dcb = if self.dcb { dcb } else { 0 };
+        // SAFETY: see above.
+        let offer = unsafe { self.find(r, dcz.max(dcb)) };
+        [
+            offer.filter(|_| dcz != 0),
+            offer.filter(|_| dcb != 0).and_then(Offer::for_brotli),
+        ]
+    }
+
+    /// The dictionary that the client names, for zstd. `weight` is the highest of the codings
+    /// that can use it.
+    ///
+    /// # Safety
+    /// As for `named()`.
+    unsafe fn find(&self, r: *mut ngx_http_request_t, weight: u16) -> Option<Offer> {
         // Before anything else, because the weight is 0 for almost every request.
-        let list = self.dcz.filter(|_| weight != 0)?;
+        let list = self.list.filter(|_| weight != 0)?;
         // SAFETY: r is live, and this is nginx's list of request headers. The list of
         // dictionaries lives as long as the configuration, and nothing changes it.
         unsafe {
@@ -271,6 +361,7 @@ impl Location {
             Some(Offer {
                 dictionary: NonNull::from(dictionary),
                 window: self.window,
+                brotli: false,
             })
         }
     }
@@ -280,17 +371,18 @@ impl Location {
         self.plain.map(|dictionary| Offer {
             dictionary,
             window: self.window,
+            brotli: false,
         })
     }
 
     /// Tells caches that the client's dictionary decides, and the site that asks: on every
-    /// response that could have been dcz for some client. None if there is no memory.
+    /// response that could have been dcz or dcb for some client. None if there is no memory.
     ///
     /// # Safety
     /// `r` must be live, and its header not sent.
     pub unsafe fn vary(&self, r: *mut ngx_http_request_t) -> Option<()> {
         const VALUE: ngx_str_t = ngx_string!("Available-Dictionary, Sec-Fetch-Site");
-        if !self.has_dcz() {
+        if !self.has_named() {
             return Some(());
         }
         // SAFETY: r is live; ngx_list_push() returns room for one header or null.
@@ -322,17 +414,66 @@ impl Offer {
         unsafe { self.dictionary.as_ref() }
     }
 
-    pub fn wrapper(self) -> Wrapper {
-        self.dictionary().wrapper()
+    /// The same dictionary for Brotli, if it was prepared for that.
+    #[cfg(feature = "brotli")]
+    fn for_brotli(self) -> Option<Self> {
+        self.dictionary().brotli()?;
+        Some(Self {
+            brotli: true,
+            ..self
+        })
     }
 
-    /// The window for a body of this length, as a power of two.
+    #[cfg(not(feature = "brotli"))]
+    fn for_brotli(self) -> Option<Self> {
+        None
+    }
+
+    /// The coding without a dictionary that has the same compressor.
+    pub fn coding(self) -> Coding {
+        if self.brotli {
+            Coding::Br
+        } else {
+            Coding::Zstd
+        }
+    }
+
+    pub fn codec(self) -> Codec {
+        if self.brotli {
+            Codec::BrotliDictionary
+        } else {
+            Codec::ZstdDictionary
+        }
+    }
+
+    pub fn wrapper(self) -> Wrapper {
+        if self.brotli {
+            Wrapper::Dcb
+        } else {
+            self.dictionary().wrapper()
+        }
+    }
+
+    /// The level for this one, or the nearest that Brotli has with a dictionary.
+    pub fn level(self, level: i8) -> i8 {
+        #[cfg(feature = "brotli")]
+        if self.brotli {
+            use crate::codec::brotli_dictionary::LEVELS;
+            return i32::from(level).clamp(*LEVELS.start(), *LEVELS.end()) as i8;
+        }
+        level
+    }
+
+    /// The window of zstd for a body of this length, as a power of two.
     pub fn window(self, length: Option<u64>) -> u8 {
         self.dictionary().window(length, self.window)
     }
 
     /// The memory for a compressor of this kind and a body of this length.
     pub fn memory(self, kind: Kind, length: Option<u64>) -> usize {
+        if self.brotli {
+            return kind.most_memory(length);
+        }
         self.dictionary()
             .most_memory(kind.level, kind.window, length)
     }

@@ -35,10 +35,10 @@ const MOST_BYTES: usize = 48 << 20;
 
 /// A dictionary with the library's table of what is in it, the same for all levels.
 pub struct Prepared {
-    /// Has a pointer into `bytes`.
+    /// Has a pointer into `_bytes`.
     table: NonNull<BrotliEncoderPreparedDictionary>,
     /// As long as this is here, nobody can change or move what the vector holds.
-    bytes: Arc<Vec<u8>>,
+    _bytes: Arc<Vec<u8>>,
 }
 
 impl Prepared {
@@ -63,7 +63,10 @@ impl Prepared {
             )
         };
         let table = NonNull::new(table).ok_or(NO_MEMORY)?;
-        Ok(Self { table, bytes })
+        Ok(Self {
+            table,
+            _bytes: bytes,
+        })
     }
 
     /// The memory that the table takes, in bytes: without that of the dictionary itself.

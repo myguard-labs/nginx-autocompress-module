@@ -6,7 +6,8 @@
 
 use nginx_sys::{ngx_conf_t, ngx_http_request_t, ngx_str_t};
 
-use crate::codec::{CodecError, Encoder, Kind, Wrapper};
+use crate::choose::Coding;
+use crate::codec::{Codec, CodecError, Encoder, Kind, Wrapper};
 use crate::legacy::DictionaryLine;
 
 pub const WINDOW: u8 = 23;
@@ -46,6 +47,9 @@ impl Store {
 #[expect(dead_code, reason = "nothing reads them here")]
 pub struct Rules<'a> {
     pub list: *mut List,
+    pub dcz: bool,
+    pub dcb: bool,
+    pub dcb_first: bool,
     pub plain: &'a ngx_str_t,
     pub levels: &'a [i8],
     pub window: u8,
@@ -60,14 +64,24 @@ pub struct Location;
 pub enum Offer {}
 
 impl Location {
-    pub fn has_dcz(&self) -> bool {
+    pub fn has_named(&self) -> bool {
+        false
+    }
+
+    pub fn has_dcb(&self) -> bool {
         false
     }
 
     /// # Safety
     /// None are needed here.
-    pub unsafe fn dcz(&self, _: *mut ngx_http_request_t, _: u16) -> Option<Offer> {
+    pub unsafe fn best(&self, _: *mut ngx_http_request_t, _: u16, _: u16) -> Option<Offer> {
         None
+    }
+
+    /// # Safety
+    /// None are needed here.
+    pub unsafe fn named(&self, _: *mut ngx_http_request_t, _: u16, _: u16) -> [Option<Offer>; 2] {
+        [None, None]
     }
 
     pub fn plain(&self) -> Option<Offer> {
@@ -82,6 +96,18 @@ impl Location {
 }
 
 impl Offer {
+    pub fn coding(self) -> Coding {
+        match self {}
+    }
+
+    pub fn codec(self) -> Codec {
+        match self {}
+    }
+
+    pub fn level(self, _: i8) -> i8 {
+        match self {}
+    }
+
     pub fn wrapper(self) -> Wrapper {
         match self {}
     }

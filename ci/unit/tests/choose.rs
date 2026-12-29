@@ -320,7 +320,10 @@ fn dictionary_level_is_available_without_a_plain_zstd_offer() {
     for size in BODIES {
         for step in 0..STEPS {
             let level = plain.level(Zstd, size, step).unwrap();
-            assert_eq!(dictionary.dcz_level(size, step), Some(level));
+            assert_eq!(
+                dictionary.dictionary_level(Coding::Zstd, size, step),
+                Some(level)
+            );
             assert_eq!(dictionary.level(Zstd, size, step), None);
             assert_eq!(dictionary.choose(&zstd, size, step), None);
         }
