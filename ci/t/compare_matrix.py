@@ -102,6 +102,13 @@ SMOKE = {"workloads": ["json"], "policies": [BASELINE, "auto-balanced"], "splits
 SHORTLIST = [CONTROL, BASELINE, "auto-balanced", "auto-smaller", "auto-faster", "gzip1"]
 # A run of a policy, and the loads it gives figures for.
 LOADS = {QUIET: (QUIET,), FULL: (FULL,)}
+# The connections and the autocompress_memory of each run of --dimension sweep. All have
+# the server full; the clients of the other dimensions are --clients, without a budget.
+SWEEP = {
+    "full-c2": {"clients": 2, "memory": None},
+    "full-c16": {"clients": 16, "memory": None},
+    "full-c16-mem1m": {"clients": 16, "memory": "1m"},
+}
 # A burst lasts --seconds, and what follows it this many times that.
 RECOVERY_SPAN = 3
 # What a --dimension takes of the workloads and policies; "sizes" takes all of them.
@@ -116,6 +123,11 @@ DIMENSIONS = {
         "workloads": ["json", "html"],
         "policies": SHORTLIST,
         "loads": {BURST: (BURST, RECOVERY)},
+    },
+    "sweep": {
+        "workloads": ["json"],
+        "policies": [CONTROL, BASELINE, "auto-balanced", "auto-smaller", "auto-faster"],
+        "loads": {unit: (unit,) for unit in SWEEP},
     },
     "static": {
         "workloads": ["json", "html", "jscss"],

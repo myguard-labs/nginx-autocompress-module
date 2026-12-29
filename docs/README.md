@@ -724,6 +724,11 @@ under full load is "does not hold" on either set of fixtures is not recommended 
   with the 19 after it in the median, was within 10% of the time and 2% of the size of the same requests before it. A run that never
   got there gives `not in every round` and no verdict. On loopback an idle worker is back at once unless the
   load controller still holds a lighter level.
+- `sweep`: the automatic modes and zstd 3 on a full server with 2 and 16 connections, and with 16 under
+  `autocompress_memory 1m`. Under the budget a policy gets no verdict if its share of plain responses differs
+  from the baseline's by more than 1%. Few responses are in flight at once on loopback, so whether the budget
+  was reached shows in the fallbacks, bytes and peak RSS of the table, not in the setting. The shortlist is
+  fixed in `ci/t/compare_matrix.py`, not taken from an earlier run.
 - `static`: zstd 3 and the automatic modes against `.zst`, `.br` and `.gz` sidecars that
   `tools/precompress.py` wrote at its levels before the server started, so their CPU time has no encoding in it.
   A run in which the sidecars were not served is invalid. The files are in the page cache; a cold one and

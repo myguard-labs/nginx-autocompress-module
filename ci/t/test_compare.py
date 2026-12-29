@@ -217,6 +217,12 @@ class Burst(Case):
     def test_burst_is_judged_by_throughput(self):
         found = self.verdict(cell(rows(500), load=compare_verdict.BURST))
         self.assertEqual(found["verdict"], "does not hold", found)
+        self.refused("throughput limit", cell(rows(busy=0.5), load="full-c2"))
+
+    def test_memory_budget_needs_the_same_plain_responses(self):
+        plain = [{**row, "fallbacks": 0.2} for row in rows()]
+        self.refused("plain responses", cell(plain, load="full-c16-mem1m"))
+        self.assertEqual(self.verdict(cell(plain, load="full-c16"))["verdict"], "holds")
 
     def test_one_run_gives_burst_and_recovery(self):
         selected = {**compare_matrix.SMOKE, **compare_matrix.DIMENSIONS["burst"]}

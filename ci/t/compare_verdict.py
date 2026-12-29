@@ -39,6 +39,9 @@ TOLERANCES = {
     # many from it, takes and weighs what the same requests did before, within these.
     "recovery_window": 20,
     "recovery_margin": 1.10,
+    # Under a memory budget, the share of plain responses may differ from the baseline's
+    # by this much; more, and they did not do the same work.
+    "fallback_gap": 0.01,
 }
 
 
@@ -124,6 +127,10 @@ def cell_reasons(cell, name, context):
         reasons.append("shared runner: measurements only")
     if cell["load"] == RECOVERY and any(row["recovery_ms"] is None for row in rows + fixed):
         reasons.append("no recovery: not as before the burst within the time measured")
+    if "-mem" in cell["load"]:
+        gap = abs(median(rows, "fallbacks") - median(fixed, "fallbacks"))
+        if gap > TOLERANCES["fallback_gap"]:
+            reasons.append(f"baseline mismatch: plain responses differ by {gap:.0%}")
     if len(rows) < TOLERANCES["min_rounds"]:
         reasons.append(f"too few rounds: {len(rows)}")
         return reasons

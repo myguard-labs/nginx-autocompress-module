@@ -323,9 +323,10 @@ def check(bodies, root, unpack, checked):
         checked.add((path, accept, coding))
 
 
-def start_nginx(root, directives, more=""):
+def start_nginx(root, directives, more="", memory=None):
     directives = directives.replace("DICTIONARY", str(root / "dictionary.bin"))
-    nginx = Nginx(COMMON + directives + more, root)
+    outer = f"autocompress_memory {memory};" if memory else ""
+    nginx = Nginx(COMMON + directives + more, root, outer=outer)
     try:
         # The harness logs at debug level, which would be measured too.
         config = nginx.work / "nginx.conf"
@@ -360,13 +361,15 @@ def measure(
     number,
     send=client,
     more="",
+    clients=None,
+    memory=None,
 ):
     """One measurement of one configuration."""
-    nginx = start_nginx(root, directives, more)
+    nginx = start_nginx(root, directives, more, memory)
     try:
         worker = nginx.worker()
         os.sched_setaffinity(worker, {options.worker_cpu})
-        clients = 1 if scenario == QUIET else options.clients
+        clients = 1 if scenario == QUIET else clients or options.clients
         interval = 1 / options.rate if scenario == QUIET else 0
         begin = time.monotonic() + 0.1
         counted = begin + options.warm
@@ -605,7 +608,7 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
             "seed": compare_matrix.SPLITS,
             "tolerances": compare_verdict.TOLERANCES,
             "policies": policies,
-            "loads": list(loads),
+            "loads": {unit: compare_matrix.SWEEP.get(unit, {}) for unit in loads},
             "workloads": {},
             "load_start": load(),
         },
@@ -772,11 +775,11 @@ def matrix(options, parser):
     if options.dimension == "http2":
         send, connect, more = compare_streams.client, compare_streams.Connection, HTTP2
         facts.update(protocol="h2", streams=compare_streams.STREAMS)
-    # A process more than --clients, for the probe of a burst.
-    with (
-        multiprocessing.get_context("fork").Pool(options.clients + 1) as pool,
-        closing() as cleanup,
-    ):
+    # A process for each connection of the largest run, and one for the probe of a burst.
+    processes = max(
+        options.clients + 1, *(point["clients"] for point in compare_matrix.SWEEP.values())
+    )
+    with multiprocessing.get_context("fork").Pool(processes) as pool, closing() as cleanup:
         if options.dimension == "stream":
             # Started after the clients forked: it has threads.
             origin = compare_streams.files_upstream(cleanup.append)
@@ -786,7 +789,10 @@ def matrix(options, parser):
         def measure_one(root, directives, requests, unit, number):
             if unit == compare_verdict.BURST:
                 return measure_burst(pool, root, directives, requests, options, number)
-            return measure(pool, root, directives, requests, unit, options, number, send, more)
+            point = compare_matrix.SWEEP.get(unit, {})
+            return measure(
+                pool, root, directives, requests, unit, options, number, send, more, **point
+            )
 
         def size_one(root, directives, requests):
             return size_of(root, directives, requests, connect, more)
