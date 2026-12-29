@@ -372,6 +372,7 @@ class Load(Case):
     """The released module under a load that is really there."""
 
     BROWSER = {"Accept-Encoding": "gzip, deflate, br, zstd"}
+    LOCATIONS = ""
 
     @classmethod
     def files(cls):
@@ -383,7 +384,7 @@ class Load(Case):
         upstream = Upstream({"held": cls.page.held}, cls.addClassCleanup)
         up = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
         up += " proxy_read_timeout 310s;"
-        cls.start(f"location /up/ {{ postpone_output 0; {up} }}", ONE_LINE)
+        cls.start(f"location /up/ {{ postpone_output 0; {up} }} {cls.LOCATIONS}", ONE_LINE)
 
     def step(self):
         """That of a small response now. The module looks at the load four times a second, and
@@ -415,6 +416,9 @@ class Load(Case):
             return {name: facts[name] for name in ("coding", "level", "step")}
 
         return finish
+
+    def check_under_load(self):
+        """What else must hold while the load is there."""
 
     def test_the_steps_follow_the_load_and_come_back(self):
         """A response keeps the choice that it began with, also if the load changes before its
@@ -456,6 +460,7 @@ class Load(Case):
                 thread.start()
                 clients.append(thread)
             wait_for(last_step, "the last step", 60)
+            self.check_under_load()
             self.assertEqual(early(), quiet)
             late = self.held()()
             self.assertGreater(int(late["step"]), 0)
@@ -481,6 +486,17 @@ class Load(Case):
         self.assertTrue(all(unpack(*body) == plain for body in bodies))
         steps = re.findall(r"load step (\d)", "\n".join(self.nginx.module_log()))
         self.assertGreaterEqual(len(steps), 6, steps)
+
+
+class LoadWithTestModule(Load):
+    """The module for the tests under the same load: only the location with the directive has a
+    fixed step, all others follow the load. Without this, that build would look at the load only
+    when the host happens to be busy, and coverage of it would differ from run to run."""
+
+    LOCATIONS = "location /fixed/ { ROOT autocompress_test step=0; }"
+
+    def check_under_load(self):
+        self.assertEqual(self.facts("/fixed/small.html", self.BROWSER)["step"], "0")
 
 
 if __name__ == "__main__":
