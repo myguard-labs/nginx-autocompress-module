@@ -657,6 +657,7 @@ establishes a particular behavior.
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
+| The offline replay of a configuration change against the real selector, with a changed table as its control, without a server build | `test_offline_replay.py` |
 | The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
 | The test stage fails when the settings matrix does not run, without a server build | `test_matrix_ran.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
@@ -880,6 +881,107 @@ followed, and proxy environment variables are ignored. `--timeout` (seconds per 
 A run makes at most 26 requests; name lookup and connecting come before the
 per-request time and are bounded by the system and per address. A warm cache that holds only the identity response passes with
 `sent unencoded`, so read the lines, not only the result.
+
+### Replay a configuration change offline
+
+`tools/offline-replay.py` says what a change of settings would do before a canary gets it. It needs no
+server. It asks the selector of this checkout: it builds `ci/unit/examples/replay-choose.rs`, which holds
+`src/choose.rs`, with `rustc`, so a new cost table counts at once. It needs Python 3.11 or newer and
+Rust. Run it from the checkout of the version that serves the site.
+
+```sh
+tools/offline-replay.py config.json buckets.json
+tools/offline-replay.py config.json buckets.json --measured result.json --json
+```
+
+The configuration names the settings of today and each canary with the directives that decide the choice:
+`autocompress_codings`, `autocompress_prefer` and `gzip_min_length`. One that is left out has its default.
+If the site sets `brotli_min_length` or `zstd_min_length`, write the shortest of the three lengths that are
+set as `gzip_min_length`, as the module does.
+
+```json
+{"schema": "autocompress-replay-config/1",
+ "baseline": {},
+ "canaries": {"faster": {"autocompress_prefer": "faster"},
+              "no-br": {"autocompress_codings": "all -br"}}}
+```
+
+A bucket counts alike requests: the MIME class (`json`, `html`, `css`, `js`, `svg`, `xml`, `text`, `image`
+or `binary`), the body size in bytes or `"unknown"`, the codings that the client takes, the load step and
+how many there were. Nothing else is accepted, so an identifier cannot travel along.
+
+```json
+{"schema": "autocompress-replay-buckets/1",
+ "buckets": [{"mime": "json", "size": 4096, "codings": ["zstd", "br", "gzip"], "step": 1, "count": 120}]}
+```
+
+For each canary the report lists the buckets whose coding or level changes, with the CPU and the bytes
+that the change costs, and the totals. A canary without a difference says so. These figures are a
+**MODEL ESTIMATE**: the cost table has one body per size class, measured on one CPU, and the tool scales
+its CPU time and bytes linearly to the size of the bucket. Use them for the direction and the rough size
+of a change. With `--measured`, the report adds **MEASURED** figures from a `result.json` of the
+[comparison matrix](#comparison-matrix) for the policies that have the same settings as your baseline and
+canary. Those are medians over the workloads of the matrix for your MIME classes, not over your buckets,
+and there are none if the matrix has no such policy.
+
+The replay counts every client coding as equally wanted, and it does not model dictionaries, memory
+pressure, `autocompress_bypass`, `gzip_breach_guard`, `gzip_types` or other modules. It takes the MIME
+classes from the built-in types. The exit status is 0 with or without differences, 2 for an input that
+it refuses and 1 if it could not build or ask the selector. `ci/t/test_offline_replay.py` tests the tool,
+with a changed cost table as its control.
+
+#### Buckets from the access log
+
+Log the class, not the type, and no address, URL, host or header. `$autocompress_accept` is the list of
+codings that the module read, not the header. Define both in `http` and add the log where you want the
+sample:
+
+```nginx
+# Autocompress replay log format
+map $sent_http_content_type $autocompress_mime {
+    default "";
+    ~*^application/json json;
+    ~*^text/html html;
+    ~*^text/css css;
+    ~*^(application|text)/javascript js;
+    ~*^image/svg\+xml svg;
+    ~*^(application|text)/xml xml;
+    ~*^text/plain text;
+    ~*^image/ image;
+    ~*^application/octet-stream binary;
+}
+
+log_format autocompress_replay escape=json
+    '{"status":"$status",'
+    '"mime":"$autocompress_mime",'
+    '"bytes_in":"$autocompress_bytes_in",'
+    '"sent":"$body_bytes_sent",'
+    '"codings":"$autocompress_accept",'
+    '"step":"$autocompress_step"}';
+```
+
+This turns such a log into buckets. It drops responses that are not 200, have no class or sent no body. A
+plain response reports no step, so it counts as step 0. Sizes over 1 KiB are rounded up to a power of
+two, which keeps the size class and says less about a single page. Responses that an upstream encoded
+count with the size as sent.
+
+```python
+# Buckets from the replay log, read from standard input.
+import collections, json, sys
+
+counts = collections.Counter()
+for line in sys.stdin:
+    entry = json.loads(line)
+    size = int(entry["bytes_in"] or entry["sent"])
+    if entry["status"] != "200" or not entry["mime"] or size < 1:
+        continue
+    size = size if size <= 1024 else 1 << (size - 1).bit_length()
+    codings = tuple(filter(None, entry["codings"].split(",")))
+    counts[entry["mime"], size, codings, int(entry["step"] or 0)] += 1
+names = ("mime", "size", "codings", "step", "count")
+buckets = [dict(zip(names, (*key, count))) for key, count in sorted(counts.items())]
+json.dump({"schema": "autocompress-replay-buckets/1", "buckets": buckets}, sys.stdout)
+```
 
 ### Check a change
 
