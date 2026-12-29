@@ -43,8 +43,10 @@ SUITES = {"all": PROFILES, "unit": frozenset(p for p in PROFILES if p[0] == "uni
 # What has to be the same on both sides for their counts to mean the same.
 TOOLCHAIN = ("llvm_profdata", "llvm_cov", "gcov", "gcc")
 VERSIONS = ".github/versions.env"
-RUST_BRANCH = re.compile(r"([0-9]+):([0-9]+)-([0-9]+):([0-9]+):(true|false)")
-C_BRANCH = re.compile(r"([0-9]+):([^:]+):.+:([0-9]+)")
+# One spelling for each number: two keys must not name the same line.
+NUMBER = r"(0|[1-9][0-9]*)"
+RUST_BRANCH = re.compile(rf"{NUMBER}:{NUMBER}-{NUMBER}:{NUMBER}:(true|false)")
+C_BRANCH = re.compile(rf"{NUMBER}:([^:]+):.+:([0-9]+)")
 # A function with a body, so something to run; a declaration ends in ";" first.
 RUST_BODY = re.compile(r"\bfn\s+\w+[^;{]*\{")
 C_BODY = re.compile(r"\)\s*\{")
@@ -109,7 +111,7 @@ def check_report(report, label, commit, hashes, lengths):
         pattern = RUST_BRANCH if path.endswith(".rs") else C_BRANCH
         for kind, values in record.items():
             for key, count in values.items():
-                match = (re.compile("([0-9]+)") if kind == "lines" else pattern).fullmatch(key)
+                match = (re.compile(NUMBER) if kind == "lines" else pattern).fullmatch(key)
                 if not match or not 0 < int(match[1]) <= lengths[path]:
                     raise Incomparable(f"{label}: bad {kind} location {path}:{key}")
                 if pattern is RUST_BRANCH and kind == "branches":
@@ -190,6 +192,15 @@ def line_map(base, head):
         for start, target, size in matcher.get_matching_blocks():
             for offset in range(size):
                 matches[path, start + offset + 1] = (path, target + offset + 1)
+
+    # A renamed file, however short: the same text under one path less and one more.
+    gone = {path: base[path] for path in old.keys() - new.keys()}
+    came = {path: head[path] for path in new.keys() - old.keys()}
+    for path, text in gone.items():
+        targets = [target for target, other in came.items() if other == text]
+        if len(targets) == 1 and list(gone.values()).count(text) == 1:
+            for number in range(1, len(old[path]) + 1):
+                matches[path, number] = (targets[0], number)
 
     # Moved code: a line that was removed once and added once, and its neighbours.
     taken = set(matches.values())

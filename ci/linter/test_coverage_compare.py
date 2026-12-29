@@ -230,6 +230,26 @@ class Coverage(Tree):
         found, out = self.findings(texts, files)
         self.assertEqual({item["reason"] for item in found}, {"lost coverage"}, out)
 
+    def test_renamed_short_file_keeps_its_history_in_each_profile(self):
+        # Two significant lines are too few to be recognized as moved code.
+        short = "fn one() -> u32 {\n    1\n}\n"
+        self.base = self.commit({"src/short.rs": short})
+        files = FILES | {"src/short.rs": {"lines": {"2": 1}, "branches": {}}}
+        (self.root / "src/short.rs").unlink()
+        head = self.commit({"src/renamed.rs": short})
+        renamed = FILES | {"src/renamed.rs": {"lines": {"2": 1}, "branches": {}}}
+
+        def weaken(report):
+            if report["suite"] == "unit" and report["profile"] == "default/debug":
+                report["files"]["src/renamed.rs"]["lines"]["2"] = 0
+                report["counts"] = coverage.counts(report["files"])
+
+        status, out, result = self.run_compare(
+            head, self.reports(self.base, files), self.reports(head, renamed, weaken)
+        )
+        self.assertEqual(status, 1, out)
+        self.assertEqual({item["base"] for item in result["findings"]}, {"src/short.rs:2"}, out)
+
     def test_c_branch_survives_new_checksums(self):
         files = edit("src/request.c", "branches")
         files["src/request.c"]["branches"] = {
@@ -419,6 +439,16 @@ class FailClosed(Tree):
                 )
                 self.assertEqual(status, 2, out)
                 self.assertNotIn("Traceback", out)
+
+    def test_two_spellings_of_a_line(self):
+        for kind, key in (("lines", "03"), ("branches", "02:8-2:17:true")):
+            with self.subTest(key=key):
+
+                def change(report, kind=kind, key=key):
+                    report["files"]["src/lib.rs"][kind][key] = 1
+                    report["counts"] = coverage.counts(report["files"])
+
+                self.rejected(f"bad {kind} location", change)
 
     def test_build_inputs_that_are_no_mapping(self):
         def change(report):
