@@ -652,8 +652,9 @@ Configuration contract for a recipe that uses both modules:
 
 `ci/run.sh cache_turbo` tests this with Cache Turbo
 [`a6b4d25b`](https://github.com/myguard-labs/nginx-cache-turbo-module/commit/a6b4d25b06c11f8ca64c8b4bffe695b8e295a34a)
-(the pin in `ci/tools/build-filter.sh`) and the nginx mainline version in
-`.github/versions.env`, currently 1.31.11.
+(the pin in `ci/tools/build-filter.sh`) and one server, nginx mainline unless `NGINX` names
+another. CI Deep runs it on nginx mainline, stable and oldest, and on Angie, in the versions of
+`.github/versions.env`. The quick checks of a pull request leave it out.
 
 #### Dictionaries
 
@@ -820,7 +821,10 @@ These scripts are in `ci/tools/`.
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
-The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
+The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI
+profile. It also reads the test files, without running them, and fails when a test class of a file that
+`memcheck.py` checks is in none of its groups and not left out there, or when its tables name what does not
+exist. The test stage of `ci/run.sh` runs it, for a pull request too.
 
 ### Compare a CDN with its origin
 

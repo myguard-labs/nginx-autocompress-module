@@ -316,9 +316,18 @@ class Lifecycle(Server):
         """Every piece of memory that a response takes from a pool of nginx, one at a time."""
         faults = PoolFaults(self.addCleanup)
 
+        # Set once the client has the header of the response at hand.
+        header_read = threading.Event()
+
         def pieces(request):
+            """Sends the header alone and the body in one piece. Whether nginx reads them apart
+            otherwise depends on timing, and with it which call a number counts to."""
+            read = header_read
             request.close_connection = True
-            request.chunks([DATA[:5000], DATA[5000:20000]])
+            request.start_chunked()
+            if read.wait(60):
+                body = (DATA[:5000], DATA[5000:20000], b"")
+                request.wfile.write(b"".join(b"%x\r\n%b\r\n" % (len(part), part) for part in body))
 
         flushed = "location /{coding}/up/ {{ {on} {origin} proxy_buffering off; }}"
         with (
@@ -327,16 +336,24 @@ class Lifecycle(Server):
         ):
             self.serve_coded([flushed], {"pieces": pieces})
         worker = self.nginx.worker()
+        # A header that comes alone goes out with an empty buffer, which the module takes too.
+        paths = (("page.html", DATA[: SIZES[2]], set()), ("up/pieces", DATA[:20000], {"pcalloc"}))
         for coding in CODED:
-            for path, plain in (("page.html", DATA[: SIZES[2]]), ("up/pieces", DATA[:20000])):
+            for path, plain, more in paths:
                 self.next_response(coding)
                 refused = []
                 for number in range(1, 200):
                     faults.refuse(number)
+                    header_read = threading.Event()
                     sock = connect(
                         self.nginx.port, f"/{coding}/{path}", {"Accept-Encoding": coding}
                     )
-                    raw = harness.read_all(sock)
+                    raw = b""
+                    # The header, or the end of a response that got no memory before it.
+                    while b"\r\n\r\n" not in raw and (part := sock.recv(1000)):
+                        raw += part
+                    header_read.set()
+                    raw += harness.read_all(sock)
                     name = faults.refused()
                     faults.refuse(0)
                     with self.subTest(coding=coding, path=path, number=number, function=name):
@@ -351,7 +368,8 @@ class Lifecycle(Server):
                 # The context, the header, the input, and the output buffers with their links.
                 self.assertEqual(refused[:2], ["pool_cleanup_add", "list_push"])
                 self.assertEqual(
-                    set(refused[2:]), {"chain_add_copy", "create_temp_buf", "alloc_chain_link"}
+                    set(refused[2:]),
+                    {"chain_add_copy", "create_temp_buf", "alloc_chain_link"} | more,
                 )
                 self.assertEqual(name, "", "the last request had all of its memory")
         self.assertEqual(self.nginx.worker(), worker)
