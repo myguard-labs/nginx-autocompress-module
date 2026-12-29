@@ -8,7 +8,8 @@
                                      that they have, or for one; nothing is written
 
 A measurement on another CPU needs the same columns, the date and the CPU in the first
-lines, and for each coding and level the same bodies.
+lines, and for each coding and level the same bodies. Measurements of held-out documents
+are refused: those only judge a table.
 """
 
 import collections
@@ -46,6 +47,8 @@ def read(lines, kind=None):
             facts[name.strip()] = value.strip()
         else:
             rows.append(line)
+    if facts.get("split", "train") != "train":
+        raise SystemExit(f"error: no table from the split {facts['split']}, only from train")
     costs = collections.defaultdict(dict)
     for row in csv.DictReader(rows):
         if kind is not None and row.get("class") != kind:

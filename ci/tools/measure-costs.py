@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Measures what each coding and level costs for API JSON, HTML and JS/CSS, on this CPU.
 
-    ci/tools/measure-costs.py --out DIR [--cpu N] [--split train|holdout] [--trial]
+    ci/tools/measure-costs.py --out DIR [--cpu N] [--trial]
 
 Writes DIR/costs.csv in the form that ci/tools/cost-table.py reads, with the CPU, the date
 and the versions in its first lines, and DIR/tables.rs with the table of each class. It
+measures the training documents only, the held-out ones only judge. It
 builds ci/tools/codec_costs.rs and runs it on one CPU. Nothing in the repository changes.
 Run it on a quiet host. --trial shows in a few seconds that it all works; its figures are
 marked and mean nothing.
@@ -53,7 +54,7 @@ def versions(lock):
     return ", ".join(f"{name} {' and '.join(found[name])}" for name in ENCODERS)
 
 
-def header(split, cpu, trial, known):
+def header(cpu, trial, known):
     """The first lines of costs.csv."""
     lines = ["# What one body costs with each coding and level, per class of body."]
     if trial:
@@ -65,7 +66,7 @@ def header(split, cpu, trial, known):
         "# windows: 32 KiB for gzip, 512 KiB for zstd and br",
         f"# commit: {known['commit']}",
         f"# kernel: {known['kernel']}; rustc: {known['rustc']}",
-        f"# split: {split}",
+        "# split: train",
         "# coding, level; known: 1 if the encoder got the length; class, file, size: the body;",
         "# us: microseconds of CPU time; out: bytes after compression; mem: Encoder::size()",
     ]
@@ -100,9 +101,10 @@ def main():
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
-    parser.add_argument("--split", choices=adaptive_corpus.SPLITS, default="train")
     parser.add_argument("--trial", action="store_true")
     options = parser.parse_args()
+    if options.cpu not in os.sched_getaffinity(0):
+        parser.error(f"--cpu {options.cpu}: not a CPU that this process may run on")
     adaptive_corpus.check()
     program = build()
     levels, (runs, milliseconds) = (TRIAL_LEVELS, TRIAL) if options.trial else (LEVELS, FULL)
@@ -113,7 +115,7 @@ def main():
         adaptive_corpus.write(root)
         arguments = [f"{coding}:{level}" for coding, found in levels.items() for level in found]
         done = subprocess.run(
-            [program, str(runs), str(milliseconds), root / options.split, *arguments],
+            [program, str(runs), str(milliseconds), root / "train", *arguments],
             preexec_fn=lambda: os.sched_setaffinity(0, {options.cpu}),
             capture_output=True,
             text=True,
@@ -122,9 +124,7 @@ def main():
     if done.returncode:
         raise ValueError(f"the measurement failed: {done.stderr.strip()}")
     data = options.out / "costs.csv"
-    data.write_text(
-        header(options.split, options.cpu, options.trial, known) + done.stdout, encoding="ascii"
-    )
+    data.write_text(header(options.cpu, options.trial, known) + done.stdout, encoding="ascii")
     tables = subprocess.run(
         [sys.executable, TOOLS / "cost-table.py", "--data", data],
         capture_output=True,
@@ -138,5 +138,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"error: {error}")

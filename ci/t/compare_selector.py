@@ -7,7 +7,8 @@
 A.json and B.json are result.json files of "compare-modes.py --matrix full --dimension
 adaptive" on one host, with the current module and with the candidate, given in the order
 in which they ran, alternating. Their rounds are paired in that order. --hosts joins the
-verdicts of the two CPU types. No server is needed.
+verdicts of the two CPU types, which have to be of the same two module files. No server is
+needed.
 
 For each class of body the verdict is "win", "no-go" or "no verdict". "no-go" means that
 one limit is clearly passed, or that nothing is clearly better. "no verdict" means that
@@ -97,6 +98,9 @@ SAME = (
     "worker_cpu",
     "workloads",
 )
+# Those of SAME that belong to the host, so the two CPU types may differ in them. The
+# module files are built once and copied, so the compiler of a host does not count.
+OF_HOST = ("cpu_model", "cpu_quota", "cpus", "governor", "kernel", "rustc", "worker_cpu")
 
 
 class Refused(ValueError):
@@ -107,6 +111,9 @@ def side(results, name):
     """The inputs of one side's runs and the rounds of its cells, in run order."""
     if not results:
         raise Refused(f"no {name} run")
+    # A result that is given twice would count as more rounds than were run.
+    if any(result in results[:at] for at, result in enumerate(results)):
+        raise Refused(f"a {name} run is given more than once")
     first = results[0]["inputs"]
     cells = {}
     for result in results:
@@ -196,16 +203,15 @@ def ineligible(load, current, candidate, runner, rate):
         busy = min(median(rows, "busy") for rows in both)
         if busy < tolerances["min_busy"]:
             return f"throughput limit: the worker was only {busy:.0%} busy"
-    elif load == QUIET:
+    else:
         found = min(median(rows, "rps") for rows in both)
         if found < tolerances["min_rate"] * rate:
             return f"throughput limit: only {found:.0f} requests/s of the requested rate"
-    if saturated(load) or load == QUIET:
-        # The rounds of one side that differ this much say that the host was not quiet.
-        key = "rps" if saturated(load) else "link"
-        worst = max(spread([row[key] for row in rows]) for rows in both)
-        if worst > tolerances["max_spread"]:
-            return f"noise: the rounds spread {worst:.0%} of their median"
+    # The rounds of one side that differ this much say that the host was not quiet.
+    key = "rps" if saturated(load) else "link"
+    worst = max(spread([row[key] for row in rows]) for rows in both)
+    if worst > tolerances["max_spread"]:
+        return f"noise: the rounds spread {worst:.0%} of their median"
     return None
 
 
@@ -290,6 +296,7 @@ def judge(current, candidate, check=adaptive_corpus.check):
         "current": {"commit": inputs["commit"], "module_sha256": inputs["module_sha256"]},
         "candidate": {"commit": other["commit"], "module_sha256": other["module_sha256"]},
         "limits": LIMITS,
+        "inputs": {key: inputs.get(key) for key in SAME if key not in OF_HOST},
         "classes": {name: of_class(name, before, after, inputs) for name in CLASSES},
     }
 
@@ -300,12 +307,13 @@ def join(verdicts):
         raise Refused("not the verdict of a host")
     if len(verdicts) != 2 or len({verdict["cpu_model"] for verdict in verdicts}) != 2:
         raise Refused("give the verdicts of two different CPU types")
+    first, second = verdicts
+    # Each side by both: "commit" is that of the harness, only module_sha256 is the module.
     for key in ("limits", "current", "candidate"):
-        values = [verdict[key] for verdict in verdicts]
-        # The commit of each side; the modules differ between CPU types.
-        if key != "limits":
-            values = [value["commit"] for value in values]
-        if values[0] != values[1]:
+        if first[key] != second[key]:
+            raise Refused(f"the hosts differ in {key}")
+    for key in SAME:
+        if key not in OF_HOST and first["inputs"].get(key) != second["inputs"].get(key):
             raise Refused(f"the hosts differ in {key}")
     joined = {}
     for name in CLASSES:

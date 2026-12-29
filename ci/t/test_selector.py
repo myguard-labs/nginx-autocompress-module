@@ -8,6 +8,7 @@ import json
 import os
 import random
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +33,7 @@ AUTO = compare_selector.DEFAULT
 POLICIES = compare_selector.POLICIES
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 cost_table = runpy.run_path(str(TOOLS / "cost-table.py"))
+measure_costs = runpy.run_path(str(TOOLS / "measure-costs.py"))
 
 ROW = {
     "cpu": 100.0,
@@ -201,6 +203,19 @@ class Verdict(unittest.TestCase):
         self.assertEqual(found["verdict"], NONE, found)
         self.assertIn("no recovery of the current", found["reasons"][0])
 
+    def test_recovery_cell_has_to_be_quiet(self):
+        """A recovery on a slow or noisy server gives no verdict, as a quiet one does."""
+        spread = [0.004, 0.006, 0.01, 0.015, 0.02]
+        for why, values in (("requests/s", {"rps": 10.0}), ("rounds spread", {"link": spread})):
+            with self.subTest(why):
+                edit = change(RECOVERY, **values)
+                found = self.of(result("candidate", size=GAIN, edit=edit), result(edit=edit))
+                self.assertEqual(found["verdict"], NONE, found)
+                self.assertEqual(len(found["reasons"]), 1, found)
+                self.assertIn(f"{RECOVERY} {AUTO}: ", found["reasons"][0])
+                self.assertIn(why, found["reasons"][0])
+        self.assertEqual(self.candidate(RECOVERY, rps=90.0)["verdict"], WIN)
+
     def test_noisy(self):
         found = self.candidate(FULL, cpu=[90.0, 95.0, 105.0, 115.0, 120.0])
         self.assertEqual(found["verdict"], NONE, found)
@@ -274,6 +289,12 @@ class Refusals(unittest.TestCase):
         self.refused("sides differ in kernel", [good], [result("candidate", kernel="new")])
         self.refused("runs differ in seconds", [good, result(seconds=1)], [other])
         self.refused("runs differ in module_sha256", [good, result("third")], [other])
+        self.refused("runs differ in commit", [good, result(commit="other")], [other])
+        # The same result again, as the same object or as a second reading of its file.
+        again = json.loads(json.dumps(good))
+        self.refused("current run is given more than once", [good, good], [other])
+        self.refused("current run is given more than once", [good, again], [other])
+        self.refused("candidate run is given more than once", [good], [other, other])
         self.refused("not valid", [{**good, "status": "failed"}], [other])
         self.refused("not valid", [{**good, "schema": "other"}], [other])
         explore = result()
@@ -297,8 +318,44 @@ class Refusals(unittest.TestCase):
 
 
 class Hosts(unittest.TestCase):
-    def host(self, cpu, candidate_size=GAIN):
-        return judge(result(cpu_model=cpu), result("candidate", size=candidate_size, cpu_model=cpu))
+    def host(self, cpu, candidate_size=GAIN, modules=("current", "candidate"), **inputs):
+        """The verdict of one host, both sides run by one checkout of the harness."""
+        current, candidate = modules
+        inputs.update(cpu_model=cpu, commit="harness")
+        sides = [result(current), result(candidate, size=candidate_size)]
+        # Not as arguments of result(): "rounds" there is how many rounds the cells have.
+        for side in sides:
+            side["inputs"].update(inputs)
+        return judge(*sides)
+
+    def test_other_modules(self):
+        win = self.host("one")
+        for key, modules in (
+            ("candidate", ("current", "third")),
+            ("current", ("third", "candidate")),
+            ("current", ("candidate", "current")),
+        ):
+            with self.subTest(modules=modules):
+                other = self.host("two", modules=modules)
+                with self.assertRaisesRegex(compare_selector.Refused, f"differ in {key}"):
+                    compare_selector.join([win, other])
+
+    def test_other_inputs(self):
+        win = self.host("one")
+        of_host = compare_selector.OF_HOST
+        for key in compare_selector.SAME:
+            # "runner" and "rate" decide the verdict of a host, but still have to be equal.
+            other = self.host("two", **{key: "shared" if key == "runner" else 90})
+            with self.subTest(key):
+                if key in of_host:
+                    self.assertEqual(compare_selector.join([win, other])["classes"]["json"], WIN)
+                else:
+                    with self.assertRaisesRegex(compare_selector.Refused, f"differ in {key}$"):
+                        compare_selector.join([win, other])
+        self.assertEqual(
+            set(of_host),
+            {"cpu_model", "cpu_quota", "cpus", "governor", "kernel", "rustc", "worker_cpu"},
+        )
 
     def test_join(self):
         win, other = self.host("one"), self.host("two")
@@ -394,12 +451,62 @@ class CostTable(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "no measurement of class jscss"):
             self.show("class,", ["json"], ("--class", "jscss"))
 
+    def test_held_out(self):
+        with mock.patch.object(self, "HEAD", self.HEAD + "# split: train\n"):
+            self.assertIn("cost(Gzip, 1, ", self.show("", [None]))
+        with mock.patch.object(self, "HEAD", self.HEAD + "# split: holdout\n"):
+            for columns, kinds in (("", [None]), ("class,", ["json"])):
+                with self.assertRaisesRegex(SystemExit, "no table from the split holdout"):
+                    self.show(columns, kinds)
+
     def test_trial_and_usage(self):
         self.assertNotIn("TRIAL", self.show("", [None]))
         with mock.patch.object(self, "HEAD", self.HEAD + "# trial: yes\n"):
             self.assertIn("TRIAL", self.show("", [None]))
         with self.assertRaises(SystemExit):
             self.show("", [None], ("--kind", "json"))
+
+
+class MeasureCosts(unittest.TestCase):
+    """The command line of measure-costs.py; nothing is built or measured."""
+
+    def refused(self, *arguments):
+        def build():
+            raise AssertionError("built before the arguments were checked")
+
+        main = measure_costs["main"]
+        argv = ["measure-costs.py", "--out", "unused", *arguments]
+        errors = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.dict(main.__globals__, build=build),
+            contextlib.redirect_stderr(errors),
+            self.assertRaises(SystemExit) as exit_,
+        ):
+            main()
+        self.assertEqual(exit_.exception.code, 2)
+        return errors.getvalue()
+
+    def test_no_held_out_measurement(self):
+        self.assertIn("--split", self.refused("--split", "holdout"))
+        found = measure_costs["header"](
+            0, False, dict.fromkeys(("date", "model", "libraries", "commit", "kernel", "rustc"), "")
+        )
+        self.assertIn("\n# split: train\n", found)
+
+    def test_cpu(self):
+        cpu = max(os.sched_getaffinity(0)) + 1
+        self.assertIn(f"--cpu {cpu}: not a CPU", self.refused("--cpu", str(cpu)))
+
+    def test_failure_of_a_process(self):
+        """For example of preexec_fn: an error message and no traceback."""
+        argv = ["measure-costs.py", "--out", "unused"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch("subprocess.run", side_effect=subprocess.SubprocessError("preexec")),
+            self.assertRaisesRegex(SystemExit, "error: preexec"),
+        ):
+            runpy.run_path(str(TOOLS / "measure-costs.py"), run_name="__main__")
 
 
 if __name__ == "__main__":

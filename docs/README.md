@@ -760,7 +760,8 @@ new figures are part of the repository yet.
   Curves come from the training set; the held-out set only judges.
 - `ci/tools/measure-costs.py --out DIR` builds `ci/tools/codec_costs.rs`, which uses the encoders of the module,
   and measures the CPU time, output and encoder memory of each coding and level on one CPU. `cost-table.py
-  --data DIR/costs.csv` prints the table of each class. `--trial` only shows that it runs.
+  --data DIR/costs.csv` prints the table of each class and refuses measurements of the held-out set.
+  `--trial` only shows that it runs.
 - `ci/t/compare-modes.py --matrix full --dimension adaptive` measures the held-out documents end to end with the
   three `autocompress_prefer` settings: on a quiet and a full server, in a burst and the recovery after it, and
   full under `autocompress_memory 1m`. The scheduled workflow does not run it.
@@ -786,7 +787,9 @@ measurement:
 | Responses sent plain | 0.01 more | another 1% without compression is a loss of its own |
 | Recovery after a burst | 10% of the current time later, at least 200 ms | two requests of a probe at 100 requests/s and the 20 responses the measure is taken over |
 
-Run it on each of the two CPU types, on a quiet host, with `A` the current module and `B` the candidate:
+Run it on each of the two CPU types, on a quiet host, with `A` the current module and `B` the candidate.
+Build the two module `.so` files once and copy the same two files to both hosts: `--hosts` joins the
+verdicts on their sha256 and refuses other modules or other run settings. Give each `result.json` once.
 
 ```sh
 ci/tools/measure-costs.py --out curves --cpu CPU
