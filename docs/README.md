@@ -71,7 +71,8 @@ measured. The repository has a [comparison harness](#performance-evidence) for t
 
 The module supports adaptive gzip, deflate, Brotli and zstd, legacy gzip/Brotli/zstd configuration,
 static Brotli and zstd sidecars, and dynamic zstd dictionaries. The static handler can also select nginx's
-`gzip_static` sidecars when that module is available. General response decompression is separate work.
+`gzip_static` sidecars when that module is available. The module does not decompress responses yet: it has
+bounded decoders for Brotli and zstd in `src/decode/`, but no filter or directive uses them.
 
 ## 2. How it works
 
@@ -735,8 +736,9 @@ above zero there.
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
 controls with deliberately incorrect encoders. Unit tests also cover weight parsing, modeled choice ordering,
-load sampling and zstd frame-header limits. The fuzz targets in `ci/fuzz/` exercise negotiation, encoders,
-and use and reuse of partial buffers. Sanitizer and Valgrind workflows exercise the server and its C
+load sampling and zstd frame-header limits. `ci/unit/tests/decode.rs` gives the decoders bodies that are split
+at every byte, cut off, damaged, followed by other data, or made to grow without end. The fuzz targets in
+`ci/fuzz/` exercise negotiation, encoders, decoders, and use and reuse of partial buffers. Sanitizer and Valgrind workflows exercise the server and its C
 dependencies via `ci/tools/memcheck.py`.
 
 **AC-53 local test snapshot, 2026-12-26.** The run reported passing automatic, legacy, autocompress,
@@ -785,6 +787,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, `ci/t/test_legacy.py`, `ci/unit/tests/reserve.rs` |
 | Preserve the legacy directives that affect eligibility, distinguish explicit and inherited settings, and exercise each runtime limit and startup notice. | `src/lib.rs`, `src/legacy.rs`, `src/legacy/values.rs` | `ci/t/test_legacy.py`, `ci/unit/tests/legacy.rs` |
 | The dynamic zstd encoder stays within an 8 MiB window. The static path rejects disallowed windows and known dictionary IDs in the first data frame. | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/unit/tests/zstd_frame.rs`, `ci/t/test_static.py` |
+| A decoder takes a window of at most 8 MiB, and refuses a larger one before it has memory for it. It limits the output of a step and of a body. A body that is damaged, cut off or followed by other data never passes for a whole one, and a decoder without memory is an error, not a panic. | `src/decode/mod.rs`, `src/decode/brotli.rs`, `src/decode/zstd.rs` | `ci/unit/tests/decode.rs`, `ci/unit/tests/allocation.rs`, `ci/fuzz/src/decode.rs` |
 | Preserve the build's symbol isolation and allocation failure controls. | `build.rs`, `deny.toml`, `src/lib.rs` | `ci/tools/check-symbols.sh`, `ci/unit/tests/allocation.rs` |
 
 ### Source files
@@ -798,6 +801,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
 | Configuration report | `src/report.rs` for the records of `AUTOCOMPRESS_REPORT=1 nginx -t`, `src/report/json.rs` for JSON strings |
+| Decoders | `src/decode/mod.rs` for the streaming contract and the limits, `src/decode/brotli.rs` and `src/decode/zstd.rs` for each format. No directive uses them yet. |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |
 
 To change the modeled choice, start with the corpus measurements in `ci/tools/codec-costs.csv` and regenerate
