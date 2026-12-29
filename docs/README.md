@@ -765,7 +765,8 @@ unpacked all the same for a client that does not accept its coding. The time to 
 `autocompress_cpu_budget`. A decoder reserves the most that its format can take, about 15 MiB for br and 8 MiB
 for zstd, from `autocompress_memory` before the header goes out. Without room for that the response goes on as
 it came, with its `Content-Encoding`, and the error log has a warning. A subrequest cannot do that, because
-the page around it does not have that header: the page is cut off there, like one with a bad body. Once the
+the page around it does not have that header: the page is cut off there, like one with a bad body. A `HEAD`
+and a 304 of nginx reserve nothing, but have the headers of a `GET` at that moment, with or without room. Once the
 window of the body is known, the decoder counts for its real size. In zstd a later frame can have a larger
 window than the first. If there is no room for that, the response is cut off, so many that were small when
 they began cannot grow past the limit together.
