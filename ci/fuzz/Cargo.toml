@@ -24,6 +24,7 @@ test = false
 name = "zstd"
 path = "src/zstd.rs"
 test = false
+required-features = ["zstd"]
 
 [[bin]]
 name = "frame"
@@ -34,6 +35,7 @@ test = false
 name = "decode"
 path = "src/decode.rs"
 test = false
+required-features = ["brotli", "zstd"]
 
 # As in the module's Cargo.toml, but on.
 [features]

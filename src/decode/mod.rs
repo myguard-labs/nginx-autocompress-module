@@ -44,7 +44,8 @@ pub const MAX_OUTPUT: usize = 64 * 1024;
 /// A body can become this many times as large as what was read of it, after the first
 /// `ALLOWANCE` bytes. This is the most that deflate can do, so nginx's gunzip has the same
 /// limit without looking. Without one, a few hundred bytes of Brotli can keep a worker at
-/// work for gigabytes.
+/// work for gigabytes. Each step looks at this once, after its output. So for a body that
+/// passes the limit by less than one step, the pieces of the input can decide.
 pub const RATIO: u64 = 1032;
 /// The output that is always allowed: long bodies with little in them exist.
 pub const ALLOWANCE: u64 = 64 << 20;

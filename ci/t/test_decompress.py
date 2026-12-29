@@ -9,6 +9,7 @@ import gzip
 import http.client
 import random
 import re
+import socket
 import threading
 import unittest
 import zlib
@@ -98,6 +99,32 @@ def headers_of(coding, **more):
         "Accept-Ranges": "bytes",
         **{name.replace("_", "-"): value for name, value in more.items()},
     }
+
+
+HEADERS_END = b"\r\n\r\n"
+
+
+def read_until(sock, marker, raw=b""):
+    """What has come so far, with the marker in it."""
+    while marker not in raw:
+        part = sock.recv(1 << 16)
+        assert part, f"the response ended before {marker!r}"
+        raw += part
+    return raw
+
+
+class Reading(unittest.TestCase):
+    def test_a_response_that_ends_too_soon(self):
+        """It fails the test that waits for more. Without that, the test goes on for ever."""
+        ours, theirs = socket.socketpair()
+        with ours:
+            with theirs:
+                theirs.sendall(b"HTTP/1.1 200 OK\r\n\r\nsome")
+            raw = read_until(ours, HEADERS_END)
+            self.assertEqual(raw, b"HTTP/1.1 200 OK\r\n\r\nsome")
+            self.assertEqual(read_until(ours, b"some", raw), raw)
+            with self.assertRaisesRegex(AssertionError, "ended before b'more'"):
+                read_until(ours, b"more", raw)
 
 
 class Case(unittest.TestCase):
@@ -472,20 +499,23 @@ class Body(Case):
             with self.subTest(coding=coding):
                 sock = connect(self.nginx.port, f"/steps/{coding}", {"Accept-Encoding": "gzip"})
                 with sock:
-                    raw = b""
-                    while b"\r\n\r\n" not in raw:
-                        raw += sock.recv(1 << 16)
+                    # Less than the upstream waits for go_on(), after which it gives up.
+                    sock.settimeout(10)
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    self.assertIsNone(response.getheader("content-encoding"))
                     for piece in PIECES:
                         steps.go_on()
-                        got = 0
-                        while got < len(piece):
-                            part = sock.recv(1 << 16)
-                            self.assertTrue(part, "the response ended")
-                            got += len(part)
-                            raw += part
+                        got = b""
+                        # Only the body counts, not what is around each chunk of it.
+                        while len(got) < len(piece):
+                            data = response.read1(1 << 16)
+                            self.assertTrue(data, "the response ended")
+                            got += data
+                        self.assertEqual(got, piece)
                     steps.go_on()
-                    raw += read_all(sock)
-                self.expect_plain(Response(raw), b"".join(PIECES))
+                    self.assertEqual(response.read(), b"")
 
     def test_low_latency(self):
         """The upstream asks for low latency: each piece is unpacked, compressed in gzip and
@@ -764,7 +794,8 @@ class Cached(Case):
     proxy_cache_path cache keys_zone=pages:1m;
     map $status $digest { 200 "sha-256=:AAAA:"; }
     """
-    CACHE = "proxy_cache pages; add_header X-Cache $upstream_cache_status;"
+    # With sendfile, nginx leaves a page of the cache on the disk if no filter asks for its bytes.
+    CACHE = "sendfile on; proxy_cache pages; add_header X-Cache $upstream_cache_status;"
     PLACES = ("only", "again", "legacy")
     ROUTES = {
         **dict.fromkeys((*PLACES, "without", "ruled", "guarded"), kept),
@@ -1065,10 +1096,8 @@ class Memory(Case):
         """The first one has no body yet, so it counts for the largest window. With the first
         byte the window is known, and there is room for the next."""
         sock = connect(self.nginx.port, "/steps/br")
-        raw = b""
         with sock:
-            while b"\r\n\r\n" not in raw:
-                raw += sock.recv(1 << 16)
+            raw = read_until(sock, HEADERS_END)
             response = self.get("/packed/br")
             self.expect_packed(response, "br")
             self.assertEqual(response.headers["vary"], "Accept-Encoding")
@@ -1087,13 +1116,38 @@ class Memory(Case):
             self.assertEqual(again, warnings)
 
             steps.go_on()
-            while PIECES[0] not in raw:
-                raw += sock.recv(1 << 16)
+            raw = read_until(sock, PIECES[0], raw)
             self.expect_plain(self.get("/packed/zstd"))
             for _ in PIECES:
                 steps.go_on()
             raw += read_all(sock)
         self.expect_plain(Response(raw), b"".join(PIECES))
+
+    def expect_same_headers(self, head, get):
+        self.assertEqual((head.status, head.wire), (200, b""))
+        for name in ("content-encoding", "content-length", "etag", "vary"):
+            self.assertEqual(head.headers.get(name), get.headers.get(name), name)
+
+    def test_head(self):
+        """It has the headers of GET, without room for a decoder and with it."""
+        methods = ("HEAD", "GET")
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                path = f"/packed/{coding}"
+                with connect(self.nginx.port, "/steps/br") as sock:
+                    read_until(sock, HEADERS_END)
+                    head, get = (self.get(path, method=method) for method in methods)
+                    for _ in range(len(PIECES) + 1):
+                        steps.go_on()
+                    read_all(sock)
+                self.expect_packed(get, coding)
+                self.assertEqual(get.headers["etag"], ETAG)
+                self.expect_same_headers(head, get)
+
+                head, get = (self.get(path, method=method) for method in methods)
+                self.expect_plain(get)
+                self.assertEqual(get.headers["etag"], f"W/{ETAG}")
+                self.expect_same_headers(head, get)
 
     def expect_cut_off(self, path, sent, reason):
         """The page around this part must not look whole, with or without its first bytes."""
@@ -1112,9 +1166,7 @@ class Memory(Case):
         page is cut off, as with a part that is damaged. No cache takes that for the page."""
         no_room = '"autocompress_memory" has no room for a subrequest, [0-9]+ bytes are in use'
         with connect(self.nginx.port, "/steps/br") as sock:
-            raw = b""
-            while b"\r\n\r\n" not in raw:
-                raw += sock.recv(1 << 16)
+            read_until(sock, HEADERS_END)
             for coding in PACK:
                 with self.subTest(coding=coding):
                     self.expect_cut_off(f"packed/{coding}", PACKED[coding][:40], no_room)
@@ -1155,9 +1207,7 @@ class Memory(Case):
         """What responses count for, which the log only tells of one without room: a Brotli
         body that has not begun leaves none for a part of a page."""
         with connect(self.nginx.port, "/steps/br") as sock:
-            raw = b""
-            while b"\r\n\r\n" not in raw:
-                raw += sock.recv(1 << 16)
+            read_until(sock, HEADERS_END)
             start = len(self.nginx.module_log())
             read_all(connect(self.nginx.port, "/around/packed/br"))
             (line,) = self.nginx.module_log(start)

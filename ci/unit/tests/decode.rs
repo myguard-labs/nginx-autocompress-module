@@ -384,8 +384,9 @@ fn check_bomb(format: Format, packed: &[u8]) {
     let error = loop {
         match decoder.step(&packed[read..], &mut out, &mut |_| true) {
             Ok(step) => {
-                assert!(step.written <= MAX_OUTPUT, "{step:?}");
-                assert_ne!(step.state, State::Done, "{written} bytes were allowed");
+                // It has the whole body. If it could want more, this would never end.
+                assert_eq!(step.state, State::OutputFull, "after {written} bytes");
+                assert_eq!(step.written, MAX_OUTPUT, "{step:?} with room");
                 read += step.read;
                 written += step.written as u64;
             }

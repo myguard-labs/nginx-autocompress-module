@@ -189,12 +189,10 @@ unsafe fn choose(
         if is_main && accepts(r, format) {
             return Ok(None);
         }
-        // The answer to HEAD has the headers of GET, but no body to unpack.
-        if (*r).method == NGX_HTTP_HEAD {
-            return Ok(Some((format, Share::default())));
-        }
         let (most, budget) = (most_memory(format, LARGEST_WINDOW), (*loc_conf(r)).memory);
-        if admission == Admission::Check {
+        // The answer to HEAD has the headers that GET would get now, but no body to unpack. As
+        // for a 304, there must be room, and nothing is reserved.
+        if admission == Admission::Check || (*r).method == NGX_HTTP_HEAD {
             let fits = cache::in_use().saturating_add(most) <= budget;
             return Ok(fits.then(|| (format, Share::default())));
         }
