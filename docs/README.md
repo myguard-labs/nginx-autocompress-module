@@ -593,6 +593,30 @@ compression policy is detected and at least one effective automatic
 location has `gzip_breach_guard` enabled. The notice also covers locations
 that inherit the guard or use its default setting.
 
+Configuration contract for a recipe that uses both modules:
+
+- Load both as dynamic modules. Either `load_module` order works: AutoCompress
+  places itself below Cache Turbo, which therefore stores the identity body. A
+  build that places Cache Turbo below AutoCompress is not supported, because a
+  MISS then stays plain while the HIT is compressed.
+- Set `autocompress on;` for the cached locations and keep one Cache Turbo entry
+  per public object. Do not add `Accept-Encoding` or `Available-Dictionary` to
+  the cache key.
+- Keep the upstream on identity, with `proxy_set_header Accept-Encoding "";`.
+  A response that arrives encoded passes through unchanged, also to clients
+  that did not ask for that coding, and Cache Turbo does not store it.
+- Use `cache_turbo off;`, the bypass and no-store predicates, or
+  `Cache-Control: private`, `no-store` or `no-transform` for responses that
+  have to stay plain.
+- Dictionary clients need the usual `zstd_dcz_dict_file` settings. The cache
+  still holds the identity body.
+
+`ci/run.sh cache_turbo` tests this with Cache Turbo
+[`a6b4d25b`](https://github.com/myguard-labs/nginx-cache-turbo-module/commit/a6b4d25b06c11f8ca64c8b4bffe695b8e295a34a)
+(the pin in `ci/tools/build-filter.sh`) and one server, nginx mainline unless `NGINX` names
+another. CI Deep runs it on nginx mainline, stable and oldest, and on Angie, in the versions of
+`.github/versions.env`. The quick checks of a pull request leave it out.
+
 #### Dictionaries
 
 `zstd_dcz_dict_file` configures a dictionary for eligible clients that offer `dcz` and identify it. The
@@ -650,11 +674,11 @@ establishes a particular behavior.
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
-| Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
+| Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
-| Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
-| Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
+| Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
+| Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
 | The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
@@ -814,7 +838,10 @@ These scripts are in `ci/tools/`.
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
-The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
+The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI
+profile. It also reads the test files, without running them, and fails when a test class of a file that
+`memcheck.py` checks is in none of its groups and not left out there, or when its tables name what does not
+exist. The test stage of `ci/run.sh` runs it, for a pull request too.
 
 ### Compare a CDN with its origin
 

@@ -139,8 +139,9 @@ with_filters() {
 
 stage_cache_turbo() {
     local cache_turbo="$ROOT/.build/cache-turbo"
-    ./ci/tools/build-filter.sh cache-turbo zstd brotli
+    ./ci/tools/build-filter.sh cache-turbo cache-turbo-misordered zstd brotli
     CACHE_TURBO_SO="$cache_turbo/ngx_http_cache_turbo_module.so" \
+        CACHE_TURBO_MISORDERED_SO="$cache_turbo-misordered/ngx_http_cache_turbo_module.so" \
         CACHE_TURBO_GUIDE="$cache_turbo/autocompress.md" python3 ci/t/test_cache_turbo.py
 }
 
@@ -176,11 +177,10 @@ stage_test() {
         parts+=("env CODING=${name%:*} python3 ci/t/test_${name#*:}.py")
     done
     parts+=("python3 ci/t/test_cdn_check.py" "python3 ci/t/test_dashboard.py"
-        "python3 ci/t/test_matrix_ran.py")
+        "python3 ci/t/test_matrix_ran.py" "python3 ci/tools/test_memcheck_env.py")
     if [ "$profile" = full ]; then
         # The settings matrix runs the named tests of other files too, with the filters.
         parts+=("with_filters python3 ci/t/test_matrix.py")
-        parts+=("python3 ci/tools/test_memcheck_env.py")
         # Start memory first, then Clippy and unit tests.
         parts=("${parts[0]}" "${beside[@]/#/stage_}" "${parts[@]:1}")
         variants="$(./ci/t/test-flags.sh --list)"
