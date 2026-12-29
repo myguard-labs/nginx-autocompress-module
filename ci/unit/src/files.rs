@@ -486,6 +486,46 @@ fn prepared_dictionaries_have_a_limit() {
     assert!(list.prepare(&mut loader, 1).unwrap().is_empty());
 }
 
+/// Fails if what is prepared for dcb takes the room of dcz or the other way around, if the limit
+/// of 64 MiB does not hold for dcb, if a dictionary that does not fit stops the others, or if one
+/// counts twice.
+#[test]
+fn dcb_has_a_limit_of_its_own() {
+    // The table takes four bytes for each: two of the three large ones fit.
+    const LARGE: [usize; 3] = [6 << 20, (6 << 20) + 1, (6 << 20) + 2];
+    const SMALL: [usize; 3] = [1000, 1001, 1002];
+    let dir = Directory::new("dcb");
+    let mut loader = Loader::default();
+    let add = |loader: &mut Loader, sizes: &[usize]| {
+        let mut list = Dictionaries::default();
+        for size in sizes {
+            let path = dir.file(&size.to_string(), &noise(*size));
+            list.add(loader, &path, None).unwrap();
+        }
+        list
+    };
+    let has = |list: &Dictionaries, size| {
+        let dictionary = list.find(&hash_of(&noise(size))).expect("not found");
+        dictionary.brotli().is_some()
+    };
+    let first = add(&mut loader, &LARGE[..1]);
+    assert!(!has(&first, LARGE[0]), "nobody asked for it");
+    // More often than there is room for, if each time counts.
+    for _ in 0..3 {
+        assert!(first.prepare_brotli(&mut loader).unwrap().is_empty());
+    }
+    assert!(has(&first, LARGE[0]));
+
+    let list = add(&mut loader, &[&LARGE[1..], &SMALL].concat());
+    // The order is that of the hashes, so either of the two can be the one without room.
+    let left_out = list.prepare_brotli(&mut loader).unwrap();
+    assert_eq!(left_out.len(), 1, "{left_out:?}");
+    assert_ne!(has(&list, LARGE[1]), has(&list, LARGE[2]));
+    assert!(SMALL.iter().all(|size| has(&list, *size)));
+    // Nothing is taken from the room for dcz.
+    assert!(list.prepare(&mut loader, 3).unwrap().is_empty());
+}
+
 fn hash_of(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).into()

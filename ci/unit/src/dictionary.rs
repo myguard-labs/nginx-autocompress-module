@@ -21,8 +21,9 @@ use crate::cache::{self, Compressor, idle};
 use crate::codec::dictionary::Dictionary;
 use crate::codec::{Codec, CodecError, Encoder, Kind, Op, PROLOGUE, Wrapper};
 use crate::contract::{AMPLE, Outcome, check, check_behind};
+use crate::undcb::undcb;
 use crate::zstd::unpack_with;
-use crate::{Cut, feed, noise, put, step, text};
+use crate::{Cut, feed, finish, noise, put, step, text};
 
 /// 1 KiB, made with `zstd --train`.
 const TRAINED: &[u8] = include_bytes!("../trained.dict");
@@ -74,6 +75,21 @@ fn undcz(packed: &[u8], dictionary: &[u8]) -> (Vec<u8>, bool) {
     try_dcz(packed, dictionary).expect("damaged output")
 }
 
+/// One prepared for dcb.
+fn dcb(bytes: &[u8]) -> Dictionary {
+    let dictionary = dcz(bytes);
+    let made = dictionary.prepare_brotli(usize::MAX);
+    assert!(matches!(made, Ok(Some(1..))), "{made:?}");
+    dictionary
+}
+
+fn dcb_kind(level: i32, window: u8) -> Kind {
+    Kind {
+        codec: Codec::BrotliDictionary,
+        ..kind(Wrapper::Dcb, level, window)
+    }
+}
+
 /// The same for a plain zstd body.
 fn unzstd(packed: &[u8], dictionary: &[u8]) -> (Vec<u8>, bool) {
     let decoder = decoder(dictionary, DictContentType::Auto);
@@ -116,6 +132,93 @@ fn a_body_with_a_dictionary_keeps_the_rules() {
         check_behind(PROLOGUE, || new(&of_words), |out| undcz(out, words));
         let trained = prepared(Dictionary::plain(TRAINED.into()), &[level]);
         check(|| new(&trained), |out| unzstd(out, TRAINED));
+    }
+}
+
+/// The same for dcb. Fails if `Encoder` gives a call to the wrong compressor, too.
+#[test]
+fn a_dcb_body_keeps_the_rules() {
+    let words = &text()[..30_000];
+    let dictionary = dcb(words);
+    for (level, window) in [(5, 10), (6, 19), (10, 10), (10, 19)] {
+        let new = || {
+            let mut encoder = Encoder::new(dcb_kind(level, window)).unwrap();
+            encoder.set_dictionary(&dictionary).unwrap();
+            move |input: &[u8], out: &mut [u8], op| encoder.step(input, out, op)
+        };
+        check_behind(36, new, |out| undcb(out, words).expect("damaged output"));
+    }
+}
+
+/// Fails if a dictionary without a table for dcb gives a body, one that no client could read, or
+/// if a compressor takes the dictionary of the other coding or a start that is not its own.
+#[test]
+fn dcb_needs_its_own_preparation() {
+    let bytes = noise(5000);
+    let mut encoder = Encoder::new(dcb_kind(5, 19)).unwrap();
+    for other in [
+        dcz(&bytes),
+        prepared(dcz(&bytes), &[5]),
+        Dictionary::plain(bytes.clone()),
+    ] {
+        assert!(other.brotli().is_none());
+        assert!(encoder.set_dictionary(&other).is_err());
+        assert!(encoder.step(&bytes, &mut [0; 100], Op::End).is_err());
+    }
+    let plain = Dictionary::plain(bytes.clone());
+    assert_eq!(plain.prepare_brotli(usize::MAX), Ok(None), "it has no hash");
+    assert_eq!(dcz(&bytes).prepare_brotli(20_000), Ok(None), "no room");
+    let once = dcb(&bytes);
+    assert_eq!(once.prepare_brotli(0), Ok(Some(0)), "made twice");
+    for wrapper in [Wrapper::Dcz, Wrapper::None] {
+        let wrong = Kind {
+            wrapper,
+            ..dcb_kind(5, 19)
+        };
+        assert!(Encoder::new(wrong).is_err());
+    }
+    assert!(Encoder::new(kind(Wrapper::Dcb, 5, 19)).is_err());
+}
+
+/// Fails if an idle compressor for dcb is kept, which would hold the dictionary of a
+/// configuration that is gone.
+#[test]
+fn a_compressor_for_dcb_is_not_kept() {
+    let bytes = noise(5000);
+    let dictionary = dcb(&bytes);
+    for ended in [false, true] {
+        let (mut compressor, used) = take(dcb_kind(5, 19));
+        assert!(!used);
+        compressor.encoder.set_dictionary(&dictionary).unwrap();
+        let op = if ended { Op::End } else { Op::Run };
+        let (step, packed) = step(&mut compressor, &bytes, AMPLE, op);
+        assert!(step.done);
+        let expected = if ended { &bytes[..] } else { &[] };
+        assert_eq!(undcb(&packed, &bytes), Ok((expected.to_vec(), ended)));
+        put(compressor, ended);
+        assert_eq!((idle(), cache::memory()), (0, 0));
+    }
+}
+
+/// Fails if the room for a dcb body leaves out the 36 bytes before the data (RFC 9842,
+/// section 4: four bytes and the SHA-256).
+#[test]
+fn the_room_for_a_dcb_body_has_its_prologue() {
+    for length in [0, 1, 1000, 100_000] {
+        let brotli = Kind {
+            codec: Codec::Brotli,
+            wrapper: Wrapper::None,
+            ..dcb_kind(5, 19)
+        };
+        let room = dcb_kind(5, 19).most_output(length);
+        assert_eq!(room - brotli.most_output(length), 4 + 32, "{length} bytes");
+
+        let body = noise(length);
+        let mut encoder = Encoder::new(dcb_kind(5, 19)).unwrap();
+        encoder.set_dictionary(&dcb(TRAINED)).unwrap();
+        let packed = finish(&mut encoder, &body, 1024);
+        assert!(packed.len() <= room, "{length} bytes: {}", packed.len());
+        assert_eq!(undcb(&packed, TRAINED), Ok((body, true)));
     }
 }
 

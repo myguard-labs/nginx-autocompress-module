@@ -140,8 +140,9 @@ pub struct Kind {
     /// For gzip from 1 to 9, for zstd from -7 to 19, for Brotli from 0 to 11.
     pub level: i32,
     /// The window is 2 to the power of this many bytes: for gzip from 9 to 15, for zstd
-    /// from 10 to 23, for Brotli from 10 to 24, also with a dictionary. A client that keeps no more than that could
-    /// not unpack what a larger window makes. Brotli has at least 18 at levels 0 and 1.
+    /// from 10 to 23, for Brotli from 10 to 24, also with a dictionary. A client that keeps no
+    /// more than that could not unpack what a larger window makes. Brotli has at least 18 at
+    /// levels 0 and 1.
     pub window: u8,
 }
 

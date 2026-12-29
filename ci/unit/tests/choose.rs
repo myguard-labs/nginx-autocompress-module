@@ -50,6 +50,7 @@ fn takes(codings: &[Coding]) -> Weights {
         zstd: weight(Zstd),
         br: weight(Br),
         dcz: 0,
+        dcb: 0,
         identity: LOWEST,
     }
 }
@@ -121,6 +122,7 @@ fn check(costs: &[Cost], codings: &[Coding], levels: [core::ops::RangeInclusive<
     let settings = |prefer| Settings {
         codings,
         dcz: false,
+        dcb: false,
         gzip: gzip.clone(),
         zstd: zstd.clone(),
         br: br.clone(),
@@ -305,27 +307,29 @@ fn every_accepted_set_has_an_answer() {
     }
 }
 
+/// Fails if a dictionary needs its plain coding in the list, if that coding is offered with it, or
+/// if one of the two dictionary codings gets the levels of the other.
 #[test]
-fn dictionary_level_is_available_without_a_plain_zstd_offer() {
-    let dictionary = Table::new(&Settings {
-        codings: &[Gzip],
-        dcz: true,
-        ..Settings::default()
-    });
+fn a_dictionary_level_needs_no_plain_offer() {
     let plain = Table::new(&Settings {
-        codings: &[Gzip, Zstd],
+        codings: &[Gzip, Zstd, Br],
         ..Settings::default()
     });
-    let zstd = takes(&[Zstd]);
-    for size in BODIES {
-        for step in 0..STEPS {
-            let level = plain.level(Zstd, size, step).unwrap();
-            assert_eq!(
-                dictionary.dictionary_level(Coding::Zstd, size, step),
-                Some(level)
-            );
-            assert_eq!(dictionary.level(Zstd, size, step), None);
-            assert_eq!(dictionary.choose(&zstd, size, step), None);
+    for (coding, other) in [(Zstd, Br), (Br, Zstd)] {
+        let dictionary = Table::new(&Settings {
+            codings: &[Gzip],
+            dcz: coding == Zstd,
+            dcb: coding == Br,
+            ..Settings::default()
+        });
+        for size in BODIES {
+            for step in 0..STEPS {
+                let level = plain.level(coding, size, step).unwrap();
+                assert_eq!(dictionary.dictionary_level(coding, size, step), Some(level));
+                assert_eq!(dictionary.dictionary_level(other, size, step), None);
+                assert_eq!(dictionary.level(coding, size, step), None);
+                assert_eq!(dictionary.choose(&takes(&[coding]), size, step), None);
+            }
         }
     }
 }
