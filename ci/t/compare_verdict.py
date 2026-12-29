@@ -35,8 +35,9 @@ TOLERANCES = {
     "size_gain": 0.02,
     # CPU time lower by at least this share counts as cheaper.
     "cpu_gain": 0.05,
-    # After a burst the server has recovered at a response that, and the median of this
-    # many from it, takes and weighs what the same requests did before, within these.
+    # After a burst the server has recovered at a response that takes and weighs what the
+    # same requests did before, within these, and so do this many from it: the median of
+    # their times and the mean of their sizes, in which a few larger ones show.
     "recovery_window": 20,
     "recovery_margin": 1.10,
     # Under a memory budget, the share of plain responses may differ from the baseline's
@@ -165,7 +166,9 @@ def verdict(cell, name, context):
         low, middle, high = quartiles(ratios)
         result["worse_by"] = [low - 1, middle - 1, high - 1]
         if high - low > abs(middle - TOLERANCES["margin"]):
-            reasons = ["noise: the differences within the rounds span the margin"]
+            reasons = [
+                "noise: the differences within the rounds are wider than their distance to the margin"
+            ]
         else:
             holds = middle <= TOLERANCES["margin"]
             result["verdict"] = "holds" if holds else "does not hold"
@@ -204,6 +207,11 @@ def claims(cells, split, context):
     return found
 
 
+SMALLER = "smaller output; CPU time not established"
+SMALLER_AT_COST = "smaller output at comparable CPU time"
+CHEAPER = "less CPU time at comparable output"
+
+
 def claimed(claim):
     """What these figures allow to say for the policy, or None."""
     gain, cheap = TOLERANCES["size_gain"], TOLERANCES["cpu_gain"]
@@ -211,22 +219,22 @@ def claimed(claim):
     if claim["size"] <= 1 - gain and claim["loaded"] <= 1 + gain:
         # Without a sure CPU time, only the size is claimed.
         if not claim["sure"]:
-            return "smaller output; CPU time not established"
+            return SMALLER
         if claim["cpu"] <= TOLERANCES["margin"]:
-            return "smaller output at comparable CPU time"
+            return SMALLER_AT_COST
     elif (
         claim["sure"]
         and claim["cpu"] <= 1 - cheap
         and max(claim["size"], claim["loaded"]) <= 1 + gain
     ):
-        return "less CPU time at comparable output"
+        return CHEAPER
     return None
 
 
 def recommendations(cells, context):
     """Per workload, the policies that beat the baseline: smaller output at comparable CPU
     time, or less CPU time at comparable output. The held-out corpus confirms one only if
-    its own figures allow the same claim."""
+    its own figures allow the same claim, or one that includes it."""
     held = claims(cells, "holdout", context)
     result = []
     for (workload, name), claim in claims(cells, "explore", context).items():
@@ -237,7 +245,8 @@ def recommendations(cells, context):
         if other is None:
             confirmed = "not measured"
         else:
-            confirmed = "confirmed" if claimed(other) == kind else "not confirmed"
+            enough = {kind, SMALLER_AT_COST} if kind == SMALLER else {kind}
+            confirmed = "confirmed" if claimed(other) in enough else "not confirmed"
         result.append(
             {
                 "workload": workload,

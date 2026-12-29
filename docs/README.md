@@ -698,39 +698,44 @@ of the figures in this guide.
 `ci/t/compare-modes.py --matrix full --out DIR` measures the policies in `ci/t/compare_matrix.py` (automatic
 modes, fixed gzip, Brotli and zstd levels, and a compression-free control) over JSON, HTML, JS/CSS and other
 fixtures, on a quiet and a full server, over HTTP/1.1. Time over the link is modeled. It writes `result.json`
-(figures per round and the inputs to run it again) and `summary.md`. `--matrix smoke` is a run of seconds.
-The [Compression benchmark](../.github/workflows/compare.yml) workflow runs the full set monthly and by hand.
+(figures per round and the inputs to run it again) and `summary.md`. `--matrix smoke` is a run of seconds
+without a performance verdict. The [Compression benchmark](../.github/workflows/compare.yml) workflow runs the
+full set monthly and by hand.
 
-A performance verdict compares each policy with zstd 3 with a gzip 1 fallback. There is none if a response
-did not decode, the baseline is not that one or did not send the codings, the worker of the full server was
-under 90% busy or the quiet server got under 90% of the requests, the rounds spread more than 10% or their
-differences span the 5% margin, there are fewer than five rounds, or the host is not named `--dedicated`.
-GitHub's runners are shared, so the scheduled run gives measurements and output sizes only. A recommendation
-says whether the held-out fixtures confirm it, and none of them changes a default. Each
-kind of response (file, `Accept-Encoding`, coding) is decoded once per policy, not every response. Smaller
-output is claimed only if the output under load is not more than 2% larger than the baseline's. A policy whose verdict
-under full load is "does not hold" on either set of fixtures is not recommended for that workload.
+A performance verdict compares each policy with zstd 3 with a gzip 1 fallback. There is none if a response did
+not decode, the baseline is not that one or did not send the codings, the worker of the full server was under
+90% busy or the quiet server got under 90% of the requests, the rounds spread more than 10% or their
+differences more than their median is away from the 5% margin, there are fewer than five rounds, or the host
+is not named `--dedicated`. GitHub's runners are shared, so the scheduled run gives measurements and output
+sizes only. A recommendation says whether the held-out fixtures confirm it, and none of them changes a
+default. Each kind of response (file, `Accept-Encoding`, coding) is decoded once per policy and load, not
+every response. Smaller output is claimed only if the output under load is not more than 2% larger than the
+baseline's. A policy whose verdict under full load is "does not hold" on either set of fixtures is not
+recommended for that workload.
 
 `--dimension` says what varies, and the workflow runs each one into a directory of its own:
 
 - `sizes` (the default): the response sizes over HTTP/1.1.
 - `http2`: a shortlist of the policies with several streams of each connection in flight. It also streams
-  NDJSON records over HTTP/1.1 and HTTP/2, each sent only after the client decoded the one before, and writes
-  `records` in `result.json`: the time to the first record, from record to record and from the upstream to the
-  client, without a verdict. It needs the Python package `hpack`.
+  NDJSON records through `auto-balanced`, whatever `--policy` says, over HTTP/1.1 and HTTP/2, each sent only
+  after the client decoded the one before, and writes `records` in `result.json`: the time to the first
+  record, from record to record and from the upstream to the client, without a verdict. It needs the Python
+  package `hpack`.
 - `stream`: the shortlist on responses of unknown length. A small upstream sends each fixture chunked, and nginx
   proxies it unbuffered; a response with a length makes the run invalid. The upstream is a Python program, so
   under full load it can be the limit, and then there is no verdict.
-- `dcz`: fixed zstd 3 and the automatic mode, each with and without a dictionary, for a mix of clients with and
-  without it. The dictionary is a separate sample of the JSON the fixtures are made of, so the gain is an upper
-  case for data that repeats like this. Every dcz body is decoded, and a run in which the dictionary policy sent
-  none is invalid. TLS is not measured: `zstd_dcz_assume_secure_transport` is on.
+- `dcz`: fixed zstd 3 and the automatic mode, each with and without a dictionary, for a mix of clients with
+  and without it. The dictionary is a separate sample of the JSON the fixtures are made of, so the gain is an
+  upper case for data that repeats like this. Each kind of dcz body is decoded, as above, and a run in which
+  the dictionary policy sent none is invalid. TLS is not measured: `zstd_dcz_assume_secure_transport` is on.
 - `burst`: the shortlist with one client at the quiet rate all along, and `--clients` more for `--seconds` in
   the middle. The table `burst` is what those got. The table `recovery` is what the one client got in three
-  times `--seconds` after it, with `recovery ms`: the time from the end of the burst to the first response that,
-  with the 19 after it in the median (of those whose request was also sent before the burst), was within 10% of the time and 2% of the size of the same requests before it. A run that never
-  got there gives `not in every round` and no verdict. On loopback an idle worker is back at once unless the
-  load controller still holds a lighter level.
+  times `--seconds` after it, with `recovery ms`: the time from the end of the burst to the first response
+  that was within 10% of the time and 2% of the size of the same request before it, and so were the 20 from it
+  on, by the median of their times and the mean of their sizes. Only requests that were also sent before the
+  burst count. A run that never got there gives `not in every round` and no verdict. The verdict of `recovery`
+  compares the response times after the burst, not `recovery ms`. On loopback an idle worker is back at once
+  unless the load controller still holds a lighter level.
 - `sweep`: the automatic modes and zstd 3 on a full server with 2 and 16 connections, and with 16 under
   `autocompress_memory 1m`. Under the budget a policy gets no verdict if its share of plain responses differs
   from the baseline's by more than 1%. Few responses are in flight at once on loopback, so whether the budget

@@ -644,11 +644,15 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
                         for scenario in produced
                     }
                     runs = [(name, unit) for name in policies for unit in loads]
-                    checked = {name: set() for name in policies}
+                    # Of each server configuration: a load of the sweep has one of its own.
+                    checked = {run: set() for run in runs}
                     sizes = {}
                     for name in policies:
                         sizes[name], bodies = size_one(root, policies[name]["directives"], requests)
                         check(bodies, root, unpack, set())
+                        sent = {coding for _, _, coding in bodies}
+                        if missing := compare_matrix.sidecar_codings(name, offers) - sent:
+                            raise AssertionError(f"{name}: no sidecar of {sorted(missing)}")
                     for cell in cells.values():
                         cell["size"] = sizes
                     for number in range(options.rounds):
@@ -660,7 +664,7 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
                                 unit,
                                 number,
                             )
-                            check(bodies, root, unpack, checked[name])
+                            check(bodies, root, unpack, checked[name, unit])
                             rows = row if len(loads[unit]) > 1 else {unit: row}
                             for scenario in loads[unit]:
                                 cells[scenario]["policies"][name].append(summarized(rows[scenario]))
@@ -695,7 +699,7 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
     return compare_verdict.judge(result)
 
 
-def records_of(options, selected):
+def records_of(options):
     """The record latency of the automatic mode, over HTTP/1.1 and HTTP/2."""
     records = compare_streams.Records()
     cleanup = []
@@ -711,6 +715,7 @@ def records_of(options, selected):
             name = compare_matrix.RECORDS_POLICY
             nginx = start_nginx(root, compare_matrix.POLICIES[name], HTTP2 + location)
             try:
+                os.sched_setaffinity(nginx.worker(), {options.worker_cpu})
                 return compare_streams.measure_records(nginx.port, records, name, options.rounds)
             finally:
                 nginx.stop()
@@ -802,7 +807,7 @@ def matrix(options, parser):
 
         result = run_matrix(measure_one, size_one, decoders(), options, selected, facts)
     if options.dimension == "http2":
-        result = add_records(result, lambda: records_of(options, selected))
+        result = add_records(result, lambda: records_of(options))
     return write_result(result, options.out)
 
 
@@ -852,6 +857,8 @@ def main():
     if options.matrix:
         if options.files or options.auto or not options.out:
             parser.error("--matrix takes --out, and no FILE or --auto")
+        if options.dedicated and options.matrix == "smoke":
+            parser.error("--dedicated is for --matrix full: a smoke run gives no verdict")
         if options.rounds < 2 or options.clients < 1:
             parser.error("--rounds must be 2 or more, --clients 1 or more")
         if min(options.seconds, options.rate, options.link) <= 0 or options.warm < 0:

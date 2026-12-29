@@ -178,6 +178,15 @@ def needed_codings(name, offers):
     return expected_codings(offers) if name in STATIC_POLICIES else set()
 
 
+def sidecar_codings(name, offers):
+    """The codings of the sidecars that the whole request sequence has to have got. Those
+    with Brotli alone are few, so a timed window can be without one."""
+    if name not in STATIC_POLICIES:
+        return set()
+    brotli = any("br" in (accept or "") and "zstd" not in accept for accept in offers)
+    return expected_codings(offers) | ({"br"} if brotli else set())
+
+
 def sidecars(root):
     """Writes the .zst, .br and .gz files next to those of the corpus."""
     subprocess.run([sys.executable, PRECOMPRESS, root], check=True, timeout=600)
@@ -187,7 +196,7 @@ def output(*command):
     """The first line a command says, or "unknown"."""
     try:
         done = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return "unknown"
     lines = (done.stdout or done.stderr).strip().splitlines()
     return lines[0] if done.returncode == 0 and lines else "unknown"

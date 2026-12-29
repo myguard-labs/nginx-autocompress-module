@@ -103,10 +103,11 @@ class Connection(H2):
     def frame(self):
         """Reads one frame: returns the stream it is about, or None, and its data."""
         head = self.exactly(9)
+        # When the first bytes of the frame were there, as over HTTP/1.1.
+        arrived = time.monotonic()
         size = int.from_bytes(head[:3], "big")
         kind, flags, number = struct.unpack("!BBI", head[3:])
         payload = self.exactly(size)
-        arrived = time.monotonic()
         if kind == SETTINGS and not flags & ACK:
             self.send(SETTINGS, ACK, 0)
         elif kind == PING and not flags & ACK:
@@ -266,14 +267,16 @@ def h1_records(port, path, accept, reader):
         coding = headers.get("content-encoding")
         if coding != reader.coding:
             raise AssertionError(f"{path}: {coding} for a client that takes {accept}")
-        while length := int(stream.readline(1024), 16):
+        while True:
+            length = int(stream.readline(1024), 16)
             if length > MAX_RESPONSE:
                 raise AssertionError(f"{path}: the response is too large")
             chunk = stream.read(length + 2)
-            if len(chunk) != length + 2:
+            if len(chunk) != length + 2 or not chunk.endswith(b"\r\n"):
                 raise AssertionError(f"{path}: truncated response")
+            if not length:
+                return coding
             reader.feed(chunk[:-2])
-        return coding
 
 
 def h2_records(port, path, accept, reader):
@@ -341,12 +344,12 @@ CONTENT_TYPES = {
 
 def file_route(request):
     """Answers /file/NAME with the file of the directory in X-Root, chunked."""
-    name, root = request.argument, Path(request.headers["X-Root"])
+    name = request.argument
     # Any local process can ask: only the nginx of this run knows the token.
     if request.headers.get("X-Token") != TOKEN or not re.fullmatch(r"[0-9]+\.[a-z]+", name):
         request.start(status=403, headers={"Content-Length": "0"})
         return
-    body = (root / name).read_bytes()
+    body = (Path(request.headers["X-Root"]) / name).read_bytes()
     # Otherwise the end of a response can wait for an acknowledgment.
     request.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     kind = CONTENT_TYPES[name.rpartition(".")[2]]

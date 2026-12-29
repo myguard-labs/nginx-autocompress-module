@@ -9,12 +9,16 @@ import io
 import os
 import runpy
 import socket
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 # harness.py and compare-modes.py takes both from ci/run.sh; nothing here starts them.
 os.environ.setdefault("NGINX_BIN", "nginx")
@@ -185,7 +189,7 @@ class Verdicts(Case):
         self.refused("noise: the rounds spread", cell(rows(), rows((700, 800, 1000, 1200, 1300))))
         # Each policy is steady enough, the differences within the rounds are not.
         self.refused(
-            "span the margin",
+            "distance to the margin",
             cell(rows((900, 960, 1000, 990, 930)), rows((1000, 1060, 940, 1000, 1000))),
         )
 
@@ -227,6 +231,17 @@ class Recommendations(unittest.TestCase):
         self.assertEqual(item["held_out"], "not confirmed")
         self.assertEqual(self.found(rows(size=990), rows(size=990)), [])
         self.assertEqual(self.found(rows(size=900, cpu=120), rows(size=900, cpu=120)), [])
+
+    def test_a_stronger_held_out_claim_confirms_the_size(self):
+        noisy = rows((700, 800, 1000, 1200, 1300), size=900)
+        for explore, holdout, expected in (
+            (noisy, rows(size=900), "confirmed"),
+            (noisy, noisy, "confirmed"),
+            (noisy, rows(size=1000), "not confirmed"),
+            (rows(size=900), noisy, "not confirmed"),
+        ):
+            [item] = self.found(explore, holdout)
+            self.assertEqual(item["held_out"], expected, item)
 
     def test_less_cpu(self):
         [item] = self.found(rows(cpu=80), rows(cpu=80))
@@ -346,7 +361,8 @@ class FailedDecoding(unittest.TestCase):
     def run_matrix(self, damage, selected=compare_matrix.SMOKE, offer="gzip", loads=()):
         def measure_one(root, directives, requests, scenario, number):
             path, accept = requests[0]
-            body = gzip.compress((root / path[1:]).read_bytes() + damage)
+            wrong = damage(directives, scenario) if callable(damage) else damage
+            body = gzip.compress((root / path[1:]).read_bytes() + wrong)
             row = {
                 **rows(rounds=1)[0],
                 "ttlb": [0.002],
@@ -408,6 +424,11 @@ class FailedDecoding(unittest.TestCase):
                 )
             self.assertIn("Invalid run, no verdict", (out / "summary.md").read_text())
 
+    def test_wrong_body_of_the_second_load_only(self):
+        first = {}
+        found = self.run_matrix(lambda name, load: b"x" * (first.setdefault(name, load) != load))
+        self.assertIn("wrong body", str(found["error"]))
+
     def test_missing_cells_make_the_run_invalid(self):
         for selected in (
             {**compare_matrix.SMOKE, "workloads": []},
@@ -434,12 +455,18 @@ class FailedDecoding(unittest.TestCase):
         # The measurement of this test answers with gzip only.
         self.assertEqual(len(written), 1)
         self.assertEqual(found["status"], "invalid", found)
-        self.assertIn("static: no response was zstd", found["error"])
+        self.assertIn("static: no sidecar of ['zstd']", found["error"])
 
     def test_needed_codings(self):
         offers = list(compare_matrix.OFFERS["mixed"])
         self.assertEqual(compare_matrix.needed_codings("static", offers), {"zstd", "gzip"})
         self.assertEqual(compare_matrix.needed_codings(BASELINE, offers), set())
+
+    def test_sidecar_codings(self):
+        offers = list(compare_matrix.OFFERS["mixed"])
+        self.assertEqual(compare_matrix.sidecar_codings("static", offers), {"zstd", "br", "gzip"})
+        self.assertEqual(compare_matrix.sidecar_codings("static", ["zstd, gzip", None]), {"zstd"})
+        self.assertEqual(compare_matrix.sidecar_codings(BASELINE, offers), set())
 
     def test_right_body_gives_verdicts(self):
         found = self.run_matrix(b"")
@@ -459,11 +486,13 @@ class Wire:
     def __init__(self, data):
         self.data = data
         self.sent = b""
+        self.reads = []
 
     def sendall(self, data):
         self.sent += data
 
     def recv(self, size):
+        self.reads.append(time.monotonic())
         part, self.data = self.data[:size], self.data[size:]
         return part
 
@@ -478,6 +507,14 @@ class Heads:
         return list(self.headers.items())
 
 
+class Versions(unittest.TestCase):
+    def test_a_command_that_says_nothing_is_unknown(self):
+        self.assertEqual(compare_matrix.output("echo", "v1"), "v1")
+        for failure in (FileNotFoundError(), subprocess.TimeoutExpired("brotli", 30)):
+            with mock.patch.object(compare_matrix.subprocess, "run", side_effect=failure):
+                self.assertEqual(compare_matrix.output("brotli", "--version"), "unknown")
+
+
 class Http2Client(unittest.TestCase):
     def get(self, *frames, **headers):
         connection = compare_streams.Connection(
@@ -489,6 +526,13 @@ class Http2Client(unittest.TestCase):
         head = frame(1, 4, 1, b"h")
         found = self.get(head, frame(0, 0, 1, b"ab"), frame(0, 1, 1, b"c"))
         self.assertEqual(found, (None, b"abc", 9 + 1 + 9 + 2 + 9 + 1))
+
+    def test_first_byte_is_that_of_the_headers_frame(self):
+        wire = Wire(frame(1, 5, 1, b"h"))
+        connection = compare_streams.Connection(0, decode=Heads(), sock=wire)
+        connection.get("/x", "gzip")
+        head, payload = wire.reads
+        self.assertTrue(head < connection.first < payload, (wire.reads, connection.first))
 
     def test_connection_window_is_opened(self):
         wire = Wire(b"")
@@ -558,6 +602,7 @@ class Unlengthed(unittest.TestCase):
                 for path, headers in (
                     ("/file/other.json", asked),
                     ("/file/1.json", {"X-Root": directory}),
+                    ("/file/1.json", {}),
                 ):
                     connection.request("GET", path, headers=headers)
                     refused = connection.getresponse()
@@ -572,6 +617,26 @@ class Unlengthed(unittest.TestCase):
         finally:
             for stop in cleanup:
                 stop()
+
+
+class Options(unittest.TestCase):
+    def test_a_smoke_run_is_not_dedicated(self):
+        main, said = modes["main"], io.StringIO()
+        ran = mock.Mock(return_value=0)
+        for mode, status in (("smoke", 3), ("full", 0)):
+            words = ["compare-modes.py", "--matrix", mode, "--dedicated", "--out", "x"]
+            with (
+                mock.patch.object(sys, "argv", words),
+                mock.patch.dict(main.__globals__, matrix=ran),
+                contextlib.redirect_stderr(said),
+            ):
+                try:
+                    found = main()
+                except SystemExit as error:
+                    found = error.code
+            self.assertEqual(found, status, said.getvalue())
+        self.assertIn("a smoke run gives no verdict", said.getvalue())
+        ran.assert_called_once()
 
 
 class TimedClient(unittest.TestCase):
@@ -631,6 +696,34 @@ class Records(unittest.TestCase):
         records(request)
         self.assertIn((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1), options)
 
+    def test_a_chunked_response_has_an_end(self):
+        def answer(listener, data):
+            peer, _ = listener.accept()
+            with peer:
+                peer.recv(4096)
+                peer.sendall(data)
+
+        head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        for end, whole in ((b"0\r\n\r\n", True), (b"0\r\n", False)):
+            records = compare_streams.Records()
+            records.open("k")
+            reader = compare_streams.Reader(records, "k", None)
+            body = b"".join(records.lines)
+            data = head + b"%x\r\n%b\r\n%b" % (len(body), body, end)
+            with socket.create_server(("127.0.0.1", 0)) as listener:
+                peer = threading.Thread(target=answer, args=(listener, data))
+                peer.start()
+                try:
+                    port = listener.getsockname()[1]
+                    if whole:
+                        self.assertIsNone(compare_streams.h1_records(port, "/k", None, reader))
+                        reader.check()
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "truncated"):
+                            compare_streams.h1_records(port, "/k", None, reader)
+                finally:
+                    peer.join()
+
     def test_missing_end_and_wrong_record(self):
         for why, damage in (
             ("has no end", lambda body: body[:-8]),
@@ -639,6 +732,18 @@ class Records(unittest.TestCase):
         ):
             with self.subTest(why), self.assertRaisesRegex(AssertionError, why):
                 self.run_records(damage)
+
+    def test_worker_has_the_core_of_the_other_measurements(self):
+        nginx = mock.Mock(port=1, **{"worker.return_value": 42})
+        records_of = modes["records_of"]
+        with (
+            mock.patch.dict(records_of.__globals__, start_nginx=lambda *args: nginx),
+            mock.patch.object(os, "sched_setaffinity") as pinned,
+            mock.patch.object(compare_streams, "measure_records", return_value=["row"]) as run,
+        ):
+            run.side_effect = lambda *args: pinned.assert_called_once_with(42, {3}) or ["row"]
+            self.assertEqual(records_of(argparse.Namespace(rounds=2, worker_cpu=3)), ["row"])
+        nginx.stop.assert_called_once_with()
 
     def test_failed_records_make_the_run_invalid(self):
         def failed():
