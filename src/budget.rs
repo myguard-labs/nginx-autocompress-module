@@ -90,7 +90,7 @@ impl Budget {
 
     /// The clock can wrap around, and it can be set back: then no time has passed.
     fn drain(&self, clock: usize) {
-        let passed = clock.wrapping_sub(self.time.replace(clock)).cast_signed();
+        let passed = clock.wrapping_sub(self.time.replace(clock)) as isize;
         let drained = u64::try_from(passed).map_or(0, |passed| passed.saturating_mul(self.rate()));
         self.used.set(self.used.get().saturating_sub(drained));
     }
