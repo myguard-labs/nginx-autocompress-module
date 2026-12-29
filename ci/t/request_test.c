@@ -414,6 +414,36 @@ static int check_upstream_ended(void) {
     return faults;
 }
 
+/* A header is the upstream's only if it has both the name and the value of the same line. */
+static int check_from_upstream(void) {
+    ngx_http_request_t r = {0};
+    ngx_http_upstream_t upstream = {0};
+    ngx_table_elt_t first[] = {{1, ngx_string("X-Other"), ngx_string("bypass"), NULL, NULL}};
+    ngx_table_elt_t second[] = {
+        {1, ngx_string("X-Empty"), ngx_null_string, NULL, NULL},
+        {1, ngx_string("X-Autocompress-Hint"), ngx_string("low-latency"), NULL, NULL}};
+    ngx_table_elt_t copy = second[1], value_of_another = second[1], name_only = second[1];
+    u_char written[] = "low-latency";
+    ngx_list_part_t *part = &upstream.headers_in.headers.part;
+    ngx_list_part_t last = {second, 2, NULL};
+    int faults = 0;
+
+    value_of_another.value = first[0].value;
+    name_only.value.data = written;
+    faults += autocompress_from_upstream(&r, &copy) != 0;
+    r.upstream = &upstream;
+    faults += autocompress_from_upstream(&r, &copy) != 0;
+    *part = (ngx_list_part_t){first, 1, &last};
+    faults += autocompress_from_upstream(&r, &copy) != 1;
+    faults += autocompress_from_upstream(&r, &value_of_another) != 0;
+    faults += autocompress_from_upstream(&r, &name_only) != 0;
+    faults += autocompress_from_upstream(&r, &second[0]) != 0;
+    if (faults) {
+        printf("from upstream: %d faults\n", faults);
+    }
+    return faults;
+}
+
 /* A file as the body, whole or empty, of the request itself or of a part of it. */
 static int check_file_body(void) {
     int faults = 0;
@@ -545,6 +575,7 @@ int main(void) {
     faults += check_unset_bypasses();
     faults += check_upstream_ended();
     faults += check_file_body();
+    faults += check_from_upstream();
 
 #if (NGX_HTTP_DEGRADATION)
     answer = NGX_OK;

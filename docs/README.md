@@ -211,7 +211,31 @@ default modeled workload across locations.
 
 `$autocompress_step` reports the step used for an automatic response when its facts are available. It can report
 step 5 for a lighter memory-pressure plan even when the worker's measured load is lower. The coding stays with
-the response. The final level may reflect a length learned at the start of the body.
+the response. The final level may reflect a length learned at the start of the body. It is also the step that
+the server's CPU budget asks for, when that is higher.
+
+### A CPU budget for each server
+
+`autocompress_cpu_budget 10%;` limits the CPU time that the compressors of one server spend on automatic
+responses. It is off by default. The value is a whole percentage of one CPU, from `1%` to `100%`, or `off`.
+It goes in `http` or `server`; the locations of a server share its budget. In `http` it gives each server
+without a value of its own a budget of that size, not one budget for all of them. Legacy modes are not affected.
+
+The budget is per worker, so N workers may use N budgets. A reload starts with an empty one. The module counts
+the CPU time of the worker thread around taking a compressor and each encoder call. It is not wall time, so
+waiting for a busy CPU is not charged. If that clock cannot be read, nothing is charged.
+
+The account holds one second of the budget (100 ms of CPU for `10%`) and drains at the rate of the budget. Below
+half full nothing changes. From half full a new response gets at least step 1, one step more for each further
+tenth, and step 5 from 90%, within the codings the client likes best. When it is full, a client that accepts an
+unencoded body gets one, with `cpu-budget` as the reason. A client that refuses it, with `identity;q=0` or
+`*;q=0`, gets the step 5 coding. A response that already started keeps its coding and level. The account holds
+at most two seconds of the budget, so plain responses stop at most one second after the last charge, and all
+extra steps are gone after one and a half seconds.
+
+This is a soft limit. In T seconds a server can spend the budget times T + 1 second, plus what responses in
+progress still need and what clients that refuse an unencoded body cost. Each encoder call of a server with a
+budget reads the thread CPU clock twice, about 150 ns for each read on one x86-64 host in a container.
 
 ### Encoders, memory and scheduling
 
@@ -378,7 +402,9 @@ http {
 | `autocompress_codings` | `http`, `server` or `location`. Selects dynamic codings in adaptive mode. An unset child inherits its parent's selection. |
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
+| `autocompress_upstream_hint` | `http`, `server` or `location`. `on` or `off`, default `off`. The upstream of the location may ask for low latency or for a plain response, see below. |
 | `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
+| `autocompress_cpu_budget` | `http` or `server`. A [CPU budget](#a-cpu-budget-for-each-server) for each server: `1%` to `100%` of a CPU per worker, or `off`, the default. |
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
 
@@ -467,13 +493,59 @@ On nginx builds that provide `gzip_hash` and `postpone_gzipping`, existing
 configurations can still use those directives. They have no effect on the
 module's gzip compression or buffering.
 
+#### Hints from a trusted upstream
+
+`autocompress_upstream_hint on;` says that the upstream of this location is trusted to set one response
+header, `X-Autocompress-Hint`, with one of two values, in any letter case:
+
+| Value | Effect |
+| --- | --- |
+| `low-latency` | The cheapest level of the coding that the client likes best, and a flush of the compressor whenever nginx has passed on all the data that it has. |
+| `bypass` | The response stays plain, with the reason `upstream-hint`. If the client refuses the plain body (`identity;q=0`), the hint counts for nothing. |
+
+```nginx
+location /api/ {
+    autocompress_upstream_hint on;
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+With the option on, every header of that name is taken out of the response, also where it does not
+count, for example with `autocompress off`. With the option off, the header is not read and passes
+unchanged. The hint counts only if
+
+- `autocompress on` holds for the location,
+- exactly one such header would be sent, with one of the two values, and
+- nginx copied it from the upstream of this request (proxy, FastCGI, uwsgi, SCGI or gRPC). A header
+  from `add_header`, a static file or another module does not count. `proxy_hide_header` and its kin
+  take the header away before this module sees it, and then there is no hint.
+
+A hint cannot turn compression on. The status, `no-transform`, digest, length, type and q-value rules,
+`autocompress_bypass`, the BREACH guard and the Cache Turbo policy are applied first and keep their own
+reasons. A response that must never be compressed should send `Cache-Control: no-transform`, which does
+not depend on this option. A `HEAD` and a 304 of nginx are treated as the `GET` would be. A 304 of the
+upstream passes as it is. The header is also taken out of a 103 that nginx passes on with `early_hints`,
+where it is no hint for the response that follows. Trailers are left alone. The hint of a subrequest,
+such as an SSI include, says nothing for the page.
+
+nginx's own caches (`proxy_cache` and its kin) store the header as the upstream sent it, so a hit answers
+as the miss did, and the client never sees the header. A cache key zone that two locations with different
+upstreams share also shares that trust.
+
+With buffering on, nginx passes the data on when a proxy buffer is full or the upstream ends. An upstream
+that sends less than that at a time and wants it delivered at once also has to send
+`X-Accel-Buffering: no`, or the location needs `proxy_buffering off`. A `low-latency` response is logged
+with the last load step in `$autocompress_step`, and the dashboard counts it as such.
+
 #### Logs and the BREACH guard
 
 The module provides `$autocompress_coding`, `$autocompress_level`, `$autocompress_ratio`,
-`$autocompress_bytes_in`, `$autocompress_bytes_out`, `$autocompress_reason`, `$autocompress_accept` and
-`$autocompress_step`. Log coding, level and step together. A plain response can have a `reason` such as
-`client`, `bypass`, `guard` or `memory`. A bodyless `HEAD` can advertise compression headers without reporting
-encoder facts. Legacy variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and
+`$autocompress_bytes_in`, `$autocompress_bytes_out`, `$autocompress_reason`, `$autocompress_accept`,
+`$autocompress_step` and `$autocompress_cpu_budget`. The last is `cheaper` when the server's CPU budget asked
+for a higher step than the load did, `plain` when it left the body unencoded, and unavailable otherwise. Log
+coding, level and step together. A plain response can have a `reason` such as `client`, `bypass`, `guard`,
+`upstream-hint`, `cpu-budget` or `memory`. A bodyless `HEAD` can advertise compression headers without
+reporting encoder facts. Legacy variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and
 `$zstd_bytes_out`; dictionary variables include `$zstd_dcz_dicts_hashed` and `$zstd_dcz_dict_hit`.
 
 For example, define this format in `http` and select it with `access_log`:
@@ -576,6 +648,46 @@ To try it without a server, load `dashboard/sample.jsonl` and set the time range
 | `b.example` | 8 | 3 | 80200 | 11260 | 86.0% | 1 | 2 | step 2: 2, step 5: 1 |
 | `c.example` | 1 | 0 | unavailable | unavailable | unavailable | 0 | 0 | none |
 
+#### Configuration report
+
+`AUTOCOMPRESS_REPORT=1 nginx -t` prints what holds in each server, location, `if` and `limit_except` block,
+after inheritance and after all modules have merged their settings. It writes one JSON object on each line of
+stdout, in the order of the configuration; the usual messages of `nginx -t` stay on stderr. Use `-t`: with
+`-T`, nginx also writes the configuration to stdout. An empty value or `0` means no report, and a start or a
+reload never prints one. A configuration that nginx refuses gets no report. A module whose `init_module` runs
+after this one can still fail the test after the report was printed, so read the exit status too. If the report
+cannot be written, the test fails. Keep stdout open: if it is closed, nginx can give its descriptor to a file
+that it opens, such as the error log, and the report goes there.
+
+The report does not have the values of `autocompress_bypass` or `zstd_bypass`, the names of bypass headers,
+dictionary paths or hashes, or type lists. It does have server names, location names and configuration file
+paths as written. A location name can hold a token or another secret; check the output before you share it.
+
+| Field | Meaning |
+| --- | --- |
+| `report` | Format version, `1`. |
+| `server` | The server name, `""` if it has none. |
+| `at` | File and line of the `server` block, as `file:line`. |
+| `location` | The location name, `null` for the server itself and an `if` directly in it. |
+| `match` | `prefix`, `exact`, `no-regex` (`^~`), `regex`, `named`, `variable` (`location $name`) or `null`. |
+| `block` | `server`, `location`, `if` or `limit_except`. |
+| `mode` | `off`, `gzip` (only gzip is on), `legacy` (the old Brotli or zstd settings) or `automatic`. |
+| `switches` | For `autocompress`, `gzip`, `brotli` and `zstd`: `["on" or "off", origin]`, where the origin is `here`, `above` or `default`. `null` if another module has the directive. |
+| `codings` | The codings that this module can give a response here while it is sent, `dcz` first, then in order of preference. Not those of a standalone filter, which is `active` in `filters`, nor those of ready-made files, see `static`. |
+| `codings_from` | Origin of `autocompress_codings` in automatic mode, else `null`. |
+| `excluded` | For each coding that is not in `codings`, one reason: `gzip-off`, `brotli-off`, `zstd-off`, `not-built`, `other-module`, `not-listed`, `no-dictionary` or `not-enabled`. |
+| `static` | `gzip`, `br` and `zstd` say `off`, `on` or `always`; `dictionary_bypass` is `true` or `false`. If a static module that is loaded before this one has the directive, they say `other-module` and `null`: the report does not know what that module does here, and `depends_on_request` leaves it out. |
+| `filters` | For `gzip`, `brotli` and `zstd`: `suppressed` (on, but `autocompress on` takes over), `replaced` (gzip is on and this module does it), `active` (the standalone filter runs), `off`, `unrecognized` or `absent`. |
+| `depends_on_request` | What a request or the state of the worker can change here, see below. |
+
+The words in `depends_on_request` are `status`, `type`, `length`, `headers` (headers of the response),
+`accept-encoding`, `bypass`, `breach-guard`, `gzip-conditions` (`gzip_http_version`, `gzip_proxied` and
+`gzip_disable`), `cache-turbo`, `memory` (the encoder budget), `load`, `cpu-budget` (automatic mode in a server
+with [`autocompress_cpu_budget`](#a-cpu-budget-for-each-server)), `dictionary` (the client's
+`Available-Dictionary`) and `block` (whether nginx takes this `if` or `limit_except` block at all). The list
+names what can change the response; it does not say which value a given request gets. Use the log variables
+for that.
+
 #### Cache Turbo
 
 Automatic mode discovers Cache Turbo's internal request variables when both integrated modules are
@@ -587,6 +699,15 @@ Cache Turbo can veto compression for a bypass, an uncaptured response, a cookie-
 entry without eligibility evidence. The normal header and BREACH guards still apply. The compression
 log reason is `cache-policy` when the cache policy prevents an otherwise eligible coding. Locations
 with no Cache Turbo configuration follow the standard standalone rules.
+
+Cache Turbo stores the response before this module sees it, so it keeps a header
+`X-Autocompress-Hint` too. On a hit there is no upstream, so the hint does not count: the header is taken
+out and the configured policy applies, while the miss followed the hint. To keep responses with a hint
+out of the cache, add
+
+```nginx
+cache_turbo_no_store $upstream_http_x_autocompress_hint;
+```
 
 Startup and each successful reload log one notice if the Cache Turbo
 compression policy is detected and at least one effective automatic
@@ -613,8 +734,9 @@ Configuration contract for a recipe that uses both modules:
 
 `ci/run.sh cache_turbo` tests this with Cache Turbo
 [`a6b4d25b`](https://github.com/myguard-labs/nginx-cache-turbo-module/commit/a6b4d25b06c11f8ca64c8b4bffe695b8e295a34a)
-(the pin in `ci/tools/build-filter.sh`) and the nginx mainline version in
-`.github/versions.env`, currently 1.31.11.
+(the pin in `ci/tools/build-filter.sh`) and one server, nginx mainline unless `NGINX` names
+another. CI Deep runs it on nginx mainline, stable and oldest, and on Angie, in the versions of
+`.github/versions.env`. The quick checks of a pull request leave it out.
 
 #### Dictionaries
 
@@ -681,9 +803,12 @@ establishes a particular behavior.
 | Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
+| The offline replay of a configuration change against the real selector, with a changed table as its control, without a server build | `test_offline_replay.py` |
 | The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
 | The test stage fails when the settings matrix does not run, without a server build | `test_matrix_ran.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
+| Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
+| The verdict on a new cost table, its documents and its limits, without a server | `test_selector.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 `test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
@@ -724,6 +849,152 @@ count, host conditions and the modeled link speed. Allow the worker controller t
 sustained load. See the [64 KiB comparison and local load trial](#what-the-measurements-show) for the context
 of the figures in this guide.
 
+#### Comparison matrix
+
+`ci/t/compare-modes.py --matrix full --out DIR` measures the policies in `ci/t/compare_matrix.py` (automatic
+modes, fixed gzip, Brotli and zstd levels, and a compression-free control) over JSON, HTML, JS/CSS and other
+fixtures, on a quiet and a full server, over HTTP/1.1. Time over the link is modeled. It writes `result.json`
+(figures per round and the inputs to run it again) and `summary.md`. `--matrix smoke` is a run of seconds
+without a performance verdict. The [Compression benchmark](../.github/workflows/compare.yml) workflow runs the
+full set monthly and by hand.
+
+A performance verdict compares each policy with zstd 3 with a gzip 1 fallback. There is none if a response did
+not decode, the baseline is not that one or did not send the codings, the worker of the full server was under
+90% busy or the quiet server got under 90% of the requests, the rounds spread more than 10% or their
+differences more than their median is away from the 5% margin, there are fewer than five rounds, or the host
+is not named `--dedicated`. GitHub's runners are shared, so the scheduled run gives measurements and output
+sizes only. A recommendation says whether the held-out fixtures confirm it, and none of them changes a
+default. Each kind of response (file, `Accept-Encoding`, coding) is decoded once per policy and load, not
+every response. Smaller output is claimed only if the output under load is not more than 2% larger than the
+baseline's. A policy whose verdict under full load is "does not hold" on either set of fixtures is not
+recommended for that workload.
+
+`--dimension` says what varies, and the workflow runs each one into a directory of its own:
+
+- `sizes` (the default): the response sizes over HTTP/1.1.
+- `http2`: a shortlist of the policies with several streams of each connection in flight. It also streams
+  NDJSON records through `auto-balanced`, whatever `--policy` says, over HTTP/1.1 and HTTP/2, each sent only
+  after the client decoded the one before, and writes `records` in `result.json`: the time to the first
+  record, from record to record and from the upstream to the client, without a verdict. It needs the Python
+  package `hpack`.
+- `stream`: the shortlist on responses of unknown length. A small upstream sends each fixture chunked, and nginx
+  proxies it unbuffered; a response with a length makes the run invalid. The upstream is a Python program, so
+  under full load it can be the limit, and then there is no verdict.
+- `dcz`: fixed zstd 3 and the automatic mode, each with and without a dictionary, for a mix of clients with
+  and without it. The dictionary is a separate sample of the JSON the fixtures are made of, so the gain is an
+  upper case for data that repeats like this. Each kind of dcz body is decoded, as above, and a run in which
+  the dictionary policy sent none is invalid. TLS is not measured: `zstd_dcz_assume_secure_transport` is on.
+- `burst`: the shortlist with one client at the quiet rate all along, and `--clients` more for `--seconds` in
+  the middle. The table `burst` is what those got. The table `recovery` is what the one client got in three
+  times `--seconds` after it, with `recovery ms`: the time from the end of the burst to the first response
+  that was within 10% of the time and 2% of the size of the same request before it, and so were the 20 from it
+  on, by the median of their times and the mean of their sizes. Only requests that were also sent before the
+  burst count. A run that never got there gives `not in every round` and no verdict. The verdict of `recovery`
+  compares the response times after the burst, not `recovery ms`. On loopback an idle worker is back at once
+  unless the load controller still holds a lighter level.
+- `sweep`: the automatic modes and zstd 3 on a full server with 2 and 16 connections, and with 16 under
+  `autocompress_memory 1m`. Under the budget a policy gets no verdict if its share of plain responses differs
+  from the baseline's by more than 1%. Few responses are in flight at once on loopback, so whether the budget
+  was reached shows in the fallbacks, bytes and peak RSS of the table, not in the setting. The shortlist is
+  fixed in `ci/t/compare_matrix.py`, not taken from an earlier run.
+- `static`: zstd 3 and the automatic modes against `.zst`, `.br` and `.gz` sidecars that
+  `tools/precompress.py` wrote at its levels before the server started, so their CPU time has no encoding in it.
+  A run in which the sidecars were not served is invalid. The files are in the page cache; a cold one and
+  reloads are not measured.
+
+Not measured yet: HTTP/3, bandwidth shaping, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts, and offline algorithms other than bzip2 below.
+
+#### bzip2 as an offline reference
+
+The module does not serve bzip2, and neither it nor its dependencies include it. The
+[IANA HTTP Content Coding Registry](https://www.iana.org/assignments/http-parameters/http-parameters.xhtml#content-coding)
+registers no bzip2 coding (checked on 2026-12-29). Its entries are `aes128gcm`, `br`, `compress`, `dcb`,
+`dcz`, `deflate`, `exi`, `gzip`, `identity`, `pack200-gzip`, `x-compress`, `x-gzip` and `zstd`.
+
+The table is a one-time offline measurement, without a server, of the 49 distinct files of the explore
+fixtures of the `json`, `html`, `jscss` and `media` workloads in `ci/t/compare_matrix.py`, 2,447,984 bytes.
+Seven of them are random bytes named `.png`. Each file is compressed whole, without a flush. Bytes and
+CPU times are sums over the files; times are the median of 31 rounds of one thread, with the first and third
+quartile in parentheses. The codecs took turns in each round.
+
+| Codec and level | Compressed bytes | Encoder CPU, ms | Decoder CPU, ms | CPU to first decoded byte, ms | Input needed for first output: all files / 256 KiB files |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bzip2 -9 | 721,579 | 236 (231-250) | 80 (77-85) | 84 (81-89) | 100% / 100% |
+| bzip2 -1 | 747,433 | 237 (229-247) | 78 (77-83) | 45 (44-48) | 55% / 38% |
+| gzip 6 | 914,810 | 103 (100-107) | 9.3 (9.0-9.7) | 0.27 (0.26-0.29) | 0.4% / 0.1% |
+| zstd 3 | 931,081 | 12 (11-13) | 2.9 (2.7-3.3) | 3.6 (3.4-3.8) | 40% / 32% |
+| br 5 | 902,411 | 67 (64-72) | 8.2 (8.0-8.6) | 2.1 (2.1-2.2) | 0.6% / 0.2% |
+
+The input share is compressed bytes fed, 64 at a time, until the decoder gave output, over all compressed
+bytes. It does not depend on the host's speed. The CPU time to the first byte includes those calls, so it
+is not a part of the decoder CPU column. Every stream decoded to its fixture; a stream with one changed
+byte, a cut stream and the stream of another file each failed that check for every codec.
+
+Host: Intel i9-14900HX, one performance core, shared with other work (1-minute load about 25 to 30), so only
+large differences count: the two bzip2 levels do not differ in encoder or decoder CPU. Versions, in
+`eilandert/goldenimage:ci`: Python 3.14.4 with its `bz2`, zlib 1.3.1, libzstd 1.6.0 and Brotli 1.2.1.
+Brotli and zstd use the module's window of 512 KiB. gzip 6 is zlib, as in nginx's own gzip; the module's
+zlib-ng was not measured.
+
+**Decision: bzip2 is not served.** No registered coding would carry it. On these files bzip2 -9 was 20% to 23%
+smaller than br 5, gzip 6 and zstd 3, but took about 20 times the encoder CPU of zstd 3 (3.5 times br 5) and
+about 27 times its decoder CPU (10 times br 5). At -9 its 900 kB block is larger than any of these files, so
+the client gets no byte before the whole body arrived; -1 still needed more than a third of the 256 KiB
+files.
+
+#### Refresh of the adaptive selection
+
+The cost table in `src/choose.rs` comes from measurements of one CPU and one set of documents. These tools
+measure them again and decide whether a new table is better than the current one. They change no table, and no
+new figures are part of the repository yet.
+
+- `ci/tools/adaptive_corpus.py` makes six training and six held-out documents of API JSON, HTML and JS/CSS, each
+  264 KiB. `ci/fixtures/adaptive.json` fixes their hashes, and a run of 64 bytes that both sets have is refused.
+  Curves come from the training set; the held-out set only judges.
+- `ci/tools/measure-costs.py --out DIR` builds `ci/tools/codec_costs.rs`, which uses the encoders of the module,
+  and measures the CPU time, output and encoder memory of each coding and level on one CPU. `cost-table.py
+  --data DIR/costs.csv` prints the table of each class and refuses measurements of the held-out set.
+  `--trial` only shows that it runs.
+- `ci/t/compare-modes.py --matrix full --dimension adaptive` measures the held-out documents end to end with the
+  three `autocompress_prefer` settings: on a quiet and a full server, in a burst and the recovery after it, and
+  full under `autocompress_memory 1m`. The scheduled workflow does not run it.
+- `ci/t/compare_selector.py` compares the runs of the current and the candidate module of one host, taken in
+  turn, and with `--hosts` joins the verdicts of two different CPU types.
+
+Each class of body gets `win`, `no-go` or `no verdict`. A win means that no limit is passed in latency, CPU,
+bytes, memory or recovery, and that the default setting clearly gains at least 2% in bytes or 5% in CPU time
+under full load. A table that only keeps within the limits is no reason for a change. A cell that cannot be
+judged (a shared runner, fewer than five rounds, noise, a server that was not busy or not fast enough) rules
+out a win, and a class goes into the selector only with a win on both CPU types.
+
+The limits are the candidate over the current figure, fixed in `ci/t/compare_selector.py` before any
+measurement:
+
+| Figure | Limit | Reason |
+| --- | --- | --- |
+| Median response time, modeled time over the link | 1.05 | the margin that the comparison matrix already accepts as no change |
+| 95th and 99th percentile of the response time | 1.10 and 1.15 | few responses make up the tail, so it varies more |
+| Requests per second (current over candidate), CPU time per response | 1.05 | as for the median |
+| Bytes sent | 1.02 | they do not depend on the host; 2% is what the matrix calls no difference in size |
+| Peak worker memory | 1.05 | about what one level costs |
+| Responses sent plain | 0.01 more | another 1% without compression is a loss of its own |
+| Recovery after a burst | 10% of the current time later, at least 200 ms | two requests of a probe at 100 requests/s and the 20 responses the measure is taken over |
+
+Run it on each of the two CPU types, on a quiet host, with `A` the current module and `B` the candidate.
+Build the two module `.so` files once and copy the same two files to both hosts: `--hosts` joins the
+verdicts on their sha256 and refuses other modules or other run settings. Give each `result.json` once.
+
+```sh
+ci/tools/measure-costs.py --out curves --cpu CPU
+# Three times each, in the order A B, B A, A B, with OUT one of A1 to A3 and B1 to B3.
+MODULE_SO=MODULE NGINX_BIN=NGINX python3 ci/t/compare-modes.py --matrix full --dimension adaptive \
+  --dedicated --rounds 2 --seconds 5 --out OUT
+python3 ci/t/compare_selector.py --current A1/result.json A2/result.json A3/result.json \
+  --candidate B1/result.json B2/result.json B3/result.json --out HOST.json
+# With the verdicts of both hosts.
+python3 ci/t/compare_selector.py --hosts HOST1.json HOST2.json
+```
+
 ### CI and releases
 
 | Where | What runs |
@@ -731,6 +1002,7 @@ of the figures in this guide.
 | Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
 | Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe, HTTP/3 on all four servers and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
+| Monthly on the 20th and on demand | `compare.yml` measures the comparison matrix and keeps the result as an artifact. It is not a required check. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 
@@ -764,9 +1036,10 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables |
 | Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance, `src/legacy/descriptor.rs` for standalone Zstd directive metadata |
 | Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
-| Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
-| Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
+| Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/hint.rs` for the upstream hint, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
+| Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/budget.rs` for the CPU budget of a server, `src/cache.rs` for encoder ownership and accounting |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
+| Configuration report | `src/report.rs` for the records of `AUTOCOMPRESS_REPORT=1 nginx -t`, `src/report/json.rs` for JSON strings |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |
 
 To change the modeled choice, start with the corpus measurements in `ci/tools/codec-costs.csv` and regenerate
@@ -786,10 +1059,14 @@ These scripts are in `ci/tools/`.
 | Coverage builds, source maps and the comparison with the base | `coverage.sh`, `coverage.py`, `coverage_compare.py` |
 | Rust coverage compiler flags | `coverage-rustc.sh` |
 | Memory checking and choice table | `memcheck.py`, `test_memcheck_env.py`, `cost-table.py` |
+| Refresh of the adaptive selection | `adaptive_corpus.py`, `measure-costs.py` |
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
-The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
+The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI
+profile. It also reads the test files, without running them, and fails when a test class of a file that
+`memcheck.py` checks is in none of its groups and not left out there, or when its tables name what does not
+exist. The test stage of `ci/run.sh` runs it, for a pull request too.
 
 ### Compare a CDN with its origin
 
@@ -817,6 +1094,107 @@ followed, and proxy environment variables are ignored. `--timeout` (seconds per 
 A run makes at most 26 requests; name lookup and connecting come before the
 per-request time and are bounded by the system and per address. A warm cache that holds only the identity response passes with
 `sent unencoded`, so read the lines, not only the result.
+
+### Replay a configuration change offline
+
+`tools/offline-replay.py` says what a change of settings would do before a canary gets it. It needs no
+server. It asks the selector of this checkout: it builds `ci/unit/examples/replay-choose.rs`, which holds
+`src/choose.rs`, with `rustc`, so a new cost table counts at once. It needs Python 3.11 or newer and
+Rust. Run it from the checkout of the version that serves the site.
+
+```sh
+tools/offline-replay.py config.json buckets.json
+tools/offline-replay.py config.json buckets.json --measured result.json --json
+```
+
+The configuration names the settings of today and each canary with the directives that decide the choice:
+`autocompress_codings`, `autocompress_prefer` and `gzip_min_length`. One that is left out has its default.
+If the site sets `brotli_min_length` or `zstd_min_length`, write the shortest of the three lengths that are
+set as `gzip_min_length`, as the module does.
+
+```json
+{"schema": "autocompress-replay-config/1",
+ "baseline": {},
+ "canaries": {"faster": {"autocompress_prefer": "faster"},
+              "no-br": {"autocompress_codings": "all -br"}}}
+```
+
+A bucket counts alike requests: the MIME class (`json`, `html`, `css`, `js`, `svg`, `xml`, `text`, `image`
+or `binary`), the body size in bytes or `"unknown"`, the codings that the client takes, the load step and
+how many there were. Nothing else is accepted, so an identifier cannot travel along.
+
+```json
+{"schema": "autocompress-replay-buckets/1",
+ "buckets": [{"mime": "json", "size": 4096, "codings": ["zstd", "br", "gzip"], "step": 1, "count": 120}]}
+```
+
+For each canary the report lists the buckets whose coding or level changes, with the CPU and the bytes
+that the change costs, and the totals. A canary without a difference says so. These figures are a
+**MODEL ESTIMATE**: the cost table has one body per size class, measured on one CPU, and the tool scales
+its CPU time and bytes linearly to the size of the bucket. Use them for the direction and the rough size
+of a change. With `--measured`, the report adds **MEASURED** figures from a `result.json` of the
+[comparison matrix](#comparison-matrix) for the policies that have the same settings as your baseline and
+canary. Those are medians over the workloads of the matrix for your MIME classes, not over your buckets,
+and there are none if the matrix has no such policy.
+
+The replay counts every client coding as equally wanted, and it does not model dictionaries, memory
+pressure, `autocompress_bypass`, `gzip_breach_guard`, `gzip_types` or other modules. It takes the MIME
+classes from the built-in types. The exit status is 0 with or without differences, 2 for an input that
+it refuses and 1 if it could not build or ask the selector. `ci/t/test_offline_replay.py` tests the tool,
+with a changed cost table as its control.
+
+#### Buckets from the access log
+
+Log the class, not the type, and no address, URL, host or header. `$autocompress_accept` is the list of
+codings that the module read, not the header. Define both in `http` and add the log where you want the
+sample:
+
+```nginx
+# Autocompress replay log format
+map $sent_http_content_type $autocompress_mime {
+    default "";
+    ~*^application/json json;
+    ~*^text/html html;
+    ~*^text/css css;
+    ~*^(application|text)/javascript js;
+    ~*^image/svg\+xml svg;
+    ~*^(application|text)/xml xml;
+    ~*^text/plain text;
+    ~*^image/ image;
+    ~*^application/octet-stream binary;
+}
+
+log_format autocompress_replay escape=json
+    '{"status":"$status",'
+    '"mime":"$autocompress_mime",'
+    '"bytes_in":"$autocompress_bytes_in",'
+    '"sent":"$body_bytes_sent",'
+    '"codings":"$autocompress_accept",'
+    '"step":"$autocompress_step"}';
+```
+
+This turns such a log into buckets. It drops responses that are not 200, have no class or sent no body. A
+plain response reports no step, so it counts as step 0. Sizes over 1 KiB are rounded up to a power of
+two, which keeps the size class and says less about a single page. Responses that an upstream encoded
+count with the size as sent.
+
+```python
+# Buckets from the replay log, read from standard input.
+import collections, json, sys
+
+counts = collections.Counter()
+for line in sys.stdin:
+    entry = json.loads(line)
+    size = int(entry["bytes_in"] or entry["sent"])
+    if entry["status"] != "200" or not entry["mime"] or size < 1:
+        continue
+    size = size if size <= 1024 else 1 << (size - 1).bit_length()
+    codings = tuple(filter(None, entry["codings"].split(",")))
+    counts[entry["mime"], size, codings, int(entry["step"] or 0)] += 1
+names = ("mime", "size", "codings", "step", "count")
+buckets = [dict(zip(names, (*key, count))) for key, count in sorted(counts.items())]
+json.dump({"schema": "autocompress-replay-buckets/1", "buckets": buckets}, sys.stdout)
+```
 
 ### Check a change
 

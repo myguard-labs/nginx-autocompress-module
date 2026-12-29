@@ -17,6 +17,11 @@ Changes with nginx-autocompress-module
     *) Feature: the options "autocompress_codings", "autocompress_prefer" and
        "autocompress_bypass".
 
+    *) Feature: the "autocompress_upstream_hint" directive: a trusted upstream
+       can ask with the header "X-Autocompress-Hint" for low latency or for a
+       plain response. With the directive on, the header is taken out of the
+       response; the README has the rules.
+
     *) Feature: this module also takes the place of ngx_http_brotli_filter_module
        and ngx_http_zstd_filter_module. Their directives and variables work as
        before, without "autocompress on". Replace their "load_module" lines by
@@ -50,6 +55,17 @@ Changes with nginx-autocompress-module
        these directives when a site is deployed, and "--check" fails if one is
        stale or missing. It does not touch files that it did not write. The
        README has the details.
+
+    *) Feature: "tools/offline-replay.py" says which codings and levels a
+       change of the settings would pick for anonymous counts of requests,
+       and what that costs in CPU time and bytes, without a server.
+
+    *) Feature: the "autocompress_cpu_budget" directive gives each server a
+       soft limit on the CPU time of its compressors, per worker, off by
+       default. With "autocompress on", new responses of a server that uses
+       much of it get cheaper codings and levels, and then a plain body with
+       "cpu-budget" in $autocompress_reason. $autocompress_cpu_budget says
+       which of the two.
 
     *) Feature: the "autocompress_memory" directive limits the memory of all
        compressors of a worker, 64m by default. With "autocompress on",
@@ -136,6 +152,11 @@ in the Git history up to a04f6602 are those of that repository.
     *) Feature: a Grafana dashboard over the JSON access logs, in dashboard/,
        with tools/log-to-sqlite.py to load them. It shows codings, bytes,
        savings, bypasses and load steps for each virtual host.
+
+    *) Feature: "AUTOCOMPRESS_REPORT=1 nginx -t" prints, for each server and
+       location, the settings that hold there, the codings that this module
+       can give a response and what a request can change, as one JSON object
+       per line.
 
     *) Feature: on Angie, a 207 (Multi-Status) response is compressed by this
        module, as other responses are. One with "no-transform" or a checksum

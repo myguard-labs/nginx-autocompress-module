@@ -1,16 +1,19 @@
 """Cache Turbo captures identity before AutoCompress negotiates the wire coding."""
 
 import gzip
+import json
 import os
 import re
 import signal
+import time
 import unittest
 import zlib
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 from harness import GZIP, MODULE_SO, Nginx, Upstream, fetch, gunzip, wait_for, web_root
-from test_coexist import BROTLI_SO, ZSTD_SO, load_order, unbrotli, unzstd
+from test_coexist import BROTLI_SO, ZSTD_SO, config_test, load_order, unbrotli, unzstd
 from test_dictionaries import MAGIC, VARY, named, vary_of
 from test_dictionaries import unzstd as unzstd_with
 
@@ -54,6 +57,10 @@ class CacheTurbo(unittest.TestCase):
             body = ENCODED
         elif mode == "no-transform":
             headers["Cache-Control"] += ", no-transform"
+        elif mode in {"hint", "hint-briefly"}:
+            headers["X-Autocompress-Hint"] = "bypass"
+            if mode == "hint-briefly":
+                headers["Cache-Control"] = "public, max-age=1"
         elif mode == "versioned":
             self.version += 1
             body = PAGE + b"version %d\n" % self.version
@@ -384,6 +391,41 @@ class CacheTurbo(unittest.TestCase):
                 self.assertEqual(self.requests["/page/old"], 1)
                 self.gzip_page(fetch(nginx.port, "/pages/new", GZIP))
 
+    def test_upstream_hint_and_the_cache(self):
+        """A hit has no upstream, so the hint does not count there. The documented
+        cache_turbo_no_store keeps a response with a hint out of the cache."""
+        for order in load_orders():
+            for recipe in ("", "cache_turbo_no_store $upstream_http_x_autocompress_hint;"):
+                with self.subTest(order=order, recipe=recipe):
+                    self.requests.clear()
+                    nginx = self.combined(order, recipe, "autocompress_upstream_hint on;")
+                    path = f"/pages/hint{len(recipe)}"
+                    hinted = {**GZIP, "X-Test-Response": "hint"}
+                    answers = [fetch(nginx.port, path, hinted) for _ in range(3)]
+                    for response in answers:
+                        self.assertNotIn("x-autocompress-hint", response.headers)
+                    self.identity(answers[0], PAGE)
+                    for response in answers[1:]:
+                        if recipe:
+                            self.identity(response, PAGE)
+                        else:
+                            self.gzip_page(response)
+                    self.assertEqual(self.requests[f"/page/hint{len(recipe)}"], 3 if recipe else 1)
+
+    def test_upstream_hint_and_a_stale_entry(self):
+        for order in load_orders():
+            with self.subTest(order=order):
+                status = "add_header X-Turbo $cache_turbo_status;"
+                nginx = self.combined(order, status, "autocompress_upstream_hint on;", valid="1s")
+                path = f"/pages/stale{order.index(MODULE_SO)}"
+                hinted = {**GZIP, "X-Test-Response": "hint-briefly"}
+                self.identity(fetch(nginx.port, path, hinted), PAGE)
+                time.sleep(2)  # past max-age
+                response = fetch(nginx.port, path, hinted)
+                self.assertEqual(response.headers.get("x-turbo"), "STALE")
+                self.assertNotIn("x-autocompress-hint", response.headers)
+                self.gzip_page(response)
+
     def test_documented_woocommerce_and_api_recipe(self):
         guide = Path(os.environ["CACHE_TURBO_GUIDE"]).read_text()
         config = guide.split("```nginx\n", 1)[1].split("```", 1)[0].strip()
@@ -420,6 +462,22 @@ class CacheTurbo(unittest.TestCase):
                         self.identity(fetch(nginx.port, path, {**same_origin, **headers}), PAGE)
                         self.assertEqual(self.requests[path], before + 1)
                         self.assertIsNone(self.offered[path])
+
+    def test_report_names_the_cache_policy(self):
+        """ "cache-turbo": with "autocompress on", what the cache makes of a response can
+        keep it as it is."""
+        nginx = self.combined(load_orders()[0])
+        with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
+            result = config_test(nginx.work, nginx.work / "nginx.conf", "stderr", check=True)
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertIn("/pages/", [record["location"] for record in records])
+        for record in records:
+            with self.subTest(record["location"]):
+                self.assertEqual(record["mode"], "automatic")
+                self.assertIn("cache-turbo", record["depends_on_request"])
+        self.gzip_page(fetch(nginx.port, "/pages/public", GZIP))
+        private = {**GZIP, "X-Test-Response": "private"}
+        self.identity(fetch(nginx.port, "/pages/private", private), PRIVATE)
 
     def test_missing_cache_turbo_keeps_automatic_compression(self):
         nginx = Nginx(

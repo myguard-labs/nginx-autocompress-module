@@ -53,7 +53,11 @@ CHECKED = {
         )
     },
     "autocompress": [
-        ["Rules", "Accept", "Offer", "Memory", "Deflate", "Directives", "Variables"],
+        [
+            *("Rules", "Accept", "Offer", "Memory", "Deflate", "Directives", "Variables"),
+            "CacheVariants",
+        ],
+        ["CpuBudget", "UpstreamHint"],
     ],
     "automatic": [["Http2", "SetAndForgetInFull"], ["EveryStep"]],
     "legacy": [["Blocks", "Variables", "OldModules"], ["DropIn", "Together"]],
@@ -61,6 +65,9 @@ CHECKED = {
         ["Choice", "LikeGzipStatic", "ZstdFiles", "Together", "StaticValidators", "ProbeLifetime"],
     ],
     "memory": [["Lifecycle"]],
+    # With TEST_PROFILE=quick, see run_group(): its own cases only. Those it names from
+    # other files run here in their own groups.
+    "matrix": [[]],
 }
 # The groups that also run for other codings, see ci/t/codings.py. The long classes of body
 # are left out: they are about nginx's buffers, which do not depend on the coding.
@@ -72,7 +79,8 @@ CODED = {
 CODINGS = ("zstd", "br")
 # Left out on purpose: FlatMemory measures the process, Load is about time, SameAsBefore
 # compares sizes, SetAndForgetInFull does all that SetAndForget does, and the others run
-# "nginx -t", which never frees the memory of a configuration.
+# "nginx -t", which never frees the memory of a configuration. A file that is not in CHECKED
+# at all has no entry here: test_matrix_ran.py, for one, starts no nginx.
 UNCHECKED = {
     "memory": {"FlatMemory"},
     "autocompress": {"Refused"},
@@ -93,8 +101,15 @@ NATIVE_ONLY = {
     "test_zstd_descriptor_compatibility",
     # Successful nginx -t also leaves its configuration pool allocated. The
     # startup notices and incompatible-filter live startup and reload still run here.
+    "test_the_report_says_where_it_holds",
     "test_config_test_does_not_log_suppression",
     "test_incompatible_filter_config_test_when_disabled",
+    # The report is the output of a successful nginx -t.
+    "test_the_report_names_the_memory",
+    "test_the_report_names_the_hint",
+    "test_owner_of_each_filter",
+    "test_filter_that_cannot_be_read",
+    "test_owner_of_ready_made_files",
 }
 
 
@@ -247,6 +262,8 @@ def run_group(tool, nginx, logs, name, classes, coding):
                 "NGINX_BIN": str(start),
                 "PYTHONUNBUFFERED": "1",
                 "CODING": coding,
+                # Only test_matrix.py reads it.
+                "TEST_PROFILE": "quick",
             },
             stdout=output,
             stderr=subprocess.STDOUT,

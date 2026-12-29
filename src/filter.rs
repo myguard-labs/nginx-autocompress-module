@@ -39,12 +39,17 @@ use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
 
 use crate::accept::{LOWEST, Weights, weights};
+use crate::budget::Budget;
 use crate::cache::{self, Compressor, Share};
 use crate::choose::{Choice, Coding, STEPS};
 use crate::codec::{Codec, CodecError, Kind, Op, PROLOGUE, Step, Wrapper};
+use crate::hint::{self, Hint};
 use crate::legacy::Settings;
 use crate::offer::Offer;
-use crate::{BUFFERS, LocConf, Mode, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module};
+use crate::worker::autocompress_cpu_time;
+use crate::{
+    BUFFERS, LocConf, Mode, SrvConf, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module,
+};
 use crate::{not_modified, types, worker};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
@@ -81,6 +86,8 @@ fn allocated<T>(p: *mut T) -> Result<NonNull<T>, Failed> {
 /// The next filters in nginx's chains, written only while nginx configures itself.
 static mut NEXT_HEADER: ngx_http_output_header_filter_pt = None;
 static mut NEXT_BODY: ngx_http_output_body_filter_pt = None;
+/// That of the headers for a 103, which older versions of nginx do not have.
+static mut NEXT_EARLY: ngx_http_output_header_filter_pt = None;
 
 // src/request.c
 unsafe extern "C" {
@@ -101,6 +108,13 @@ unsafe extern "C" {
     fn autocompress_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_pause(r: *mut ngx_http_request_t, no_buffer: ngx_uint_t) -> ngx_uint_t;
     fn autocompress_posted(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_from_upstream(
+        r: *mut ngx_http_request_t,
+        header: *const ngx_table_elt_t,
+    ) -> ngx_uint_t;
+    fn autocompress_install_early_hints(
+        filter: ngx_http_output_header_filter_pt,
+    ) -> ngx_http_output_header_filter_pt;
 }
 
 /// Puts the filters at the head of nginx's chain.
@@ -114,6 +128,7 @@ pub unsafe fn install() {
         ngx_http_top_header_filter = Some(header_filter);
         NEXT_BODY = ngx_http_top_body_filter;
         ngx_http_top_body_filter = Some(body_filter);
+        NEXT_EARLY = autocompress_install_early_hints(Some(early_hints_filter));
     }
 }
 
@@ -175,6 +190,8 @@ enum Reason {
     Bypass,
     Guard,
     CachePolicy,
+    Hint,
+    CpuBudget,
     Memory,
 }
 
@@ -188,18 +205,67 @@ const REASONS: [&str; Reason::Memory as usize] = [
     "bypass",
     "guard",
     "cache-policy",
+    "upstream-hint",
+    "cpu-budget",
     "memory",
 ];
 
-/// Every response comes through here, so this is only the test for a location where the
-/// module is off.
+/// Every response comes through here, so these are only the tests for a location where the
+/// module is off and leaves all headers alone.
 unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live, see the module comment. Nothing here can panic.
     unsafe {
+        let hint = if (*loc_conf(r)).reads_hint() {
+            take_hint(r)
+        } else {
+            Hint::None
+        };
         if !enabled(r) {
             return next_header(r).unwrap_or(ERROR);
         }
-        filter_header(r)
+        filter_header(r, hint)
+    }
+}
+
+/// Takes the header with a hint out of the response, however often and from wherever it is
+/// there, and returns the hint if it counts. It does for the upstream of this location, which
+/// the directive says is trusted: nginx copies each header line of an upstream, or of its
+/// response in a cache of nginx, and the copy has the same name and value in memory. A header
+/// that add_header or another module has made does not.
+#[inline(never)]
+unsafe fn take_hint(r: *mut ngx_http_request_t) -> Hint {
+    let mut reader = hint::Reader::default();
+    // SAFETY: r is live. Every part of nginx's list has nelts headers, and nothing else has a
+    // reference to one of them now.
+    unsafe {
+        let mut part = &raw const (*r).headers_out.headers.part;
+        while !part.is_null() {
+            let headers: *mut ngx_table_elt_t = (*part).elts.cast();
+            for i in 0..(*part).nelts {
+                let header = &mut *headers.add(i);
+                // nginx does not send a header with hash 0.
+                if header.hash != 0 && hint::is_name(header.key.as_bytes()) {
+                    header.hash = 0;
+                    let trusted = autocompress_from_upstream(r, header) != 0;
+                    reader.add(header.value.as_bytes(), trusted);
+                }
+            }
+            part = (*part).next;
+        }
+    }
+    reader.hint()
+}
+
+/// Takes the header out of a 103 as well, which nginx passes on with `early_hints`. The hint
+/// is that of the response after it.
+unsafe extern "C" fn early_hints_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
+    // SAFETY: r is live, see the module comment. Nothing here can panic. install() has set
+    // NEXT_EARLY if nginx has these filters.
+    unsafe {
+        if (*loc_conf(r)).reads_hint() {
+            take_hint(r);
+        }
+        NEXT_EARLY.map_or(ERROR, |next| next(r))
     }
 }
 
@@ -213,11 +279,11 @@ pub(crate) unsafe fn enabled(r: *mut ngx_http_request_t) -> bool {
 /// pay for its stack frame. A panic cannot leave an `extern "C"` function, so the caller
 /// needs no frame to stop one.
 #[inline(never)]
-unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
+unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t, hint: Hint) -> ngx_int_t {
     // SAFETY: r is live, see the module comment.
     unsafe {
         contained(r, "header filter", || {
-            let reason = match choose(r, Admission::Reserve)? {
+            let reason = match choose(r, Admission::Reserve, hint)? {
                 Ok(plan) => {
                     start(r, plan)?;
                     return next_header(r);
@@ -225,7 +291,7 @@ unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
                 Err(reason) => reason,
             };
             if reason == Reason::Status {
-                like_the_page(r)?;
+                like_the_page(r, hint)?;
             }
             // A number in place of a pointer, see `shared()`: this needs no memory.
             *context(r) = ptr::without_provenance_mut(reason as usize);
@@ -240,10 +306,10 @@ unsafe extern "C" fn filter_header(r: *mut ngx_http_request_t) -> ngx_int_t {
 
 /// Gives a locally generated 304 the variation and validator of the selected response.
 #[cold]
-unsafe fn like_the_page(r: *mut ngx_http_request_t) -> Result<(), Failed> {
+unsafe fn like_the_page(r: *mut ngx_http_request_t, hint: Hint) -> Result<(), Failed> {
     // SAFETY: r is live. The selection sets Vary and nginx has already evaluated conditions.
     unsafe {
-        if let Some(plan) = not_modified::with_page(r, || choose(r, Admission::Check)) {
+        if let Some(plan) = not_modified::with_page(r, || choose(r, Admission::Check, hint)) {
             if plan?.is_ok() {
                 ngx_http_weak_etag(r);
             }
@@ -263,6 +329,7 @@ enum Admission {
 unsafe fn choose(
     r: *mut ngx_http_request_t,
     admission: Admission,
+    hint: Hint,
 ) -> Result<Result<Plan, Reason>, Failed> {
     // SAFETY: r is live, see the module comment.
     unsafe {
@@ -280,16 +347,39 @@ unsafe fn choose(
         // From here on the answer depends on the client, so nginx sends Vary, even if this
         // client gets the plain body.
         let length = u64::try_from((*r).headers_out.content_length_n).ok();
+        let mut charge = None;
+        // Why the client gets the plain body even so, if it accepts that.
+        let mut plain = None;
+        let mut early = false;
         let (choice, levels, dictionary) = match conf.mode {
             Mode::On => {
                 autocompress_vary(r);
                 bypass_vary(r, conf)?;
                 conf.dictionaries.vary(r).ok_or(Failed)?;
                 let client = client_of(r, conf);
-                let step = match conf.forced().step {
+                let mut step = match conf.forced().step {
                     Some(step) => step.into(),
                     None => worker::step(ngx_current_msec, (*(*r).connection).log),
                 };
+                if let Some(budget) = cpu_budget(r) {
+                    let pressure = budget.pressure(budget_clock(conf), STEPS);
+                    // The coding stays one that the client likes best, see `Table::set()`.
+                    charge = Some(Charge {
+                        budget: NonNull::from(budget),
+                        cheaper: pressure.step > step,
+                    });
+                    step = step.max(pressure.step);
+                    plain = pressure.full.then_some(Reason::CpuBudget);
+                }
+                match hint {
+                    Hint::None => {}
+                    Hint::LowLatency => {
+                        step = STEPS - 1;
+                        early = true;
+                    }
+                    Hint::Bypass => plain = Some(Reason::Hint),
+                }
+                plain = plain.filter(|_| client.identity != 0);
                 let table = conf.table();
                 let dcz = dcz(r, conf, &client);
                 let choice = match dcz {
@@ -332,6 +422,9 @@ unsafe fn choose(
         if conf.mode == Mode::On && cache_turbo_veto(r, admission) {
             return Ok(Err(Reason::CachePolicy));
         }
+        if let Some(reason) = plain {
+            return Ok(Err(reason));
+        }
         let mut plan = Plan::new(r, conf, choice, levels, dictionary);
         // The last test, because it takes the memory. The answer to HEAD needs none.
         if conf.mode == Mode::On && (*r).method != NGX_HTTP_HEAD {
@@ -351,7 +444,59 @@ unsafe fn choose(
                 plan.share = share;
             }
         }
+        // Not before: the lightest plan is a new one.
+        plan.charge = charge;
+        plan.early = early;
         Ok(Ok(plan))
+    }
+}
+
+/// The budget that a response counts for, with `autocompress_cpu_budget`.
+#[derive(Clone, Copy)]
+struct Charge {
+    /// That of the server, which lives as long as the configuration of the request.
+    budget: NonNull<Budget>,
+    /// The budget asked for a higher step than the load.
+    cheaper: bool,
+}
+
+impl Charge {
+    /// Counts what the compressor took since `began`, by the clock of this thread. `first` is
+    /// for the first time of a response.
+    ///
+    /// # Safety
+    /// `r` must be the live request of this response.
+    unsafe fn spent(self, r: *mut ngx_http_request_t, began: u64, first: bool) {
+        // SAFETY: see above and `budget`. No reference to it is ever mutable.
+        let (conf, budget) = unsafe { (&*loc_conf(r), self.budget.as_ref()) };
+        let nanoseconds = match conf.forced().cpu {
+            Some(microseconds) if first => u64::from(microseconds) * 1000,
+            Some(_) => 0,
+            None => autocompress_cpu_time().saturating_sub(began),
+        };
+        budget.spent(budget_clock(conf), nanoseconds);
+    }
+}
+
+/// The CPU budget of the server of this request, if it has one.
+///
+/// # Safety
+/// `r` must be live, and the result not outlive it.
+unsafe fn cpu_budget<'a>(r: *mut ngx_http_request_t) -> Option<&'a Budget> {
+    // SAFETY: see above. Every server has a SrvConf, from create_srv_conf().
+    let conf = unsafe {
+        let index = ngx_http_autocompress_filter_module.ctx_index;
+        &*(*(*r).srv_conf.add(index)).cast::<SrvConf>()
+    };
+    conf.budget.is_set().then_some(&conf.budget)
+}
+
+/// The time for a budget, in milliseconds.
+fn budget_clock(conf: &LocConf) -> usize {
+    match conf.forced().clock {
+        Some(clock) => clock as usize,
+        // SAFETY: nginx's event loop sets it, on this thread.
+        None => unsafe { ngx_current_msec },
     }
 }
 
@@ -663,12 +808,16 @@ struct Plan {
     buffers: ngx_bufs_t,
     /// `gzip_no_buffer`.
     no_buffer: bool,
+    /// The upstream asked for low latency, see `Hint`.
+    early: bool,
     /// The length of the body, if it is certain and the compressor has a use for it.
     length: Option<u64>,
     /// The memory that the response counts for.
     share: Share,
     /// The most memory an idle compressor may bring into this response.
     reuse_limit: usize,
+    /// With a CPU budget only.
+    charge: Option<Charge>,
 }
 
 /// Which level a body gets if its length is known only later, with its first bytes. After
@@ -677,7 +826,7 @@ struct Plan {
 enum Levels {
     /// `gzip on`: this one, if the body has at most `SMALL_BODY` bytes.
     Small(i8),
-    /// `autocompress on`: the one of the table for that length, at this step of the load. A
+    /// `autocompress on`: the one of the table for that length, at this step. A
     /// response keeps the step at which it began. As for `Set`, only if the memory is enough.
     Chosen(usize),
     /// `zstd on` or `brotli on`: this one, if the memory that the response counts for is
@@ -729,9 +878,11 @@ impl Plan {
             dictionary,
             buffers: conf.buffers,
             no_buffer: conf.no_buffer != 0,
+            early: false,
             length: None,
             share: Share::default(),
             reuse_limit: usize::MAX,
+            charge: None,
         };
         let length = usize::try_from(length).ok();
         if let Some(length) = length.filter(|_| codec != Codec::Gzip) {
@@ -1212,11 +1363,12 @@ enum Variable {
     BytesIn,
     BytesOut,
     Reason,
+    CpuBudget,
     Accept,
 }
 
 /// The variables; nginx hands their place in this list to `variable()`.
-const VARIABLES: [(ngx_str_t, Variable); 8] = [
+const VARIABLES: [(ngx_str_t, Variable); 9] = [
     (ngx_string!("autocompress_coding"), Variable::Coding),
     (ngx_string!("autocompress_level"), Variable::Level),
     (ngx_string!("autocompress_step"), Variable::Step),
@@ -1225,6 +1377,7 @@ const VARIABLES: [(ngx_str_t, Variable); 8] = [
     (ngx_string!("autocompress_bytes_out"), Variable::BytesOut),
     (ngx_string!("autocompress_reason"), Variable::Reason),
     (ngx_string!("autocompress_accept"), Variable::Accept),
+    (ngx_string!("autocompress_cpu_budget"), Variable::CpuBudget),
 ];
 
 /// Defines the variables. None if there is no memory.
@@ -1268,6 +1421,14 @@ unsafe extern "C" fn variable(
             Variable::Reason => {
                 let place = (*context(r)).addr().wrapping_sub(1);
                 answer(r, v, REASONS.get(place))
+            }
+            Variable::CpuBudget => {
+                let plain = (*context(r)).addr() == Reason::CpuBudget as usize;
+                let word = match facts {
+                    Some(facts) => facts.cheaper.then_some("cheaper"),
+                    None => plain.then_some("plain"),
+                };
+                answer(r, v, word)
             }
             Variable::Accept => {
                 let accept = Accept(client_weights((*r).headers_in.accept_encoding));
@@ -1465,8 +1626,11 @@ struct Facts {
     dcz: bool,
     /// The level of the compressor, once there is one.
     level: Option<i32>,
-    /// The step of the load at which it was chosen, with `autocompress on`.
+    /// The step at which it was chosen, with `autocompress on`: that of the load, or the one
+    /// that the CPU budget asks for if it is higher.
     step: Option<usize>,
+    /// The CPU budget of the server asked for that step.
+    cheaper: bool,
     /// The size of the whole body before and after compression, once it is done.
     sizes: (u64, u64),
 }
@@ -1504,6 +1668,8 @@ struct Ctx {
     dictionary: Option<Offer>,
     /// The time in the compressor counts for the load controller.
     timed: bool,
+    /// It counts for the CPU budget of the server too.
+    charge: Option<Charge>,
     /// The length of the body, if it is certain before the compressor is taken.
     length: Option<u64>,
     /// The memory that the response counts for, and the most that all of them can.
@@ -1513,6 +1679,7 @@ struct Ctx {
     /// As in `Plan`.
     buffers: ngx_bufs_t,
     no_buffer: bool,
+    early: bool,
     /// The last byte is compressed; whatever follows passes through.
     done: bool,
     /// The request pool's log.
@@ -1723,12 +1890,14 @@ impl Ctx {
                 levels: plan.levels,
                 dictionary: plan.dictionary,
                 timed: step.is_some_and(|step| step != 0),
+                charge: plan.charge,
                 length: plan.length,
                 share: plan.share,
                 budget: (*conf).memory,
                 reuse_limit: plan.reuse_limit,
                 buffers: plan.buffers,
                 no_buffer: plan.no_buffer,
+                early: plan.early,
                 done: false,
                 log: (*(*r).pool).log,
                 input: ptr::null_mut(),
@@ -1754,6 +1923,7 @@ impl Ctx {
                 dcz: plan.kind.wrapper == Wrapper::Dcz,
                 level: None,
                 step,
+                cheaper: plan.charge.is_some_and(|charge| charge.cheaper),
                 sizes: (0, 0),
             };
             shared.write(Shared { ctx, facts });
@@ -1883,7 +2053,7 @@ impl Ctx {
                     }
                 }
                 if self.slice.over && self.has_work() {
-                    if autocompress_pause(r, self.no_buffer.into()) != 0 {
+                    if autocompress_pause(r, (self.no_buffer || self.early).into()) != 0 {
                         self.paused = true;
                         log_line!(
                             NGX_LOG_DEBUG,
@@ -1944,6 +2114,13 @@ impl Ctx {
                         self.queue(r, flush_buf(r)?)?;
                         continue;
                     }
+                    self.op = Op::Flush;
+                } else if self.early
+                    && self.input.is_null()
+                    && unread(&*b) != 0
+                    && autocompress_upstream_ended(r) == 0
+                {
+                    // Nothing else is here now, and the end does not follow at once.
                     self.op = Op::Flush;
                 }
                 if unread(&*b) != 0 {
@@ -2103,6 +2280,8 @@ impl Ctx {
             // before the body. Out of the context during the call, so that a panic
             // drops it.
             let first = self.compressor.is_none();
+            // Taking a compressor costs time as well.
+            let began = self.charge.map(|_| autocompress_cpu_time());
             let mut compressor = match self.compressor.take() {
                 Some(compressor) => compressor,
                 None => self.acquire()?,
@@ -2112,6 +2291,9 @@ impl Ctx {
             let result = self.slice.time(|| encoder.step(input, room, self.op));
             if let Some(clock) = clock {
                 worker::spent(clock.elapsed());
+            }
+            if let (Some(charge), Some(began)) = (self.charge, began) {
+                charge.spent(r, began, first);
             }
             if first {
                 // libzstd has taken its memory now.

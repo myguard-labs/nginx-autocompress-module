@@ -117,7 +117,7 @@ jobs:
         with:
           persist-credentials: false
       - run: ./ci/tools/install-tools.sh packages stable
-      - run: ./ci/run.sh build test
+      - run: ./ci/run.sh build test cache_turbo
 
   valgrind:
     name: Valgrind

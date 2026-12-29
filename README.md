@@ -10,6 +10,7 @@
 
 See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
 [CI Deep](.github/workflows/ci-deep.yml), [CodeQL](.github/workflows/codeql.yml),
+[Compression benchmark](.github/workflows/compare.yml),
 [Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
 [Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
 
@@ -222,13 +223,17 @@ When upgrading from fixed selection, remove the old `autocompress_types`,
 `nginx -t`. See the [configuration reference](docs/README.md#configuration)
 for contexts, defaults and coexistence rules.
 
+- `AUTOCOMPRESS_REPORT=1 nginx -t` prints what holds in each server and
+  location as one JSON object per line. The output has server and location
+  names as written, which can hold secrets. See the
+  [configuration report](docs/README.md#configuration-report).
 - Already encoded upstream responses pass through. The filter also avoids
   transforming `Cache-Control: no-transform` responses and responses carrying
   supported integrity digest headers.
 - Compression can be skipped because of status, media type, size, client
-  policy, a configured bypass, or encoder memory admission. The response can
-  stay plain even when a client sends `identity;q=0` and considers identity
-  unacceptable.
+  policy, a configured bypass, a CPU budget, or encoder memory admission. The
+  response can stay plain even when a client sends `identity;q=0` and considers
+  identity unacceptable.
 - Adaptive mode enables the gzip breach guard by default. It checks request
   headers, but cannot know whether an application reflects a secret beside
   attacker-controlled text. Keep sensitive routes uncompressed when needed,
@@ -238,6 +243,15 @@ for contexts, defaults and coexistence rules.
 - For proxied responses, configure the upstream to send a plain response if
   you expect this filter to compress it. An upstream
   `Content-Encoding` is left alone.
+
+### Hints from the application
+
+With `autocompress_upstream_hint on;` in a location, its upstream can send
+`X-Autocompress-Hint: low-latency` (cheapest level, flushed at once) or
+`bypass` (plain response). The client never sees the header. Use it only for an
+upstream that you trust; `Cache-Control: no-transform` remains the way to
+forbid compression altogether. See
+[the details and the cache rules](docs/README.md#hints-from-a-trusted-upstream).
 
 ### Response eligibility and upstream compression
 
@@ -342,6 +356,11 @@ Log `$autocompress_coding`, `$autocompress_level`, `$autocompress_step` and
 plain. `autocompress_memory` is a per-worker encoder admission budget, with a
 default of 64 MiB. Buffers and other worker allocations are accounted for
 separately.
+
+`autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that the
+compressors of one server use in each worker. It is off by default and soft: as
+the budget fills, new responses get cheaper codings and then a plain body. See
+[the details](docs/README.md#a-cpu-budget-for-each-server).
 
 For a log format you can select in `access_log`, add this in `http`:
 

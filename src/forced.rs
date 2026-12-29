@@ -14,6 +14,10 @@ pub struct Forced {
     pub level: Option<i8>,
     /// The largest window, as a power of two.
     pub window: Option<u8>,
+    /// The CPU time that every response counts for, in microseconds, and the time that it is
+    /// then, in milliseconds. Both are for `autocompress_cpu_budget`.
+    pub cpu: Option<u32>,
+    pub clock: Option<u32>,
     /// `gzip_buffers` and `gzip_no_buffer` count.
     pub buffers: bool,
 }
@@ -23,6 +27,8 @@ impl Forced {
         step: None,
         level: None,
         window: None,
+        cpu: None,
+        clock: None,
         buffers: false,
     };
 
@@ -40,6 +46,8 @@ impl Forced {
             }
             Some(("level", level)) => self.level = Some(level.parse().ok()?),
             Some(("window", window)) => self.window = Some(window.parse().ok()?),
+            Some(("cpu", cpu)) => self.cpu = Some(cpu.parse().ok()?),
+            Some(("clock", clock)) => self.clock = Some(clock.parse().ok()?),
             _ => return None,
         }
         Some(())
