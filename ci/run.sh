@@ -177,6 +177,8 @@ stage_test() {
     done
     parts+=("python3 ci/t/test_cdn_check.py")
     if [ "$profile" = full ]; then
+        # The settings matrix runs the named tests of other files too, with the filters.
+        parts+=("with_filters python3 ci/t/test_matrix.py")
         parts+=("python3 ci/tools/test_memcheck_env.py")
         # Start memory first, then Clippy and unit tests.
         parts=("${parts[0]}" "${beside[@]/#/stage_}" "${parts[@]:1}")
@@ -186,6 +188,7 @@ stage_test() {
         done
         parts+=(./ci/t/test-no-gzip.sh ./ci/t/test-defines.sh)
     else
+        parts+=("python3 ci/t/test_matrix.py")
         parts=("${beside[@]/#/stage_}" "${parts[@]}")
     fi
     beside=()
