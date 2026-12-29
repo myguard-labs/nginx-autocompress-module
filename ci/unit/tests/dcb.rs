@@ -184,6 +184,7 @@ fn other_levels_and_windows_are_refused() {
         (4, 19),
         (0, 19),
         (-5, 19),
+        (11, 19),
         (12, 19),
         (i32::MIN, 19),
         (5, 9),

@@ -18,9 +18,11 @@ const MAGIC: [u8; 4] = [0xff, 0x44, 0x43, 0x42];
 /// The bytes that go before a dcb body.
 pub const PROLOGUE: usize = MAGIC.len() + 32;
 
-/// The levels that look into a dictionary. The library accepts one at the others too, and then
-/// makes no use of it.
-pub const LEVELS: core::ops::RangeInclusive<i32> = 5..=11;
+/// The levels for a dictionary. The library accepts one below 5 too, and then makes no use of
+/// it. At level 11 it keeps every match that it finds, and a dictionary can give 32 more for
+/// each byte: one body of 256 KiB took 104 MiB, more than all that a worker has by default. The
+/// output of level 10 is 3% to 4% larger.
+pub const LEVELS: core::ops::RangeInclusive<i32> = 5..=10;
 /// The windows, as powers of two. The largest is 16 MiB, and RFC 9842, section 4, has every
 /// client of dcb allow that. The window is only for the body: Brotli reaches the whole
 /// dictionary behind it, however small it is.
@@ -156,7 +158,8 @@ impl Body {
     }
 }
 
-/// `WithDictionary::size()` for a body of this length, with any dictionary.
+/// `WithDictionary::size()` for a body of this length, with any dictionary. At these levels one
+/// makes no difference of note, which ci/unit/tests/allocation.rs measures.
 pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
     brotli::most_memory(level, window, body)
 }

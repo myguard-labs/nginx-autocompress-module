@@ -567,11 +567,11 @@ fn brotli_with_a_dictionary_but_without_memory_gives_an_error() {
         (5, 60_000, 7000),
         (9, 60_000, 60_000),
         (10, 9000, 9000),
-        // This one is slow.
-        (11, 9000, 9000),
-        (11, 9000, 2000),
+        (10, 9000, 2000),
     ] {
         let plain = &plain[..length];
+        // The last request of the case before was not reached, and is still to be refused.
+        start(None);
         let mut encoder = WithDictionary::new(level, 19).unwrap();
         encoder.set_dictionary(&dictionary).unwrap();
         let expected = compress_dcb(&mut encoder, plain, piece).unwrap();
@@ -593,89 +593,81 @@ fn brotli_with_a_dictionary_but_without_memory_gives_an_error() {
     }
 }
 
-#[test]
-fn measure() {
-    let mut seed = 7u64;
-    let mut random = move |below: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 24) as usize % below
-    };
-    let digit = |byte: &u8| b"0123456789abcdef"[usize::from(byte & 15)];
-    let digits: Vec<u8> = noise(1 << 22).iter().map(digit).collect();
-    let page = text(1 << 20);
-    // Many matches of every length: pieces with a common start that then differ.
-    let mut ladder = Vec::new();
-    let base = noise(4096);
-    while ladder.len() < 1 << 20 {
-        let (at, length) = (random(64) * 8, 4 + random(300));
-        ladder.extend_from_slice(&base[at..at + length]);
-        ladder.push(random(256) as u8);
-    }
-    // The same with cuts of random places, so that each start occurs with each length.
-    let mut cuts = Vec::new();
-    while cuts.len() < 1 << 20 {
-        let (at, length) = (random(700), 5 + random(60));
-        cuts.extend_from_slice(&base[at..at + length]);
-    }
-    let few: Vec<u8> = (0..1 << 20).map(|_| b"ab"[random(2)]).collect();
-    // Steps: for each block of a body, the dictionary has it with 32 different ends, the short
-    // ones last. The library looks from the last one on, and notes each that is longer.
-    let blocks = noise(64 * 96);
-    let mut steps = Vec::new();
-    for block in blocks.chunks(96) {
-        for end in (0..32).rev() {
-            steps.extend_from_slice(&block[..48 + end]);
-            steps.push(!block[48 + end]);
+/// The most that a body takes with this dictionary, and its `size` for the length.
+fn dcb_takes(
+    (level, window): (i32, u8),
+    dictionary: &brotli_dictionary::Dictionary,
+    plain: &[u8],
+    piece: usize,
+) -> (usize, usize) {
+    start(None);
+    let mut encoder = WithDictionary::new(level, window).unwrap();
+    let any = encoder.size();
+    encoder.set_length(plain.len() as u64);
+    let size = encoder.size();
+    watch(|| encoder.set_dictionary(dictionary)).unwrap();
+    compress_dcb(&mut encoder, plain, piece).unwrap();
+    let Seen { now, peak, .. } = SEEN.get();
+    assert_eq!(now, 0, "not all is given back");
+    assert!(size <= any, "less for any length than for this one");
+    (peak as usize, size)
+}
+
+/// A dictionary with as many matches as the library looks at, and a body that has them nearly
+/// everywhere. The dictionary has the start of each block with 32 different ends, the short
+/// ones last. The library begins with the last one, and notes each that is longer.
+fn stairs(length: usize) -> (Vec<u8>, Vec<u8>) {
+    const BLOCK: usize = 96;
+    let blocks = noise(64 * BLOCK);
+    let mut dictionary = Vec::new();
+    for block in blocks.chunks(BLOCK) {
+        for end in (48..80).rev() {
+            dictionary.extend_from_slice(&block[..end]);
+            dictionary.push(!block[end]);
         }
     }
-    let mut stairs = Vec::new();
-    while stairs.len() < 1 << 20 {
-        stairs.extend_from_slice(&blocks[random(64) * 96..][..80]);
-    }
-    let bodies = [
-        ("stairs", &stairs),
-        ("digits", &digits),
-        ("page", &page),
-        ("ladder", &ladder),
-        ("cuts", &cuts),
-        ("ab", &few),
-    ];
-    println!("level window length body dict | plain peak, dcb peak, foreseen");
-    for (level, window) in (5..=11).flat_map(|l| [10, 16, 17, 19, 22].map(|w| (l, w))) {
-        for length in [1000, 9000, 65_536, 262_144, 600_000] {
-            if level > 9 && (length > 262_144 || (length > 65_536 && window != 19)) {
-                continue;
+    let order = noise(length / 80 + 1);
+    let start = |n: &u8| usize::from(n % 64) * BLOCK;
+    let body = order.iter().flat_map(|n| &blocks[start(n)..][..80]);
+    (dictionary, body.copied().take(length).collect())
+}
+
+/// As `brotli_takes_no_more_than_its_size`. Fails at level 11, which is why that has no
+/// dictionary: it keeps every match, and "stairs" takes more than three times as much there.
+#[test]
+fn brotli_with_a_dictionary_takes_no_more_than_its_size() {
+    const MOST: usize = 1 << 20;
+    let noise = noise(MOST);
+    let digit = |byte: &u8| b"0123456789abcdef"[usize::from(byte & 15)];
+    let digits: Vec<u8> = noise.iter().map(digit).collect();
+    let (steps, stairs) = stairs(MOST);
+    // It has the end of each long body, and nothing of the others.
+    let [of_digits, of_noise] = [&digits, &noise].map(|body| dcb(&body[MOST - 300_000..]));
+    let of_stairs = dcb(&steps);
+    for (level, window) in
+        brotli_dictionary::LEVELS.flat_map(|level| [10, 16, 17, 19, 22].map(|w| (level, w)))
+    {
+        for length in [1000, 9000, 65_536, 262_144, MOST] {
+            // As there: these take long.
+            if (level > 8 && length > 262_144) || (level > 9 && length > 65_536 && window != 19) {
+                break;
             }
-            for (name, all) in &bodies {
-                let plain = &all[..length];
-                let (alone, _) = brotli_takes(brotli(level, window), plain, PIECE);
-                let mut peaks = Vec::new();
-                for (from, to) in [(0, length), (all.len() - 300_000, all.len())] {
-                    let bytes = if *name == "stairs" {
-                        &steps[..]
-                    } else {
-                        &all[from..to]
-                    };
-                    let shared = dcb(bytes);
-                    for piece in [PIECE, 2 * PIECE] {
-                        start(None);
-                        let mut encoder = WithDictionary::new(level, window).unwrap();
-                        watch(|| encoder.set_dictionary(&shared)).unwrap();
-                        compress_dcb(&mut encoder, plain, piece).unwrap();
-                        assert_eq!(SEEN.get().now, 0);
-                        peaks.push(SEEN.get().peak);
-                    }
-                }
-                let foreseen = brotli_dictionary::most_memory(level, window, length);
-                let most = *peaks.iter().max().unwrap() as usize;
-                let mark = if most > foreseen { "OVER" } else { "" };
-                println!(
-                    "M {level} {window} {length} {name} | {alone} {peaks:?} {foreseen} {:.2} {mark}",
-                    most as f64 / foreseen as f64
-                );
-            }
+            let few = (length / 3 + 1).min(PIECE);
+            let ways = [
+                (&of_digits, &digits, PIECE),
+                (&of_digits, &digits, few),
+                (&of_noise, &noise, 2 * PIECE),
+                (&of_stairs, &stairs, 2 * PIECE),
+                (&of_stairs, &stairs, few),
+            ];
+            let taken = ways.map(|(dictionary, body, piece)| {
+                dcb_takes((level, window), dictionary, &body[..length], piece)
+            });
+            let (peak, size) = taken.into_iter().max().unwrap();
+            let case = format!("level {level}, window {window}, {length} bytes");
+            assert!(peak <= size, "{case}: {peak} bytes, not {size}");
+            let too_much = size > 2 * peak + 150 * 1024;
+            assert!(!too_much, "{case}: only {peak} bytes, not {size}");
         }
     }
 }
