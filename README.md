@@ -36,7 +36,8 @@ promise that every response gets smaller or every benchmark gets prettier.
 
 The module also supports nginx's existing gzip settings through its zlib-ng
 encoder, legacy Brotli and Zstandard configuration, ready-compressed Brotli and
-Zstandard files, and dynamic Zstandard dictionaries. It works with nginx and
+Zstandard files, and dynamic dictionary compression with Zstandard (`dcz`) and
+Brotli (`dcb`). It works with nginx and
 Angie. `gzip on;` alone keeps the legacy gzip mode; adaptive selection stays
 off until you enable `autocompress on;`. It does not decompress general
 response bodies.
@@ -126,7 +127,7 @@ a nonempty value other than `0` bypasses adaptive compression.
 
 The default preference is `balanced`; `smaller` and `faster` are available.
 With `autocompress on`, all built-in dynamic codings are enabled by default.
-They include `zstd`, `br`, `gzip`, `deflate`, and `dcz` for eligible clients
+They include `zstd`, `br`, `gzip`, `deflate`, and `dcz` and `dcb` for eligible clients
 with a matching [dictionary](#dictionaries). Set `autocompress_codings` in
 `http`, `server` or `location`. A child inherits the list unless it has its own
 directive.
@@ -134,9 +135,12 @@ directive.
 - `autocompress_codings all -br -dcz;` disables Brotli and dictionary negotiation.
 - `autocompress_codings zstd gzip -dcz;` enables plain zstd and gzip in that
   near-tie order. Existing lists with `zstd` also enable eligible `dcz` by default.
-- `autocompress_codings dcz gzip;` allows dictionary compression and gzip.
-  `autocompress_codings all -zstd;` keeps `dcz` available, and
-  `autocompress_codings all -zstd -dcz;` disables both.
+- `autocompress_codings dcz gzip;` allows `dcz` and gzip.
+  `autocompress_codings all -zstd;` keeps `dcz` and `dcb` available, and
+  `autocompress_codings all -zstd -dcz;` disables zstd, `dcz` and `dcb`.
+- `autocompress_codings all -br;` and `autocompress_codings all -dcz;` each leave
+  `dcb` out too. A list of your own offers `dcb` only if it names it, such as
+  `autocompress_codings dcb zstd gzip -dcz;`.
 - `autocompress_codings all;` restores the built-in list in a child. The usual
   compression bypasses and eligibility rules still apply.
 
@@ -267,7 +271,12 @@ from snippets found in a server room at 2 a.m.
 
 ## Dictionaries
 
-For dictionary-compressed Zstandard, preserve `Available-Dictionary` and
+A client that already has a dictionary you published can get a page compressed
+against it: as `dcz` (Zstandard) or `dcb` (Brotli), both from RFC 9842. One
+`zstd_dcz_dict_file` serves both, and the `zstd_dcz_*` safety rules hold for
+both.
+
+For dictionary compression, preserve `Available-Dictionary` and
 `Sec-Fetch-Site` as well as `Accept-Encoding` in explicit cache keys. If a
 cache serves both secure and insecure transport, keep their dictionary variants
 separate. Legacy `zstd_dict_file` with `zstd_dict_file_unsafe on;` requires
@@ -330,8 +339,8 @@ encoded entries in any intermediary cache. For every coding the deployed
 filters can emit, make a representative request that would otherwise qualify
 for that coding, including required credentials and codec-specific prerequisites.
 Offer the coding in `Accept-Encoding`. For dictionary compression, exercise
-eligible secure `dcz` negotiation with a matching `Available-Dictionary` as
-described above. Check the expected successful status and intended page body,
+eligible secure `dcz` and `dcb` negotiation with a matching `Available-Dictionary`
+as described above. Check the expected successful status and intended page body,
 and verify that the response has no `Content-Encoding` header.
 See the [guard details](docs/README.md#logs-and-the-breach-guard).
 

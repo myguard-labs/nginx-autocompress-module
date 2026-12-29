@@ -32,6 +32,12 @@ Changes with nginx-autocompress-module
        "$zstd_dcz_dicts_hashed" is 0 without a dictionary. The README has
        the rules for safety.
 
+    *) Feature: the dictionaries of "zstd_dcz_dict_file" also answer with
+       the coding dcb of RFC 9842, which is Brotli. "autocompress on" offers
+       it next to dcz; without it "brotli on" and "zstd on" are both needed.
+       A list in "autocompress_codings" has to name dcb, and "all -br" and
+       "all -dcz" leave it out. The README has the rest.
+
     *) Feature: next to "autocompress on" the old directives can stay. The types,
        the shortest lengths, "zstd_max_length" and "zstd_bypass" count, and an
        "off" in a block below. What only tunes is ignored, and a notice at the
