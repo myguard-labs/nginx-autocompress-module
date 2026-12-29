@@ -714,8 +714,12 @@ under full load is "does not hold" on either set of fixtures is not recommended 
 - `stream`: the shortlist on responses of unknown length. A small upstream sends each fixture chunked, and nginx
   proxies it unbuffered; a response with a length makes the run invalid. The upstream is a Python program, so
   under full load it can be the limit, and then there is no verdict.
+- `dcz`: fixed zstd 3 and the automatic mode, each with and without a dictionary, for a mix of clients with and
+  without it. The dictionary is a separate sample of the JSON the fixtures are made of, so the gain is an upper
+  case for data that repeats like this. Every dcz body is decoded, and a run in which the dictionary policy sent
+  none is invalid. TLS is not measured: `zstd_dcz_assume_secure_transport` is on.
 
-Not measured yet: HTTP/3, bandwidth shaping, burst and recovery, `dcz`, precompressed files, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
+Not measured yet: HTTP/3, bandwidth shaping, burst and recovery, precompressed files, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
 
 ### CI and releases
 

@@ -258,6 +258,12 @@ class FailedDecoding(unittest.TestCase):
             self.assertEqual(found["status"], "invalid", found)
             self.assertIn("missing cells", found["error"])
 
+    def test_dictionary_policy_that_sent_no_dcz_is_invalid(self):
+        selected = compare_matrix.DIMENSION_SMOKE["dcz"]
+        found = self.run_matrix(b"", {**compare_matrix.SMOKE, "policies": selected["policies"]})
+        self.assertEqual(found["status"], "invalid", found)
+        self.assertIn("no response was dcz", found["error"])
+
     def test_right_body_gives_verdicts(self):
         found = self.run_matrix(b"")
         self.assertEqual(found["status"], "ok", found["error"])
@@ -317,6 +323,20 @@ class Http2Client(unittest.TestCase):
         ):
             with self.subTest(why), self.assertRaisesRegex(AssertionError, why):
                 self.get(*frames, **headers)
+
+
+class Dictionary(unittest.TestCase):
+    def test_sizes_leaves_the_dictionary_out(self):
+        sizes = compare_matrix.DIMENSIONS["sizes"]
+        self.assertNotIn("json-dcz", sizes["workloads"])
+        self.assertFalse(compare_matrix.DCZ_POLICIES.keys() & set(sizes["policies"]))
+        self.assertIn(BASELINE, sizes["policies"])
+
+    def test_only_a_body_of_this_dictionary(self):
+        frame_of_zstd = b"not even a frame"
+        for data in (frame_of_zstd, modes["DCZ_HEAD"][:-1] + b"?" + frame_of_zstd):
+            with self.assertRaisesRegex(AssertionError, "of this dictionary"):
+                modes["undcz"](data)
 
 
 class Unlengthed(unittest.TestCase):

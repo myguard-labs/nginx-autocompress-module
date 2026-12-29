@@ -29,12 +29,14 @@ measured, and result.json and summary.md go to --out. Verdicts are those of
 compare_verdict.py, against the equal-work baseline of AC-54, and only on a --dedicated
 runner. --dimension sizes is the response sizes over HTTP/1.1, http2 the shortlisted
 policies with several streams of a connection, and the latency of streamed records, and
-stream the shortlisted policies on proxied responses that have no length.
+stream the shortlisted policies on proxied responses that have no length, and dcz a
+policy with a dictionary (RFC 9842) against the same one without.
  The exit status is 0 for any complete run, and 3 for one that failed.
 """
 
 import argparse
 import contextlib
+import hashlib
 import json
 import multiprocessing
 import os
@@ -56,6 +58,7 @@ import compare_streams
 import compare_verdict
 from bench import html_page, load, pick_cpus
 from harness import MAX_RESPONSE, MODULE_SO, NGINX_BIN, Nginx, gunzip, wait_for
+from test_dictionaries import MAGIC, named, unzstd
 
 KIB = 1024
 MARGIN = 1.05
@@ -160,6 +163,24 @@ def corpus(root):
     return list(zip(paths, draw(ACCEPTS), strict=True))
 
 
+# The dictionary of --dimension dcz: a sample of its own of what the JSON fixtures are
+# made of, so that none of them is in it.
+DICTIONARY = made("json", 64 * KIB, random.Random("dictionary"))
+# The Available-Dictionary of a client that has it, and how a dcz body with it begins.
+AVAILABLE = named(DICTIONARY)
+DCZ_HEAD = MAGIC + hashlib.sha256(DICTIONARY).digest()
+
+
+def offered_codings(accept):
+    return [part.partition(";")[0].strip() for part in (accept or "").split(",")]
+
+
+def undcz(data):
+    if data[: len(DCZ_HEAD)] != DCZ_HEAD:
+        raise AssertionError("not a dcz body of this dictionary")
+    return unzstd(data, DICTIONARY)
+
+
 class Connection:
     """A keep-alive connection that reads each response to its last byte."""
 
@@ -179,6 +200,8 @@ class Connection:
     def get(self, path, accept):
         """The coding, the body and the number of bytes of the whole response."""
         header = f"Accept-Encoding: {accept}\r\n" if accept else ""
+        if "dcz" in offered_codings(accept):
+            header += f"Available-Dictionary: {AVAILABLE}\r\n"
         self.sock.sendall(f"GET {path} HTTP/1.1\r\nHost: test\r\n{header}\r\n".encode())
         status = self.stream.readline(KIB)
         # When the first byte of the response was there.
@@ -269,7 +292,7 @@ def inflate(data):
 def decoders():
     """How a body is unpacked, by its Content-Encoding. zstd and Brotli need a module of
     Python or their program."""
-    unpack = {None: bytes, "gzip": gunzip, "deflate": inflate}
+    unpack = {None: bytes, "gzip": gunzip, "deflate": inflate, "dcz": undcz}
     try:
         from compression import zstd
 
@@ -290,8 +313,7 @@ def check(bodies, root, unpack, checked):
     for (path, accept, coding), body in bodies.items():
         if (path, accept, coding) in checked:
             continue
-        offered = [part.partition(";")[0].strip() for part in (accept or "").split(",")]
-        if coding and coding not in offered:
+        if coding and coding not in offered_codings(accept):
             raise AssertionError(f"{path}: {coding} for a client that takes {accept}")
         if not unpack.get(coding):
             raise AssertionError(f"{path}: cannot check {coding}, there is no decoder here")
@@ -301,6 +323,7 @@ def check(bodies, root, unpack, checked):
 
 
 def start_nginx(root, directives, more=""):
+    directives = directives.replace("DICTIONARY", str(root / "dictionary.bin"))
     nginx = Nginx(COMMON + directives + more, root)
     try:
         # The harness logs at debug level, which would be measured too.
@@ -472,6 +495,7 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
         "error": None,
         "inputs": {
             **facts,
+            "dictionary_sha256": compare_matrix.sha256(DICTIONARY),
             **{key: getattr(options, key) for key in keys},
             "runner": "dedicated" if options.dedicated else "shared",
             "seed": compare_matrix.SPLITS,
@@ -493,6 +517,7 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
                     root = Path(directory)
                     root.chmod(0o755)
                     requests, offers, digest = compare_matrix.corpus(root, workload, split, made)
+                    (root / "dictionary.bin").write_bytes(DICTIONARY)
                     result["inputs"]["workloads"][f"{workload}/{split}"] = digest
                     cells = {
                         scenario: {
@@ -528,6 +553,9 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
                                 {*cells[scenario]["codings"][name]}
                                 | {coding for _, _, coding in bodies if coding}
                             )
+                    for name in compare_matrix.DCZ_POLICIES.keys() & policies.keys():
+                        if any("dcz" not in cell["codings"][name] for cell in cells.values()):
+                            raise AssertionError(f"{name}: no response was dcz")
                     result["cells"] += cells.values()
     except Exception as error:
         traceback.print_exc()
@@ -616,6 +644,7 @@ def matrix(options, parser):
     selected.update(compare_matrix.DIMENSIONS[options.dimension])
     if options.matrix == "smoke":
         selected.update(compare_matrix.SMOKE)
+        selected.update(compare_matrix.DIMENSION_SMOKE.get(options.dimension, {}))
     for key, given, known in (
         ("workloads", options.workload, compare_matrix.WORKLOADS),
         ("policies", options.policy, compare_matrix.POLICIES),

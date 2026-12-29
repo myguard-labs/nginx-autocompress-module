@@ -31,6 +31,8 @@ OFFERS = {
     "gzip": {"gzip": 1},
     "br-gzip": {"br, gzip": 1},
     "zstd-gzip": {"zstd, gzip": 1},
+    # Clients that have the dictionary, and some that cannot use one.
+    "dictionary": {"dcz, zstd, gzip": 70, "zstd, gzip": 20, "gzip": 10},
 }
 
 # name: types with their shares, offer, splits.
@@ -42,6 +44,7 @@ WORKLOADS = {
     "json-gzip": ({"json": 1}, "gzip", ("explore",)),
     "json-br-gzip": ({"json": 1}, "br-gzip", ("explore",)),
     "json-zstd-gzip": ({"json": 1}, "zstd-gzip", ("explore",)),
+    "json-dcz": ({"json": 1}, "dictionary", ("explore", "holdout")),
 }
 
 _TYPES = "text/css text/plain application/javascript application/json image/svg+xml"
@@ -79,6 +82,14 @@ POLICIES = {
     **{f"zstd{n}-gzip1": _fixed("zstd", "zstd", n) for n in (1, 3, 6)},
 }
 
+# Stands for the dictionary file of the run.
+_DCZ = " zstd_dcz_dict_file DICTIONARY; zstd_dcz_assume_secure_transport on;"
+# Each is the policy of the name after "dcz-", with the dictionary.
+DCZ_POLICIES = {
+    f"dcz-{name}": POLICIES[name] + _DCZ for name in (BASELINE, "auto-balanced")
+}
+POLICIES.update(DCZ_POLICIES)
+
 # The smallest run that goes through every part. No verdict can come from it.
 SMOKE = {"workloads": ["json"], "policies": [BASELINE, "auto-balanced"], "splits": ["explore"]}
 
@@ -87,10 +98,19 @@ SMOKE = {"workloads": ["json"], "policies": [BASELINE, "auto-balanced"], "splits
 SHORTLIST = [CONTROL, BASELINE, "auto-balanced", "auto-smaller", "auto-faster", "gzip1"]
 # What a --dimension takes of the workloads and policies; "sizes" takes all of them.
 DIMENSIONS = {
-    "sizes": {},
+    "sizes": {
+        "workloads": [name for name, (_, offer, _) in WORKLOADS.items() if offer != "dictionary"],
+        "policies": [name for name in POLICIES if name not in DCZ_POLICIES],
+    },
     "http2": {"workloads": ["json", "html"], "policies": SHORTLIST},
     "stream": {"workloads": ["json", "html"], "policies": SHORTLIST},
+    "dcz": {
+        "workloads": ["json-dcz"],
+        "policies": [CONTROL, BASELINE, "auto-balanced", *DCZ_POLICIES],
+    },
 }
+# What a smoke run takes instead, where SMOKE would leave nothing of the dimension.
+DIMENSION_SMOKE = {"dcz": {"workloads": ["json-dcz"], "policies": [BASELINE, f"dcz-{BASELINE}"]}}
 RECORDS_POLICY = "auto-balanced"
 
 
