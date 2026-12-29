@@ -38,6 +38,10 @@ Changes with nginx-autocompress-module
        A list in "autocompress_codings" has to name dcb, and "all -br" and
        "all -dcz" leave it out. The README has the rest.
 
+    *) Feature: docs/README.md has recipes to roll out new dictionary versions
+       for recurring JSON and for versioned JavaScript and CSS, behind an HTTPS
+       cache, and to retire and roll them back.
+
     *) Feature: next to "autocompress on" the old directives can stay. The types,
        the shortest lengths, "zstd_max_length" and "zstd_bypass" count, and an
        "off" in a block below. What only tunes is ignored, and a notice at the

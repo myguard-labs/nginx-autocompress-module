@@ -656,6 +656,130 @@ configuration time); it still serves `dcz`.
 `autocompress on`, a client that prefers `dcb` can get `dcz` for a page that only zstd's rules admit,
 and the variable stays empty. `$autocompress_coding` tells what was sent. `$brotli_ratio` does not count the 36 bytes that start a `dcb` body.
 
+##### Rolling out dictionary versions
+
+Dictionaries are off until a `zstd_dcz_dict_file` line names one. The two recipes below put a
+server with this module behind an nginx cache that terminates HTTPS. Both show the middle of a
+rollout, with version 2 introduced and version 1 still served.
+
+The cache does not compress and does not need the module. It accepts HTTPS only, which is why the
+server behind it may say `zstd_dcz_assume_secure_transport on;`. That server listens on loopback so
+that nothing else can reach it.
+
+```nginx
+# Dictionary cache in front
+proxy_cache_path /var/cache/nginx/dictionaries keys_zone=dictionaries:10m;
+
+server {
+    listen 443 ssl;
+    server_name example.com;
+    ssl_certificate /etc/nginx/tls/example.com.crt;
+    ssl_certificate_key /etc/nginx/tls/example.com.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_cache dictionaries;
+        add_header X-Cache-Status $upstream_cache_status;
+    }
+}
+```
+
+A cache in front needs these:
+
+- **`Vary`.** Responses from a location with a dictionary carry
+  `Vary: Accept-Encoding` and `Vary: Available-Dictionary, Sec-Fetch-Site`. nginx keeps a copy for
+  each combination of those request headers, so never add `Vary` to `proxy_ignore_headers`.
+- **`Available-Dictionary`.** Pass it, `Accept-Encoding` and `Sec-Fetch-Site` on to the server
+  behind, which nginx does by default. A cache or CDN that does not honor `Vary` must have all
+  three in its cache key, or must not cache these responses.
+- **A key per version.** `Available-Dictionary` is the hash of the client's dictionary, so each
+  version has its own copy. Give every dictionary and every release a URL of its own too, and never
+  change the bytes behind a published one.
+
+For recurring JSON, a dictionary is a file of typical response data. It is public: put no secrets
+and nothing about a user in it. The `Link` header tells a client which dictionary to fetch, and
+`Use-As-Dictionary` on that response tells it which requests to use it for.
+
+```nginx
+# Dictionary recipe: recurring JSON
+server {
+    listen 127.0.0.1:8081;
+
+    autocompress on;
+    zstd_dcz_assume_secure_transport on;
+
+    location /api/ {
+        zstd_dcz_dict_file /etc/nginx/dictionaries/api-v1.dict;
+        zstd_dcz_dict_file /etc/nginx/dictionaries/api-v2.dict;
+        add_header Link '</dictionaries/api-v2.dict>; rel="compression-dictionary"';
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Accept-Encoding "";
+    }
+
+    location = /dictionaries/api-v1.dict {
+        alias /etc/nginx/dictionaries/api-v1.dict;
+        add_header Use-As-Dictionary 'match="/api/*"';
+        add_header Cache-Control "public, max-age=604800";
+    }
+
+    location = /dictionaries/api-v2.dict {
+        alias /etc/nginx/dictionaries/api-v2.dict;
+        add_header Use-As-Dictionary 'match="/api/*"';
+        add_header Cache-Control "public, max-age=604800";
+    }
+}
+```
+
+The cache keeps an API response only as long as the application's own `Cache-Control` or `Expires`
+allows.
+
+For versioned JavaScript and CSS, an earlier release is the dictionary for the next one. A
+returning visitor already has that file, so there is nothing extra to download. Keep a copy of each
+release that visitors may still have, and name it in the location of its file type.
+
+```nginx
+# Dictionary recipe: versioned JavaScript and CSS
+server {
+    listen 127.0.0.1:8081;
+    root /var/www/example;
+
+    autocompress on;
+    zstd_dcz_assume_secure_transport on;
+
+    location ~ ^/assets/app-[^/]*\.js$ {
+        zstd_dcz_dict_file /etc/nginx/dictionaries/app-v1.js;
+        zstd_dcz_dict_file /etc/nginx/dictionaries/app-v2.js;
+        add_header Use-As-Dictionary 'match="/assets/app-*.js"';
+        add_header Cache-Control "public, max-age=2592000";
+    }
+
+    location ~ ^/assets/app-[^/]*\.css$ {
+        zstd_dcz_dict_file /etc/nginx/dictionaries/app-v1.css;
+        zstd_dcz_dict_file /etc/nginx/dictionaries/app-v2.css;
+        add_header Use-As-Dictionary 'match="/assets/app-*.css"';
+        add_header Cache-Control "public, max-age=2592000";
+    }
+}
+```
+
+To introduce a new version:
+
+1. Add its file and its `zstd_dcz_dict_file` line beside the old ones, and for JSON its
+   `location` under `/dictionaries/`. Run `nginx -t`, then reload, on every server behind the cache.
+2. Only then publish it: point the `Link` header at the new dictionary, or the pages at the new
+   release. Clients with the old, the new and no dictionary are all served.
+3. Keep an old version for at least the `max-age` of its response, counted from the last time you
+   offered it. Then remove its line, and its `location` for JSON, and reload. A client that still has
+   it gets the current codings. Copies in the cache that were made with it stay correct for that
+   client, so nothing has to be purged.
+
+To roll back, point the `Link` header or the pages at the old version again, and reload. Leave both
+lines in place: clients that already fetched the new one can still use it. If the new version must
+not be used at all, remove its line, reload, and empty the cache or change `proxy_cache_key`,
+because the cache would otherwise go on serving the copies it has.
+
 ### Build and platform limits
 
 The module is a Rust shared object with the enabled encoders linked in and C helpers compiled against
@@ -692,6 +816,7 @@ establishes a particular behavior.
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic dictionaries, `dcz` and `dcb` | `test_dictionaries.py` |
 | Brotli with a shared dictionary (`dcb`): output, limits, sharing and lifetime, and negotiation on a server | `ci/unit/tests/dcb.rs`, `test_dictionaries.py` |
+| Dictionary rollout recipes: versions, retirement and a cache over HTTPS | `test_dictionary_rollout.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |

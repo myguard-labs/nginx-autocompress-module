@@ -289,6 +289,9 @@ proxy sends both HTTP and HTTPS clients to nginx over TLS, keep dictionary
 compression disabled on the shared listener or route the HTTPS traffic to a
 separate listener.
 
+To introduce, retire and roll back dictionary versions behind a cache, use the
+[recipes for JSON and for versioned JavaScript and CSS](docs/README.md#rolling-out-dictionary-versions).
+
 ## Sensitive routes
 
 ### Secrets in compressed pages
