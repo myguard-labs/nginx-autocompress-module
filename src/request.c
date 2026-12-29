@@ -471,18 +471,20 @@ ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer) {
 ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->write->posted; }
 
 /*
- * Whether this value is that of a header which the upstream of the request has sent, now or
- * when nginx cached the response. nginx copies the header lines, not what they point to.
+ * Whether the upstream of the request has sent this header, now or when nginx cached the
+ * response. nginx copies the header lines, not the name and the value that they point to. The
+ * value alone proves nothing: another module can use that of any header for its own.
  */
-ngx_uint_t autocompress_from_upstream(ngx_http_request_t *r, const u_char *value) {
-    if (r->upstream == NULL || value == NULL) {
+ngx_uint_t autocompress_from_upstream(ngx_http_request_t *r, const ngx_table_elt_t *header) {
+    if (r->upstream == NULL || header->value.data == NULL) {
         return 0;
     }
     const ngx_list_part_t *part = &r->upstream->headers_in.headers.part;
     for (; part != NULL; part = part->next) {
         const ngx_table_elt_t *headers = part->elts;
         for (ngx_uint_t i = 0; i < part->nelts; i++) {
-            if (headers[i].value.data == value) {
+            if (headers[i].key.data == header->key.data &&
+                headers[i].value.data == header->value.data) {
                 return 1;
             }
         }

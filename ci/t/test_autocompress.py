@@ -33,7 +33,7 @@ from harness import (
     web_root,
 )
 from test_coexist import config_test
-from test_header import DEGRADATION
+from test_header import DEGRADATION, VERSION
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
 PACKED = gzip.compress(PAGE)
@@ -463,8 +463,7 @@ class Memory(Case):
             "autocompress_memory 4m; send_timeout 1h;",
         )
 
-    def test_plain_while_others_hold_it(self):
-        # The report names this where it happens.
+    def test_the_report_names_the_memory(self):
         config = self.nginx.work / "nginx.conf"
         with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
             report = config_test(self.nginx.work, config, "stderr", check=True).stdout
@@ -473,6 +472,8 @@ class Memory(Case):
         }
         self.assertIn("memory", words["/on/"])
         self.assertNotIn("memory", words["/gzip/"])
+
+    def test_plain_while_others_hold_it(self):
         sock = self.hold("/on/large.html", self.ZSTD)
         for _ in range(3):
             # Vary as always, or a cache would give the plain body to everybody.
@@ -969,7 +970,8 @@ class UpstreamHint(Case):
         http = (
             f"autocompress on; early_hints 1; location / {{ autocompress_upstream_hint on; {up} }}"
         )
-        if "unknown directive" in str(Refused().message(f"server {{ {http} }}")):
+        # Angie names the nginx that it is made from too.
+        if int(re.search(rb"nginx version: nginx/1\.(\d+)\.", VERSION)[1]) < 29:
             self.skipTest("this server has no early_hints")
         nginx = Nginx(http, self.root, self.addCleanup)
         response = fetch(nginx.port, "/", self.CLIENT)
@@ -978,7 +980,7 @@ class UpstreamHint(Case):
         self.assertIn(b"HTTP/1.1 200 ", response.raw)
         self.assertNotIn(self.NAME.lower().encode(), response.raw.lower())
 
-    def test_report(self):
+    def test_the_report_names_the_hint(self):
         config = self.nginx.work / "nginx.conf"
         with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
             report = config_test(self.nginx.work, config, "stderr", check=True).stdout

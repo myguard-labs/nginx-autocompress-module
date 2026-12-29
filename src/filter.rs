@@ -108,7 +108,10 @@ unsafe extern "C" {
     fn autocompress_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_pause(r: *mut ngx_http_request_t, no_buffer: ngx_uint_t) -> ngx_uint_t;
     fn autocompress_posted(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn autocompress_from_upstream(r: *mut ngx_http_request_t, value: *const u8) -> ngx_uint_t;
+    fn autocompress_from_upstream(
+        r: *mut ngx_http_request_t,
+        header: *const ngx_table_elt_t,
+    ) -> ngx_uint_t;
     fn autocompress_install_early_hints(
         filter: ngx_http_output_header_filter_pt,
     ) -> ngx_http_output_header_filter_pt;
@@ -227,8 +230,8 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
 /// Takes the header with a hint out of the response, however often and from wherever it is
 /// there, and returns the hint if it counts. It does for the upstream of this location, which
 /// the directive says is trusted: nginx copies each header line of an upstream, or of its
-/// response in a cache of nginx, and the copy has the same value in memory. A header that
-/// add_header or another module has made does not.
+/// response in a cache of nginx, and the copy has the same name and value in memory. A header
+/// that add_header or another module has made does not.
 #[inline(never)]
 unsafe fn take_hint(r: *mut ngx_http_request_t) -> Hint {
     let mut reader = hint::Reader::default();
@@ -243,7 +246,7 @@ unsafe fn take_hint(r: *mut ngx_http_request_t) -> Hint {
                 // nginx does not send a header with hash 0.
                 if header.hash != 0 && hint::is_name(header.key.as_bytes()) {
                     header.hash = 0;
-                    let trusted = autocompress_from_upstream(r, header.value.data) != 0;
+                    let trusted = autocompress_from_upstream(r, header) != 0;
                     reader.add(header.value.as_bytes(), trusted);
                 }
             }
