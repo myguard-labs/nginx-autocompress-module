@@ -320,6 +320,10 @@ class Burst(Case):
 
     def test_late_probe_does_not_catch_up(self):
         sent = []
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
 
         class Slow:
             first = 0.0
@@ -328,22 +332,21 @@ class Burst(Case):
                 pass
 
             def get(self, path, accept):
-                sent.append(time.monotonic())
+                sent.append(now[0])
                 if len(sent) == 1:
-                    time.sleep(0.2)
+                    sleep(0.2)
                 return None, b"", 1
 
+        # A clock that only sleep() moves: a late wakeup of this machine changes no send time.
         probe = modes["probe"]
-        saved = probe.__globals__["Connection"]
-        probe.__globals__["Connection"] = Slow
-        try:
-            begin = time.monotonic()
-            probe(0, [("/x", None)], 0, begin, begin + 0.4, 0.05)
-        finally:
-            probe.__globals__["Connection"] = saved
+        clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+        with mock.patch.dict(probe.__globals__, {"Connection": Slow, "time": clock}):
+            probe(0, [("/x", None)], 0, 0.0, 0.38, 0.05)
         # One right after the late one, then each after the interval again.
-        gaps = [b - a for a, b in zip(sent[1:], sent[2:], strict=False)]
-        self.assertGreater(min(gaps), 0.03, gaps)
+        expected = [0.0, 0.2, 0.25, 0.30, 0.35]
+        self.assertEqual(len(sent), len(expected), sent)
+        for at, when in zip(sent, expected, strict=True):
+            self.assertAlmostEqual(at, when, msg=sent)
 
     def test_one_run_gives_burst_and_recovery(self):
         selected = {**compare_matrix.SMOKE, **compare_matrix.DIMENSIONS["burst"]}
