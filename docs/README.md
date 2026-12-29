@@ -653,8 +653,8 @@ establishes a particular behavior.
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
-| Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
-| Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
+| Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
+| Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
 | The settings matrix: each required scenario with its cases, expected and actual | `test_matrix.py` |
@@ -757,7 +757,10 @@ These scripts are in `ci/tools/`.
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
-The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
+The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI
+profile. It also reads the test files, without running them, and fails when a test class of a file that
+`memcheck.py` checks is in none of its groups and not left out there, or when its tables name what does not
+exist. The test stage of `ci/run.sh` runs it, for a pull request too.
 
 ### Compare a CDN with its origin
 
