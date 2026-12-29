@@ -88,6 +88,11 @@ Changes with nginx-autocompress-module
        in a window above 512 KiB, which "brotli_window" allows, was up to 17%
        too low.
 
+    *) Bugfix: when a client left while nginx went on reading the response
+       for its cache, the compressor stayed allocated, and counted for
+       "autocompress_memory", until the upstream had sent the whole response.
+       It is now freed as soon as the response fails.
+
     *) Change: the memory of a Brotli compressor at levels 10 and 11 is now
        counted in full, which is far more for a longer body. The temporary
        part counts once per worker. At the default of 64m, "brotli_comp_level
