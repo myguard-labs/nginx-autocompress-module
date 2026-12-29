@@ -858,6 +858,8 @@ tools/offline-replay.py config.json buckets.json --measured result.json --json
 
 The configuration names the settings of today and each canary with the directives that decide the choice:
 `autocompress_codings`, `autocompress_prefer` and `gzip_min_length`. One that is left out has its default.
+If the site sets `brotli_min_length` or `zstd_min_length`, write the shortest of the three lengths that are
+set as `gzip_min_length`, as the module does.
 
 ```json
 {"schema": "autocompress-replay-config/1",

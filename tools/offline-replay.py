@@ -53,6 +53,8 @@ MIN_LENGTH = 256
 LARGEST = 2**53
 MOST_BYTES = 16 * 1024 * 1024
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+# The helper prints its heading at once.
+HEADING_SECONDS = 60
 
 
 class InputError(Exception):
@@ -60,9 +62,8 @@ class InputError(Exception):
 
 
 class Config(NamedTuple):
-    # None for "all", else the positive names in their order.
-    codings: tuple | None
-    excluded: frozenset
+    # In the order that wins a near-tie, "all" and its exclusions resolved.
+    codings: tuple
     dcz: bool
     prefer: str
     min_length: int
@@ -139,21 +140,21 @@ def parse_codings(text, names):
         else:
             chosen.append(name)
     if every:
-        return None, frozenset(excluded), not no_dcz
+        return tuple(name for name in names if name not in excluded), not no_dcz
     if no_dcz and "zstd" not in chosen:
         raise InputError('autocompress_codings has "-dcz" without "zstd"')
-    return tuple(chosen), frozenset(), dcz or "zstd" in chosen and not no_dcz
+    return tuple(chosen), dcz or "zstd" in chosen and not no_dcz
 
 
 def parse_config(value, what, names):
     known = ("autocompress_codings", "autocompress_prefer", "gzip_min_length")
     fields(value, what, (), known)
-    codings, excluded, dcz = parse_codings(value.get("autocompress_codings", "all"), names)
+    codings, dcz = parse_codings(value.get("autocompress_codings", "all"), names)
     prefer = value.get("autocompress_prefer", "balanced")
     if prefer not in PREFER:
         raise InputError(f"{what}: autocompress_prefer is not smaller, balanced or faster")
     length = integer(value.get("gzip_min_length", MIN_LENGTH), f"{what}: gzip_min_length", 0)
-    return Config(codings, excluded, dcz, prefer, length)
+    return Config(codings, dcz, prefer, length)
 
 
 def parse_configs(value, names):
@@ -226,9 +227,22 @@ def ask(helper, questions):
 
 def heading(helper):
     """The load steps and the codings, as src/choose.rs has them."""
-    done = subprocess.run([helper], input="", capture_output=True, text=True, check=True)
-    steps, codings = done.stdout.splitlines()[:2]
-    return int(steps.split()[1]), tuple(codings.split()[1:])
+    try:
+        done = subprocess.run(
+            [helper],
+            input="",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=HEADING_SECONDS,
+        )
+        steps, codings = done.stdout.splitlines()[:2]
+        (first, count), (second, *names) = steps.split(), codings.split()
+        if (first, second) != ("steps", "codings") or not names:
+            raise ValueError
+        return int(count), tuple(names)
+    except ValueError:
+        raise RuntimeError("it did not name the load steps and the codings") from None
 
 
 def sizes_of_classes():
@@ -239,15 +253,12 @@ def sizes_of_classes():
     return [size for size, _ in module.CLASSES]
 
 
-def question(config, bucket, names):
-    codings = config.codings
-    if codings is None:
-        codings = [name for name in names if name not in config.excluded]
+def question(config, bucket):
     size = "unknown" if bucket.size is None else bucket.size
     return "\t".join(
         (
             config.prefer,
-            ",".join(codings) or "-",
+            ",".join(config.codings) or "-",
             ",".join(bucket.codings) or "-",
             str(size),
             str(bucket.step),
@@ -270,10 +281,10 @@ def estimate(answer, config, bucket, representative):
     return f"{coding} {level}", int(nanoseconds) * scale, int(out) * scale, None
 
 
-def replay(baseline, canaries, buckets, names, helper):
+def replay(baseline, canaries, buckets, helper):
     representative = sizes_of_classes()
     configs = {"": baseline, **canaries}
-    questions = [question(c, b, names) for c in configs.values() for b in buckets]
+    questions = [question(c, b) for c in configs.values() for b in buckets]
     answers = iter(ask(helper, questions))
     results = {
         name: [estimate(next(answers), config, b, representative) for b in buckets]
@@ -320,7 +331,7 @@ def settings_of(directives):
     if found.pop("autocompress", None) != "on":
         return None
     if "gzip_min_length" in found:
-        if not found["gzip_min_length"].isdigit():
+        if not re.fullmatch(r"[0-9]{1,16}", found["gzip_min_length"]):
             return None
         found["gzip_min_length"] = int(found["gzip_min_length"])
     return found
@@ -337,6 +348,19 @@ def policy_of(result, config, names):
         except InputError:
             continue
     return None
+
+
+def label(value):
+    """A name of the result that the report prints."""
+    if not NAME.match(value):
+        raise InputError("a name in the result is not 1 to 64 of letters, digits, _ . -")
+    return value
+
+
+def figure(value):
+    if type(value) not in (int, float) or not 0 <= value <= LARGEST:
+        raise InputError(f"a cpu or bytes figure is not a number from 0 to {LARGEST}")
+    return value
 
 
 def measured(result, baseline, canaries, buckets, names):
@@ -362,10 +386,12 @@ def measured(result, baseline, canaries, buckets, names):
                 for side, of in (("baseline", base), ("canary", policy)):
                     rows = cell["policies"][of]
                     figures[side] = {
-                        key: statistics.median(row[key] for row in rows) for key in ("cpu", "bytes")
+                        key: statistics.median(figure(row[key]) for row in rows)
+                        for key in ("cpu", "bytes")
                     }
-                cells.append({key: cell[key] for key in ("workload", "split", "load")} | figures)
-            report[name] = {"policies": [base, policy], "cells": cells}
+                labels = {key: label(cell[key]) for key in ("workload", "split", "load")}
+                cells.append(labels | figures)
+            report[name] = {"policies": [label(base), label(policy)], "cells": cells}
             if not cells:
                 report[name] = {"missing": "the result has no workload of these MIME classes"}
         return report
@@ -433,7 +459,7 @@ def run(options, helper):
     if any(config.dcz != baseline.dcz for config in canaries.values()):
         notes.append("dictionary responses (dcz) are not replayed; a change of dcz shows none")
     report = {
-        "model_estimate": replay(baseline, canaries, buckets, names, helper),
+        "model_estimate": replay(baseline, canaries, buckets, helper),
         "notes": notes,
     }
     if options.measured:

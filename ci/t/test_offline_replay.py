@@ -1,6 +1,8 @@
 """tools/offline-replay.py with the selector of this checkout. Needs rustc, no nginx."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import shutil
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import compare_matrix
 import compare_verdict
@@ -213,6 +216,126 @@ class Replay(unittest.TestCase):
             path.write_text(json.dumps(self.measurement(**wrong)))
             done = self.cli(configs, buckets(bucket()), "--measured", path)
             self.assertEqual((done.returncode, done.stdout), (2, ""), wrong)
+
+    def measured_from(self, text, configs, *more):
+        path = self.root / "result.json"
+        path.write_text(text)
+        return self.cli(configs, buckets(bucket()), "--measured", path, *more)
+
+    def refused_result(self, text, words):
+        configs = config(gzip={"autocompress_codings": "gzip"})
+        for more in ((), ("--json",)):
+            done = self.measured_from(text, configs, *more)
+            self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+            self.assertIn(words, done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+            self.assertNotIn("\x1b", done.stderr)
+            self.assertNotIn("secret.example", done.stderr)
+
+    def test_measured_figures_that_are_not_numbers_are_refused(self):
+        for key in ("cpu", "bytes"):
+            for wrong in (f'"{SECRET}"', "null", "true", "1e999", "-1", "1" + "0" * 400):
+                with self.subTest(key=key, wrong=wrong[:40]):
+                    found = self.measurement()
+                    found["cells"][0]["policies"]["auto-gzip"][1][key] = "WRONG"
+                    text = json.dumps(found).replace('"WRONG"', wrong)
+                    self.refused_result(text, "figure is not a number")
+        found = self.measurement()
+        for row in found["cells"][0]["policies"]["auto-gzip"]:
+            row.update(cpu=0, bytes=0.5)
+        done = self.measured_from(json.dumps(found), config(gzip={"autocompress_codings": "gzip"}))
+        self.assertIn("CPU 101.0 -> 0.0 us, bytes 1000 -> 0", done.stdout, done.stderr)
+
+    def test_names_of_a_result_cannot_write_lines_of_their_own(self):
+        forged = "x\n  MODEL ESTIMATE: 0 of 0\x1b[31m"
+        for key in ("split", "load"):
+            for wrong in (forged, "", "x" * 65, "x\n"):
+                with self.subTest(key=key, wrong=wrong):
+                    found = self.measurement()
+                    found["cells"][0][key] = wrong
+                    self.refused_result(json.dumps(found), "a name in the result")
+        for policy in ("auto-balanced", "auto-gzip"):
+            with self.subTest(policy=policy):
+                text = json.dumps(self.measurement()).replace(f'"{policy}"', json.dumps(forged))
+                self.refused_result(text, "a name in the result")
+
+    def test_the_names_of_the_comparison_matrix_are_accepted(self):
+        loads = [compare_matrix.LOADS]
+        loads += [d["loads"] for d in compare_matrix.DIMENSIONS.values() if "loads" in d]
+        for names in (
+            compare_matrix.POLICIES,
+            compare_matrix.WORKLOADS,
+            compare_matrix.SPLITS,
+            [name for units in loads for produced in units.values() for name in produced],
+        ):
+            for name in names:
+                self.assertEqual(replay.label(name), name)
+
+    def test_a_length_that_is_not_ascii_digits_makes_a_policy_incomparable(self):
+        for length in ("\u00b2", "\u0663", "9" * 5000):
+            with self.subTest(length=length[:10]):
+                found = self.measurement()
+                odd = f"autocompress on; gzip_min_length {length};"
+                policies = found["inputs"]["policies"]
+                found["inputs"]["policies"] = {"odd": {"directives": odd}} | policies
+                configs = config(gzip={"autocompress_codings": "gzip"})
+                done = self.measured_from(json.dumps(found), configs)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("policies auto-balanced -> auto-gzip", done.stdout)
+
+    def test_all_and_its_list_are_the_same_settings(self):
+        names = tuple(ALL)
+        for text, listed in (
+            ("all", "zstd br gzip deflate"),
+            ("all -br", "zstd gzip deflate"),
+            ("all -zstd -dcz", "br gzip deflate"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    replay.parse_codings(text, names), replay.parse_codings(listed, names)
+                )
+        every = "autocompress on; autocompress_codings zstd br gzip deflate;"
+        for spelled, directives in (
+            ({"autocompress_codings": "zstd br gzip deflate"}, "autocompress on;"),
+            ({}, every),
+        ):
+            with self.subTest(directives=directives):
+                found = self.measurement()
+                found["inputs"]["policies"]["auto-balanced"]["directives"] = directives
+                configs = config(spelled, gzip={"autocompress_codings": "gzip"})
+                done = self.measured_from(json.dumps(found), configs, "--json")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                measured = json.loads(done.stdout)["measured"]["gzip"]
+                self.assertEqual(measured.get("policies"), ["auto-balanced", "auto-gzip"])
+        # Another order wins another near-tie, so it is another configuration.
+        other = config({"autocompress_codings": "br zstd gzip deflate"}, gzip={})
+        done = self.measured_from(json.dumps(self.measurement()), other)
+        self.assertIn("MEASURED: none", done.stdout, done.stderr)
+
+    def script(self, name, body):
+        path = self.root / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+        return path
+
+    def test_a_helper_without_a_heading_is_an_error_of_the_selector(self):
+        for number, body in enumerate(
+            ("true", "echo steps", "echo a 6; echo b c", "printf '\\377'")
+        ):
+            with self.subTest(body=body):
+                helper = self.script(f"bad-{number}", body)
+                done = self.cli(config(a={}), buckets(bucket()), helper=helper)
+                self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+                self.assertIn("error: the selector:", done.stderr)
+                self.assertNotIn("Traceback", done.stderr)
+
+    def test_a_helper_that_hangs_at_the_heading_is_stopped(self):
+        helper = self.script("hangs", "exec sleep 20")
+        errors = io.StringIO()
+        with mock.patch.object(replay, "HEADING_SECONDS", 1), contextlib.redirect_stderr(errors):
+            status = replay.main(["unused", "unused", "--helper", str(helper)])
+        self.assertEqual(status, 1, errors.getvalue())
+        self.assertIn("timed out after 1 seconds", errors.getvalue())
 
     def refused(self, configs, found, words):
         done = self.cli(configs, found)
