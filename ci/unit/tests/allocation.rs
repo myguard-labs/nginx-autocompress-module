@@ -467,6 +467,32 @@ fn brotli_takes_no_more_than_its_size() {
     }
 }
 
+/// The same for level 10 and the windows above 512 KiB, which `brotli_window` allows. Fails if
+/// `size` leaves out what waits for a large meta-block. A dictionary makes no difference.
+#[test]
+fn brotli_10_takes_no_more_than_its_size_in_a_large_window() {
+    let digit = |byte: &u8| b"0123456789abcdef"[usize::from(byte & 15)];
+    let digits: Vec<u8> = noise(1 << 21).iter().map(digit).collect();
+    let dictionary = dcb(&digits[..100_000]);
+    // About where the encoder has the most for each window.
+    for (window, length) in [
+        (20, 600_000),
+        (21, 800_000),
+        (22, 3 << 19),
+        (23, 1 << 21),
+        (24, 1 << 21),
+    ] {
+        let body = &digits[..length];
+        let (peak, size) = brotli_takes(brotli(10, window), body, PIECE);
+        assert!(peak <= size, "window {window}: {peak} bytes, not {size}");
+        assert!(size < peak + peak / 4, "window {window}: only {peak} bytes");
+        if window == 20 {
+            let (peak, size) = dcb_takes((10, window), &dictionary, body, PIECE);
+            assert!(peak <= size, "with a dictionary: {peak} bytes, not {size}");
+        }
+    }
+}
+
 /// Refuses each request of a response in turn. Fails without the define in
 /// .cargo/config.toml: the program ends. Fails without `check` in src/codec/brotli.rs: a
 /// body that comes in one step is empty then, and that is reported as a success.

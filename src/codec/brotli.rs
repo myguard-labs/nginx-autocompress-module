@@ -178,7 +178,14 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
     let kept = 2 * window.max(block);
     let ahead = window.clamp(64 * KIB, 256 * KIB);
     let held = body.min(kept).min(1 << 24);
-    tables * KIB + kept + ahead + each * held + first * held.min(up_to) + tree
+    // In a large window it writes nothing until it has literals for an eighth of a meta-block,
+    // and level 10 needs more for each byte after its first 256 KiB. Level 11 has room enough.
+    let waiting = if level == 10 && window > 512 * KIB {
+        10 * held.saturating_sub(up_to).min(kept.min(1 << 24) / 8)
+    } else {
+        0
+    };
+    tables * KIB + kept + ahead + each * held + first * held.min(up_to) + waiting + tree
 }
 
 pub(super) const FAILED: CodecError = CodecError("brotli: no memory, or a wrong call");
