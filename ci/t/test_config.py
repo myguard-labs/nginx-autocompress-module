@@ -233,6 +233,26 @@ def static(gzip="off", br="off", zstd="off", bypass=False):
     return {"gzip": gzip, "br": br, "zstd": zstd, "dictionary_bypass": bypass}
 
 
+# What a request can change in a block with `autocompress on`, in the order of the report.
+AUTOMATIC = (
+    "status type length headers accept-encoding breach-guard gzip-conditions memory load".split()
+)
+
+
+def depends(mode, codings, block):
+    """The words for a block of records(), which have no bypass. Only "autocompress on" has the
+    breach guard without a directive."""
+    if mode == "off":
+        words = []
+    elif mode == "automatic":
+        words = list(AUTOMATIC)
+    else:
+        words = ["status", "type", "length", "headers", "accept-encoding"]
+        words += ["gzip-conditions"] if "gzip" in codings else []
+        words += ["memory"] if {"br", "zstd"} & set(codings) else []
+    return words + (["block"] if block in ("if", "limit_except") else [])
+
+
 def records(table, replaced=()):
     """What a report must say, from one line for each block. A `*` is every coding, and
     a `-` nothing, or for a switch that there is no directive. No block has a static
@@ -242,6 +262,7 @@ def records(table, replaced=()):
         *switches, codings, codings_from, excluded = rest
         every = ",".join(CODINGS)
         reasons = excluded.replace("*", f"dcz,{every}")
+        codings = [] if codings == "-" else codings.replace("*", every).split(",")
         return {
             "location": None if location == "-" else location,
             "match": None if location == "-" else "prefix",
@@ -251,7 +272,7 @@ def records(table, replaced=()):
                 name: ["off", "default"] if switch == "-" else switch.split(":")
                 for name, switch in zip(SWITCHES, switches, strict=True)
             },
-            "codings": [] if codings == "-" else codings.replace("*", every).split(","),
+            "codings": codings,
             "codings_from": None if codings_from == "-" else codings_from,
             "excluded": {
                 name: why
@@ -264,6 +285,7 @@ def records(table, replaced=()):
                 "brotli": "absent",
                 "zstd": "absent",
             },
+            "depends_on_request": depends(mode, codings, block),
         }
 
     return [record(*line.split()) for line in table.strip().splitlines()]
@@ -392,6 +414,68 @@ class Report(unittest.TestCase):
             """,
             replaced=("-", "/gzip/"),
         )
+
+    def test_depends_on_request(self):
+        """Each word that one request can show: a request that gets the body packed, and
+        one that differs in that respect and gets it as it is."""
+        files = {"page.html": PAGE, "page.html.gz": b"gz", "tiny.html": b"<p>", "page.bin": PAGE}
+        self.root = web_root(files, self.addCleanup)
+        (self.root / "dir").mkdir()
+        alias = f"alias {self.root}/;"
+        self.start(
+            f"""
+            server_name tested;
+            location /auto/ {{
+                {alias} autocompress on; autocompress_bypass $arg_plain;
+                add_header Cache-Control $arg_cc;
+                if ($arg_if) {{ autocompress off; }}
+            }}
+            location /gzip/ {{ {alias} gzip on; }}
+            location /br/ {{ {alias} brotli on; }}
+            location /static/ {{ {alias} gzip_static on; }}
+            location /off/ {{ {alias} }}
+            """
+        )
+        words = {(r["location"], r["block"]): r["depends_on_request"] for r in self.report()}
+        plain = ["status", "type", "length", "headers", "accept-encoding"]
+        guarded = [*plain, "bypass", "breach-guard", "gzip-conditions", "memory", "load"]
+        self.assertEqual(
+            words,
+            {
+                (None, "server"): [],
+                ("/auto/", "location"): guarded,
+                ("/auto/", "if"): ["block"],
+                ("/gzip/", "location"): [*plain, "gzip-conditions"],
+                ("/br/", "location"): [*plain, "memory"],
+                ("/static/", "location"): ["accept-encoding", "gzip-conditions"],
+                ("/off/", "location"): [],
+            },
+        )
+
+        def coding(path, headers=(), version="1.1"):
+            headers = {"Accept-Encoding": "gzip", **dict(headers)}
+            response = fetch(self.nginx.port, path, headers, version=version)
+            return response.headers.get("content-encoding")
+
+        page = "/auto/page.html"
+        self.assertEqual(coding(page), "gzip")
+        for word, path, headers, version in (
+            # A redirect to the directory, with a page as its body.
+            ("status", "/auto/dir", {}, "1.1"),
+            ("type", "/auto/page.bin", {}, "1.1"),
+            ("length", "/auto/tiny.html", {}, "1.1"),
+            ("headers", page + "?cc=no-transform", {}, "1.1"),
+            ("accept-encoding", page, {"Accept-Encoding": "identity"}, "1.1"),
+            ("bypass", page + "?plain=1", {}, "1.1"),
+            ("breach-guard", page, {"Cookie": "a=b"}, "1.1"),
+            ("gzip-conditions", page, {}, "1.0"),
+            ("block", page + "?if=1", {}, "1.1"),
+        ):
+            with self.subTest(word):
+                self.assertIsNone(coding(path, headers, version))
+        self.assertEqual(coding("/static/page.html"), "gzip")
+        self.assertIsNone(coding("/static/page.html", {"Accept-Encoding": "identity"}))
+        self.assertIsNone(coding("/static/page.html", version="1.0"))
 
     def test_static_controls(self):
         """What the static module serves, merged, against real responses. Nothing compresses

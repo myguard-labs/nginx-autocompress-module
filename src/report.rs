@@ -17,8 +17,8 @@ use std::env;
 use std::io::{self, Write as _};
 
 use nginx_sys::{
-    NGX_CONF_UNSET, NGX_HTTP_LOC_CONF_OFFSET, ngx_conf_t, ngx_flag_t, ngx_http_conf_ctx_t,
-    ngx_http_core_loc_conf_t, ngx_http_core_module, ngx_http_core_srv_conf_t,
+    NGX_CONF_UNSET, NGX_HTTP_LOC_CONF_OFFSET, ngx_array_t, ngx_conf_t, ngx_flag_t,
+    ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_module, ngx_http_core_srv_conf_t,
     ngx_http_location_queue_t, ngx_module_t, ngx_palloc, ngx_queue_t, ngx_str_t, ngx_test_config,
     ngx_uint_t,
 };
@@ -27,7 +27,7 @@ use crate::choose::Coding;
 use crate::legacy::values::{Origin, Set};
 use crate::legacy::{self, Settings};
 use crate::static_files::ngx_http_autocompress_static_module as STATIC_MODULE;
-use crate::{Codings, Directives, LocConf, Mode, built_in, current_conf};
+use crate::{Codings, Directives, LocConf, Mode, UNSET_LIST, built_in, current_conf};
 
 /// The environment variable. Empty and `0` are no.
 const VARIABLE: &str = "AUTOCOMPRESS_REPORT";
@@ -94,6 +94,8 @@ struct Settled {
     dictionary_bypass: bool,
     /// In the order of `FILTERS`.
     filters: [&'static str; FILTERS.len()],
+    /// Whether nginx has the module whose compression policy this one obeys.
+    cache_turbo: bool,
 }
 
 /// The dynamic filters that autocompress takes over, with their enabling directives.
@@ -386,6 +388,7 @@ pub unsafe fn settle(cf: *mut ngx_conf_t, list: *const Entry) {
     unsafe {
         let ours = &*&raw const STATIC_MODULE;
         let recognized = legacy::recognized_filters(cf);
+        let cache_turbo = module(cf, "ngx_http_cache_turbo_module").is_some();
         let modules = FILTERS.map(|(_, name, _)| module(cf, name));
         for entry in entries(list) {
             let conf = &*entry.conf;
@@ -420,6 +423,7 @@ pub unsafe fn settle(cf: *mut ngx_conf_t, list: *const Entry) {
                     "zstd_static_dict_bypass",
                 ) == Some(1),
                 filters,
+                cache_turbo,
             }));
         }
     }
@@ -508,6 +512,45 @@ fn excluded(
         plain(Coding::Gzip),
         plain(Coding::Deflate),
     ]
+}
+
+/// What a request can change here, in words and not in what the configuration tests.
+fn depends_on_request(entry: &Entry, conf: &LocConf, settled: &Settled) -> Vec<&'static str> {
+    let on = conf.mode != Mode::Off;
+    let automatic = conf.mode == Mode::On;
+    let has = |coding| on && entry.codings.as_slice().contains(&coding);
+    // The static module has gzip_static's rules for that directive only.
+    let gzip_sidecar = entry.gzip_static == "on";
+    let sidecar = gzip_sidecar || settled.brotli_static == "on" || settled.zstd_static == "on";
+    let configured = |list: *mut ngx_array_t| list != UNSET_LIST && !list.is_null();
+    // Only asked where merge() has set the old directives.
+    let bypass = || {
+        conf.has_bypass()
+            || ((automatic || has(Coding::Zstd)) && configured(conf.old().zstd.bypass.value))
+    };
+    [
+        ("status", on),
+        ("type", on),
+        ("length", on),
+        ("headers", on),
+        ("accept-encoding", on || sidecar),
+        ("bypass", on && bypass()),
+        ("breach-guard", on && conf.breach_guard),
+        // gzip_http_version, gzip_proxied and gzip_disable.
+        (
+            "gzip-conditions",
+            automatic || has(Coding::Gzip) || gzip_sidecar,
+        ),
+        ("cache-turbo", automatic && settled.cache_turbo),
+        ("memory", automatic || has(Coding::Zstd) || has(Coding::Br)),
+        ("load", automatic),
+        ("dictionary", entry.codings.dcz),
+        // Whether nginx takes this block at all.
+        ("block", matches!(entry.block, "if" | "limit_except")),
+    ]
+    .into_iter()
+    .filter_map(|(word, holds)| holds.then_some(word))
+    .collect()
 }
 
 /// Writes what was recorded to stdout, in the order of the configuration.
@@ -637,5 +680,13 @@ unsafe fn line(out: &mut String, entry: &Entry) {
         .zip(settled.filters)
         .map(|((name, ..), word)| format!("\"{name}\":\"{word}\""))
         .collect();
-    out.push_str(&format!(",\"filters\":{{{}}}}}\n", filters.join(",")));
+    out.push_str(&format!(",\"filters\":{{{}}}", filters.join(",")));
+    let depends: Vec<String> = depends_on_request(entry, conf, &settled)
+        .into_iter()
+        .map(|word| format!("\"{word}\""))
+        .collect();
+    out.push_str(&format!(
+        ",\"depends_on_request\":[{}]}}\n",
+        depends.join(",")
+    ));
 }
