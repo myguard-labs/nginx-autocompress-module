@@ -332,6 +332,45 @@ class Framing(unittest.TestCase):
             self.get(self.HEAD + self.CHUNK[:-10])
 
 
+class ChunkedBody(unittest.TestCase):
+    """Response.body tells a response that ends too early from one with wrong framing."""
+
+    HEAD = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    WIRE = b"5\r\nhello\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n"
+
+    def body(self, wire):
+        return harness.Response(self.HEAD + wire).body
+
+    def test_whole(self):
+        self.assertEqual(self.body(self.WIRE), b"hello0123456789abcdef")
+
+    def test_cut_anywhere(self):
+        for end in range(len(self.WIRE)):
+            with self.subTest(end), self.assertRaisesRegex(AssertionError, "cut short"):
+                self.body(self.WIRE[:end])
+
+    def test_cut_says_where(self):
+        with self.assertRaisesRegex(AssertionError, "in chunk 2, with 3 of 16 bytes"):
+            self.body(b"5\r\nhello\r\n10\r\n012")
+
+    def test_wrong_framing_is_no_cut(self):
+        for wire, message in (
+            (b"5\r\nhelloXX0\r\n\r\n", "chunk is not followed by CRLF"),
+            (b"5\r\nhelloX", "chunk is not followed by CRLF"),
+            (b"4\r\nhello\r\n0\r\n\r\n", "chunk is not followed by CRLF"),
+            (b"5\r\nhello\r\nwrong", "not a chunk size"),
+            (b"+5\r\nhello", "not a chunk size"),
+            (b"0x5\r\nhello", "not a chunk size"),
+            (b" 5\r\nhello", "not a chunk size"),
+            (b"\r\nhello", "not a chunk size"),
+            (b"-5\r\nhello\r\n0\r\n\r\n", "negative chunk size"),
+            (b"0\r\nX", "data after the last chunk"),
+            (b"0\r\n\r\nX", "data after the last chunk"),
+        ):
+            with self.subTest(wire), self.assertRaisesRegex(AssertionError, message):
+                self.body(wire)
+
+
 class Memcheck(unittest.TestCase):
     def test_ctrl_c_starts_no_other_group(self):
         files = {

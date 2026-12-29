@@ -312,13 +312,18 @@ class Offer(Case):
         cls.start(
             """
             location /default/ { ROOT }
+            location /all/ { ROOT autocompress_codings all; }
             location /reverse/ { ROOT autocompress_codings deflate gzip br zstd; }
             location /two/ { ROOT autocompress_codings br gzip; }
             location /smaller/ { ROOT autocompress_prefer smaller; }
             location /faster/ { ROOT autocompress_prefer faster; }
             location /set/ { ROOT autocompress_test level=-5 window=10; }
             location /set_br/ { ROOT autocompress_test level=2 window=10; }
-            """,
+            """
+            + "".join(
+                f"location /no-{coding}/ {{ ROOT autocompress_codings all -{coding}; }}"
+                for coding in cls.ALL
+            ),
             # A busy machine must not change the choice.
             "autocompress on; autocompress_test step=0;",
         )
@@ -331,8 +336,8 @@ class Offer(Case):
 
     def test_same_weight(self):
         """What costs least for this page, see src/choose.rs. The order changes near-ties."""
-        self.check("gzip, deflate, br, zstd", default="zstd", reverse="gzip", two="br")
-        self.check("*", default="zstd", reverse="gzip", two="br")
+        self.check("gzip, deflate, br, zstd", default="zstd", all="zstd", reverse="gzip", two="br")
+        self.check("*", default="zstd", all="zstd", reverse="gzip", two="br")
         self.check("identity, br, zstd", default="zstd", reverse="br", two="br")
         self.check("zstd;q=0.7, br;q=0.7", default="zstd", smaller="br", faster="zstd")
 
@@ -375,6 +380,14 @@ class Offer(Case):
         self.check("zstd", two=None)
         self.check("zstd, gzip;q=0.1", two="gzip")
         self.check("zstd, gzip;q=0.1, identity;q=0.2", two=None)
+
+    def test_all_and_each_exclusion(self):
+        for coding in self.ALL:
+            expected = {"default": coding, "all": coding}
+            expected.update({f"no-{name}": None if name == coding else coding for name in self.ALL})
+            self.check(coding, **expected)
+        self.check("br;q=1, gzip;q=0.8", **{"no-br": "gzip"})
+        self.check("br;q=1, gzip;q=0.8, identity;q=0.9", **{"no-br": None})
 
     def test_settings_reach_the_compressor(self):
         """The level in the log, the window in the first bytes of the body."""
@@ -900,6 +913,12 @@ class Refused(unittest.TestCase):
             "autocompress_codings gzip;",
             "autocompress_codings Deflate gzip;",
             "autocompress_codings zstd br gzip deflate;",
+            "autocompress_codings ALL -br -DCZ;",
+            "autocompress_codings all -zstd -br -gzip -deflate -dcz;",
+            "autocompress_codings zstd -dcz;",
+            "autocompress_codings -dcz ZsTd;",
+            "autocompress_codings dcz;",
+            "autocompress_codings zstd dcz;",
             "autocompress_prefer smaller;",
             "autocompress_prefer Balanced;",
             "autocompress_prefer faster;",
@@ -975,6 +994,37 @@ class Refused(unittest.TestCase):
         ):
             with self.subTest(directives):
                 self.assertEqual(self.message(directives), expected)
+
+    def test_coding_switch_errors(self):
+        for arguments, token, reason in (
+            ("all -lz4", "-lz4", "is unknown"),
+            ("all -", "-", "is unknown"),
+            ("all -all", "-all", "is unknown"),
+            ("all -br -BR", "-BR", "is there twice"),
+            ("all -dcz -DCZ", "-DCZ", "is there twice"),
+            ("dcz DCZ", "DCZ", "is there twice"),
+            ("zstd -dcz -DCZ", "-DCZ", "is there twice"),
+            ("all gzip", "gzip", 'must be an exclusion after "all"'),
+            ("all -zstd zstd", "zstd", 'must be an exclusion after "all"'),
+            ("all dcz", "dcz", 'must be an exclusion after "all"'),
+            ("zstd all", "all", "must appear first and only once"),
+            ("all all", "all", "must appear first and only once"),
+            ("gzip -br", "-br", 'may be excluded only after "all"'),
+            ("gzip -dcz", "-dcz", 'requires "zstd" in an allowlist'),
+            ("-dcz", "-dcz", 'requires "zstd" in an allowlist'),
+            ("zstd dcz -dcz", "-dcz", 'conflicts with "dcz"'),
+        ):
+            with self.subTest(arguments):
+                self.assertEqual(
+                    self.message(f"autocompress_codings {arguments};"),
+                    f'coding "{token}" in "autocompress_codings" {reason}',
+                )
+        for arguments in ("all", "dcz", "all -zstd -br -gzip -deflate -dcz"):
+            with self.subTest(arguments):
+                self.assertEqual(
+                    self.message(f"autocompress_codings {arguments}; autocompress_codings gzip;"),
+                    '"autocompress_codings" directive is duplicate',
+                )
 
     def test_the_directive_of_the_tests_is_not_for_users(self):
         """Fails if the module that people build has it."""

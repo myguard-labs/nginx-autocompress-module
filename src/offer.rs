@@ -208,7 +208,7 @@ pub struct Rules<'a> {
     pub list: *mut List,
     /// That of `zstd_dict_file`, with its full path. Empty if it is not for this location.
     pub plain: &'a ngx_str_t,
-    /// All levels at which a response can get zstd. Empty if none does.
+    /// All levels at which a response can get zstd or dcz. Empty if neither is offered.
     pub levels: &'a [i8],
     /// The largest window, as a power of two.
     pub window: u8,
@@ -219,7 +219,7 @@ pub struct Rules<'a> {
 /// What a location has. Zeroed memory is a location without a dictionary.
 #[derive(Clone, Copy)]
 pub struct Location {
-    /// Only if a response here can be zstd, and so dcz.
+    /// Only if a response here can be dcz.
     dcz: Option<NonNull<List>>,
     plain: Option<NonNull<Dictionary>>,
     assume_tls: bool,

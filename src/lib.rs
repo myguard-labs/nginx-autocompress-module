@@ -104,14 +104,27 @@ fn built_in(coding: Coding) -> bool {
     }
 }
 
-/// The codings of a location, the preferred one first. Zeroed memory is an empty list.
+/// The plain codings of a location, preferred first, and whether it offers dcz.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Codings {
     list: [Coding; Coding::ALL.len()],
     len: usize,
+    dcz: bool,
 }
 
 impl Codings {
+    const NONE: Self = Self {
+        list: [Coding::Gzip; Coding::ALL.len()],
+        len: 0,
+        dcz: false,
+    };
+
+    const ALL: Self = Self {
+        list: Coding::ALL,
+        len: Coding::ALL.len(),
+        dcz: true,
+    };
+
     fn as_slice(&self) -> &[Coding] {
         &self.list[..self.len]
     }
@@ -143,8 +156,7 @@ struct Directives {
     /// `NGX_CONF_UNSET`, 0 or 1, as in the other flag.
     autocompress: ngx_flag_t,
     breach_guard: ngx_flag_t,
-    /// Empty if there is no directive.
-    codings: Codings,
+    codings: Option<Codings>,
     prefer: Option<Prefer>,
     forced: Forced,
     /// `UNSET_LIST` if there is no directive.
@@ -377,7 +389,7 @@ unsafe extern "C" fn set_autocompress(
     }
 }
 
-/// `autocompress_codings <coding>...`.
+/// `autocompress_codings all [-<coding> ...] | <coding> ... [-dcz]`.
 unsafe extern "C" fn set_codings(
     cf: *mut ngx_conf_t,
     _: *mut ngx_command_t,
@@ -386,27 +398,100 @@ unsafe extern "C" fn set_codings(
     // SAFETY: as in set_autocompress(), with one argument or more.
     unsafe {
         let codings = &mut (*conf.cast::<LocConf>()).own.codings;
-        if codings.len != 0 {
+        if codings.is_some() {
             return DUPLICATE;
         }
-        for value in arguments(cf) {
-            let is = |name: &str| value.as_bytes().eq_ignore_ascii_case(name.as_bytes());
-            let problem = match Coding::ALL.into_iter().find(|coding| is(coding.name())) {
-                Some(coding) if !built_in(coding) => "is not built in",
-                Some(coding) if codings.as_slice().contains(&coding) => "is there twice",
-                Some(coding) => {
-                    codings.push(coding);
-                    continue;
-                }
-                None => "is unknown",
-            };
-            return refuse(
-                cf,
-                format_args!("coding \"{value}\" in \"autocompress_codings\" {problem}"),
-            );
+        match parse_codings(arguments(cf)) {
+            Ok(selection) => *codings = Some(selection),
+            Err((value, problem)) => {
+                return refuse(
+                    cf,
+                    format_args!("coding \"{value}\" in \"autocompress_codings\" {problem}"),
+                );
+            }
         }
     }
     ptr::null_mut()
+}
+
+fn parse_codings(values: &[ngx_str_t]) -> Result<Codings, (&ngx_str_t, &'static str)> {
+    let (all, values) = match values {
+        [first, rest @ ..] if first.as_bytes().eq_ignore_ascii_case(b"all") => (true, rest),
+        _ => (false, values),
+    };
+    // Collect exclusions for "all", or positive names in their configured order.
+    let mut codings = Codings::NONE;
+    let mut no_dcz = None;
+    for value in values {
+        let word = value.as_bytes();
+        let (exclude, name) = word
+            .strip_prefix(b"-")
+            .map_or((false, word), |name| (true, name));
+        if !exclude && name.eq_ignore_ascii_case(b"all") {
+            return Err((value, "must appear first and only once"));
+        }
+        if all && !exclude {
+            return Err((value, "must be an exclusion after \"all\""));
+        }
+        if name.eq_ignore_ascii_case(b"dcz") {
+            if exclude && !all {
+                if no_dcz.replace(value).is_some() {
+                    return Err((value, "is there twice"));
+                }
+            } else {
+                if !exclude && !built_in(Coding::Zstd) {
+                    return Err((value, "is not built in"));
+                }
+                if codings.dcz {
+                    return Err((value, "is there twice"));
+                }
+                codings.dcz = true;
+            }
+            continue;
+        }
+        let Some(coding) = Coding::ALL
+            .into_iter()
+            .find(|coding| name.eq_ignore_ascii_case(coding.name().as_bytes()))
+        else {
+            return Err((value, "is unknown"));
+        };
+        if exclude && !all {
+            return Err((value, "may be excluded only after \"all\""));
+        }
+        if !exclude && !built_in(coding) {
+            return Err((value, "is not built in"));
+        }
+        if codings.as_slice().contains(&coding) {
+            return Err((value, "is there twice"));
+        }
+        codings.push(coding);
+    }
+
+    if all {
+        let mut allowed = Codings {
+            dcz: !codings.dcz,
+            ..Codings::NONE
+        };
+        for coding in Coding::ALL {
+            if !codings.as_slice().contains(&coding) {
+                allowed.push(coding);
+            }
+        }
+        return Ok(allowed);
+    }
+    let zstd = codings.as_slice().contains(&Coding::Zstd);
+    if let Some(value) = no_dcz {
+        if codings.dcz {
+            return Err((value, "conflicts with \"dcz\""));
+        }
+        if !zstd {
+            return Err((value, "requires \"zstd\" in an allowlist"));
+        }
+    } else {
+        // Old allowlists with zstd also offered eligible dictionary compression.
+        codings.dcz |= zstd;
+    }
+    Ok(codings)
 }
 
 /// `autocompress_prefer smaller | balanced | faster`.
@@ -518,6 +603,7 @@ unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
         if let Some(conf) = conf.as_mut() {
             conf.own.autocompress = NGX_CONF_UNSET;
             conf.own.breach_guard = NGX_CONF_UNSET;
+            conf.own.codings = None;
             conf.own.bypass = UNSET_LIST;
             conf.own.prefer = None;
             conf.own.forced = Forced::NONE;
@@ -611,9 +697,7 @@ impl Directives {
                 *own = parent;
             }
         }
-        if self.codings.len == 0 {
-            self.codings = parent.codings;
-        }
+        self.codings = self.codings.or(parent.codings);
         if self.bypass == UNSET_LIST {
             self.bypass = parent.bypass;
         }
@@ -646,17 +730,15 @@ impl Directives {
     /// The configured or built-in codings, omitting explicit opt-outs and those owned by
     /// a module whose filter we cannot identify.
     fn offered(&self, old: &Settings, [brotli, zstd]: [bool; 2]) -> Codings {
-        let list = match self.codings.as_slice() {
-            [] => &Coding::ALL,
-            list => list,
-        };
+        let allowed = self.codings.unwrap_or(Codings::ALL);
+        let zstd_out = self.zstd_out || (old.zstd.elsewhere && !zstd);
         let mut codings = Codings {
-            len: 0,
-            ..self.codings
+            dcz: allowed.dcz && built_in(Coding::Zstd) && !zstd_out,
+            ..Codings::NONE
         };
-        for &coding in list {
+        for &coding in allowed.as_slice() {
             let out = match coding {
-                Coding::Zstd => self.zstd_out || (old.zstd.elsewhere && !zstd),
+                Coding::Zstd => zstd_out,
                 Coding::Br => self.brotli_out || (old.brotli.elsewhere && !brotli),
                 Coding::Gzip | Coding::Deflate => false,
             };
@@ -693,6 +775,7 @@ impl MainConf {
             let (codings, prefer, level) = settings;
             let mut limits = choose::Settings {
                 codings: codings.as_slice(),
+                dcz: codings.dcz,
                 prefer,
                 ..choose::Settings::default()
             };
@@ -828,13 +911,21 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
                 conf.turn_on(core, old);
                 let prefer = conf.own.prefer.unwrap_or(Prefer::Balanced);
                 let filters = legacy::recognized_filters(cf);
-                let settings = (conf.own.offered(old, filters), prefer, conf.forced().level);
+                let codings = conf.own.offered(old, filters);
+                let plain = codings.as_slice().contains(&Coding::Zstd);
+                // Plain zstd already supplies the table's row for dictionary levels.
+                let table_codings = Codings {
+                    dcz: codings.dcz && !plain,
+                    ..codings
+                };
+                let settings = (table_codings, prefer, conf.forced().level);
                 conf.table = Some((*main).table((*cf).pool, settings)?);
                 let mut levels: Vec<i8> = conf.table().levels(Coding::Zstd).collect();
                 levels.sort_unstable();
                 levels.dedup();
                 let window = conf.forced().window;
-                conf.dictionaries = legacy::dictionaries(cf, &levels, window, true)?;
+                conf.dictionaries =
+                    legacy::dictionaries(cf, &levels, window, true, [plain, codings.dcz])?;
             }
         } else if old.brotli.on.value || old.zstd.on.value {
             for (on, coding) in [(old.brotli.on, Coding::Br), (old.zstd.on, Coding::Zstd)] {
@@ -857,7 +948,7 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
             };
             // Without a directive it is that of the dictionary, and not of the level.
             let window = Some(old.zstd.window.value).filter(|window| *window != 0);
-            conf.dictionaries = legacy::dictionaries(cf, levels, window, false)?;
+            conf.dictionaries = legacy::dictionaries(cf, levels, window, false, [true, true])?;
         } else if conf.gzip_on {
             conf.mode = Mode::Gzip;
         }
