@@ -124,9 +124,12 @@ the length and type after the slice filter and before nginx evaluates conditions
 against the original validators. If nginx makes a 304, the compression filter
 temporarily restores those fields and the status to evaluate the same
 negotiation and admission rules. It sets `Vary` and weakens the `ETag` when
-dynamic compression would apply. This check uses the current memory budget and
-leaves the encoder cache alone. Static sidecars keep their own strong ETags and
-range support.
+dynamic compression would apply. The headers that rule out compression, such as
+`Cache-Control: no-transform` and `Content-Digest`, are those that nginx's
+headers filter gives the 200. An `add_header` whose value depends on `$status`
+can give the 304 other ones, which do not count. This check uses the current
+memory budget and leaves the encoder cache alone. Static sidecars keep their own
+strong ETags and range support.
 
 An upstream 304 carries the metadata supplied by the upstream. Body transforms
 such as SSI and sub_filter can change the length of a 200 or remove its
@@ -138,7 +141,7 @@ filter leaves for the 200, for example the captures of a map in `add_header`.
 That needs this module's two filters directly next to the headers filter. If the
 filter of another module is between them, the bypass still reads the state from
 before that filter and the headers filter, so it can decide otherwise than for
-the 200.
+the 200. The headers that rule out compression are then those of the 304.
 
 A plan reserves encoder memory where required before the headers promise a coding. The encoder is opened or
 reused when the body filter first needs it. A response waiting on its upstream can therefore have a reservation
@@ -224,9 +227,10 @@ The ranges and admission paths below describe this implementation.
 | Encoder reuse | Yes, when safe to reset | Yes, when safe to reset | A fresh encoder per response |
 
 These are range bounds. The adaptive table uses measured choices within those bounds. Brotli and zstd encoders
-are optional Cargo features, both enabled by default. A build without an encoder excludes it from the default
-offer, rejects it in `autocompress_codings` and rejects enabling that encoder through the module in legacy
-mode. The static content handler serves precompressed bytes and needs no encoder for those files.
+are optional Cargo features, both enabled by default. A build without an encoder excludes its codings from
+the default offer and rejects positive names for them in `autocompress_codings`. It also rejects enabling
+that encoder through the module in legacy mode. The static content handler serves precompressed bytes and
+needs no encoder for those files.
 
 There is one encoder accounting budget per worker. `autocompress_memory` is set in `http`, defaults to
 64 MiB, and accepts a minimum of 1 MiB. It covers reservations and encoder memory rather than everything the
@@ -297,6 +301,44 @@ cannot detect a dictionary whose ID was omitted. It does not validate the compre
 later data frames in a concatenated file. Prepare and validate the sidecars when publishing them.
 [HTTP zstd window sizing](https://www.rfc-editor.org/rfc/rfc9659.html#section-3)
 
+#### Writing the sidecars at deploy time
+
+`tools/precompress.py` writes `.br`, `.zst` and `.gz` files for every regular file of a tree. It needs
+Python 3.11 or later and the `brotli`, `zstd` and `gzip` programs.
+
+```sh
+tools/precompress.py /srv/www/assets
+tools/precompress.py --check /srv/www/assets
+```
+
+Point it at a tree of static assets only. Every regular file is a source, and the location rules that
+guard a script or a hidden file by its name may not match the name of its sidecar: nginx would then send
+what that file holds.
+
+The levels are Brotli 11 with a 4 MiB window, zstd 19 on one thread and gzip 9. The same input and the
+same program versions give the same bytes. Each sidecar takes the modification time, the permission bits
+and the POSIX access control list of its source, and the group where the group bits differ from those
+for others. Run as root, the command also gives each one the owner of the source. Another user cannot,
+so the sidecars of a source that only its owner may read are then readable to the deploying user alone.
+Each sidecar is decoded and compared with the source, and then replaces the old one by a rename. A
+variant that is not smaller than the source gets no file. Names that end in `.br`, `.zst` or `.gz` are
+never treated as sources. Symlinks in the tree are not followed. If a source is a symlink, it gets no
+sidecars.
+
+`.precompress.json` in the tree records the source, encoder and sidecar hashes. A sidecar is the command's
+own only while its bytes match that record. The command never replaces or removes any other sidecar. It
+reports one that does not decode to its source. Keep the record with the tree, or the sidecars count as
+somebody else's. It lists file names, so only its owner can read it. If nginx runs as that user, deny
+access to it, or keep it elsewhere with `--manifest PATH`. The command refuses a record that belongs to
+neither the running user nor root: run it as the same user every time.
+
+Use one manifest for each tree. A run that is killed can leave `.precompress.<hex>.tmp` files: the next
+run reports them, and you can remove them. Do not change the tree during a run: the command reports a
+source or sidecar that it sees changed, but its lock does not hold off other programs.
+
+`--check` writes nothing. In either mode, exit status 1 means that a sidecar is stale or missing, and 2
+means that the command could not do its work. Run one command at a time on a tree.
+
 ### Configuration
 
 #### Adaptive recipe
@@ -315,7 +357,7 @@ http {
         text/javascript js;
     }
     autocompress on;
-    autocompress_codings zstd br gzip deflate;
+    autocompress_codings all;
     server {
         listen 127.0.0.1:8080;
         root /srv/www;
@@ -333,12 +375,28 @@ http {
 | Directive | Where and what it changes |
 | --- | --- |
 | `autocompress` | `http`, `server`, `location`, or `if` in a location. `on` enables adaptive selection. `off` returns the location to its independently enabled gzip, Brotli and zstd filters. |
-| `autocompress_codings` | `http`, `server` or `location`. Restricts the offered list. The default order is `zstd br gzip deflate`, limited to built-in encoders. Order is a near-tie decision. |
+| `autocompress_codings` | `http`, `server` or `location`. Selects dynamic codings in adaptive mode. An unset child inherits its parent's selection. |
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
 | `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
+
+An unset directive at `http` scope has the same effect as `all`. This enables every built-in coding,
+with plain codings in `zstd br gzip deflate` order and `dcz` for eligible requests. Start with `all`
+and append exclusions such as `all -br -dcz`. An exclusion may name an encoder absent from the build.
+A positive allowlist keeps its configured order for near-ties among the plain codings. For compatibility,
+`zstd` in an allowlist also permits `dcz` unless the list includes `-dcz`. A positive `dcz` can appear
+on its own or with other codings. Eligible `dcz` keeps its existing priority when it ties the highest
+client weight among the offered codings. `all -zstd` allows `dcz` while `all -zstd -dcz` omits both.
+Unknown names, duplicate or conflicting switches, and positive names after `all` are configuration errors.
+
+An explicit child `all` replaces its inherited coding list. Build availability,
+legacy opt-outs, `autocompress_bypass`, and request and response eligibility
+still apply. If no static handler serves an accepted sidecar, a client that
+accepts only an excluded coding and permits identity gets a plain response. With
+`autocompress off`, the legacy filters follow their own settings. The `*_static`
+directives continue to select precompressed files independently.
 
 #### Compatibility with nginx, Brotli and zstd settings
 
@@ -348,8 +406,9 @@ Brotli or zstd filter is enabled through this module. `On` uses the adaptive sel
 module leaves an old filter's coding, directives and variables with that filter if it is loaded separately.
 The startup log identifies it.
 
-In automatic mode, a child `gzip off` excludes all dynamic codings handled here. A child `brotli off` or
-`zstd off` excludes just that coding. A same-block `autocompress on` takes precedence over a legacy
+In automatic mode, a child `gzip off` excludes all dynamic codings handled here. A child `brotli off`
+excludes `br`, and a child `zstd off` excludes plain zstd and `dcz`. A same-block
+`autocompress on` takes precedence over a legacy
 `off`. See `test_legacy.py` for inheritance, re-enabling in a deeper
 location and coexistence. With `autocompress off` the legacy switches can still enable compression.
 
@@ -446,6 +505,77 @@ responses, and responses already compressed by a separately loaded filter unchan
 when you configure a sensitive route. See [the configuration guide](../README.md#secrets-in-compressed-pages)
 for the operator examples and what the guard covers.
 
+##### Dashboard
+
+`dashboard/autocompress.json` is a Grafana dashboard over these logs. It shows for each virtual host
+the codings, the measured bytes in and out, the savings, the bypassed and memory-fallback responses and
+the load steps. It reads an SQLite database with the
+[SQLite datasource plugin](https://grafana.com/grafana/plugins/frser-sqlite-datasource/), and
+`tools/log-to-sqlite.py` (Python 3.11 or newer, standard library only) makes that database from the logs.
+The module itself needs nothing of this.
+
+The dashboard needs two fields more than the format above: the time and the virtual host. Use
+`$server_name`, which is the first name in the configuration. `$host` comes from the request, so a
+client could make up any number of them.
+
+```nginx
+# Autocompress dashboard log format
+log_format autocompress_dashboard escape=json
+    '{"time":"$msec",'
+    '"vhost":"$server_name",'
+    '"coding":"$autocompress_coding",'
+    '"level":"$autocompress_level",'
+    '"step":"$autocompress_step",'
+    '"bytes_in":"$autocompress_bytes_in",'
+    '"bytes_out":"$autocompress_bytes_out",'
+    '"reason":"$autocompress_reason"}';
+```
+
+1. Define the format in `http` and add, in `http` or in each server,
+   `access_log /var/log/nginx/compression.json autocompress_dashboard;`. An `access_log` in a block
+   replaces the ones of the blocks around it, so keep your other logs there.
+2. Build the database, and run this again from cron or a timer for fresh figures:
+
+   ```sh
+   mkdir -p /var/lib/autocompress
+   tools/log-to-sqlite.py /var/lib/autocompress/compression.db /var/log/nginx/compression.json*
+   ```
+
+3. In Grafana install the plugin (`grafana-cli plugins install frser-sqlite-datasource`), add a SQLite
+   datasource with the path of the database, and import `dashboard/autocompress.json` with that
+   datasource. The `grafana` user must be able to read the file and its directory.
+
+Each run builds the database anew from the files given, so the history is as long as the logs that you
+keep, and a run takes longer the more there are. A log rotation during a run can make that run miss or
+double count lines, until the next one. Files that end in `.gz` are read too. A line that is
+not of the format is skipped and counted on the dashboard. If there are lines and none is of the format,
+the old database stays and the command exits with 1. Logs without any line give an empty database. A new
+database gets mode 0644 less the umask. One that is there keeps its owner, group, mode and ACL. If the user
+who runs the command cannot give the new file that owner and group, the command fails and the old database
+stays. So it does when the first argument is a file that is not an SQLite database, also an empty one. Only the eight fields above are used; the level is not
+stored.
+
+What the figures mean:
+
+- **Measured** responses are those with both byte counters. Bytes and savings cover these only. A
+  `HEAD`, a plain response and any other response without counters is counted as a response, and its
+  bytes are unavailable, not zero.
+- **Savings** are 1 minus the sum of bytes out over the sum of bytes in, so large responses weigh more
+  than small ones. It is negative when encoding made the responses larger.
+- **Codings** shows `none recorded` for a response without a coding in the log: a plain one or a `HEAD`.
+- **Bypass** counts the reason `bypass`, **memory fallback** the reason `memory`: a plain response
+  because no encoder fit the memory budget. A lighter level or coding that was taken for the same reason
+  is not logged as such.
+
+To try it without a server, load `dashboard/sample.jsonl` and set the time range of the dashboard to
+1 December 2026. It has 16 usable lines and 2 bad ones:
+
+| Virtual host | Responses | Measured | Bytes in | Bytes out | Savings | Bypass | Memory fallback | Load steps |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `a.example` | 7 | 3 | 10100 | 4830 | 52.2% | 2 | 1 | step 1: 2, step 3: 1 |
+| `b.example` | 8 | 3 | 80200 | 11260 | 86.0% | 1 | 2 | step 2: 2, step 5: 1 |
+| `c.example` | 1 | 0 | unavailable | unavailable | unavailable | 0 | 0 | none |
+
 #### Cache Turbo
 
 Automatic mode discovers Cache Turbo's internal request variables when both integrated modules are
@@ -480,7 +610,8 @@ loading dictionaries. By default supplied hashes are verified. Enable trusted ha
 with supplied hashes only when a trusted process has already verified them. Trusting a wrong hash can give
 clients undecodable responses.
 With `zstd_static_dict_bypass` enabled, a dcz-eligible request skips Brotli and zstd sidecars; `gzip_static`
-can still serve a gzip sidecar under the gzip selection rules described above. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
+can still serve a gzip sidecar under the gzip selection rules described above. If adaptive coding switches
+disable `dcz`, dictionary bypass does not apply. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
 configuration, request admission, reload and TLS cases.
 
 ### Build and platform limits
@@ -520,10 +651,13 @@ establishes a particular behavior.
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
+| `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
 | Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
+| The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
+| The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
@@ -551,9 +685,9 @@ of the figures in this guide.
 
 | Where | What runs |
 | --- | --- |
-| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml`, `security-scanners.yml` and `codeql.yml`. Build and test use the pinned server matrix. The linter self-test includes failure cases. |
+| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
-| Monthly and on demand | `ci-deep.yml` dispatches the ordinary checks plus `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison and coverage, including the clang recipe. `codeql.yml` also has its own schedule. |
+| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe and the ordinary checks. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 
@@ -613,6 +747,33 @@ These scripts are in `ci/tools/`.
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
 The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
+
+### Compare a CDN with its origin
+
+`tools/cdn-check.py` takes the URL of one stable resource at the origin and its URL at the CDN.
+It needs Python 3.11 or newer; br and zstd also need the system libraries `libbrotlidec` and `libzstd`.
+
+```sh
+tools/cdn-check.py https://origin.example/app.js https://cdn.example/app.js
+```
+
+Both URLs are asked for identity, gzip, br and zstd with GET, HEAD and a conditional GET that carries
+that endpoint's own validator. Each endpoint and coding gets one line, and the decoded bytes are compared
+with the origin's identity response.
+
+| Verdict | Meaning | Exit status |
+| --- | --- | --- |
+| `pass` | Legal coding and headers, same decoded bytes, validator honoured | 0 |
+| `expected-transformation` | The CDN sent another coding, other encoded bytes or another ETag | 0 |
+| `mismatch` | Coding the client did not ask for, missing `Vary`, other or damaged body, unexpected status, ignored validator | 1 |
+| `inconclusive` | Timeout, connection or TLS failure, redirect, 408, 429, 502 to 504, size limit, missing decoder or validator, or a resource that changed during the check | 3 |
+
+A usage error exits with 2. Only the two given URLs are contacted: redirects are reported and not
+followed, and proxy environment variables are ignored. `--timeout` (seconds per request, default 10),
+`--max-bytes` (body as sent, default 16 MiB) and `--max-decoded` (default 64 MiB) bound the work.
+A run makes at most 26 requests; name lookup and connecting come before the
+per-request time and are bounded by the system and per address. A warm cache that holds only the identity response passes with
+`sent unencoded`, so read the lines, not only the result.
 
 ### Check a change
 

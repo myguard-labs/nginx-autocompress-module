@@ -4,8 +4,10 @@ import contextlib
 import gzip
 import io
 import os
+import random
 import runpy
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -19,7 +21,7 @@ from unittest import mock
 
 import harness
 from bench import Client
-from harness import Nginx, wait_for, web_root
+from harness import Nginx, free_port, wait_for, web_root
 
 # A test run that starts an nginx, says which processes it has, and waits for a signal.
 HOLDER = """
@@ -120,6 +122,66 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(nginx.process.returncode, 0)
         self.assertIn("signal 15 (SIGTERM) received", nginx.log.read_text(errors="replace"))
         self.assert_all_ended(handles)
+
+    def test_stop_waits_for_a_slow_worker(self):
+        """Longer than nginx's own limit after a SIGTERM to the master, about 1.5 seconds."""
+        nginx, handles = self.start()
+        signal.pidfd_send_signal(handles[1], signal.SIGSTOP)
+        resume = threading.Timer(3, signal.pidfd_send_signal, (handles[1], signal.SIGCONT))
+        resume.start()
+        self.addCleanup(resume.join)
+        nginx.stop()
+        self.assertEqual(nginx.process.returncode, 0)
+        self.assert_all_ended(handles)
+
+    def test_stop_lets_a_busy_worker_see_what_its_clients_closed(self):
+        """Otherwise Valgrind reports the memory of those connections as lost."""
+        # It fills the sockets of a client that does not read, which takes a while.
+        noise = random.Random(1).randbytes(6 << 20).hex().encode()
+        root = web_root({"page.html": b"page", "large.html": noise}, self.addCleanup)
+        nginx = Nginx("gzip on; gzip_comp_level 9;", root)
+        worker = self.watch(nginx.worker())
+        # After watch(), as in start().
+        self.addCleanup(nginx.stop)
+        address = ("127.0.0.1", nginx.port)
+        with (
+            socket.create_connection(address, 5) as idle,
+            socket.create_connection(address, 5) as busy,
+        ):
+            idle.sendall(b"GET /page.html HTTP/1.1\r\nHost: test\r\n\r\n")
+            self.assertIn(b"200 OK", idle.recv(4096))
+            busy.sendall(b"GET /large.html HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n")
+            wait_for(lambda: "compressor created" in nginx.log_text(), "the compressor")
+            signal.pidfd_send_signal(worker, signal.SIGSTOP)
+        resume = threading.Timer(0.5, signal.pidfd_send_signal, (worker, signal.SIGCONT))
+        resume.start()
+        self.addCleanup(resume.join)
+        with mock.patch("shutil.rmtree"):
+            nginx.stop()
+        self.addCleanup(shutil.rmtree, nginx.work)
+        self.assertIn("closed keepalive connection", nginx.log_text())
+
+    def test_stop_leaves_time_to_end_for_a_worker_that_stays_busy(self):
+        nginx, handles = self.start()
+        with (
+            mock.patch.object(nginx, "_at_rest", return_value=False),
+            mock.patch.object(harness, "STOP_SECONDS", 4),
+        ):
+            nginx.stop()
+        self.assertEqual(nginx.process.returncode, 0)
+        self.assert_all_ended(handles)
+
+    def test_start_leaves_the_server_with_the_same_port_alone(self):
+        """Another test can take the port between free_port() and nginx's own bind()."""
+        first, _ = self.start()
+        line = "client closed connection while waiting for request"
+        before = first.log_text().count(line)
+        ports = [first.port]
+        with mock.patch.object(harness, "free_port", lambda: ports.pop() if ports else free_port()):
+            second = Nginx("", self.root, self.addCleanup)
+        self.assertFalse(ports, "nginx started on the port of the other one")
+        self.assertNotEqual(second.port, first.port)
+        self.assertEqual(first.log_text().count(line), before)
 
     def test_stop_kills_the_workers_of_a_paused_master(self):
         nginx, handles = self.start()
@@ -330,6 +392,45 @@ class Framing(unittest.TestCase):
     def test_truncated_chunk(self):
         with self.assertRaisesRegex(AssertionError, "truncated chunk"):
             self.get(self.HEAD + self.CHUNK[:-10])
+
+
+class ChunkedBody(unittest.TestCase):
+    """Response.body tells a response that ends too early from one with wrong framing."""
+
+    HEAD = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    WIRE = b"5\r\nhello\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n"
+
+    def body(self, wire):
+        return harness.Response(self.HEAD + wire).body
+
+    def test_whole(self):
+        self.assertEqual(self.body(self.WIRE), b"hello0123456789abcdef")
+
+    def test_cut_anywhere(self):
+        for end in range(len(self.WIRE)):
+            with self.subTest(end), self.assertRaisesRegex(AssertionError, "cut short"):
+                self.body(self.WIRE[:end])
+
+    def test_cut_says_where(self):
+        with self.assertRaisesRegex(AssertionError, "in chunk 2, with 3 of 16 bytes"):
+            self.body(b"5\r\nhello\r\n10\r\n012")
+
+    def test_wrong_framing_is_no_cut(self):
+        for wire, message in (
+            (b"5\r\nhelloXX0\r\n\r\n", "chunk is not followed by CRLF"),
+            (b"5\r\nhelloX", "chunk is not followed by CRLF"),
+            (b"4\r\nhello\r\n0\r\n\r\n", "chunk is not followed by CRLF"),
+            (b"5\r\nhello\r\nwrong", "not a chunk size"),
+            (b"+5\r\nhello", "not a chunk size"),
+            (b"0x5\r\nhello", "not a chunk size"),
+            (b" 5\r\nhello", "not a chunk size"),
+            (b"\r\nhello", "not a chunk size"),
+            (b"-5\r\nhello\r\n0\r\n\r\n", "negative chunk size"),
+            (b"0\r\nX", "data after the last chunk"),
+            (b"0\r\n\r\nX", "data after the last chunk"),
+        ):
+            with self.subTest(wire), self.assertRaisesRegex(AssertionError, message):
+                self.body(wire)
 
 
 class Memcheck(unittest.TestCase):

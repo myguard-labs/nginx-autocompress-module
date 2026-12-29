@@ -13,12 +13,14 @@ See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
 [Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
 [Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
 
-- Pull request CI runs [build and test](.github/workflows/build-test.yml),
-  [lint](.github/workflows/lint.yml), [security scanners](.github/workflows/security-scanners.yml)
-  and [CodeQL](.github/workflows/codeql.yml). Open the CI badge and select a run
+- Pull request CI runs [build and test on nginx mainline](.github/workflows/build-test.yml),
+  [lint](.github/workflows/lint.yml) and [security scanners](.github/workflows/security-scanners.yml).
+  Open the CI badge and select a run
   to see the individual job results.
-- [CI Deep](.github/workflows/ci-deep.yml) adds [fuzzing](.github/workflows/fuzzing.yml),
-  [Valgrind](.github/workflows/valgrind.yml) and [AddressSanitizer](.github/workflows/asan.yml).
+- [CI Deep](.github/workflows/ci-deep.yml) runs the full suites on mainline, stable,
+  the oldest supported nginx and Angie. It adds [CodeQL](.github/workflows/codeql.yml),
+  [fuzzing](.github/workflows/fuzzing.yml), [Valgrind](.github/workflows/valgrind.yml)
+  and [AddressSanitizer](.github/workflows/asan.yml).
   [Bump versions](.github/workflows/bump.yml) maintains the CI version pins.
 
 nginx already has gzip. What it does not have is a tiny committee that checks
@@ -123,10 +125,27 @@ Merge this into your `http` block. `autocompress_bypass` is optional; when set,
 a nonempty value other than `0` bypasses adaptive compression.
 
 The default preference is `balanced`; `smaller` and `faster` are available.
-Use `autocompress_codings` to restrict the available codings. An explicit
-`autocompress on;` takes precedence over legacy `gzip off;`, `brotli off;` and
+With `autocompress on`, all built-in dynamic codings are enabled by default.
+They include `zstd`, `br`, `gzip`, `deflate`, and `dcz` for eligible clients
+with a matching [dictionary](#dictionaries). Set `autocompress_codings` in
+`http`, `server` or `location`. A child inherits the list unless it has its own
+directive.
+
+- `autocompress_codings all -br -dcz;` disables Brotli and dictionary negotiation.
+- `autocompress_codings zstd gzip -dcz;` enables plain zstd and gzip in that
+  near-tie order. Existing lists with `zstd` also enable eligible `dcz` by default.
+- `autocompress_codings dcz gzip;` allows dictionary compression and gzip.
+  `autocompress_codings all -zstd;` keeps `dcz` available, and
+  `autocompress_codings all -zstd -dcz;` disables both.
+- `autocompress_codings all;` restores the built-in list in a child. The usual
+  compression bypasses and eligibility rules still apply.
+
+An explicit `autocompress on;` takes precedence over legacy `gzip off;`, `brotli off;` and
 `zstd off;` in that same block. Inherited adaptive mode can be disabled for a
-route with `autocompress off;`.
+route with `autocompress off;`, which returns coding control to the legacy
+switches. The `*_static` directives still control precompressed sidecars.
+When no static handler serves an accepted sidecar, a request that only accepts an
+excluded coding gets the plain body when identity is acceptable.
 
 If you are starting from the loopback example above, merge this into its
 `http` block. Keep one `gzip_proxied any;`; for a live site, choose the proxy

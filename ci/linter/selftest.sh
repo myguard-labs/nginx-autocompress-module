@@ -778,12 +778,18 @@ deep_ 1 "job extra of ci.yml is not started by CI Deep" "a job of ci.yml that CI
     "printf '  extra:\n    name: Extra\n    uses: \$/.github/workflows/extra.yml\n' >> .github/workflows/ci.yml"
 deep_ 1 "stage asan is not run on angie" "a server that a workflow leaves out" \
     "sed -i 's/oldest, angie]/oldest]/' .github/workflows/asan.yml"
+deep_ 1 "stage test is not run on stable" "a missing compatibility build" \
+    "sed -i 's/\[stable, oldest, angie\]/[oldest, angie]/' .github/workflows/ci-deep.yml"
+deep_ 1 "stage test is not run on mainline" "quick mainline cannot stand in for full mainline" \
+    "sed -i '/build clippy unit test cache_turbo/d' .github/workflows/build-test.yml"
 deep_ 1 "stage test is not run on beta" "a new server" \
     "printf '    beta) NGINX_RELEASE=beta ;;\n' >> ci/tools/env.sh"
 deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a workflow that is no longer started" \
     "sed -i '/dispatch-run.sh asan.yml/d' .github/workflows/ci-deep.yml"
 deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete without a job" \
     "sed -i 's/coverage, ci]/coverage]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job complete of ci-deep.yml does not need compatibility" "the release gate omits compatibility" \
+    "sed -i '/coverage, ci]/s/build-test, compatibility/build-test/' .github/workflows/ci-deep.yml"
 deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
     "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
 
@@ -791,13 +797,64 @@ deep_ 2 "matrix exclude is not supported" "a server that a matrix excludes" \
     "sed -i 's/^\( *\)nginx: .*oldest, angie\]/&\n\1exclude:\n\1  - nginx: angie/' .github/workflows/asan.yml"
 
 deep_ 2 "matrix include next to other keys" "a matrix that mixes include and a key" \
-    "sed -i 's/^\( *\)include:$/\1other: [x]\n&/' .github/workflows/build-test.yml"
+    "sed -i '/nginx: \[stable, oldest, angie\]/a\        include: [{nginx: stable}]' .github/workflows/ci-deep.yml"
 deep_ 1 "stage asan is not run on angie" "a step that overrides the server of its job" \
     "sed -i 's/^\( *\)- run: .*ci\/run.sh asan$/&\n\1  env:\n\1    NGINX: mainline/' .github/workflows/asan.yml"
 deep_ 2 "a workflow-level env sets NGINX" "a server set for a whole workflow" \
     "sed -i 's/^jobs:$/env:\n  NGINX: mainline\n&/' .github/workflows/asan.yml"
 deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a stage that is only printed" \
     "sed -i 's/run: \(.*ci\/run.sh asan\)$/run: echo \1/' .github/workflows/asan.yml"
+
+# Exercise the real test scheduler with stubbed commands and no builds or downloads.
+profiles="$badroot/profiles"
+mkdir -p "$profiles"/{.github,bin,ci/t,ci/tools}
+cp .github/versions.env "$profiles/.github/"
+cp ci/run.sh "$profiles/ci/"
+cp ci/tools/{env.sh,versions-env.sh,coverage.sh} "$profiles/ci/tools/"
+printf '\nunpack_nginx() { :; }\n' >> "$profiles/ci/tools/env.sh"
+cat > "$profiles/bin/stub" <<'STUB'
+#!/usr/bin/env bash
+case "$0:$*" in
+    */test-flags.sh:--list) echo current ;;
+    */python3:ci/tools/memcheck.py*) echo 2 ;;
+    */python3:ci/t/test_header.py) exit "${HEADER_STATUS:-0}" ;;
+esac
+STUB
+chmod +x "$profiles/bin/stub"
+for name in rustc cargo python3; do
+    ln -s stub "$profiles/bin/$name"
+done
+for name in test-flags test-no-gzip test-defines test-config; do
+    ln -s ../../bin/stub "$profiles/ci/t/$name.sh"
+done
+ln -s ../../bin/stub "$profiles/ci/tools/build-filter.sh"
+case_ 0 "test profiles: full retains every quick part and the slow groups" bash -c '
+    set -e
+    cd "$1"
+    export PATH="$PWD/bin:$PATH"
+    TEST_PROFILE=quick ./ci/run.sh unit test > quick.out
+    TEST_PROFILE= ./ci/run.sh unit test > full.out
+    for profile in quick full; do
+        sed -n "s/^== \(.*\): .*exit status 0$/\1/p" "$profile.out" | sort > "$profile.parts"
+    done
+    test -z "$(comm -23 quick.parts full.parts)"
+    comm -13 quick.parts full.parts > deep.parts
+    grep -xF "stage unit" quick.parts
+    grep -xF "python3 ci/t/test_body.py" quick.parts
+    grep -xF "env CODING=br python3 ci/t/test_header.py" quick.parts
+    grep -xF "./ci/t/test-config.sh" quick.parts
+    for part in "python3 ci/t/test_memory.py" "python3 ci/t/test_readme.py" \
+        "env CODING=br python3 ci/t/test_body.py" "./ci/t/test-flags.sh current"; do
+        grep -xF "$part" deep.parts
+    done
+' _ "$profiles"
+for profile in quick full; do
+    case_ 1 "test profiles: $profile reports a failed request test" \
+        says_ "failed: python3 ci/t/test_header.py" env "PATH=$profiles/bin:$PATH" \
+        "TEST_PROFILE=$profile" HEADER_STATUS=42 "$profiles/ci/run.sh" test
+done
+case_ 2 "test profiles: unknown selection fails" says_ "TEST_PROFILE must be full or quick" \
+    env "PATH=$profiles/bin:$PATH" TEST_PROFILE=typo "$profiles/ci/run.sh" test
 
 # dispatch-run.sh with a stub for GitHub. It logs its arguments.
 run="$badroot/run"

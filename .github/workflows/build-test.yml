@@ -1,19 +1,16 @@
 name: Build&Test
 
-# Clippy, the build with the newest and the oldest supported Rust, the exported
-# symbols, the unit tests, and all request tests against nginx mainline. The build
-# and the request tests also against nginx stable, the oldest nginx and Angie.
-# ci.yml calls this, and ci-deep.yml starts a run of it. It has no pull_request
-# trigger of its own, or it would run twice for one change.
+# Both runs build nginx mainline and check symbols and unit tests. CI calls the
+# quick request suite. A direct dispatch, including from CI Deep, runs the full
+# request suite, cache-turbo, Clippy and the oldest supported Rust check.
 
 on:
-  workflow_call: {}
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      max_parallel:
-        description: How many servers at once
-        type: number
-        default: 4
+      quick:
+        type: boolean
+        default: false
+  workflow_dispatch: {}
 
 concurrency:
   # A run that was started by hand or by CI Deep has a group of its own.
@@ -26,32 +23,18 @@ permissions:
 
 jobs:
   test:
-    name: Build and test (${{ matrix.nginx }})
+    name: Build and test (mainline)
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      # Six self-hosted runners are shared with other projects.
-      max-parallel: ${{ fromJSON(inputs.max_parallel || 4) }}
-      matrix:
-        include:
-          - nginx: mainline
-            tools: clippy
-          - nginx: stable
-            tools: stable
-          - nginx: oldest
-            tools: stable
-          - nginx: angie
-            tools: stable
     env:
-      NGINX: ${{ matrix.nginx }}
-      TOOLS: ${{ matrix.tools }}
+      NGINX: mainline
+      TOOLS: ${{ inputs.quick && 'stable' || 'clippy' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: ./ci/tools/install-tools.sh packages "$TOOLS"
-      - if: matrix.nginx == 'mainline'
+      - if: inputs.quick
+        run: TEST_PROFILE=quick ./ci/run.sh build unit test
+      - if: ${{ !inputs.quick }}
         run: ./ci/run.sh build clippy unit test cache_turbo
-      - if: matrix.nginx != 'mainline'
-        run: ./ci/run.sh build test
