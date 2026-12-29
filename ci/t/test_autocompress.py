@@ -10,12 +10,13 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import unittest
 import zlib
 from pathlib import Path
 from unittest import mock
 
-from codings import unpack
+from codings import decoder, unpack
 from harness import (
     GZIP,
     MODULE_SO,
@@ -730,6 +731,249 @@ class CpuBudget(Case):
         self.assertEqual(found, [("/a/", True), ("/a/", False), ("/a/", True), ("/gzip/", False)])
 
 
+class UpstreamHint(Case):
+    """autocompress_upstream_hint: what a trusted upstream asks for one response."""
+
+    CLIENT = {"Accept-Encoding": "gzip, br, zstd"}
+    NAME = "X-Autocompress-Hint"
+    # What the upstream says on /<location>/<key>.
+    SAYS = {
+        "none": [],
+        "low": [(NAME, "low-latency")],
+        "bypass": [("x-AUTOCOMPRESS-hint", "ByPass")],
+        "other": [(NAME, "bypass, low-latency")],
+        "longer": [(NAME, "bypassed")],
+        "empty": [(NAME, "")],
+        "twice": [(NAME, "bypass"), (NAME, "bypass")],
+        "both": [(NAME, "low-latency"), (NAME, "bypass")],
+        "no-transform": [("Cache-Control", "no-transform"), (NAME, "bypass")],
+    }
+    MALFORMED = ("other", "longer", "empty", "twice", "both")
+    LONG = PAGE * 4
+
+    def say(self, request):
+        headers = [
+            ("Content-Type", "text/html"),
+            ("Content-Length", str(len(PAGE))),
+            ("ETag", '"v1"'),
+            ("Cache-Control", "max-age=60"),
+        ]
+        if request.argument == "accel":
+            headers.append(("X-Accel-Redirect", "/inside/page.html"))
+            headers += self.SAYS["low"]
+        else:
+            headers += self.SAYS[request.argument.partition("?")[0]]
+        request.send_response(200)
+        for name, value in headers:
+            request.send_header(name, value)
+        request.end_headers()
+        request.wfile.write(PAGE)
+
+    def wait(self, request):
+        """Sends a part of the body, and the end only when the client has seen some of it."""
+        request.start(headers={"Transfer-Encoding": "chunked", **dict(self.SAYS["low"])})
+        request.chunk(self.LONG)
+        self.waited.append(self.seen.wait(10))
+        request.chunk(b"")
+
+    def hints(self, request):
+        """A 103 with the header, and then a page without it."""
+        request.send_response_only(103)
+        request.send_header("Link", "</style.css>; rel=preload")
+        request.send_header(self.NAME, "bypass")
+        request.end_headers()
+        request.reply(PAGE)
+
+    def setUp(self):
+        self.seen, self.waited = threading.Event(), []
+        self.upstream = Upstream(
+            {"say": self.say, "wait": self.wait, "hints": self.hints}, self.addCleanup
+        )
+        up = f"proxy_pass http://127.0.0.1:{self.upstream.port}"
+        cache = web_root({}, self.addCleanup)
+        on = "autocompress_upstream_hint on;"
+        self.start(
+            f"""
+            autocompress on;
+            autocompress_test step=0;
+            location /on/ {{ {on} {up}/say/; }}
+            location /five/ {{ autocompress_test step=5; {up}/say/; }}
+            location /off/ {{ {up}/say/; }}
+            location /gzip/ {{ {on} autocompress off; gzip on; {up}/say/; }}
+            location /none/ {{ {on} autocompress off; {up}/say/; }}
+            location /guard/ {{ {on} gzip_breach_guard on; {up}/say/; }}
+            location /bypass/ {{ {on} autocompress_bypass $arg_plain; {up}/say/; }}
+            location /head/ {{ {on} proxy_method GET; {up}/say/; }}
+            location /cache/ {{
+                {on}
+                {up}/say/;
+                proxy_cache pages;
+                add_header X-Cache $upstream_cache_status;
+            }}
+            location /static/ {{ {on} ROOT add_header {self.NAME} bypass; }}
+            location /added/ {{ {on} add_header {self.NAME} bypass; {up}/say/; }}
+            location /inside/ {{ internal; {on} ROOT add_header {self.NAME} bypass; }}
+            location /wait/ {{
+                {on}
+                gzip_http_version 1.0;
+                proxy_buffer_size 4k;
+                proxy_buffers 8 4k;
+                {up}/wait/;
+            }}
+            """,
+            outer=f"proxy_cache_path {cache}/cache keys_zone=pages:1m;",
+        )
+
+    def ask(self, path, headers=None, hidden=True, **options):
+        """The facts of the answer, whose body must be right. No header with a hint."""
+        facts = self.facts(path, headers or self.CLIENT, **options)
+        response = self.response
+        self.assertEqual(response.status, 200)
+        if options.get("method") != "HEAD":
+            coding = response.headers.get("content-encoding")
+            self.assertTrue(unpack(response.body, coding) == PAGE, "another body")
+        if hidden:
+            self.assertNotIn(self.NAME.lower(), response.headers)
+        self.assertEqual(response.headers.get("vary"), "Accept-Encoding")
+        return {name: facts[name] for name in ("coding", "level", "step", "reason")}
+
+    def test_bypass(self):
+        self.assertEqual(
+            self.ask("/on/bypass"),
+            {"coding": "-", "level": "-", "step": "-", "reason": "upstream-hint"},
+        )
+        self.assertNotIn("content-encoding", self.response.headers)
+
+    def test_low_latency(self):
+        ordinary = self.ask("/on/none")
+        cheapest = self.ask("/five/none")
+        self.assertEqual((ordinary["step"], cheapest["step"]), ("0", "5"))
+        self.assertNotEqual(ordinary["level"], cheapest["level"])
+        self.assertEqual(self.ask("/on/low"), cheapest)
+
+    def test_low_latency_sends_what_it_has(self):
+        with connect(self.nginx.port, "/wait/", GZIP, version="1.0") as sock:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                part = sock.recv(1)
+                self.assertTrue(part, "the header ended before its blank line")
+                head += part
+            self.assertNotIn(self.NAME.lower().encode(), head.lower())
+            stream, plain = decoder("gzip"), b""
+            while len(plain) < 4096:
+                part = sock.recv(65536)
+                self.assertTrue(part, "nothing before the end of the upstream")
+                plain += stream.decompress(part)
+            self.seen.set()
+            plain += stream.decompress(read_all(sock))
+        self.assertEqual(self.waited, [True], "the upstream gave up first")
+        self.assertTrue(plain == self.LONG and stream.eof, "another body")
+
+    def test_off_leaves_the_header(self):
+        ordinary = self.ask("/on/none")
+        for key, value in (("bypass", "ByPass"), ("low", "low-latency")):
+            with self.subTest(key):
+                self.assertEqual(self.ask(f"/off/{key}", hidden=False), ordinary)
+                self.assertEqual(self.response.headers[self.NAME.lower()], value)
+
+    def test_old_modes_only_take_the_header_out(self):
+        ordinary = self.ask("/gzip/none")
+        self.assertEqual(ordinary["coding"], "gzip")
+        for key in ("bypass", "low"):
+            with self.subTest(key):
+                self.assertEqual(self.ask(f"/gzip/{key}"), ordinary)
+        # And where nothing is compressed at all.
+        response = fetch(self.nginx.port, "/none/bypass", self.CLIENT)
+        self.assertEqual((response.status, response.body), (200, PAGE))
+        self.assertNotIn("content-encoding", response.headers)
+        self.assertNotIn(self.NAME.lower(), response.headers)
+
+    def test_only_the_upstream_counts(self):
+        ordinary = self.ask("/on/none")
+        for path in ("/static/page.html", "/added/none", "/added/low", "/on/accel"):
+            with self.subTest(path):
+                self.assertEqual(self.ask(path), ordinary)
+
+    def test_malformed_and_doubled(self):
+        ordinary = self.ask("/on/none")
+        for key in self.MALFORMED:
+            with self.subTest(key):
+                self.assertEqual(self.ask(f"/on/{key}"), ordinary)
+
+    def test_a_client_that_refuses_the_plain_body(self):
+        strict = {"Accept-Encoding": "gzip, identity;q=0"}
+        self.assertEqual(self.ask("/on/bypass", strict), self.ask("/on/none", strict))
+        self.assertEqual(self.response.headers["content-encoding"], "gzip")
+
+    def test_the_reasons_before_the_hint(self):
+        for path, headers, reason in (
+            ("/on/no-transform", {}, "header"),
+            ("/guard/bypass", {"Cookie": "a=1", "Sec-Fetch-Site": "cross-site"}, "guard"),
+            ("/bypass/bypass?plain=1", {}, "bypass"),
+        ):
+            with self.subTest(reason):
+                facts = self.facts(path, {**self.CLIENT, **headers})
+                self.assertEqual(facts["reason"], reason)
+                self.assertNotIn(self.NAME.lower(), self.response.headers)
+
+    def test_a_cache_of_nginx_answers_as_the_upstream(self):
+        for key, reason in (("bypass", "upstream-hint"), ("low", "-")):
+            with self.subTest(key):
+                miss = self.ask(f"/cache/{key}")
+                self.assertEqual(self.response.headers["x-cache"], "MISS")
+                self.assertEqual(miss["reason"], reason)
+                self.assertEqual(self.ask(f"/cache/{key}"), miss)
+                self.assertEqual(self.response.headers["x-cache"], "HIT")
+
+    def test_304_as_its_200(self):
+        for key, etag in (("bypass", '"v1"'), ("none", 'W/"v1"')):
+            with self.subTest(key):
+                self.ask(f"/cache/{key}")
+                self.assertEqual(self.response.headers["etag"], etag)
+                headers = {**self.CLIENT, "If-None-Match": etag}
+                response = fetch(self.nginx.port, f"/cache/{key}", headers)
+                self.assertEqual(response.status, 304)
+                self.assertEqual(response.headers["etag"], etag)
+                self.assertEqual(response.headers["vary"], "Accept-Encoding")
+                self.assertNotIn(self.NAME.lower(), response.headers)
+
+    def test_head_as_get(self):
+        for key in ("bypass", "low"):
+            with self.subTest(key):
+                get = self.ask(f"/head/{key}")
+                coding = self.response.headers.get("content-encoding")
+                head = self.ask(f"/head/{key}", method="HEAD")
+                # nginx keeps no facts of a HEAD that would be compressed.
+                if key == "bypass":
+                    self.assertEqual(head, get)
+                self.assertEqual(self.response.headers.get("content-encoding"), coding)
+                self.assertEqual(self.response.wire, b"")
+
+    def test_early_hints(self):
+        up = f"proxy_pass http://127.0.0.1:{self.upstream.port}/hints/;"
+        http = (
+            f"autocompress on; early_hints 1; location / {{ autocompress_upstream_hint on; {up} }}"
+        )
+        if "unknown directive" in str(Refused().message(f"server {{ {http} }}")):
+            self.skipTest("this server has no early_hints")
+        nginx = Nginx(http, self.root, self.addCleanup)
+        response = fetch(nginx.port, "/", self.CLIENT)
+        self.assertTrue(response.raw.startswith(b"HTTP/1.1 103 "), response.raw[:100])
+        self.assertIn(b"</style.css>; rel=preload", response.raw)
+        self.assertIn(b"HTTP/1.1 200 ", response.raw)
+        self.assertNotIn(self.NAME.lower().encode(), response.raw.lower())
+
+    def test_report(self):
+        config = self.nginx.work / "nginx.conf"
+        with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
+            report = config_test(self.nginx.work, config, "stderr", check=True).stdout
+        words = {
+            r["location"]: "upstream-hint" in r["depends_on_request"]
+            for r in map(json.loads, report.splitlines())
+        }
+        self.assertEqual((words["/on/"], words["/off/"], words["/gzip/"]), (True, False, False))
+
+
 class Deflate(Case):
     """The second coding: the format of RFC 1950, only for a client that likes it better."""
 
@@ -1147,6 +1391,8 @@ class Refused(unittest.TestCase):
             "autocompress_bypass $arg_a $http_x 1;",
             "autocompress_test step=5 level=-7 window=10 gzip_buffers;",
             "autocompress_memory 1m;",
+            "autocompress_upstream_hint ON;",
+            "server { autocompress_upstream_hint off; location / { autocompress_upstream_hint on; } }",
         ):
             with self.subTest(directives):
                 self.assertIsNone(self.message(directives))
@@ -1227,6 +1473,15 @@ class Refused(unittest.TestCase):
             (
                 "server { location / { autocompress_cpu_budget 5%; } }",
                 '"autocompress_cpu_budget" directive is not allowed here',
+            ),
+            (
+                "autocompress_upstream_hint maybe;",
+                'invalid value "maybe" in "autocompress_upstream_hint" directive, it must be '
+                '"on" or "off"',
+            ),
+            (
+                "autocompress_upstream_hint on; autocompress_upstream_hint off;",
+                '"autocompress_upstream_hint" directive is duplicate',
             ),
             ("autocompress_bypass $nope;", 'unknown "nope" variable'),
         ):

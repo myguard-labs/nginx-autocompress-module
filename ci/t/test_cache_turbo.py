@@ -5,6 +5,7 @@ import json
 import os
 import re
 import signal
+import time
 import unittest
 import zlib
 from collections import Counter
@@ -50,9 +51,13 @@ class CacheTurbo(unittest.TestCase):
             body = ENCODED
         elif mode == "no-transform":
             headers["Cache-Control"] += ", no-transform"
+        elif mode in {"hint", "hint-briefly"}:
+            headers["X-Autocompress-Hint"] = "bypass"
+            if mode == "hint-briefly":
+                headers["Cache-Control"] = "public, max-age=1"
         request.reply(body, headers)
 
-    def combined(self, order, cache_config="", compression_config="", *, outer=""):
+    def combined(self, order, cache_config="", compression_config="", *, outer="", valid="60s"):
         proxy = f"proxy_pass http://127.0.0.1:{self.upstream.port}/page/;"
         http = f"""
             autocompress on;
@@ -60,7 +65,7 @@ class CacheTurbo(unittest.TestCase):
             {compression_config}
             location /pages/ {{
                 cache_turbo pages;
-                cache_turbo_valid 60s;
+                cache_turbo_valid {valid};
                 cache_turbo_bypass $http_authorization;
                 cache_turbo_no_store $http_authorization;
                 {cache_config}
@@ -216,6 +221,41 @@ class CacheTurbo(unittest.TestCase):
                 self.assertEqual(old.headers.get("x-cache"), "HIT")
                 self.assertEqual(self.requests["/page/old"], 1)
                 self.gzip_page(fetch(nginx.port, "/pages/new", GZIP))
+
+    def test_upstream_hint_and_the_cache(self):
+        """A hit has no upstream, so the hint does not count there. The documented
+        cache_turbo_no_store keeps a response with a hint out of the cache."""
+        for order in load_orders():
+            for recipe in ("", "cache_turbo_no_store $upstream_http_x_autocompress_hint;"):
+                with self.subTest(order=order, recipe=recipe):
+                    self.requests.clear()
+                    nginx = self.combined(order, recipe, "autocompress_upstream_hint on;")
+                    path = f"/pages/hint{len(recipe)}"
+                    hinted = {**GZIP, "X-Test-Response": "hint"}
+                    answers = [fetch(nginx.port, path, hinted) for _ in range(3)]
+                    for response in answers:
+                        self.assertNotIn("x-autocompress-hint", response.headers)
+                    self.identity(answers[0], PAGE)
+                    for response in answers[1:]:
+                        if recipe:
+                            self.identity(response, PAGE)
+                        else:
+                            self.gzip_page(response)
+                    self.assertEqual(self.requests[f"/page/hint{len(recipe)}"], 3 if recipe else 1)
+
+    def test_upstream_hint_and_a_stale_entry(self):
+        for order in load_orders():
+            with self.subTest(order=order):
+                status = "add_header X-Turbo $cache_turbo_status;"
+                nginx = self.combined(order, status, "autocompress_upstream_hint on;", valid="1s")
+                path = f"/pages/stale{order.index(MODULE_SO)}"
+                hinted = {**GZIP, "X-Test-Response": "hint-briefly"}
+                self.identity(fetch(nginx.port, path, hinted), PAGE)
+                time.sleep(2)  # past max-age
+                response = fetch(nginx.port, path, hinted)
+                self.assertEqual(response.headers.get("x-turbo"), "STALE")
+                self.assertNotIn("x-autocompress-hint", response.headers)
+                self.gzip_page(response)
 
     def test_documented_woocommerce_and_api_recipe(self):
         guide = Path(os.environ["CACHE_TURBO_GUIDE"]).read_text()
