@@ -100,14 +100,17 @@ def free_port():
     namespace, for all users, and ends with the process. The bind sees a server without
     a claim, on the loopback address or on all.
 
+    The port is free for TCP and for UDP, which QUIC takes.
+
     nginx that does not start on its port ends with its memory not freed, which Valgrind
     reports as lost."""
     for port in random.SystemRandom().sample(PORTS, len(PORTS)):
         claim = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
             claim.bind(f"\0autocompress-test-port-{port}")
-            with socket.socket() as sock:
+            with socket.socket() as sock, socket.socket(type=socket.SOCK_DGRAM) as udp:
                 sock.bind(("0.0.0.0", port))
+                udp.bind(("0.0.0.0", port))
         except OSError:
             claim.close()
             continue
@@ -139,10 +142,11 @@ class Nginx:
 
     add_cleanup takes its stop(); without one, the caller stops it. Without the module's
     own directives the same configuration works without the module; nginx's own gzip then
-    does the work.
+    does the work. With quic the port also takes QUIC, on UDP.
     """
 
-    def __init__(self, http, root, add_cleanup=None, module=True, listen="", outer=""):
+    def __init__(self, http, root, add_cleanup=None, module=True, listen="", outer="", quic=False):
+        self.quic = quic
         self.work = Path(tempfile.mkdtemp(prefix="autocompress-test-"))
         self.log = self.work / "error.log"
         self.process = None
@@ -182,6 +186,7 @@ http {{
     {outer}
     server {{
         listen 127.0.0.1:{self.port} {listen};
+        {f"listen 127.0.0.1:{self.port} quic;" if self.quic else ""}
         {http}
     }}
 }}

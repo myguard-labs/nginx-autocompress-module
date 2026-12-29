@@ -1,0 +1,1243 @@
+"""autocompress_decompress: a client that does not accept br or zstd gets a plain body where
+the upstream sent one of them, as nginx's gunzip does for gzip.
+
+The upstream is a server of Python, so that it can also send what is damaged or cut off.
+"""
+
+import ctypes
+import gzip
+import http.client
+import random
+import re
+import threading
+import unittest
+import zlib
+from pathlib import Path
+
+from codings import function, unpack
+from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
+from test_cdn_check import brotli, zstd
+
+# Text that packs well, and far more than one output buffer of 4 KiB holds.
+PAGE = b"".join(b"<p>line %d of the page</p>\n" % number for number in range(4000))
+PACK = {"br": brotli, "zstd": zstd}
+PACKED = {coding: pack(PAGE) for coding, pack in PACK.items()}
+BR_LENGTH = len(PACKED["br"])
+ETAG = '"v1"'
+# Hex digits, which pack to about half: more than all output buffers of a response hold.
+LONG = random.Random(1).randbytes(1 << 20).hex().encode()
+LONG_PACKED = {coding: pack(LONG) for coding, pack in PACK.items()}
+PIECES = [b"one ", b"two " * 5000, b"3", b"four"]
+
+
+def brotli_pieces(pieces, window):
+    """A stream in parts, one more than there are pieces: each can be unpacked as soon as it
+    is there, and the last one only ends the stream."""
+    flush, finish, lgwin = 1, 2, 2
+    pointer = ctypes.c_void_p
+    encoder = pointer(
+        function("brotlienc", "BrotliEncoderCreateInstance", pointer, *[pointer] * 3)(*[None] * 3)
+    )
+    setter = function(
+        "brotlienc",
+        "BrotliEncoderSetParameter",
+        ctypes.c_int,
+        pointer,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    )
+    assert setter(encoder, lgwin, window)
+    encode = function(
+        "brotlienc",
+        "BrotliEncoderCompressStream",
+        ctypes.c_int,
+        *[pointer, ctypes.c_int],
+        *[pointer] * 5,
+    )
+    parts = []
+    room = ctypes.create_string_buffer(1 << 16)
+    for piece, operation in [*((piece, flush) for piece in pieces), (b"", finish)]:
+        data = ctypes.create_string_buffer(piece, len(piece))
+        unread, left = ctypes.c_size_t(len(piece)), ctypes.c_size_t(len(room))
+        source, target = pointer(ctypes.addressof(data)), pointer(ctypes.addressof(room))
+        states = map(ctypes.byref, (unread, source, left, target))
+        assert encode(encoder, operation, *states, None)
+        assert left.value, "the part does not fit"
+        parts.append(room.raw[: len(room) - left.value])
+    function("brotlienc", "BrotliEncoderDestroyInstance", None, pointer)(encoder)
+    return parts
+
+
+# For zstd each piece is a frame, and an empty one is the last.
+IN_PIECES = {
+    "br": brotli_pieces(PIECES, 16),
+    "zstd": [zstd(piece) for piece in [*PIECES, b""]],
+}
+
+BASE = """
+    autocompress_decompress on;
+    location / { proxy_pass http://127.0.0.1:%(port)d; proxy_http_version 1.1; %(proxy)s }
+    # With buffering, nginx holds the header back until there is a body.
+    location /steps/ {
+        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /off/ {
+        autocompress_decompress off;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+"""
+
+
+def headers_of(coding, **more):
+    """Those of a response that is as well prepared as one can be."""
+    return {
+        "Content-Encoding": coding,
+        "ETag": ETAG,
+        "Accept-Ranges": "bytes",
+        **{name.replace("_", "-"): value for name, value in more.items()},
+    }
+
+
+class Case(unittest.TestCase):
+    """A server with `ROUTES` of an upstream behind it, one for each class."""
+
+    ROUTES = {}
+    MORE = OUTER = PROXY = ""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.upstream = Upstream(cls.ROUTES, cls.addClassCleanup)
+        handler = cls.upstream.RequestHandlerClass
+        handler.do_HEAD = handler.do_GET
+        values = {"port": cls.upstream.port, "proxy": cls.PROXY}
+        cls.nginx = Nginx(
+            (BASE + cls.MORE) % values, "/nonexistent", cls.addClassCleanup, outer=cls.OUTER
+        )
+
+    def get(self, path, accept=None, **options):
+        headers = [("Accept-Encoding", accept)] if accept else []
+        return fetch(self.nginx.port, path, headers + options.pop("headers", []), **options)
+
+    def expect_plain(self, response, body=PAGE):
+        self.assertEqual(response.status, 200)
+        self.assertNotIn("content-encoding", response.headers)
+        self.assertEqual(response.body, body)
+
+    def expect_packed(self, response, coding, body=PAGE):
+        """As the upstream sent it."""
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get("content-encoding"), coding)
+        self.assertEqual(unpack(response.body, coding), body)
+
+
+def packed(request):
+    """/packed/<coding>, a whole response with a length."""
+    body = PACKED[request.argument]
+    if request.command == "HEAD":
+        request.start(headers=headers_of(request.argument, Content_Length=str(len(body))))
+    else:
+        request.reply(body, headers_of(request.argument))
+
+
+def named(request):
+    """/named/<value of Content-Encoding>, for a body in br."""
+    request.reply(PACKED["br"], headers_of(request.argument))
+
+
+def twice(request):
+    """Two lines of Content-Encoding."""
+    request.send_response(200)
+    for name, value in (("Content-Encoding", "gzip"), ("Content-Encoding", "br")):
+        request.send_header(name, value)
+    request.send_header("Content-Length", str(len(PACKED["br"])))
+    request.end_headers()
+    request.wfile.write(PACKED["br"])
+
+
+# /marked/<name>: a header that says something of the packed body, or forbids to change it.
+MARKS = {
+    "no-transform": {"Cache-Control": "public, no-transform"},
+    "digest": {"Repr-Digest": "sha-256=:AAAA:"},
+    "public": {"Cache-Control": "public"},
+}
+
+
+def marked(request):
+    request.reply(PACKED["br"], {**headers_of("br"), **MARKS[request.argument]})
+
+
+def part(request):
+    body = PACKED["br"][:100]
+    total = len(PACKED["br"])
+    request.reply(body, headers_of("br", Content_Range=f"bytes 0-99/{total}"), status=206)
+
+
+def nothing(request):
+    request.reply(b"", headers_of("br"))
+
+
+def status(request):
+    request.start(int(request.argument), headers_of("br"))
+
+
+def sliced(request):
+    """What the slice module asks for."""
+    first, last = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", request.headers["Range"]).groups())
+    body, total = LONG_PACKED["br"][first : last + 1], len(LONG_PACKED["br"])
+    span = f"bytes {first}-{first + len(body) - 1}/{total}"
+    request.reply(body, headers_of("br", Content_Range=span), status=206)
+
+
+class Choice(Case):
+    """Who gets a plain body, and what the headers say then."""
+
+    ROUTES = {
+        "packed": packed,
+        "off": packed,
+        "named": named,
+        "twice": twice,
+        "marked": marked,
+        "part": part,
+        "nothing": nothing,
+        "status": status,
+        "sliced": sliced,
+        "gzip": lambda request: request.reply(gzip.compress(PAGE), headers_of("gzip")),
+    }
+    MORE = """
+    location /sliced {
+        slice 64k;
+        proxy_set_header Range $slice_range;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /gzip { gunzip on; proxy_pass http://127.0.0.1:%(port)d; }
+    """
+
+    def expect_untouched(self, response, vary, length=BR_LENGTH):
+        """The headers of the upstream, and nothing of ours but Vary."""
+        self.assertEqual(response.headers.get("content-length"), str(length))
+        self.assertEqual(response.headers.get("vary"), "Accept-Encoding" if vary else None)
+
+    def test_a_client_without_the_coding(self):
+        for coding, packed_page in PACKED.items():
+            other = "zstd" if coding == "br" else "br"
+            for accept in (None, "gzip", "identity", other, f"{coding};q=0, gzip", "*;q=0"):
+                with self.subTest(coding=coding, accept=accept):
+                    response = self.get(f"/packed/{coding}", accept)
+                    self.expect_plain(response)
+                    self.assertEqual(response.headers["vary"], "Accept-Encoding")
+                    self.assertEqual(response.headers["etag"], f"W/{ETAG}")
+                    # Both are about the packed body.
+                    self.assertNotIn("content-length", response.headers)
+                    self.assertNotIn("accept-ranges", response.headers)
+                    self.assertLess(len(packed_page), len(PAGE))
+
+    def test_a_client_with_the_coding(self):
+        for coding, packed_page in PACKED.items():
+            for accept in (coding, f"gzip, {coding};q=0.1", "*", coding.upper()):
+                with self.subTest(coding=coding, accept=accept):
+                    response = self.get(f"/packed/{coding}", accept)
+                    self.assertEqual(response.body, packed_page)
+                    self.assertEqual(response.headers["content-encoding"], coding)
+                    self.expect_untouched(response, vary=True, length=len(packed_page))
+                    self.assertEqual(response.headers["etag"], ETAG)
+                    self.assertEqual(response.headers["accept-ranges"], "bytes")
+
+    def test_off(self):
+        response = self.get("/off/br", "gzip")
+        self.expect_packed(response, "br")
+        self.expect_untouched(response, vary=False)
+        self.assertEqual(response.headers["etag"], ETAG)
+
+    def test_names_of_a_coding(self):
+        self.expect_plain(self.get("/named/BR"))
+        for name in ("gzip", "identity", "brotli", "br,gzip", "x-br", "dcz"):
+            with self.subTest(name=name):
+                response = self.get(f"/named/{name}")
+                self.assertEqual(response.headers["content-encoding"], name)
+                self.assertEqual(response.body, PACKED["br"])
+                self.expect_untouched(response, vary=False)
+
+    def test_two_lines_of_codings(self):
+        response = self.get("/twice")
+        self.assertEqual(response.body, PACKED["br"])
+        self.expect_untouched(response, vary=False)
+
+    def test_headers_about_the_body(self):
+        self.expect_plain(self.get("/marked/public"))
+        for name in ("no-transform", "digest"):
+            with self.subTest(name=name):
+                response = self.get(f"/marked/{name}")
+                self.expect_packed(response, "br")
+                self.expect_untouched(response, vary=False)
+
+    def test_a_part_of_a_body(self):
+        response = self.get("/part")
+        self.assertEqual(response.status, 206)
+        self.assertEqual(response.headers["content-encoding"], "br")
+        self.assertEqual(response.body, PACKED["br"][:100])
+
+    def test_an_empty_response(self):
+        response = self.get("/nothing")
+        self.assertEqual((response.status, response.body), (200, b""))
+        self.expect_untouched(response, vary=False, length=0)
+
+    def test_a_status_without_a_body(self):
+        response = self.get("/status/204")
+        self.assertEqual((response.status, response.body), (204, b""))
+        self.assertEqual(response.headers["content-encoding"], "br")
+        self.assertNotIn("vary", response.headers)
+
+    def test_slices(self):
+        """Each slice is a request of its own, with the middle of a stream."""
+        self.assertGreater(len(LONG_PACKED["br"]), 3 << 16)
+        response = self.get("/sliced")
+        self.expect_packed(response, "br", LONG)
+        self.expect_untouched(response, vary=False, length=len(LONG_PACKED["br"]))
+
+    def test_gunzip_next_to_it(self):
+        self.expect_plain(self.get("/gzip", "br"))
+        self.assertEqual(self.get("/gzip", "gzip").headers["content-encoding"], "gzip")
+
+    def test_head(self):
+        for accept in ("br", "gzip"):
+            with self.subTest(accept=accept):
+                get, head = (
+                    self.get("/packed/br", accept, method=method) for method in ("GET", "HEAD")
+                )
+                for headers in (get.headers, head.headers):
+                    for name in ("date", "transfer-encoding"):
+                        headers.pop(name, None)
+                self.assertEqual(head.headers, get.headers)
+                self.assertEqual(head.wire, b"")
+
+
+def long(request):
+    request.reply(LONG_PACKED[request.argument], headers_of(request.argument))
+
+
+def bytewise(request):
+    """/bytewise/<coding>, each byte in a chunk of its own."""
+    request.start(headers=headers_of(request.argument, Transfer_Encoding="chunked"))
+    for byte in b"".join(IN_PIECES[request.argument]):
+        request.chunk(bytes([byte]))
+    request.chunk(b"")
+
+
+def empty(request):
+    """No byte of a body, which only the end of it tells."""
+    request.start(headers=headers_of("br", Transfer_Encoding="chunked"))
+    request.chunk(b"")
+
+
+class Steps:
+    """/steps/<coding>: sends a part of IN_PIECES each time that the test calls go_on().
+    `more` are headers for headers_of()."""
+
+    def __init__(self, **more):
+        self.more = more
+        self.turn = threading.Semaphore(0)
+        self.go_on = self.turn.release
+
+    def __call__(self, request):
+        headers = headers_of(request.argument, Transfer_Encoding="chunked", **self.more)
+        request.start(headers=headers)
+        for part in IN_PIECES[request.argument]:
+            if not self.turn.acquire(timeout=20):
+                request.close_connection = True
+                return
+            request.chunk(part)
+        request.chunk(b"")
+
+
+# /broken/<name>, and what the log says of it. The first frame of zstd has a window of 16 MiB,
+# and a block of five bytes as they are. The other one has a block of a type that zstd does not
+# have, and Brotli gets a block with a bit that must be 0.
+WIDE_FRAME = bytes.fromhex("28b52ffd 0070 290000") + b"hello"
+BAD_FRAME = bytes.fromhex("28b52ffd 0058 2f0000") + b"hello"
+BAD_BLOCK = bytes.fromhex("0e0000")
+CUT_OFF = "the body is cut off"
+DAMAGED = "the body is damaged"
+TRAILING = "there is data after the body"
+WINDOW = "the body needs too large a window"
+BROKEN = {
+    "br-cut": (PACKED["br"][:-1], CUT_OFF),
+    "br-cut-early": (PACKED["br"][:1], CUT_OFF),
+    "br-cut-long": (LONG_PACKED["br"][:-1], CUT_OFF),
+    "br-damaged": (bytes.fromhex("110000"), DAMAGED),
+    "br-damaged-late": (brotli_pieces([LONG[:50000]], 22)[0] + BAD_BLOCK, DAMAGED),
+    "br-trailing": (PACKED["br"] + b"x", TRAILING),
+    "br-window": (b"".join(brotli_pieces([PAGE], 24)), WINDOW),
+    "zstd-cut": (PACKED["zstd"][:-1], CUT_OFF),
+    "zstd-cut-early": (PACKED["zstd"][:1], CUT_OFF),
+    "zstd-cut-long": (LONG_PACKED["zstd"][:-1], CUT_OFF),
+    "zstd-damaged": (BAD_FRAME, DAMAGED),
+    "zstd-damaged-long": (LONG_PACKED["zstd"] + BAD_FRAME, DAMAGED),
+    "zstd-trailing": (PACKED["zstd"] + b"x" * 20, TRAILING),
+    "zstd-window": (WIDE_FRAME, WINDOW),
+}
+
+
+def broken(request):
+    """For nginx it is a whole response, with the length that the header tells."""
+    request.reply(BROKEN[request.argument][0], headers_of(request.argument.partition("-")[0]))
+
+
+def zeros(request):
+    """/zeros/<coding>/<MiB>: a few bytes or KiB, for as many MiB of zeros."""
+    coding, size = request.argument.split("/")
+    request.reply(PACK[coding](bytes(int(size) << 20)), headers_of(coding))
+
+
+def stuck(request):
+    """/stuck/<name>: a body of BROKEN, and its end only when the test wants it."""
+    coding = request.argument.partition("-")[0]
+    request.start(headers=headers_of(coding, Transfer_Encoding="chunked"))
+    request.chunk(BROKEN[request.argument][0])
+    stuck.go_on.acquire(timeout=20)
+    stuck.ended.release()
+    request.chunk(b"")
+
+
+stuck.go_on, stuck.ended = threading.Semaphore(0), threading.Semaphore(0)
+steps = Steps()
+hurried = Steps(X_Autocompress_Hint="low-latency")
+
+
+class Body(Case):
+    """How the body goes through."""
+
+    ROUTES = {
+        "packed": packed,
+        "long": long,
+        "bytewise": bytewise,
+        "empty": empty,
+        "steps": steps,
+        "hurried": hurried,
+        "broken": broken,
+        "zeros": zeros,
+    }
+    MORE = """
+    # nginx buffers here: only the hint makes the compressor send what it has.
+    location /hurried/ {
+        autocompress on;
+        autocompress_upstream_hint on;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /unbuffered/ {
+        proxy_buffering off;
+        proxy_buffer_size 4k;
+        proxy_pass http://127.0.0.1:%(port)d/;
+    }
+    """
+
+    def refusals(self, start):
+        """What the log says since then about responses that cannot be unpacked."""
+        return [line for line in self.nginx.module_log(start) if line.startswith("cannot unpack")]
+
+    def test_long(self):
+        for place in ("", "/unbuffered"):
+            for coding in PACK:
+                with self.subTest(coding=coding, place=place):
+                    self.expect_plain(self.get(f"{place}/long/{coding}"), LONG)
+
+    def test_a_slow_client(self):
+        """All output buffers are busy again and again, and the client still gets it all."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                sock = connect(self.nginx.port, f"/long/{coding}", receive_buffer=4096)
+                raw = b""
+                with sock:
+                    while part := sock.recv(2000):
+                        raw += part
+                self.expect_plain(Response(raw), LONG)
+
+    def test_a_byte_at_a_time(self):
+        for place in ("", "/unbuffered"):
+            for coding in PACK:
+                with self.subTest(coding=coding, place=place):
+                    response = self.get(f"{place}/bytewise/{coding}")
+                    self.expect_plain(response, b"".join(PIECES))
+
+    def test_no_byte_at_all(self):
+        self.expect_plain(self.get("/empty"), b"")
+
+    def test_goes_on_as_it_comes(self):
+        """The client gets the headers before there is a body, then each piece as soon as the
+        upstream has sent it."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                sock = connect(self.nginx.port, f"/steps/{coding}", {"Accept-Encoding": "gzip"})
+                with sock:
+                    raw = b""
+                    while b"\r\n\r\n" not in raw:
+                        raw += sock.recv(1 << 16)
+                    for piece in PIECES:
+                        steps.go_on()
+                        got = 0
+                        while got < len(piece):
+                            part = sock.recv(1 << 16)
+                            self.assertTrue(part, "the response ended")
+                            got += len(part)
+                            raw += part
+                    steps.go_on()
+                    raw += read_all(sock)
+                self.expect_plain(Response(raw), b"".join(PIECES))
+
+    def test_low_latency(self):
+        """The upstream asks for low latency: each piece is unpacked, compressed in gzip and
+        sent before the next one is there."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                sock = connect(self.nginx.port, f"/hurried/{coding}", {"Accept-Encoding": "gzip"})
+                with sock:
+                    # Less than the upstream waits for go_on(), after which it gives up.
+                    sock.settimeout(10)
+                    hurried.go_on()
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    self.assertEqual(response.getheader("content-encoding"), "gzip")
+                    self.assertIsNone(response.getheader("x-autocompress-hint"))
+                    unpacker, got, sent = zlib.decompressobj(31), b"", b""
+                    for number, piece in enumerate(PIECES):
+                        if number:
+                            hurried.go_on()
+                        sent += piece
+                        while len(got) < len(sent):
+                            data = response.read1(1 << 16)
+                            self.assertTrue(data, "the response ended")
+                            got += unpacker.decompress(data)
+                        self.assertEqual(got, sent)
+                    hurried.go_on()
+                    got += unpacker.decompress(response.read())
+                self.assertTrue(unpacker.eof)
+                self.assertEqual(got, b"".join(PIECES))
+
+    def test_broken(self):
+        """The client must see that it does not have the whole body."""
+        for name, (_, reason) in BROKEN.items():
+            with self.subTest(name=name):
+                start = len(self.nginx.module_log())
+                raw = read_all(connect(self.nginx.port, f"/broken/{name}"))
+                # nginx holds a short start back, so there can be no response at all.
+                if raw or name.endswith("-long"):
+                    response = Response(raw)
+                    self.assertEqual(response.status, 200)
+                    self.assertNotIn("content-encoding", response.headers)
+                    with self.assertRaisesRegex(AssertionError, "cut short"):
+                        _ = response.body
+                self.assertEqual(self.refusals(start), [f"cannot unpack the response: {reason}"])
+        self.expect_plain(self.get("/packed/br"))
+
+    def test_http_1_0(self):
+        """The end of the connection is the end of the body, whole or not. Such a client can
+        only be told nothing wrong: there is no length."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                whole = self.get(f"/long/{coding}", version="1.0")
+                self.expect_plain(whole, LONG)
+                start = len(self.nginx.module_log())
+                cut = self.get(f"/broken/{coding}-cut-long", version="1.0")
+                self.assertEqual(self.refusals(start), [f"cannot unpack the response: {CUT_OFF}"])
+                self.assertLess(len(cut.body), len(LONG))
+                self.assertTrue(LONG.startswith(cut.body))
+                for response in (whole, cut):
+                    response.headers.pop("date")
+                    self.assertNotIn("content-length", response.headers)
+                    self.assertNotIn("transfer-encoding", response.headers)
+                self.assertEqual((cut.status, cut.headers), (whole.status, whole.headers))
+
+    def count_zeros(self, coding, size):
+        """How many of so many MiB arrive, and the last bytes of the response. Nothing else in
+        a response is a zero."""
+        count, end = 0, b""
+        with connect(self.nginx.port, f"/zeros/{coding}/{size}") as sock:
+            while part := sock.recv(1 << 18):
+                count += part.count(0)
+                end = (end + part)[-5:]
+        return count, end
+
+    def test_a_bomb(self):
+        """64 MiB are allowed, and 1032 times what the upstream sent on top of that."""
+        last_chunk = b"0\r\n\r\n"
+        for coding, pack in PACK.items():
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                self.assertEqual(self.count_zeros(coding, 63), (63 << 20, last_chunk))
+                self.assertEqual(self.refusals(start), [])
+                count, end = self.count_zeros(coding, 70)
+                self.assertLessEqual(count, (64 << 20) + 1032 * len(pack(bytes(70 << 20))))
+                self.assertLess(count, 70 << 20)
+                self.assertNotEqual(end, last_chunk)
+                self.assertEqual(
+                    self.refusals(start), ["cannot unpack the response: the body becomes too large"]
+                )
+
+
+# A page of SSI, packed as well. nginx asks for both parts at once, and the second one waits
+# until the first one is out.
+PARTS = ("<p>first</p>", "<p>second</p>", "<p>end</p>")
+SSI_PAGE = """%s<!--# include virtual="/steps/%s" -->%s<!--# include virtual="/%s/%s" -->%s"""
+# A few bytes, once packed: the decoder has read all of them long before its output is out.
+FLAT = b"flat " * (1 << 20)
+FLAT_PACKED = {coding: pack(FLAT) for coding, pack in PACK.items()}
+second_is_sent = threading.Semaphore(0)
+
+
+def ssi(request):
+    """/ssi/<coding of the page>/<coding of the parts>/<path of the second part>"""
+    coding, part, path = request.argument.split("/", 2)
+    first, second, end = PARTS
+    page = (SSI_PAGE % (first, part, second, path, part, end)).encode()
+    if coding == "plain":
+        request.reply(page)
+    else:
+        request.reply(PACK[coding](page), headers_of(coding))
+
+
+def second_part(bodies):
+    def reply(request):
+        request.reply(bodies[request.argument], headers_of(request.argument))
+        second_is_sent.release()
+
+    return reply
+
+
+class Page(Case):
+    """The filters after this one get the plain body."""
+
+    ROUTES = {
+        "packed": packed,
+        "steps": steps,
+        "ssi": ssi,
+        "ssi-again": ssi,
+        **dict.fromkeys(("again", "legacy", "sub", "sub-again"), packed),
+        "long": second_part(LONG_PACKED),
+        "flat": second_part(FLAT_PACKED),
+    }
+    SECOND = {"long": LONG, "flat": FLAT, "unbuffered/long": LONG, "unbuffered/flat": FLAT}
+    MORE = """
+    location /ssi/ { ssi on; proxy_pass http://127.0.0.1:%(port)d; }
+    location /ssi-again/ { autocompress on; ssi on; proxy_pass http://127.0.0.1:%(port)d; }
+    location /again/ { autocompress on; proxy_pass http://127.0.0.1:%(port)d; }
+    location /legacy/ { gzip on; proxy_pass http://127.0.0.1:%(port)d; }
+    sub_filter_once off;
+    location /sub/ {
+        sub_filter "of the page" "of another page";
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /sub-again/ {
+        autocompress on;
+        sub_filter "of the page" "of another page";
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /unbuffered/ { proxy_buffering off; proxy_pass http://127.0.0.1:%(port)d/; }
+    """
+
+    def page(self, page, coding, second, accept, receive_buffer=None, place="ssi"):
+        """The response and the body that it must have. The second part of the page has come
+        before the first one goes on."""
+        path, headers = f"/{place}/{page}/{coding}/{second}", {"Accept-Encoding": accept}
+        sock = connect(self.nginx.port, path, headers, receive_buffer=receive_buffer)
+        with sock:
+            self.assertTrue(second_is_sent.acquire(timeout=20))
+            # One worker: it has seen what came before this.
+            self.expect_plain(self.get("/packed/br"))
+            for _ in range(len(PIECES) + 1):
+                steps.go_on()
+            response = Response(read_all(sock))
+        start, middle, end = (text.encode() for text in PARTS)
+        return response, b"".join((start, *PIECES, middle, self.SECOND[second], end))
+
+    def test_parts_of_a_page(self):
+        """They are plain, whatever the client accepts: the page around them is."""
+        for coding in PACK:
+            for second in self.SECOND:
+                with self.subTest(coding=coding, second=second):
+                    self.expect_plain(*self.page("plain", coding, second, f"gzip, {coding}"))
+
+    def test_a_slow_client(self):
+        """nginx does not end a part because the client has not taken all of it yet."""
+        for coding in PACK:
+            for second in self.SECOND:
+                with self.subTest(coding=coding, second=second):
+                    page = self.page("plain", coding, second, "gzip", receive_buffer=4096)
+                    self.expect_plain(*page)
+
+    def test_a_packed_page_with_parts(self):
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                self.expect_plain(*self.page(coding, coding, "long", "gzip"))
+
+    def test_a_page_that_is_compressed(self):
+        """Its parts are unpacked and the whole page is packed, also in the same coding."""
+        for coding in PACK:
+            for accept in ("br", "zstd", "gzip"):
+                with self.subTest(coding=coding, accept=accept):
+                    response, body = self.page("plain", coding, "long", accept, place="ssi-again")
+                    self.expect_packed(response, accept, body)
+
+    def test_another_coding(self):
+        """Packed again, once, with the headers of what is sent."""
+        for coding, other in (("br", "zstd"), ("zstd", "br")):
+            for place, accept in (
+                ("again", other),
+                ("again", "gzip"),
+                ("again", "deflate"),
+                ("legacy", "gzip"),
+            ):
+                with self.subTest(coding=coding, place=place, accept=accept):
+                    get, head = (
+                        self.get(f"/{place}/{coding}", accept, method=method)
+                        for method in ("GET", "HEAD")
+                    )
+                    self.expect_packed(get, accept)
+                    self.assertEqual(get.headers["etag"], f"W/{ETAG}")
+                    self.assertNotIn("content-length", get.headers)
+                    self.assertNotIn("accept-ranges", get.headers)
+                    self.assertEqual(get.raw.lower().count(b"\r\nvary: accept-encoding\r\n"), 1)
+                    self.assertEqual(get.raw.lower().count(b"\r\ncontent-encoding: "), 1)
+                    self.assertEqual(head.wire, b"")
+                    for name in ("content-encoding", "etag", "vary", "content-length"):
+                        self.assertEqual(head.headers.get(name), get.headers.get(name), name)
+
+    def test_not_packed_again(self):
+        """A client that accepts what the upstream sent gets just that, and one that accepts
+        nothing a plain body."""
+        for coding, packed_page in PACKED.items():
+            for place in ("again", "legacy"):
+                with self.subTest(coding=coding, place=place):
+                    response = self.get(f"/{place}/{coding}", f"{coding};q=0.1, gzip, deflate")
+                    self.assertEqual(response.headers["content-encoding"], coding)
+                    self.assertEqual(response.headers["content-length"], str(len(packed_page)))
+                    self.assertEqual(response.headers["etag"], ETAG)
+                    self.assertEqual(response.body, packed_page)
+                    self.expect_plain(self.get(f"/{place}/{coding}"))
+
+    def test_sub_filter(self):
+        """It works on the plain body, before that is packed again. What the client accepts as
+        it is stays as it is."""
+        changed = PAGE.replace(b"of the page", b"of another page")
+        for coding, other in (("br", "zstd"), ("zstd", "br")):
+            with self.subTest(coding=coding):
+                self.expect_plain(self.get(f"/sub/{coding}", "gzip"), changed)
+                self.expect_packed(self.get(f"/sub-again/{coding}", other), other, changed)
+                self.expect_packed(self.get(f"/sub/{coding}", coding), coding)
+
+
+def kept(request):
+    """/<place>/<coding>/<anything>: what a cache keeps, with a Vary only where it has to be."""
+    kept.asked.append(request.path)
+    coding = request.argument.partition("/")[0]
+    request.reply(
+        PACKED[coding] if coding in PACKED else gzip.compress(PAGE),
+        headers_of(coding, Cache_Control="max-age=600", Last_Modified=CHANGED),
+    )
+
+
+def kept_fixed(request):
+    request.reply(PACKED["br"], headers_of("br", Cache_Control="no-transform, max-age=600"))
+
+
+def hinted(request):
+    """/hinted/<coding>/<anything>: as kept, and the upstream asks for a plain response."""
+    coding = request.argument.partition("/")[0]
+    headers = headers_of(
+        coding, Cache_Control="max-age=600", Last_Modified=CHANGED, X_Autocompress_Hint="bypass"
+    )
+    request.reply(PACKED[coding], headers)
+
+
+kept.asked = []
+CHANGED = "Mon, 02 Nov 2026 10:00:00 GMT"
+# What a client can send: nothing, each coding, and what no page here is in.
+CLIENTS = (None, "br", "zstd", "gzip", "deflate", "br;q=0, zstd;q=0, *", "gzip, br, zstd")
+
+
+class Cached(Case):
+    """nginx's cache keeps what the upstream sent, and a 304 is like its 200."""
+
+    OUTER = """
+    proxy_cache_path cache keys_zone=pages:1m;
+    map $status $digest { 200 "sha-256=:AAAA:"; }
+    """
+    CACHE = "proxy_cache pages; add_header X-Cache $upstream_cache_status;"
+    PLACES = ("only", "again", "legacy")
+    ROUTES = {
+        **dict.fromkeys((*PLACES, "without", "ruled", "guarded"), kept),
+        "fixed": kept_fixed,
+        "hinted": hinted,
+        "packed": packed,
+    }
+    MORE = f"""
+    location /only/ {{ {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /again/ {{ autocompress on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /legacy/ {{ gzip on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /fixed/ {{ autocompress on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /hinted/ {{
+        autocompress on;
+        autocompress_upstream_hint on;
+        {CACHE}
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    location /ruled/ {{
+        {CACHE}
+        add_header Repr-Digest $digest;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    location /guarded/ {{
+        autocompress on;
+        autocompress_bypass $arg_stay;
+        {CACHE}
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    location /without/ {{
+        autocompress_decompress off;
+        autocompress on;
+        {CACHE}
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    """
+
+    def coding_for(self, place, coding, accept):
+        """What the client gets at this place, None for a plain body."""
+        accepted = {
+            None: (),
+            "br;q=0, zstd;q=0, *": ("gzip", "deflate"),
+            "gzip, br, zstd": ("br", "zstd", "gzip"),
+        }.get(accept, (accept,))
+        if coding in accepted:
+            return coding
+        if place == "legacy" and "gzip" not in (accept or ""):
+            # nginx's own gzip wants to see its name.
+            return None
+        packs = {"only": (), "again": ("zstd", "br", "gzip", "deflate"), "legacy": ("gzip",)}
+        return next((other for other in packs[place] if other in accepted), None)
+
+    def test_the_cache_keeps_what_came(self):
+        """Whoever comes first, the upstream is asked once and each client gets its own."""
+        for place in self.PLACES:
+            for coding in PACK:
+                for first in (None, coding, "gzip"):
+                    with self.subTest(place=place, coding=coding, first=first):
+                        path = f"/{place}/{coding}/first-{first}"
+                        before = len(kept.asked)
+                        for number, accept in enumerate((first, *CLIENTS)):
+                            response = self.get(path, accept)
+                            state = "HIT" if number else "MISS"
+                            self.assertEqual(response.headers["x-cache"], state)
+                            self.assertEqual(response.headers["vary"], "Accept-Encoding")
+                            sent = self.coding_for(place, coding, accept)
+                            self.assertEqual(response.headers.get("content-encoding"), sent)
+                            self.assertEqual(unpack(response.body, sent), PAGE)
+                            if sent == coding:
+                                self.assertEqual(response.body, PACKED[coding])
+                        self.assertEqual(kept.asked[before:], [path])
+
+    def expect_like_its_200(self, path, accept, etag, vary="Accept-Encoding", **options):
+        """The headers that RFC 9110, section 15.4.5, wants in a 304."""
+        page = self.get(path, accept, **options)
+        self.assertEqual(page.status, 200)
+        self.assertEqual((page.headers.get("vary"), page.headers["etag"]), (vary, etag))
+        for condition in (("If-None-Match", etag), ("If-Modified-Since", CHANGED)):
+            if condition[0] == "If-Modified-Since" and "last-modified" not in page.headers:
+                continue
+            same = self.get(path, accept, headers=[condition], **options)
+            self.assertEqual((same.status, same.wire), (304, b""), condition)
+            for name in ("vary", "etag", "cache-control", "last-modified"):
+                self.assertEqual(same.headers.get(name), page.headers.get(name), name)
+            for name in ("content-encoding", "content-length", "accept-ranges"):
+                self.assertNotIn(name, same.headers)
+
+    def test_a_304_is_like_its_200(self):
+        for place in self.PLACES:
+            for coding in PACK:
+                for accept in CLIENTS:
+                    for method in ("GET", "HEAD"):
+                        with self.subTest(place=place, coding=coding, accept=accept, method=method):
+                            sent = self.coding_for(place, coding, accept)
+                            self.expect_like_its_200(
+                                f"/{place}/{coding}/304",
+                                accept,
+                                ETAG if sent == coding else f"W/{ETAG}",
+                                method=method,
+                            )
+
+    def test_the_304_of_a_page_that_stays(self):
+        """The headers that rule it out come from the upstream or from nginx, and one that
+        only the 200 has counts for the 304 as well."""
+        for path in ("/fixed/br", "/ruled/br/a", "/without/br/a"):
+            for accept in (None, "br", "gzip"):
+                with self.subTest(path=path, accept=accept):
+                    vary = self.get(path, accept).headers.get("vary")
+                    self.expect_packed(self.get(path, accept), "br")
+                    self.expect_like_its_200(path, accept, ETAG, vary)
+
+    def test_the_304_of_a_page_in_gzip(self):
+        """That is gunzip's work, which is not on here."""
+        for place in self.PLACES:
+            with self.subTest(place=place):
+                vary = self.get(f"/{place}/gzip/a").headers.get("vary")
+                self.expect_like_its_200(f"/{place}/gzip/a", None, ETAG, vary)
+
+    def test_the_hint_to_leave_a_page_plain(self):
+        """`bypass` of the hint is about compression: the page is unpacked all the same, from
+        the upstream and from the cache."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                path = f"/hinted/{coding}/a"
+                for state in ("MISS", "HIT"):
+                    response = self.get(path, "gzip")
+                    self.assertEqual(response.headers["x-cache"], state)
+                    self.expect_plain(response)
+                    self.assertEqual(response.headers["etag"], f"W/{ETAG}")
+                    self.assertNotIn("x-autocompress-hint", response.headers)
+                came = self.get(path, coding)
+                self.expect_packed(came, coding)
+                self.assertEqual(came.body, PACKED[coding])
+                self.assertEqual(came.headers["etag"], ETAG)
+                self.assertNotIn("x-autocompress-hint", came.headers)
+                # The client refuses the plain body, so the hint counts for nothing.
+                self.expect_packed(self.get(path, "gzip, identity;q=0"), "gzip")
+                self.expect_like_its_200(path, "gzip", f"W/{ETAG}")
+                self.expect_like_its_200(path, coding, ETAG)
+                # Without the hint the same client gets gzip.
+                self.expect_packed(self.get(f"/again/{coding}/a", "gzip"), "gzip")
+
+    def test_the_304_of_a_page_that_is_not_packed_again(self):
+        """The bypass is for the compressor: the page is unpacked all the same."""
+        for path in ("/guarded/br/a", "/guarded/br/a?stay=1"):
+            with self.subTest(path=path):
+                self.expect_like_its_200(path, "gzip", f"W/{ETAG}")
+                self.expect_like_its_200(path, "br", ETAG)
+
+
+class Files(Case):
+    """A file that is there in one coding only, for clients of every kind."""
+
+    MORE = """
+    # With sendfile, nginx leaves a file on the disk if no filter asks for its bytes.
+    location /files/ {
+        sendfile on;
+        brotli_static always;
+        zstd_static always;
+        alias %(files)s/;
+    }
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        files = {
+            f"page.{coding}{end}": PACKED[coding]
+            for coding, end in (("br", ".br"), ("zstd", ".zst"))
+        }
+        cls.MORE = cls.MORE.replace("%(files)s", str(web_root(files, cls.addClassCleanup)))
+        super().setUpClass()
+
+    def test_file(self):
+        """Its 304 has the headers of its 200, too."""
+        for coding in PACK:
+            path = f"/files/page.{coding}"
+            for accept in (None, "gzip", coding):
+                with self.subTest(coding=coding, accept=accept):
+                    page = self.get(path, accept)
+                    tag = page.headers["etag"]
+                    self.assertEqual(tag.startswith("W/"), accept != coding)
+                    self.assertEqual(page.headers["vary"], "Accept-Encoding")
+                    if accept == coding:
+                        self.expect_packed(page, coding)
+                    else:
+                        self.expect_plain(page)
+                    same = self.get(path, accept, headers=[("If-None-Match", tag)])
+                    self.assertEqual((same.status, same.wire), (304, b""))
+                    self.assertEqual(same.headers["etag"], tag)
+                    self.assertEqual(same.headers["vary"], "Accept-Encoding")
+
+    def test_a_range(self):
+        """Of a file nginx sends ranges. One of the packed body says nothing of the plain one."""
+        span = [("Range", "bytes=0-9")]
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                path = f"/files/page.{coding}"
+                self.expect_plain(self.get(path, headers=span))
+                response = self.get(path, coding, headers=span)
+                self.assertEqual((response.status, response.wire), (206, PACKED[coding][:10]))
+
+
+def around(request):
+    """/around/<path>: a page that is not packed, with that part in it."""
+    request.reply(b'start <!--# include virtual="/%s" --> end' % request.argument.encode())
+
+
+# The first frame needs little memory. The next one, of the same five bytes, has a window of
+# 8 MiB. After so many small ones libzstd gives that back.
+LARGE_FRAME = bytes.fromhex("28b52ffd 0068 290000") + b"hello"
+GROWS = (b"small ", b"hello", b"x" * 200, b" end")
+GROWS_PACKED = (zstd(GROWS[0]), LARGE_FRAME, zstd(b"x") * 200, zstd(GROWS[3]))
+# One that a decoder skips, with three bytes in it.
+SKIPPED_FRAME = bytes.fromhex("5a2a4d18 03000000 010203")
+
+
+class Growing:
+    """/growing/<number>: a client, and the upstream that sends it GROWS part by part, or these
+    other parts: what is in them, and how they come."""
+
+    every = []
+
+    def __init__(self, port, plain=GROWS, frames=GROWS_PACKED):
+        self.turn, self.sent = threading.Semaphore(0), threading.Semaphore(0)
+        self.raw, self.parts, self.frames = b"", iter(plain), frames
+        self.every.append(self)
+        self.sock = connect(port, f"/growing/{len(self.every) - 1}")
+
+    @classmethod
+    def answer(cls, request):
+        client = cls.every[int(request.argument)]
+        request.start(headers=headers_of("zstd", Transfer_Encoding="chunked"))
+        for part in client.frames:
+            if not client.turn.acquire(timeout=20):
+                request.close_connection = True
+                return
+            request.chunk(part)
+            client.sent.release()
+        request.chunk(b"")
+
+    def go_on(self):
+        """Whether the next part came."""
+        part = next(self.parts)
+        self.turn.release()
+        if not self.sent.acquire(timeout=20):
+            return False
+        while part not in self.raw:
+            data = self.sock.recv(1 << 16)
+            if not data:
+                return False
+            self.raw += data
+        return True
+
+    def end(self):
+        self.raw += read_all(self.sock)
+        return Response(self.raw)
+
+
+class Memory(Case):
+    """A response counts for autocompress_memory while its decoder is there."""
+
+    OUTER = "autocompress_memory 16m; proxy_cache_path cache keys_zone=pages:1m;"
+    ROUTES = {
+        "packed": packed,
+        "steps": steps,
+        "broken": broken,
+        "stuck": stuck,
+        "kept": kept,
+        "around": around,
+        "growing": Growing.answer,
+    }
+    MORE = """
+    location /growing/ {
+        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /stuck/ {
+        proxy_cache pages;
+        proxy_cache_valid 1h;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /kept/ { proxy_cache pages; proxy_pass http://127.0.0.1:%(port)d; }
+    location /around/ { ssi on; proxy_pass http://127.0.0.1:%(port)d; }
+    # Another cache in front of that one.
+    location ~ ^/front(/around/.*) {
+        proxy_cache pages;
+        proxy_cache_valid 1h;
+        proxy_http_version 1.1;
+        add_header X-Cache $upstream_cache_status;
+        proxy_pass http://127.0.0.1:$server_port$1;
+    }
+    """
+    WARNING = "is used up"
+
+    def test_a_response_too_many(self):
+        """The first one has no body yet, so it counts for the largest window. With the first
+        byte the window is known, and there is room for the next."""
+        sock = connect(self.nginx.port, "/steps/br")
+        raw = b""
+        with sock:
+            while b"\r\n\r\n" not in raw:
+                raw += sock.recv(1 << 16)
+            response = self.get("/packed/br")
+            self.expect_packed(response, "br")
+            self.assertEqual(response.headers["vary"], "Accept-Encoding")
+            self.assertEqual(response.headers["etag"], ETAG)
+            warnings = [line for line in self.nginx.module_log() if self.WARNING in line]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("this one is passed on as it came", warnings[0])
+            # Its 304 says the same, and needs no memory itself.
+            self.expect_packed(self.get("/kept/br/a"), "br")
+            warnings = [line for line in self.nginx.module_log() if self.WARNING in line]
+            same = self.get("/kept/br/a", headers=[("If-None-Match", ETAG)])
+            self.assertEqual(same.status, 304)
+            self.assertEqual(same.headers["vary"], "Accept-Encoding")
+            self.assertEqual(same.headers["etag"], ETAG)
+            again = [line for line in self.nginx.module_log() if self.WARNING in line]
+            self.assertEqual(again, warnings)
+
+            steps.go_on()
+            while PIECES[0] not in raw:
+                raw += sock.recv(1 << 16)
+            self.expect_plain(self.get("/packed/zstd"))
+            for _ in PIECES:
+                steps.go_on()
+            raw += read_all(sock)
+        self.expect_plain(Response(raw), b"".join(PIECES))
+
+    def expect_cut_off(self, path, sent, reason):
+        """The page around this part must not look whole, with or without its first bytes."""
+        for place in ("/around/", "/front/around/"):
+            start = len(self.nginx.module_log())
+            raw = read_all(connect(self.nginx.port, place + path))
+            self.assertNotIn(sent, raw)
+            if raw and not raw.startswith(b"HTTP/1.1 502 "):
+                with self.assertRaisesRegex(AssertionError, "cut short"):
+                    _ = Response(raw).body
+            (line,) = self.nginx.module_log(start)
+            self.assertRegex(line, f"^cannot unpack the response: {reason}")
+
+    def test_a_part_of_a_page(self):
+        """The page has no place to say that this part is packed, so without memory for it the
+        page is cut off, as with a part that is damaged. No cache takes that for the page."""
+        no_room = '"autocompress_memory" has no room for a subrequest, [0-9]+ bytes are in use'
+        with connect(self.nginx.port, "/steps/br") as sock:
+            raw = b""
+            while b"\r\n\r\n" not in raw:
+                raw += sock.recv(1 << 16)
+            for coding in PACK:
+                with self.subTest(coding=coding):
+                    self.expect_cut_off(f"packed/{coding}", PACKED[coding][:40], no_room)
+            for _ in range(len(PIECES) + 1):
+                steps.go_on()
+            read_all(sock)
+        for name in ("br-damaged", "zstd-damaged"):
+            with self.subTest(name=name):
+                self.expect_cut_off(f"broken/{name}", BROKEN[name][0], DAMAGED)
+        for coding in PACK:
+            for state in ("MISS", "HIT"):
+                with self.subTest(coding=coding, state=state):
+                    page = self.get(f"/front/around/packed/{coding}")
+                    self.expect_plain(page, b"start " + PAGE + b" end")
+                    self.assertEqual(page.headers["x-cache"], state)
+
+    def test_the_memory_after_an_error(self):
+        """nginx reads on for its cache after the client is lost, so the request stays. What
+        it held for the body must not."""
+        for name in ("br-damaged", "zstd-damaged"):
+            with self.subTest(name=name):
+                start = len(self.nginx.module_log())
+                try:
+                    with connect(self.nginx.port, f"/stuck/{name}"):
+                        wait_for(
+                            lambda start=start: any(
+                                "cannot unpack" in line for line in self.nginx.module_log(start)
+                            ),
+                            "the error",
+                        )
+                        self.expect_plain(self.get("/packed/br"))
+                        self.assertFalse(stuck.ended.acquire(blocking=False))
+                finally:
+                    stuck.go_on.release()
+                self.assertTrue(stuck.ended.acquire(timeout=20))
+
+    def in_use(self):
+        """What responses count for, which the log only tells of one without room: a Brotli
+        body that has not begun leaves none for a part of a page."""
+        with connect(self.nginx.port, "/steps/br") as sock:
+            raw = b""
+            while b"\r\n\r\n" not in raw:
+                raw += sock.recv(1 << 16)
+            start = len(self.nginx.module_log())
+            read_all(connect(self.nginx.port, "/around/packed/br"))
+            (line,) = self.nginx.module_log(start)
+            for _ in range(len(PIECES) + 1):
+                steps.go_on()
+            read_all(sock)
+        return int(re.search("([0-9]+) bytes are in use", line)[1])
+
+    def serves(self, client):
+        """Whether nginx has not closed its end of the connection from this port. It does that
+        after the request and its memory are gone."""
+        ends = [f":{port:04X}" for port in (self.nginx.port, client)]
+        for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            _, local, remote, state, *_ = line.split()
+            if [local[-5:], remote[-5:]] == ends:
+                return state in ("01", "08")  # ESTABLISHED, CLOSE_WAIT
+        return False
+
+    def test_a_body_that_needs_more_later(self):
+        """Two that were small when they began must not grow to more than the limit together.
+        The second one is cut off, and the first one does not notice. As soon as that one
+        needs less, for whatever reason, there is room for another."""
+        nothing_else = self.in_use()
+        no_room = '^cannot unpack the response: "autocompress_memory" has no room for a larger'
+        for ending in ("finished", "small again", "client gone"):
+            with self.subTest(ending=ending):
+                start = len(self.nginx.module_log())
+                # There is room for one more only after the first part of the one before it.
+                clients = []
+                for _ in range(3):
+                    clients.append(Growing(self.nginx.port))
+                    self.assertTrue(clients[-1].go_on())
+                    self.assertNotIn(b"Content-Encoding", clients[-1].raw)
+                one, two, three = clients
+                self.assertTrue(one.go_on())
+                self.assertFalse(two.go_on(), "both have grown")
+                with self.assertRaisesRegex(AssertionError, "cut short"):
+                    _ = two.end().body
+                (line,) = self.nginx.module_log(start)
+                self.assertRegex(line, no_room)
+
+                if ending == "client gone":
+                    port = one.sock.getsockname()[1]
+                    one.sock.close()
+                    wait_for(lambda port=port: not self.serves(port), "the end of the first one")
+                else:
+                    self.assertTrue(one.go_on())
+                    if ending == "finished":
+                        self.assertTrue(one.go_on())
+                        self.expect_plain(one.end(), b"".join(GROWS))
+                self.assertTrue(three.go_on())
+                if ending == "small again":
+                    self.assertTrue(one.go_on())
+                    self.expect_plain(one.end(), b"".join(GROWS))
+                for _ in GROWS[2:]:
+                    self.assertTrue(three.go_on())
+                self.expect_plain(three.end(), b"".join(GROWS))
+                self.assertEqual(self.in_use(), nothing_else)
+
+    def test_a_skipped_frame_first(self):
+        """It has no window, so this body still counts for the largest one. Without that, the
+        next response could take the room that the first real frame needs."""
+        one = Growing(self.nginx.port, (b"", b"hello"), (SKIPPED_FRAME, LARGE_FRAME))
+        self.assertTrue(one.go_on())
+        self.expect_packed(self.get("/packed/zstd"), "zstd")
+        self.assertTrue(one.go_on())
+        self.expect_plain(one.end(), b"hello")
+
+    def test_the_memory_comes_back(self):
+        """16 MiB is not enough for two that have not begun."""
+        for path in (
+            "/packed/br",
+            "/broken/br-cut-long",
+            "/broken/zstd-damaged-long",
+            "/packed/zstd",
+        ):
+            with self.subTest(path=path):
+                self.assertNotIn("content-encoding", self.get(path).headers)
+                self.expect_plain(self.get("/packed/br"))
+
+
+if __name__ == "__main__":
+    unittest.main()

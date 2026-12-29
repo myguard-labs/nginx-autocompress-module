@@ -50,6 +50,7 @@ CHECKED = {
             "acme",
             "slice",
             "dictionaries",
+            "decompress",
         )
     },
     "autocompress": [
@@ -77,14 +78,14 @@ CODED = {
     "http2": [[]],
 }
 CODINGS = ("zstd", "br")
-# Left out on purpose: FlatMemory measures the process, Load is about time, SameAsBefore
-# compares sizes, SetAndForgetInFull does all that SetAndForget does, and the others run
-# "nginx -t", which never frees the memory of a configuration. A file that is not in CHECKED
-# at all has no entry here: test_matrix_ran.py, for one, starts no nginx.
+# Left out on purpose: FlatMemory measures the process, the Load classes are about time,
+# SameAsBefore compares sizes, SetAndForgetInFull does all that SetAndForget does, and the
+# others run "nginx -t", which never frees the memory of a configuration. A file that is not in
+# CHECKED at all has no entry here: test_matrix_ran.py, for one, starts no nginx.
 UNCHECKED = {
     "memory": {"FlatMemory"},
     "autocompress": {"Refused"},
-    "automatic": {"Load", "SetAndForget"},
+    "automatic": {"Load", "LoadWithTestModule", "SetAndForget"},
     "legacy": {"Directives", "Contract", "Place", "Notices", "SameAsBefore"},
     "static": {"Refused"},
 }

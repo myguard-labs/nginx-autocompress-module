@@ -446,6 +446,32 @@ fn a_response_that_does_not_fit_in_the_budget_is_refused() {
     assert_eq!(in_use(), 0);
 }
 
+/// Fails if a share grows past the budget, leaves the idle ones out, or counts for more after
+/// a refusal. One that is asked for less keeps what it has, also in a budget that is too small.
+#[test]
+fn a_share_grows_only_within_the_budget() {
+    let size = take(2).0.encoder.size();
+    let budget = 10 * size;
+    let mut one = reserve(size, budget).expect("nothing is in use");
+    let mut two = reserve(size, budget).expect("there is room");
+    put(take(3).0, true);
+    assert!(one.grow(8 * size, budget));
+    assert_eq!((in_use(), idle()), (9 * size, 1));
+    assert!(!two.grow(2 * size + 1, budget));
+    assert!(!two.grow(usize::MAX, budget));
+    assert_eq!((two.get(), in_use(), idle()), (size, 9 * size, 1));
+    assert!(two.grow(2 * size, budget), "an idle one can go");
+    assert_eq!((in_use(), idle()), (budget, 0));
+    assert!(one.grow(3 * size, size));
+    assert_eq!((one.get(), in_use()), (8 * size, budget));
+    one.set(3 * size);
+    assert!(two.grow(7 * size, budget));
+    assert_eq!(in_use(), budget);
+    drop(one);
+    drop(two);
+    assert_eq!(in_use(), 0);
+}
+
 /// Fails if `most_output` is less than a body takes: the filter would send it in two buffers,
 /// the second one almost empty.
 #[test]

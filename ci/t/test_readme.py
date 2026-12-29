@@ -43,6 +43,7 @@ from harness import (
     wait_for,
     web_root,
 )
+from test_cdn_check import brotli
 
 ROOT = Path(__file__).resolve().parents[2]
 README = Path(os.environ.get("README", ROOT / "README.md"))
@@ -316,6 +317,9 @@ DIRECTIVE_CASES = [
             ("autocompress_codings", "gzip"),
             ("autocompress_prefer", "balanced"),
             ("autocompress_memory", "1m"),
+            ("autocompress_decompress", "on"),
+            ("autocompress_cpu_budget", "10%"),
+            ("autocompress_upstream_hint", "on"),
             ("autocompress_bypass", "$arg_a"),
             ("brotli_static", "on"),
             ("zstd_static", "on"),
@@ -509,7 +513,9 @@ class Readme(unittest.TestCase):
     def check(self, distribution, recipe):
         site = recipe.site
         if EXAMPLE_PROXY.search(site):
-            upstream = Upstream({"": self.reply_without_accept_encoding}, self.addCleanup)
+            unpacks = "autocompress_decompress on;" in site
+            reply = self.reply_in_brotli if unpacks else self.reply_without_accept_encoding
+            upstream = Upstream({"": reply}, self.addCleanup)
             site = EXAMPLE_PROXY.sub(rf"\g<1>{upstream.port}", site)
         lines = (distribution, recipe.without(distribution), site)
         self.assertIsNone(refusal(*lines))
@@ -530,6 +536,11 @@ class Readme(unittest.TestCase):
             request.reply(PAGE)
         else:
             request.reply(b"Unexpected Accept-Encoding", status=400)
+
+    @staticmethod
+    def reply_in_brotli(request):
+        """To everyone, also to a client that takes gzip only."""
+        request.reply(brotli(PAGE), {"Content-Encoding": "br"})
 
     def check_response(self, port, host, server, compresses):
         connection = HTTPConnection("127.0.0.1", port, timeout=30)

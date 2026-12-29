@@ -5,11 +5,11 @@
 //! shared object, because it needs a place of its own in the chain of header filters.
 //!
 //! A 304 needs the headers that the page would have had (RFC 9110, section 15.4.5): `Vary`,
-//! and the weak `ETag` if the client gets the page compressed. nginx compares the client's
-//! conditions first and takes type, length and coding out of the header, so that the filter
-//! of `filter.rs`, which comes later, could not tell what the page was. This one comes just
-//! before nginx does that. It saves the lengths of the body and content type while nginx
-//! compares the original validators.
+//! and the weak `ETag` if the client gets the page compressed or unpacked. nginx compares the
+//! client's conditions first and takes type, length and coding out of the header, so that the
+//! filters of `filter.rs` and `decompress.rs`, which come later, could not tell what the page
+//! was. This one comes just before nginx does that. It saves the coding, the content type and
+//! the length of the body while nginx compares the original validators.
 //!
 //! Safety, for every function here that takes a request: nginx calls the header filters on
 //! the worker's only thread with a live request.
@@ -21,7 +21,8 @@ use core::ptr;
 use nginx_sys::{
     NGX_DECLINED, NGX_ERROR, NGX_HTTP_MODULE, NGX_HTTP_NOT_MODIFIED, NGX_HTTP_OK, NGX_OK,
     ngx_conf_t, ngx_http_module_t, ngx_http_output_header_filter_pt, ngx_http_request_t,
-    ngx_http_top_header_filter, ngx_int_t, ngx_module_t, ngx_str_t, ngx_uint_t, off_t,
+    ngx_http_top_header_filter, ngx_int_t, ngx_module_t, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
+    off_t,
 };
 
 unsafe extern "C" {
@@ -154,33 +155,31 @@ unsafe extern "C" fn read_header_policy(r: *mut ngx_http_request_t) -> ngx_uint_
 unsafe extern "C" fn before_headers(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live. A local 304 has a snapshot while nginx runs the header chain.
     unsafe {
-        let result = if BRACKETS_HEADERS
-            && (*r).headers_out.status == NGX_HTTP_NOT_MODIFIED as ngx_uint_t
-            && crate::filter::enabled(r)
-        {
-            with_page(r, || {
-                let slot = headers_probe_slot(r);
-                slot.write(ptr::without_provenance_mut(1));
-                let mut policy = 0;
-                let result = autocompress_probe_headers(
-                    r,
-                    HEADERS,
-                    read_header_policy,
-                    &mut policy,
-                    bypass_state(r),
-                );
-                slot.write(ptr::null_mut());
-                if result == NGX_OK as ngx_int_t {
-                    (*(*place(r)).cast::<Page>())
-                        .header_policy
-                        .set(Some(policy));
-                }
-                result
-            })
-            .unwrap_or(NGX_OK as ngx_int_t)
-        } else {
-            NGX_OK as ngx_int_t
-        };
+        let result =
+            if BRACKETS_HEADERS && (*r).headers_out.status == NGX_HTTP_NOT_MODIFIED as ngx_uint_t {
+                with_page(r, || {
+                    let slot = headers_probe_slot(r);
+                    slot.write(ptr::without_provenance_mut(1));
+                    let mut policy = 0;
+                    let result = autocompress_probe_headers(
+                        r,
+                        HEADERS,
+                        read_header_policy,
+                        &mut policy,
+                        bypass_state(r),
+                    );
+                    slot.write(ptr::null_mut());
+                    if result == NGX_OK as ngx_int_t {
+                        (*(*place(r)).cast::<Page>())
+                            .header_policy
+                            .set(Some(policy));
+                    }
+                    result
+                })
+                .unwrap_or(NGX_OK as ngx_int_t)
+            } else {
+                NGX_OK as ngx_int_t
+            };
         if result != NGX_OK as ngx_int_t {
             return result;
         }
@@ -227,11 +226,13 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
         {
             let out = &raw const (*r).headers_out;
             let encoding = (*out).content_encoding;
-            // A page that has a coding already is not for this module.
-            if ptr::eq((*r).main, r)
-                && crate::filter::enabled(r)
-                && (encoding.is_null() || (*encoding).value.len == 0)
-            {
+            // A page that has a coding already is only for this module if it may unpack it.
+            let wanted = if encoding.is_null() || (*encoding).value.len == 0 {
+                crate::filter::enabled(r)
+            } else {
+                (*crate::filter::loc_conf(r)).own.decompress == 1
+            };
+            if ptr::eq((*r).main, r) && wanted {
                 let mut page = Page::read(r);
                 match (*out).status as ngx_int_t {
                     NGX_HTTP_OK => {}
@@ -268,6 +269,10 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
 }
 
 struct Page {
+    /// The page's own coding, or null.
+    encoding: *mut ngx_table_elt_t,
+    /// That of `encoding`. nginx makes it 0, so that it does not send the header.
+    encoding_hash: ngx_uint_t,
     length: off_t,
     content_type: ngx_str_t,
     type_len: usize,
@@ -278,9 +283,12 @@ struct Page {
 
 impl Page {
     unsafe fn read(r: *mut ngx_http_request_t) -> Self {
-        // SAFETY: r is live.
+        // SAFETY: r is live, and so are its headers.
         unsafe {
+            let encoding = (*r).headers_out.content_encoding;
             Self {
+                encoding,
+                encoding_hash: encoding.as_ref().map_or(0, |header| header.hash),
                 length: (*r).headers_out.content_length_n,
                 content_type: (*r).headers_out.content_type,
                 type_len: (*r).headers_out.content_type_len,
@@ -291,8 +299,12 @@ impl Page {
     }
 
     unsafe fn write(&self, r: *mut ngx_http_request_t) {
-        // SAFETY: r is live.
+        // SAFETY: r is live, and so are its headers: they are in the request pool.
         unsafe {
+            (*r).headers_out.content_encoding = self.encoding;
+            if let Some(header) = self.encoding.as_mut() {
+                header.hash = self.encoding_hash;
+            }
             (*r).headers_out.content_length_n = self.length;
             (*r).headers_out.content_type = self.content_type;
             (*r).headers_out.content_type_len = self.type_len;
@@ -309,14 +321,18 @@ impl Drop for Restore {
     fn drop(&mut self) {
         // SAFETY: the guard stays within with_page() with a live request.
         unsafe {
-            (*self.request).headers_out.status = NGX_HTTP_NOT_MODIFIED as ngx_uint_t;
+            let out = &raw mut (*self.request).headers_out;
+            (*out).status = NGX_HTTP_NOT_MODIFIED as ngx_uint_t;
+            if let Some(header) = (*out).content_encoding.as_mut() {
+                header.hash = 0;
+            }
             self.page.write(self.request);
         }
     }
 }
 
-/// Runs `test` with the status, type and length of the page of which nginx has made this
-/// 304. `None` if it is not such a response, for example the 304 of an upstream.
+/// Runs `test` with the status, coding, type and length of the page of which nginx has made
+/// this 304. `None` if it is not such a response, for example the 304 of an upstream.
 pub unsafe fn with_page<T>(r: *mut ngx_http_request_t, test: impl FnOnce() -> T) -> Option<T> {
     // SAFETY: r is live. The snapshot lives in header_filter() for this call, and
     // the content type bytes are still live when nginx clears the type length.

@@ -45,6 +45,15 @@ class CoverageFixture(unittest.TestCase):
                     f'coding "{coding}" in "autocompress_codings" is not built in',
                 )
 
+    def test_switch_for_an_unavailable_decoder(self):
+        """One decoder is enough: nginx refuses the directive only without any."""
+        has_one = {"br", "zstd"} & set(os.environ["COVERAGE_CODECS"].split(","))
+        self.assertEqual(
+            error("server { autocompress_decompress on; }"),
+            None if has_one else '"autocompress_decompress" needs a build with br or zstd',
+        )
+        self.assertIsNone(error("server { autocompress_decompress off; }"))
+
     def test_report_names_the_unavailable_encoders(self):
         unavailable = {"br", "zstd"} - set(os.environ["COVERAGE_CODECS"].split(","))
         if "zstd" in unavailable:

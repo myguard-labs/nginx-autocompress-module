@@ -10,6 +10,7 @@
 
 See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
 [CI Deep](.github/workflows/ci-deep.yml), [CodeQL](.github/workflows/codeql.yml),
+[Compression benchmark](.github/workflows/compare.yml),
 [Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
 [Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
 
@@ -39,8 +40,9 @@ encoder, legacy Brotli and Zstandard configuration, ready-compressed Brotli and
 Zstandard files, and dynamic dictionary compression with Zstandard (`dcz`) and
 Brotli (`dcb`). It works with nginx and
 Angie. `gzip on;` alone keeps the legacy gzip mode; adaptive selection stays
-off until you enable `autocompress on;`. It does not decompress general
-response bodies.
+off until you enable `autocompress on;`. It leaves a body that is already
+compressed as it is, unless you enable
+[`autocompress_decompress on;`](#an-upstream-that-sends-brotli-or-zstandard-to-everyone).
 
 ## Build and load
 
@@ -230,7 +232,8 @@ for contexts, defaults and coexistence rules.
   location as one JSON object per line. The output has server and location
   names as written, which can hold secrets. See the
   [configuration report](docs/README.md#configuration-report).
-- Already encoded upstream responses pass through. The filter also avoids
+- Already encoded upstream responses pass through, except where
+  `autocompress_decompress` unpacks them. The filter also avoids
   transforming `Cache-Control: no-transform` responses and responses carrying
   supported integrity digest headers.
 - Compression can be skipped because of status, media type, size, client
@@ -241,11 +244,12 @@ for contexts, defaults and coexistence rules.
   headers, but cannot know whether an application reflects a secret beside
   attacker-controlled text. Keep sensitive routes uncompressed when needed,
   including static sidecars and any separately loaded filters.
-- `autocompress_memory` is a per-worker encoder admission budget (64 MiB by
-  default), not a cap on all worker memory.
+- `autocompress_memory` is a per-worker admission budget for encoders and for
+  the decoders of `autocompress_decompress` (64 MiB by default), not a cap on
+  all worker memory.
 - For proxied responses, configure the upstream to send a plain response if
-  you expect this filter to compress it. An upstream
-  `Content-Encoding` is left alone.
+  you expect this filter to compress it. Without `autocompress_decompress`,
+  an upstream `Content-Encoding` is left alone.
 
 ### Hints from the application
 
@@ -276,6 +280,44 @@ location / {
 
 Preserve signed request headers, including `Host` and `Accept-Encoding` when
 they are part of the signature; adapt this example to the signing scheme.
+
+#### An upstream that sends Brotli or Zstandard to everyone
+
+`autocompress_decompress on;` does for Brotli and Zstandard what nginx's
+`gunzip on;` does for gzip: a client that does not accept the coding gets the
+plain body. It is off by default, works with and without `autocompress on;`,
+and can be set in `http`, `server` or `location`.
+
+```nginx
+location / {
+    autocompress_decompress on;
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+A client that accepts the coding still gets the upstream's bytes unchanged, so
+`sub_filter` and SSI cannot see into those. If they must work for everyone, ask
+the upstream for a plain body as above. For all other clients they get the plain
+body, and `autocompress on;` can then compress the result in a coding that the
+client does accept. Caches keep what the upstream sent.
+
+A response stays as it came, with its `Content-Encoding`, if it has
+`Cache-Control: no-transform` or a digest header, is a partial response or made
+by the `slice` module, or has more than one coding. That is also so if
+`autocompress_memory` has no room; the error log then has a warning. A part of
+an SSI page cannot stay as it came, because the page does not have that header:
+without room the page is cut off there, and the error log says so. Before the
+first byte of a body arrives a Brotli response counts for almost 15 MiB, so the
+default of 64 MiB admits four at that moment. After that byte it counts for its
+real window. A Zstandard body can have several frames. If a later one needs more
+memory than there is room for, the response is cut off, and the error log says
+so. Raise the budget if many slow responses start at once.
+
+The headers have left before the body is known to be good. If it turns out to be
+damaged or cut off, to need a window over 8 MiB, or to be a bomb (over 64 MiB,
+and over 1032 times its packed size), the error log says so and the response
+ends without being completed: nginx closes the connection, or in HTTP/2 resets
+only that stream. An HTTP/1.0 client cannot tell that from the end of the body.
 
 The [configuration reference and behavior details](docs/README.md) cover
 inheritance, cache keys, dictionaries, static files, logs, the breach guard,

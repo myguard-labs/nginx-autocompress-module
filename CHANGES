@@ -66,6 +66,10 @@ Changes with nginx-autocompress-module
        stale or missing. It does not touch files that it did not write. The
        README has the details.
 
+    *) Feature: "tools/offline-replay.py" says which codings and levels a
+       change of the settings would pick for anonymous counts of requests,
+       and what that costs in CPU time and bytes, without a server.
+
     *) Feature: the "autocompress_cpu_budget" directive gives each server a
        soft limit on the CPU time of its compressors, per worker, off by
        default. With "autocompress on", new responses of a server that uses
@@ -111,6 +115,12 @@ Changes with nginx-autocompress-module
 
     *) Feature: with "autocompress on", a client that takes no gzip, or likes
        deflate better, gets deflate: the zlib format of RFC 1950.
+
+    *) Feature: the "autocompress_decompress" directive: a client that does not
+       accept Brotli or zstd gets a plain body where the upstream or a file
+       has one of them, as with nginx's "gunzip" for gzip. "sub_filter", SSI
+       and "autocompress on" then work on the plain body. It is off by
+       default, and its decoders count for "autocompress_memory".
 
     *) Feature: the variables $autocompress_coding, $autocompress_level,
        $autocompress_ratio, $autocompress_bytes_in, $autocompress_bytes_out,

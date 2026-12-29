@@ -15,6 +15,13 @@ mod choose;
 mod codec;
 #[cfg(feature = "zstd")]
 mod dcz;
+#[cfg(any(feature = "brotli", feature = "zstd"))]
+mod decode;
+#[cfg(any(feature = "brotli", feature = "zstd"))]
+mod decompress;
+#[cfg(not(any(feature = "brotli", feature = "zstd")))]
+#[path = "no_decompress.rs"]
+mod decompress;
 #[cfg(feature = "zstd")]
 mod dictionaries;
 mod filter;
@@ -167,6 +174,7 @@ struct Directives {
     /// `NGX_CONF_UNSET`, 0 or 1, as in the other flag.
     autocompress: ngx_flag_t,
     breach_guard: ngx_flag_t,
+    decompress: ngx_flag_t,
     upstream_hint: ngx_flag_t,
     codings: Option<Codings>,
     prefer: Option<Prefer>,
@@ -186,6 +194,8 @@ const UNSET_LIST: *mut ngx_array_t = ptr::without_provenance_mut(usize::MAX);
 struct MainConf {
     /// `autocompress_memory`, 0 if there is no directive.
     memory: usize,
+    /// Whether a location has `autocompress_decompress on`.
+    decompresses: bool,
     /// Every table that a location uses. Null if `autocompress` is on nowhere.
     tables: *mut Tables,
     /// Blocks where automatic mode owns dynamic compression, including opt-outs.
@@ -313,9 +323,9 @@ const fn directive(
 }
 
 const DIRECTIVES: usize = if cfg!(feature = "test-directive") {
-    9
+    10
 } else {
-    8
+    9
 };
 
 static mut COMMANDS: [ngx_command_t; DIRECTIVES + 1] = [
@@ -324,6 +334,12 @@ static mut COMMANDS: [ngx_command_t; DIRECTIVES + 1] = [
         BLOCKS | NGX_HTTP_LIF_CONF | NGX_CONF_FLAG,
         ngx_conf_set_flag_slot,
         offset_of!(LocConf, own.breach_guard),
+    ),
+    directive(
+        ngx_string!("autocompress_decompress"),
+        BLOCKS | NGX_CONF_FLAG,
+        ngx_conf_set_flag_slot,
+        offset_of!(LocConf, own.decompress),
     ),
     directive(
         ngx_string!("autocompress"),
@@ -728,6 +744,7 @@ unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
         if let Some(conf) = conf.as_mut() {
             conf.own.autocompress = NGX_CONF_UNSET;
             conf.own.breach_guard = NGX_CONF_UNSET;
+            conf.own.decompress = NGX_CONF_UNSET;
             conf.own.upstream_hint = NGX_CONF_UNSET;
             conf.own.codings = None;
             conf.own.bypass = UNSET_LIST;
@@ -819,6 +836,7 @@ impl Directives {
         for (own, parent) in [
             (&mut self.autocompress, parent.autocompress),
             (&mut self.breach_guard, parent.breach_guard),
+            (&mut self.decompress, parent.decompress),
             (&mut self.upstream_hint, parent.upstream_hint),
         ] {
             if *own == NGX_CONF_UNSET {
@@ -1093,9 +1111,19 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
         } else if conf.gzip_on {
             conf.mode = Mode::Gzip;
         }
+        if conf.own.decompress == 1 {
+            if !decompress::BUILT_IN {
+                refuse(
+                    cf,
+                    format_args!("\"autocompress_decompress\" needs a build with br or zstd"),
+                );
+                return None;
+            }
+            (*main).decompresses = true;
+        }
         // nginx sends Vary only if gzip_vary is on. A cache needs it wherever the
         // client decides.
-        if conf.mode != Mode::Off {
+        if conf.mode != Mode::Off || conf.own.decompress == 1 {
             core.gzip_vary = 1;
         }
         if (*main).reporting {
@@ -1231,10 +1259,11 @@ pub static mut ngx_http_autocompress_filter_module: ngx_module_t = ngx_module_t 
 // because it exports an empty order table.
 
 #[unsafe(no_mangle)]
-pub static mut ngx_modules: [*const ngx_module_t; 7] = [
+pub static mut ngx_modules: [*const ngx_module_t; 8] = [
     &raw const ngx_http_autocompress_filter_module,
     &raw const legacy::ngx_http_autocompress_legacy_module,
     &raw const static_files::ngx_http_autocompress_static_module,
+    &raw const decompress::ngx_http_autocompress_decompress_module,
     &raw const not_modified::ngx_http_autocompress_not_modified_module,
     &raw const not_modified::ngx_http_autocompress_before_headers_module,
     &raw const not_modified::ngx_http_autocompress_after_headers_module,
@@ -1242,10 +1271,11 @@ pub static mut ngx_modules: [*const ngx_module_t; 7] = [
 ];
 
 #[unsafe(no_mangle)]
-pub static mut ngx_module_names: [*const c_char; 7] = [
+pub static mut ngx_module_names: [*const c_char; 8] = [
     c"ngx_http_autocompress_filter_module".as_ptr(),
     c"ngx_http_autocompress_legacy_module".as_ptr(),
     c"ngx_http_autocompress_static_module".as_ptr(),
+    c"ngx_http_autocompress_decompress_module".as_ptr(),
     c"ngx_http_autocompress_not_modified_module".as_ptr(),
     c"ngx_http_autocompress_before_headers_module".as_ptr(),
     c"ngx_http_autocompress_after_headers_module".as_ptr(),
@@ -1258,8 +1288,9 @@ pub static mut ngx_module_names: [*const c_char; 7] = [
 /// The snapshot for a 304 runs after the slice filter has made a 200 of its 206
 /// and just before nginx evaluates the conditional headers. Cache Turbo
 /// captures identity bodies and publishes its policy before selection.
+/// The filter that unpacks br and zstd is next to gunzip, for the same reasons.
 #[unsafe(no_mangle)]
-pub static mut ngx_module_order: [*const c_char; 26] = [
+pub static mut ngx_module_order: [*const c_char; 27] = [
     c"ngx_http_autocompress_legacy_module".as_ptr(),
     c"ngx_http_gzip_filter_module".as_ptr(),
     c"ngx_http_autocompress_filter_module".as_ptr(),
@@ -1273,6 +1304,7 @@ pub static mut ngx_module_order: [*const c_char; 26] = [
     c"ngx_http_image_filter_module".as_ptr(),
     c"ngx_http_sub_filter_module".as_ptr(),
     c"ngx_http_addition_filter_module".as_ptr(),
+    c"ngx_http_autocompress_decompress_module".as_ptr(),
     c"ngx_http_gunzip_filter_module".as_ptr(),
     c"ngx_http_userid_filter_module".as_ptr(),
     c"ngx_http_autocompress_after_headers_module".as_ptr(),

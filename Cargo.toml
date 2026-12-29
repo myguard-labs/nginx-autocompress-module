@@ -30,7 +30,8 @@ test-directive = []
 base64 = { version = "0.23.1", default-features = false, optional = true }
 # .cargo/config.toml has a define for this one and for zstd-safe; build.rs stops without them.
 brotlic = { version = "0.8.4", optional = true }
-# The library in brotlic, for dictionaries: brotlic has no call for them.
+# The library in brotlic, for dictionaries and for the decoder: brotlic has no call for
+# dictionaries, and its own decoder panics without memory.
 brotlic-sys = { version = "0.2.5", optional = true }
 flate2 = { version = "1.1.3", default-features = false, features = ["zlib-ng"] }
 # Not the released 0.5.0 and 0.5.1: those do not compile for Angie. Go back to

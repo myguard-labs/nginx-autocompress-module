@@ -141,6 +141,17 @@ impl Share {
             true
         })
     }
+
+    /// Counts for this many bytes itself, unless it already counts for more. False and no
+    /// change if that does not stay within the budget. Idle compressors make room for it, as in
+    /// `reserve()`.
+    pub fn grow(&mut self, bytes: usize, budget: usize) -> bool {
+        let need = Need {
+            own: bytes,
+            ..self.0
+        };
+        bytes <= self.0.own || self.change(need, budget)
+    }
 }
 
 impl Drop for Share {

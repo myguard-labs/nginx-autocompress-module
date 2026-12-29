@@ -127,6 +127,13 @@ def unknown(request):
     chunked(BODIES[name][: int(size)], 100_000)(request)
 
 
+def closed(request):
+    """Neither a length nor chunks: only the closed connection ends the body."""
+    name, size = request.argument.split("/")
+    request.start(headers={"Connection": "close"})
+    request.wfile.write(BODIES[name][: int(size)])
+
+
 def late(request):
     """Holds the end back until nginx has passed on some of the data."""
     name, size = request.argument.split("/")
@@ -237,6 +244,7 @@ def setUpModule():
             "unknown": unknown,
             "late": late,
             "together": together,
+            "closed": closed,
             "flushes": flushes,
             "pieces": pieces,
             "broken": broken,
@@ -425,6 +433,7 @@ class SmallBody(unittest.TestCase):
             location /level2/ {{ alias {root}/; gzip_comp_level 2; }}
             location /known/ {{ proxy_pass {origin}/known/data/; }}
             location /together/ {{ proxy_pass {origin}/together/data/; }}
+            location /closed/ {{ proxy_pass {origin}/closed/data/; }}
             location /level3/ {{ proxy_pass {origin}/together/data/; gzip_comp_level 3; }}
             location /sub/ {{ proxy_pass {origin}/together/; sub_filter NEEDLE thread; }}
             location /sub/file/ {{ alias {root}/; sub_filter NEEDLE thread; }}
@@ -482,6 +491,30 @@ class SmallBody(unittest.TestCase):
                         packed, levels = self.fetch(path, plain)
                         self.assertEqual(levels, [level])
                         self.assertEqual(packed == level2, level == 2)
+
+    def test_end_marked_by_closing_the_connection(self):
+        """The end of the upstream shows that this is all of the body. Run with the release
+        module and with the one for the tests, which a configuration with its directive
+        loads."""
+        origin = f"http://127.0.0.1:{upstream.port}"
+        for_tests = Nginx(
+            f"""
+            {TUNED}
+            gzip_min_length 0;
+            location /closed/ {{ proxy_pass {origin}/closed/data/; }}
+            location /fixed/ {{ autocompress_test step=0; }}
+            """,
+            "/",
+            self.addCleanup,
+        )
+        for name, server in (("release", self.nginx), ("test-directive", for_tests)):
+            for size, level in ((SMALL, 1), (SMALL + 1, 2)):
+                with self.subTest(name, size=size):
+                    start = len(server.module_log())
+                    _, levels = self.fetch(f"/closed/{size}", DATA[:size], server)
+                    self.assertEqual(levels, [level])
+                    # The buffer fits the body.
+                    self.assertEqual(server.output_buffers(start), [first_buffer(size)])
 
     def test_configured_level_stays(self):
         self.assertEqual(self.fetch("/level3/1000", DATA[:1000])[1], [3])
@@ -703,6 +736,78 @@ class NoBuffer(unittest.TestCase):
         body = harness.Response(read_all(sock)).body
         self.assertTrue(unpack(body) == NOISE[:size])
         self.assertNotIn("[alert]", self.nginx.log_text())
+
+    def static_servers(self, page, settings, no_buffer="on", **options):
+        """A server for this page, by default with gzip_no_buffer, once with the released module
+        and once with the one for the tests, which a configuration with its directive loads."""
+        root = web_root({"page.html": page}, self.addCleanup)
+        for name, more in (
+            ("release", ""),
+            ("test-directive", "location /fixed/ { autocompress_test step=0; }"),
+        ):
+            server = Nginx(
+                f"gzip on; gzip_no_buffer {no_buffer}; {settings} {more}",
+                root,
+                self.addCleanup,
+                **options,
+            )
+            yield name, server
+
+    @only_gzip
+    def test_a_buffer_filled_to_the_end_goes_out_once(self):
+        """Noise fills one small buffer after another, with input left and also at the end of
+        the input. Such a buffer is queued already and must not be queued again."""
+        # More than zlib takes into its window at once.
+        page = NOISE[: 256 << 10]
+        for name, nginx in self.static_servers(page, "gzip_buffers 4 1k; output_buffers 1 128k;"):
+            with self.subTest(name):
+                response = fetch(nginx.port, "/page.html", ACCEPT)
+                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertTrue(unpack(response.body) == page)
+                self.assertEqual(set(nginx.output_buffers()), {1024})
+
+    @only_gzip
+    def test_the_end_waits_for_a_buffer_after_the_time_slice(self):
+        """Each piece of a file is compressed in one step and fills one output buffer, and there
+        is one buffer fewer than pieces. All of that happens before nginx's event loop goes on,
+        and takes longer than the time slice. No buffer is free for the end of the file then: a
+        long header fills the sockets to a client that reads nothing yet. The end is work that
+        is left, so the response pauses."""
+        piece, pieces = 64 << 10, 32
+        page = NOISE[: pieces * piece]
+        pad = "".join(f'add_header X-Pad-{n} "{"x" * 4000}";' for n in range(16))
+        settings = (
+            f"gzip_comp_level 9; output_buffers 1 {piece}; gzip_buffers {pieces - 1} 128k; {pad}"
+        )
+        for name, nginx in self.static_servers(page, settings, listen="sndbuf=4k"):
+            with self.subTest(name):
+                with connect(nginx.port, "/page.html", ACCEPT, receive_buffer=4096) as sock:
+                    wait_for(
+                        lambda log=nginx.module_log: any(
+                            line.startswith("pause after") for line in log()
+                        ),
+                        "the pause",
+                    )
+                    self.assertEqual(nginx.output_buffers(), [128 << 10] * (pieces - 1))
+                    response = harness.Response(read_all(sock))
+                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertTrue(unpack(response.body) == page)
+
+    @only_gzip
+    def test_no_pause_after_the_time_slice_without_work_left(self):
+        """The pieces of a file are compressed before nginx's event loop goes on, one step
+        each, which together takes longer than the time slice. A step takes all of its piece,
+        so the response must not pause between two pieces. One output buffer holds all of the
+        output, so nothing is sent before the end."""
+        page = NOISE[: 8 * (64 << 10)]
+        settings = "gzip_comp_level 9; output_buffers 1 64k; gzip_buffers 2 1m;"
+        for name, nginx in self.static_servers(page, settings, no_buffer="off"):
+            with self.subTest(name):
+                response = fetch(nginx.port, "/page.html", ACCEPT)
+                self.assertEqual(response.headers["content-encoding"], "gzip")
+                self.assertTrue(unpack(response.body) == page)
+                self.assertEqual(len(nginx.output_buffers()), 1)
+                self.assertEqual([line for line in nginx.module_log() if "pause after" in line], [])
 
 
 class SlowClient(unittest.TestCase):

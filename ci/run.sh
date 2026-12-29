@@ -5,7 +5,7 @@
 #                             need nightly Rust
 #   ci/run.sh <stage>...      only these, in this order; the first is usually build
 #
-# Stages: build, clippy, unit, test, cache_turbo, valgrind, asan, fuzz, comparison, coverage, clang.
+# Stages: build, clippy, unit, test, cache_turbo, http3, valgrind, asan, fuzz, comparison, coverage, clang.
 # NGINX=stable or NGINX=oldest takes another nginx than the mainline one, NGINX=angie
 # takes Angie. comparison builds the servers that it needs itself.
 #
@@ -25,7 +25,7 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static precompress dictionaries dictionary_rollout upstream readme)
+REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static precompress dictionaries dictionary_rollout upstream decompress readme compare selector)
 # Those that also run for the other codings, see ci/t/codings.py. deflate only has headers of
 # its own.
 CODED_TESTS=({zstd,br}:{body,slice,header,http2,protocol} deflate:{header,protocol})
@@ -145,6 +145,21 @@ stage_cache_turbo() {
         CACHE_TURBO_GUIDE="$cache_turbo/autocompress.md" python3 ci/t/test_cache_turbo.py
 }
 
+# Compression over HTTP/3: a server of its own, built with QUIC, a module built against it,
+# and the client that ci/t/http3-requirements.txt pins, in a virtual environment.
+stage_http3() {
+    ./ci/tools/build-nginx.sh quic
+    local module="$ROOT/target/quic/release/${MODULE_SO##*/}" venv="$ROOT/.build/http3-venv"
+    NGINX_BUILD_DIR="$NGINX_DIR-quic/objs" CARGO_TARGET_DIR="$ROOT/target/quic" \
+        build_module "$module" cargo build --locked --release
+    # Cleared: pip does not check the hashes of what is installed already.
+    python3 -m venv --clear "$venv"
+    "$venv/bin/pip" install --quiet --require-hashes --only-binary=:all: \
+        -r ci/t/http3-requirements.txt
+    NGINX_BIN="$NGINX_DIR-quic/objs/${NGINX_BIN##*/}" MODULE_SO="$module" \
+        "$venv/bin/python3" ci/t/test_http3.py
+}
+
 stage_test() {
     local profile="${TEST_PROFILE:-full}"
     case "$profile" in
@@ -177,7 +192,8 @@ stage_test() {
         parts+=("env CODING=${name%:*} python3 ci/t/test_${name#*:}.py")
     done
     parts+=("python3 ci/t/test_cdn_check.py" "python3 ci/t/test_dashboard.py"
-        "python3 ci/t/test_matrix_ran.py" "python3 ci/tools/test_memcheck_env.py")
+        "python3 ci/t/test_matrix_ran.py" "python3 ci/t/test_offline_replay.py"
+        "python3 ci/t/test_bench.py" "python3 ci/tools/test_memcheck_env.py")
     if [ "$profile" = full ]; then
         # The settings matrix runs the named tests of other files too, with the filters.
         parts+=("with_filters python3 ci/t/test_matrix.py")
@@ -259,6 +275,7 @@ stage_fuzz() {
     fuzz_target compressor .build/corpus ci/fuzz/regressions "$seconds"
     fuzz_target brotli .build/corpus-brotli ci/fuzz/regressions/brotli "$seconds"
     fuzz_target zstd .build/corpus-zstd ci/fuzz/regressions/zstd "$seconds"
+    fuzz_target decode .build/corpus-decode ci/fuzz/regressions/decode "$seconds"
     # Small parsers, for which ten minutes is enough. The compressor also reads the files
     # in the subdirectories, which does no harm.
     [ "$seconds" -le 600 ] || seconds=600

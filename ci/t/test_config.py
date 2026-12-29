@@ -29,6 +29,7 @@ from harness import (
     wait_for,
     web_root,
 )
+from test_cdn_check import brotli
 from test_dictionaries import named
 
 WORDS = ["alpha", "beta", "gamma", "delta", "<div>", "</div>", "=", "item"]
@@ -289,6 +290,7 @@ def records(table, replaced=()):
                 "brotli": "absent",
                 "zstd": "absent",
             },
+            "decompress": ["off", "default"],
             "depends_on_request": depends(mode, codings, block),
         }
 
@@ -552,6 +554,82 @@ class Report(unittest.TestCase):
             }}
             location /out/ {{ {alias} autocompress on; {file} autocompress_codings all -dcz; }}
             """
+        )
+
+    def test_unpacking(self):
+        """autocompress_decompress in each block, against what a client without br gets."""
+        body = PAGE * 100
+        root = web_root({"page.html.br": brotli(body)}, self.addCleanup)
+        alias = f"alias {root}/;"
+        words = "status length headers accept-encoding memory".split()
+        on, off = "autocompress_decompress on;", "autocompress_decompress off;"
+        for outer, server, inherited in (
+            ("", "", ["off", "default"]),
+            (on, "", ["on", "above"]),
+            (on, off, ["off", "here"]),
+            ("", on, ["on", "here"]),
+        ):
+            above = [inherited[0], "default" if inherited[1] == "default" else "above"]
+            wanted = {
+                None: inherited,
+                "/none/": above,
+                "/on/": ["on", "here"],
+                "/on/in/": ["on", "above"],
+                "/off/": ["off", "here"],
+                "/off/in/": ["off", "above"],
+            }
+            self.start(
+                f"""
+                {server} brotli_static always;
+                location /none/ {{ {alias} }}
+                location /on/ {{ {alias} {on} location /on/in/ {{ {alias} }} }}
+                location /off/ {{ {alias} {off} location /off/in/ {{ {alias} }} }}
+                """,
+                outer=outer,
+            )
+            records = self.report()
+            found = {record["location"]: record["decompress"] for record in records}
+            self.assertEqual(found, wanted)
+            for record in records:
+                location, unpacks = record["location"], record["decompress"][0] == "on"
+                with self.subTest(outer=outer, server=server, location=location):
+                    self.assertEqual(record["depends_on_request"], words if unpacks else [])
+                    if location:
+                        response = fetch(self.nginx.port, f"{location}page.html")
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(
+                            response.headers.get("content-encoding"), None if unpacks else "br"
+                        )
+                        self.assertEqual(response.body, body if unpacks else brotli(body))
+
+    def test_unpacking_beside_compression(self):
+        """Where a location compresses as well, the report has the words of both; where it
+        only unpacks, those of unpacking, whatever the hint and the CPU budget say."""
+        root = web_root({"page.html": PAGE}, self.addCleanup)
+        both = f"alias {root}/; autocompress_decompress on; autocompress_upstream_hint on;"
+        self.start(
+            f"""
+            autocompress_cpu_budget 10%;
+            location /on/ {{ {both} autocompress on; }}
+            location /off/ {{ {both} autocompress off; }}
+            """
+        )
+        found = {
+            record["location"]: (record["decompress"], record["depends_on_request"])
+            for record in self.report()
+            if record["location"]
+        }
+        compressed = (
+            "status type length headers accept-encoding breach-guard gzip-conditions memory "
+            "load upstream-hint cpu-budget"
+        )
+        unpacked = "status length headers accept-encoding memory"
+        self.assertEqual(
+            found,
+            {
+                "/on/": (["on", "here"], compressed.split()),
+                "/off/": (["on", "here"], unpacked.split()),
+            },
         )
 
     def test_dictionaries(self):

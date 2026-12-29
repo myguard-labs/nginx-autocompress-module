@@ -30,6 +30,11 @@ name = "frame"
 path = "src/frame.rs"
 test = false
 
+[[bin]]
+name = "decode"
+path = "src/decode.rs"
+test = false
+
 # As in the module's Cargo.toml, but on.
 [features]
 default = ["brotli", "zstd"]
