@@ -1,0 +1,505 @@
+// Copyright (C) 2026 Thijs Eilander
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! What holds in each server and location, for `AUTOCOMPRESS_REPORT=1 nginx -t`: one JSON object
+//! on each line of stdout. docs/README.md describes the format.
+//!
+//! merge() in src/lib.rs records a block once its settings are final. init_module() prints
+//! them all: nginx gets there only with a configuration that it takes.
+
+mod json;
+
+use core::ffi::CStr;
+use core::mem::size_of;
+use core::ptr;
+use std::env;
+use std::io::{self, Write as _};
+
+use nginx_sys::{
+    NGX_CONF_UNSET, ngx_conf_t, ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t,
+    ngx_http_core_module, ngx_http_core_srv_conf_t, ngx_http_location_queue_t, ngx_palloc,
+    ngx_queue_t, ngx_str_t, ngx_test_config,
+};
+
+use crate::choose::Coding;
+use crate::legacy::values::{Origin, Set};
+use crate::legacy::{self, Settings};
+use crate::{Codings, Directives, LocConf, Mode, built_in, current_conf};
+
+/// The environment variable. Empty and `0` are no.
+const VARIABLE: &str = "AUTOCOMPRESS_REPORT";
+
+/// Whether this is a configuration test whose user wants the report.
+pub fn wanted() -> bool {
+    // SAFETY: nginx sets this once, when it reads its command line.
+    let test = unsafe { ngx_test_config } != 0;
+    test && env::var_os(VARIABLE).is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Which directives of this module are in the block itself. `Directives::inherit()` then
+/// makes that impossible to see.
+#[derive(Clone, Copy)]
+pub struct Written {
+    autocompress: bool,
+    codings: bool,
+}
+
+impl Written {
+    pub fn new(own: &Directives) -> Self {
+        Self {
+            autocompress: own.autocompress != NGX_CONF_UNSET,
+            codings: own.codings.is_some(),
+        }
+    }
+}
+
+/// The name of a location, and how nginx compares it.
+#[derive(Clone, Copy)]
+struct Place {
+    name: ngx_str_t,
+    matching: &'static str,
+}
+
+/// A block, and the one that was recorded before it.
+pub struct Entry {
+    next: *const Entry,
+    conf: *const LocConf,
+    core: *const ngx_http_core_loc_conf_t,
+    server: *const ngx_http_core_srv_conf_t,
+    /// None for the server itself, and for an `if` there.
+    place: Option<Place>,
+    block: &'static str,
+    autocompress: Origin,
+    codings_from: Origin,
+    /// Preferred first.
+    codings: Codings,
+    /// Why the others are not there, in the order of `NAMES`.
+    excluded: [Option<&'static str>; NAMES.len()],
+}
+
+/// All codings that a response can have.
+const NAMES: [&str; 5] = ["dcz", "zstd", "br", "gzip", "deflate"];
+
+/// A location in nginx's list of them.
+trait Listed {
+    fn conf(&self) -> *const ngx_http_core_loc_conf_t;
+    fn named(&self) -> bool;
+    fn exact(&self) -> bool;
+    fn no_regex(&self) -> bool;
+}
+
+impl Listed for ngx_http_core_loc_conf_t {
+    fn conf(&self) -> *const ngx_http_core_loc_conf_t {
+        self
+    }
+    fn named(&self) -> bool {
+        self.named() != 0
+    }
+    fn exact(&self) -> bool {
+        self.exact_match() != 0
+    }
+    fn no_regex(&self) -> bool {
+        self.noregex() != 0
+    }
+}
+
+/// In Angie a location can have several names, and its list has one of these for each. This
+/// takes the place of that type for nginx, which has no such type.
+#[allow(dead_code, non_camel_case_types)]
+struct ngx_http_core_loc_t {
+    conf: *mut ngx_http_core_loc_conf_t,
+}
+
+#[allow(dead_code)]
+impl ngx_http_core_loc_t {
+    fn named(&self) -> u32 {
+        0
+    }
+    fn exact_match(&self) -> u32 {
+        0
+    }
+    fn noregex(&self) -> u32 {
+        0
+    }
+}
+
+const _: () = {
+    // A name from here goes before the one above, if it is there.
+    #[allow(unused_imports)]
+    use nginx_sys::*;
+
+    impl Listed for ngx_http_core_loc_t {
+        fn conf(&self) -> *const ngx_http_core_loc_conf_t {
+            self.conf
+        }
+        fn named(&self) -> bool {
+            self.named() != 0
+        }
+        fn exact(&self) -> bool {
+            self.exact_match() != 0
+        }
+        fn no_regex(&self) -> bool {
+            self.noregex() != 0
+        }
+    }
+};
+
+/// How nginx compares the name of this location, if it is one of `conf`. Of the two pointers,
+/// which are those of the list, one is null.
+///
+/// # Safety
+/// The other must be live.
+unsafe fn matching<T: Listed>(
+    exact: *const T,
+    inclusive: *const T,
+    name: &[u8],
+    conf: *const ngx_http_core_loc_conf_t,
+) -> Option<&'static str> {
+    // SAFETY: see above.
+    let (listed, prefix) = unsafe {
+        match exact.as_ref() {
+            Some(listed) => (listed, false),
+            None => (inclusive.as_ref()?, true),
+        }
+    };
+    if !ptr::eq(listed.conf(), conf) {
+        return None;
+    }
+    Some(if listed.named() {
+        "named"
+    } else if listed.exact() {
+        "exact"
+    } else if prefix && listed.no_regex() {
+        "no-regex"
+    } else if prefix {
+        "prefix"
+    } else if is_variable(name) {
+        "variable"
+    } else {
+        "regex"
+    })
+}
+
+/// Whether this is nginx's `location $variable`, and not a regular expression: as one, it
+/// would match nothing. The fields that tell them apart are not in every nginx.
+fn is_variable(name: &[u8]) -> bool {
+    name.strip_prefix(b"$").is_some_and(|name| {
+        !name.is_empty() && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    })
+}
+
+/// The names of the location `conf`, which is directly inside `parent`, in their order.
+///
+/// # Safety
+/// Both must be live, and nginx must not have sorted its lists yet.
+unsafe fn places(
+    parent: *const ngx_http_core_loc_conf_t,
+    conf: *const ngx_http_core_loc_conf_t,
+) -> Vec<Place> {
+    let mut places = Vec::new();
+    // SAFETY: see above. The list is a ring, and every entry but the head is the first field
+    // of one of these.
+    unsafe {
+        let head: *const ngx_queue_t = (*parent).locations;
+        if head.is_null() {
+            return places;
+        }
+        let mut entry: *const ngx_queue_t = (*head).next;
+        while entry != head {
+            let listed = &*entry.cast::<ngx_http_location_queue_t>();
+            let name = *listed.name;
+            if let Some(matching) = matching(listed.exact, listed.inclusive, name.as_bytes(), conf)
+            {
+                places.push(Place { name, matching });
+            }
+            entry = (*entry).next;
+        }
+    }
+    places
+}
+
+/// Adds the block that nginx is working on to `list`. None if there is no memory.
+///
+/// # Safety
+/// `cf` must be live and in the block of `conf`, which merge() in src/lib.rs has just finished,
+/// with `prev` as the one around it. `list` must be that of this configuration.
+pub unsafe fn record(
+    cf: *mut ngx_conf_t,
+    list: &mut *const Entry,
+    prev: &LocConf,
+    conf: &LocConf,
+    written: Written,
+) -> Option<()> {
+    // SAFETY: see above. All blocks and entries live as long as the configuration.
+    unsafe {
+        let ctx: *const ngx_http_conf_ctx_t = (*cf).ctx.cast();
+        let core: *const ngx_http_core_loc_conf_t =
+            current_conf(cf, &raw const ngx_http_core_module).cast();
+        let server: *const ngx_http_core_srv_conf_t =
+            (*(*ctx).srv_conf.add(ngx_http_core_module.ctx_index)).cast();
+
+        let blocks: Vec<(Option<Place>, &str)> = if (*(*server).ctx).loc_conf == (*ctx).loc_conf {
+            vec![(None, "server")]
+        } else {
+            // One for each name of the block around this one. None in the client block that
+            // Angie adds, which is not of the user.
+            let mut parents: Vec<&Entry> = entries(*list)
+                .filter(|entry| ptr::eq(entry.conf, prev))
+                .collect();
+            parents.reverse();
+            let Some(parent) = parents.first() else {
+                return Some(());
+            };
+            if (*core).noname() != 0 {
+                // It has no name of its own.
+                let block = if (*core).lmt_excpt() != 0 {
+                    "limit_except"
+                } else {
+                    "if"
+                };
+                parents.iter().map(|parent| (parent.place, block)).collect()
+            } else {
+                places(parent.core, core)
+                    .into_iter()
+                    .map(|place| (Some(place), "location"))
+                    .collect()
+            }
+        };
+
+        let old = legacy::settings(cf);
+        let recognized = legacy::recognized_filters(cf);
+        let codings = codings(conf, old, recognized);
+        let origin = |here: bool, above: bool| match (here, above) {
+            (true, _) => Origin::Here,
+            (false, true) => Origin::Above,
+            (false, false) => Origin::Default,
+        };
+        for (place, block) in blocks {
+            let new: *mut Entry = ngx_palloc((*cf).pool, size_of::<Entry>()).cast();
+            if new.is_null() {
+                return None;
+            }
+            new.write(Entry {
+                next: *list,
+                conf,
+                core,
+                server,
+                place,
+                block,
+                autocompress: origin(
+                    written.autocompress,
+                    prev.own.autocompress != NGX_CONF_UNSET,
+                ),
+                codings_from: origin(written.codings, prev.own.codings.is_some()),
+                codings,
+                excluded: excluded(conf, old, recognized, &codings),
+            });
+            *list = new;
+        }
+    }
+    Some(())
+}
+
+/// The last one first.
+///
+/// # Safety
+/// `list` must be that of a live configuration.
+unsafe fn entries<'a>(list: *const Entry) -> impl Iterator<Item = &'a Entry> {
+    // SAFETY: see above; record() has linked them, and nothing changes them.
+    let mut next = unsafe { list.as_ref() };
+    core::iter::from_fn(move || {
+        let entry = next?;
+        next = unsafe { entry.next.as_ref() };
+        Some(entry)
+    })
+}
+
+/// What a response can have here, as far as the configuration says.
+fn codings(conf: &LocConf, old: &Settings, recognized: [bool; 2]) -> Codings {
+    let mut codings = match conf.mode {
+        Mode::Off => Codings::NONE,
+        Mode::On => conf.own.offered(old, recognized),
+        Mode::Gzip | Mode::Old => {
+            let mut codings = Codings::NONE;
+            for (on, coding) in [
+                (old.zstd.on.value, Coding::Zstd),
+                (old.brotli.on.value, Coding::Br),
+                (conf.gzip_on, Coding::Gzip),
+            ] {
+                if on {
+                    codings.push(coding);
+                }
+            }
+            codings
+        }
+    };
+    codings.dcz = conf.mode != Mode::Off && conf.dictionaries.has_dcz();
+    codings
+}
+
+/// For each of `NAMES` that is not in `codings`, the first reason that holds.
+fn excluded(
+    conf: &LocConf,
+    old: &Settings,
+    [brotli, zstd]: [bool; 2],
+    codings: &Codings,
+) -> [Option<&'static str>; NAMES.len()] {
+    let own = &conf.own;
+    let automatic = own.autocompress == 1;
+    let allowed = own.codings.unwrap_or(Codings::ALL);
+    let reason = |coding: Coding, dcz: bool| {
+        let (elsewhere, recognized, out, name) = match coding {
+            Coding::Zstd => (old.zstd.elsewhere, zstd, own.zstd_out, "zstd-off"),
+            Coding::Br => (old.brotli.elsewhere, brotli, own.brotli_out, "brotli-off"),
+            Coding::Gzip | Coding::Deflate => (false, false, false, ""),
+        };
+        let listed = if dcz {
+            allowed.dcz
+        } else {
+            allowed.as_slice().contains(&coding)
+        };
+        if automatic && own.gzip_out {
+            "gzip-off"
+        } else if !built_in(coding) {
+            "not-built"
+        } else if elsewhere && !(automatic && recognized) {
+            "other-module"
+        } else if automatic && out {
+            name
+        } else if automatic && !listed {
+            "not-listed"
+        } else if dcz && (automatic || old.zstd.on.value) {
+            "no-dictionary"
+        } else {
+            "not-enabled"
+        }
+    };
+    let reason = |there: bool, coding, dcz| (!there).then(|| reason(coding, dcz));
+    let plain = |coding| reason(codings.as_slice().contains(&coding), coding, false);
+    [
+        reason(codings.dcz, Coding::Zstd, true),
+        plain(Coding::Zstd),
+        plain(Coding::Br),
+        plain(Coding::Gzip),
+        plain(Coding::Deflate),
+    ]
+}
+
+/// Writes what was recorded to stdout, in the order of the configuration.
+///
+/// # Safety
+/// `list` must be that of a live configuration.
+pub unsafe fn print(list: *const Entry) -> io::Result<()> {
+    // SAFETY: see above.
+    let mut entries: Vec<&Entry> = unsafe { entries(list) }.collect();
+    entries.reverse();
+    let mut out = String::new();
+    for entry in entries {
+        // SAFETY: see above.
+        unsafe { line(&mut out, entry) };
+    }
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(out.as_bytes())?;
+    stdout.flush()
+}
+
+fn word(origin: Origin) -> &'static str {
+    match origin {
+        Origin::Here => "here",
+        Origin::Above => "above",
+        Origin::Default => "default",
+    }
+}
+
+/// # Safety
+/// `entry` must be of a live configuration.
+unsafe fn line(out: &mut String, entry: &Entry) {
+    // SAFETY: see above. nginx ends the name of a file with a zero.
+    let (conf, server, file) = unsafe {
+        let server = &*entry.server;
+        let file = (!server.file_name.is_null())
+            .then(|| CStr::from_ptr(server.file_name.cast()).to_bytes());
+        (&*entry.conf, server, file)
+    };
+    out.push_str("{\"report\":1,\"server\":");
+    json::string(out, server.server_name.as_bytes());
+    out.push_str(",\"at\":");
+    match file {
+        Some(file) => {
+            let mut at = file.to_vec();
+            at.extend_from_slice(format!(":{}", server.line).as_bytes());
+            json::string(out, &at);
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"location\":");
+    match &entry.place {
+        Some(place) => {
+            json::string(out, place.name.as_bytes());
+            out.push_str(&format!(",\"match\":\"{}\"", place.matching));
+        }
+        None => out.push_str("null,\"match\":null"),
+    }
+    let mode = match conf.mode {
+        Mode::Off => "off",
+        Mode::Gzip => "gzip",
+        Mode::Old => "legacy",
+        Mode::On => "automatic",
+    };
+    out.push_str(&format!(
+        ",\"block\":\"{}\",\"mode\":\"{mode}\"",
+        entry.block
+    ));
+
+    // merge() has set it before it records the block, for every mode.
+    let old = conf.old();
+    let autocompress = Set {
+        value: conf.own.autocompress == 1,
+        origin: entry.autocompress,
+    };
+    for (before, name, set) in [
+        (",\"switches\":{", "autocompress", Some(autocompress)),
+        (",", "gzip", Some(old.gzip.on)),
+        // Another module has the directives of these, and `old` says nothing of them.
+        (
+            ",",
+            "brotli",
+            (!old.brotli.elsewhere).then_some(old.brotli.on),
+        ),
+        (",", "zstd", (!old.zstd.elsewhere).then_some(old.zstd.on)),
+    ] {
+        out.push_str(&format!("{before}\"{name}\":"));
+        match set {
+            Some(Set { value, origin }) => {
+                let value = if value { "on" } else { "off" };
+                out.push_str(&format!("[\"{value}\",\"{}\"]", word(origin)));
+            }
+            None => out.push_str("null"),
+        }
+    }
+
+    let codings = entry.codings.as_slice().iter().map(|coding| coding.name());
+    let codings: Vec<String> = entry
+        .codings
+        .dcz
+        .then_some("dcz")
+        .into_iter()
+        .chain(codings)
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    let from = if conf.mode == Mode::On {
+        format!("\"{}\"", word(entry.codings_from))
+    } else {
+        "null".to_owned()
+    };
+    let excluded: Vec<String> = NAMES
+        .iter()
+        .zip(entry.excluded)
+        .filter_map(|(name, why)| why.map(|why| format!("\"{name}\":\"{why}\"")))
+        .collect();
+    out.push_str(&format!(
+        "}},\"codings\":[{}],\"codings_from\":{from},\"excluded\":{{{}}}}}\n",
+        codings.join(","),
+        excluded.join(","),
+    ));
+}

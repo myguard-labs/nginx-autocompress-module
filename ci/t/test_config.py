@@ -1,11 +1,16 @@
-"""How nginx's gzip directives reach this module: defaults, inheritance, override."""
+"""How nginx's gzip directives reach this module: defaults, inheritance, override. And what
+AUTOCOMPRESS_REPORT=1 with "nginx -t" says of the result."""
 
+import json
+import os
 import random
 import re
+import subprocess
 import unittest
 
 from harness import (
     GZIP,
+    NGINX_BIN,
     Nginx,
     Response,
     connect,
@@ -199,6 +204,241 @@ class Config(unittest.TestCase):
             outer="gzip on; gzip_comp_level 5; gzip_buffers 3 2k;",
         )
         self.check("/s", 3, 20, (), (4, 8192))
+
+
+CODINGS = ["zstd", "br", "gzip", "deflate"]
+SWITCHES = ("autocompress", "gzip", "brotli", "zstd")
+
+
+def records(table):
+    """What a report must say, from one line for each block. A `*` is every coding, and
+    a `-` nothing, or for a switch that there is no directive."""
+
+    def record(location, block, mode, *rest):
+        *switches, codings, codings_from, excluded = rest
+        every = ",".join(CODINGS)
+        reasons = excluded.replace("*", f"dcz,{every}")
+        return {
+            "location": None if location == "-" else location,
+            "match": None if location == "-" else "prefix",
+            "block": block,
+            "mode": mode,
+            "switches": {
+                name: ["off", "default"] if switch == "-" else switch.split(":")
+                for name, switch in zip(SWITCHES, switches, strict=True)
+            },
+            "codings": [] if codings == "-" else codings.replace("*", every).split(","),
+            "codings_from": None if codings_from == "-" else codings_from,
+            "excluded": {
+                name: why
+                for names, _, why in (group.partition("=") for group in reasons.split(";"))
+                for name in names.split(",")
+            },
+        }
+
+    return [record(*line.split()) for line in table.strip().splitlines()]
+
+
+class Report(unittest.TestCase):
+    """AUTOCOMPRESS_REPORT=1 nginx -t."""
+
+    def setUp(self):
+        self.root = web_root({"page.html": PAGE}, self.addCleanup)
+
+    def start(self, server, outer=""):
+        self.nginx = Nginx(server, self.root, self.addCleanup, outer=outer)
+        self.config = self.nginx.work / "nginx.conf"
+
+    def run_nginx(self, *arguments, report="1", stdout=subprocess.PIPE):
+        """What nginx prints for the configuration of the running one."""
+        # What ci/run.sh knows as NGINX is a list of sockets for nginx.
+        env = {
+            name: value
+            for name, value in os.environ.items()
+            if name not in ("NGINX", "AUTOCOMPRESS_REPORT")
+        }
+        if report is not None:
+            env["AUTOCOMPRESS_REPORT"] = report
+        work = self.nginx.work
+        return subprocess.run(
+            [NGINX_BIN, *arguments, "-p", work, "-c", self.config, "-e", "stderr"],
+            env=env,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    def report(self):
+        """The records, each without what is the same in all of them."""
+        result = self.run_nginx("-t")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_nginx("-t").stdout, result.stdout)
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        lines = self.config.read_text().splitlines()
+        for record in records:
+            self.assertEqual(record.pop("report"), 1)
+            file, _, line = record.pop("at").rpartition(":")
+            self.assertEqual(file, str(self.config))
+            self.assertIn("server {", lines[int(line) - 1])
+        return records
+
+    def coded(self, host, path, coding):
+        """The coding of the response for a client that takes only this one, or None."""
+        headers = {"Host": host, "Accept-Encoding": coding}
+        response = fetch(self.nginx.port, path, headers)
+        self.assertEqual(response.status, 200, path)
+        return response.headers.get("content-encoding")
+
+    def check(self, table, arguments=None):
+        """Compares the records with the literal ones, and each with real responses.
+        `arguments` has what makes an "if" block hold, by location."""
+        found, wanted = self.report(), records(table)
+        for record in found:
+            self.assertEqual(record.pop("server"), "tested")
+        self.assertEqual([r["location"] for r in found], [r["location"] for r in wanted])
+        for record, expected in zip(found, wanted, strict=True):
+            location, block = expected["location"], expected["block"]
+            with self.subTest(location=location, block=block):
+                self.assertEqual(record, expected)
+                path = f"{location or '/'}page.html"
+                if block == "if":
+                    path += arguments[location]
+                for coding in CODINGS:
+                    response = fetch(self.nginx.port, path, {"Accept-Encoding": coding})
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(
+                        response.headers.get("content-encoding"),
+                        coding if coding in record["codings"] else None,
+                        coding,
+                    )
+
+    def test_automatic(self):
+        """Every reason that a site can write, inherited, overridden and set back."""
+        alias = f"alias {self.root}/;"
+        self.start(
+            f"""
+            server_name tested other.example;
+            autocompress on;
+            location /gzip/ {{
+                {alias} gzip off;
+                location /gzip/in/ {{ {alias} }}
+                location /gzip/on/ {{ {alias} autocompress on; }}
+            }}
+            location /br/ {{ {alias} brotli off; }}
+            location /off/ {{ {alias} autocompress off; if ($arg_on) {{ autocompress on; }} }}
+            location /some/ {{
+                {alias} autocompress_codings all -zstd;
+                location /some/in/ {{ {alias} zstd off; }}
+            }}
+            """
+        )
+        self.check(
+            """
+            -         server   automatic on:here  -         -        -        *                 default dcz=no-dictionary
+            /gzip/    location off       on:above off:here  -        -        -                 -       *=gzip-off
+            /gzip/in/ location off       on:above off:above -        -        -                 -       *=gzip-off
+            /gzip/on/ location automatic on:here  off:above -        -        *                 default dcz=no-dictionary
+            /br/      location automatic on:above -         off:here -        zstd,gzip,deflate default dcz=no-dictionary;br=brotli-off
+            /off/     location off       off:here -         -        -        -                 -       *=not-enabled
+            /off/     if       automatic on:here  -         -        -        *                 default dcz=no-dictionary
+            /some/    location automatic on:above -         -        -        br,gzip,deflate   here    dcz=no-dictionary;zstd=not-listed
+            /some/in/ location automatic on:above -         -        off:here br,gzip,deflate   above   dcz,zstd=zstd-off
+            """,
+            {"/off/": "?on=1"},
+        )
+
+    def test_old_directives(self):
+        alias = f"alias {self.root}/;"
+        self.start(
+            f"""
+            server_name tested;
+            brotli on;
+            location /gzip/ {{ {alias} brotli off; }}
+            location /both/ {{ {alias} gzip off; zstd on; }}
+            location /none/ {{ {alias} gzip off; brotli off; }}
+            """,
+            outer="gzip on;",
+        )
+        self.check(
+            """
+            -      server   legacy - on:above on:here  -       br,gzip - dcz,zstd,deflate=not-enabled
+            /gzip/ location gzip   - on:above off:here -       gzip    - dcz,zstd,br,deflate=not-enabled
+            /both/ location legacy - off:here on:above on:here zstd,br - dcz=no-dictionary;gzip,deflate=not-enabled
+            /none/ location off    - off:here off:here -       -       - *=not-enabled
+            """
+        )
+
+    def test_places(self):
+        """Each kind of location and block, in the order of the file."""
+        self.start(
+            r"""
+            if ($arg_x) { set $y 1; }
+            location / {
+                location /in { limit_except GET { deny all; } if ($arg_z) { gzip on; } }
+            }
+            location = /exact { }
+            location ^~ /first { }
+            location ~ \.php$ { }
+            location ~* "a\"b|$" { }
+            location @name { }
+            """,
+            outer=f"server {{ listen unix:{self.root}/socket; server_name one two; }}",
+        )
+        self.assertEqual(
+            [
+                tuple(r[key] for key in ("server", "block", "match", "location"))
+                for r in self.report()
+            ],
+            [
+                ("one", "server", None, None),
+                ("", "server", None, None),
+                ("", "if", None, None),
+                ("", "location", "prefix", "/"),
+                ("", "location", "prefix", "/in"),
+                ("", "limit_except", "prefix", "/in"),
+                ("", "if", "prefix", "/in"),
+                ("", "location", "exact", "/exact"),
+                ("", "location", "no-regex", "/first"),
+                ("", "location", "regex", r"\.php$"),
+                ("", "location", "regex", 'a"b|$'),
+                ("", "location", "named", "@name"),
+            ],
+        )
+
+    def test_only_when_asked(self):
+        """Without the variable, nginx prints what it always did."""
+        self.start("autocompress on;")
+        asked = self.run_nginx("-t")
+        self.assertEqual(len(asked.stdout.splitlines()), 1)
+        for value in (None, "", "0"):
+            with self.subTest(value):
+                result = self.run_nginx("-t", report=value)
+                self.assertEqual((result.returncode, result.stdout), (0, ""))
+                self.assertEqual(result.stderr, asked.stderr)
+
+    def test_refused_configuration(self):
+        """The report is of a configuration that nginx takes, or there is none. The errors are
+        one of the parser, one of a merge and one after all merges."""
+        self.start("autocompress on;")
+        good = self.config.read_text()
+        for wrong in (
+            "server { listen 127.0.0.1:1; autocompress maybe; }",
+            "server { listen 127.0.0.1:1; proxy_busy_buffers_size 1m; }",
+            "server { listen 127.0.0.1:1; add_header X $autocompress_no_such; }",
+        ):
+            with self.subTest(wrong):
+                self.config.write_text(good.rstrip().removesuffix("}") + wrong + "\n}\n")
+                result = self.run_nginx("-t")
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("[emerg]", result.stderr)
+
+    def test_failed_write(self):
+        self.start("autocompress on;")
+        with open("/dev/full", "w") as full:
+            result = self.run_nginx("-t", stdout=full)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("autocompress: cannot write the report", result.stderr)
 
 
 if __name__ == "__main__":
