@@ -53,7 +53,9 @@ class CoverageFixture(unittest.TestCase):
         server = Nginx("", root, self.addCleanup, outer="autocompress on;")
         with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
             result = config_test(server.work, server.work / "nginx.conf", "stderr", check=True)
-        for record in map(json.loads, result.stdout.splitlines()):
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([record["block"] for record in records], ["server"])
+        for record in records:
             why = {name for name, reason in record["excluded"].items() if reason == "not-built"}
             self.assertEqual(why, unavailable)
             self.assertFalse(unavailable & set(record["codings"]))

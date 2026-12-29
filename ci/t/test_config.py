@@ -639,6 +639,17 @@ class Report(unittest.TestCase):
             ],
         )
 
+    def test_names_that_begin_with_a_dollar(self):
+        """A regular expression, and a variable where nginx has such locations: there, a
+        request that sets it gets this location."""
+        self.start("location ~ $arg_v { } location $arg_v { return 204; }")
+        status = fetch(self.nginx.port, "/page.html?v=1").status
+        self.assertIn(status, (200, 204))
+        self.assertEqual(
+            [(r["match"], r["location"]) for r in self.report()[1:]],
+            [("regex", "$arg_v"), ("variable" if status == 204 else "prefix", "$arg_v")],
+        )
+
     def test_only_when_asked(self):
         """Without the variable, nginx prints what it always did."""
         self.start("autocompress on;")

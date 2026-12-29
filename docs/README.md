@@ -600,7 +600,7 @@ paths as written. A location name can hold a token or another secret; check the 
 | `block` | `server`, `location`, `if` or `limit_except`. |
 | `mode` | `off`, `gzip` (only gzip is on), `legacy` (the old Brotli or zstd settings) or `automatic`. |
 | `switches` | For `autocompress`, `gzip`, `brotli` and `zstd`: `["on" or "off", origin]`, where the origin is `here`, `above` or `default`. `null` if another module has the directive. |
-| `codings` | What a response can have here, `dcz` first, then in order of preference. |
+| `codings` | The codings that this module can give a response here while it is sent, `dcz` first, then in order of preference. Not those of a standalone filter, which is `active` in `filters`, nor those of ready-made files, see `static`. |
 | `codings_from` | Origin of `autocompress_codings` in automatic mode, else `null`. |
 | `excluded` | For each coding that is not in `codings`, one reason: `gzip-off`, `brotli-off`, `zstd-off`, `not-built`, `other-module`, `not-listed`, `no-dictionary` or `not-enabled`. |
 | `static` | `gzip`, `br` and `zstd` say `off`, `on` or `always`; `dictionary_bypass` is `true` or `false`. |

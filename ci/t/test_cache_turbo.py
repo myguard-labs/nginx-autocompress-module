@@ -430,6 +430,7 @@ class CacheTurbo(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
             result = config_test(nginx.work, nginx.work / "nginx.conf", "stderr", check=True)
         records = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertIn("/pages/", [record["location"] for record in records])
         for record in records:
             with self.subTest(record["location"]):
                 self.assertEqual(record["mode"], "automatic")

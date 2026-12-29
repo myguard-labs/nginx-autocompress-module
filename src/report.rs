@@ -29,6 +29,11 @@ use crate::legacy::{self, Settings};
 use crate::static_files::ngx_http_autocompress_static_module as STATIC_MODULE;
 use crate::{Codings, Directives, LocConf, Mode, UNSET_LIST, built_in, current_conf};
 
+unsafe extern "C" {
+    /// In src/request.c.
+    fn autocompress_regex_location(conf: *const ngx_http_core_loc_conf_t) -> ngx_uint_t;
+}
+
 /// The environment variable. Empty and `0` are no.
 const VARIABLE: &str = "AUTOCOMPRESS_REPORT";
 
@@ -105,7 +110,7 @@ const FILTERS: [(&str, &str, &str); 3] = [
     ("zstd", "ngx_http_zstd_filter_module", "zstd"),
 ];
 
-/// All codings that a response can have.
+/// All codings that this module can give a response while it is sent.
 const NAMES: [&str; 5] = ["dcz", "zstd", "br", "gzip", "deflate"];
 
 /// A location in nginx's list of them.
@@ -176,11 +181,10 @@ const _: () = {
 /// which are those of the list, one is null.
 ///
 /// # Safety
-/// The other must be live.
+/// The other must be live, and so must `conf`.
 unsafe fn matching<T: Listed>(
     exact: *const T,
     inclusive: *const T,
-    name: &[u8],
     conf: *const ngx_http_core_loc_conf_t,
 ) -> Option<&'static str> {
     // SAFETY: see above.
@@ -193,6 +197,8 @@ unsafe fn matching<T: Listed>(
     if !ptr::eq(listed.conf(), conf) {
         return None;
     }
+    // SAFETY: see above.
+    let regex = || unsafe { autocompress_regex_location(conf) } != 0;
     Some(if listed.named() {
         "named"
     } else if listed.exact() {
@@ -201,18 +207,10 @@ unsafe fn matching<T: Listed>(
         "no-regex"
     } else if prefix {
         "prefix"
-    } else if is_variable(name) {
-        "variable"
-    } else {
+    } else if regex() {
         "regex"
-    })
-}
-
-/// Whether this is nginx's `location $variable`, and not a regular expression: as one, it
-/// would match nothing. The fields that tell them apart are not in every nginx.
-fn is_variable(name: &[u8]) -> bool {
-    name.strip_prefix(b"$").is_some_and(|name| {
-        !name.is_empty() && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    } else {
+        "variable"
     })
 }
 
@@ -235,9 +233,8 @@ unsafe fn places(
         let mut entry: *const ngx_queue_t = (*head).next;
         while entry != head {
             let listed = &*entry.cast::<ngx_http_location_queue_t>();
-            let name = *listed.name;
-            if let Some(matching) = matching(listed.exact, listed.inclusive, name.as_bytes(), conf)
-            {
+            if let Some(matching) = matching(listed.exact, listed.inclusive, conf) {
+                let name = *listed.name;
                 places.push(Place { name, matching });
             }
             entry = (*entry).next;
@@ -445,7 +442,7 @@ unsafe fn entries<'a>(list: *const Entry) -> impl Iterator<Item = &'a Entry> {
     })
 }
 
-/// What a response can have here, as far as the configuration says.
+/// What this module can give a response here, as far as the configuration says.
 fn codings(conf: &LocConf, old: &Settings, recognized: [bool; 2]) -> Codings {
     let mut codings = match conf.mode {
         Mode::Off => Codings::NONE,
