@@ -495,6 +495,11 @@ class Memory(Case):
         self.given_back(start)
         self.assertEqual(self.get("/on/large.html", self.ZSTD, body=self.LARGE), "zstd")
 
+    def test_gzip_of_a_body_that_is_all_here(self):
+        # A file is all here at the first call, so the level is chosen there.
+        facts = self.facts("/on/page.html")
+        self.assertEqual((facts["coding"], facts["level"]), ("gzip", "3"))
+
     def test_gzip_on_counts_but_is_never_refused(self):
         """About 340 KiB each, so 12 of them fit."""
         held = [self.hold("/gzip/large.html", GZIP) for _ in range(13)]
