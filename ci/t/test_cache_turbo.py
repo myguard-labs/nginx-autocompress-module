@@ -59,7 +59,7 @@ class CacheTurbo(unittest.TestCase):
             body = PAGE + b"version %d\n" % self.version
         request.reply(body, headers)
 
-    def combined(self, order, cache_config="", compression_config="", *, outer=""):
+    def combined(self, order, cache_config="", compression_config="", *, valid="60s", outer=""):
         proxy = f"proxy_pass http://127.0.0.1:{self.upstream.port}/page/;"
         http = f"""
             autocompress on;
@@ -67,7 +67,7 @@ class CacheTurbo(unittest.TestCase):
             {compression_config}
             location /pages/ {{
                 cache_turbo pages;
-                cache_turbo_valid 60s;
+                cache_turbo_valid {valid};
                 cache_turbo_bypass $http_authorization;
                 cache_turbo_no_store $http_authorization;
                 {cache_config}
@@ -160,7 +160,9 @@ class CacheTurbo(unittest.TestCase):
                         headers = self.coded_request(coding)
                         miss = fetch(nginx.port, path, headers)
                         self.coded(miss, coding)
-                        self.assertEqual(miss.headers.get("x-cache"), "MISS")
+                        # Cache Turbo marks only what it serves from the cache.
+                        self.assertNotIn("x-cache", miss.headers)
+                        self.assertEqual(self.requests[f"/page/first-{coding}"], 1)
                         hit = fetch(nginx.port, path, headers)
                         self.coded(hit, coding)
                         self.assertEqual(hit.headers.get("x-cache"), "HIT")
@@ -173,12 +175,11 @@ class CacheTurbo(unittest.TestCase):
                 self.assertEqual(self.requests["/page/first-gzip"], 1)
 
     def test_expired_object_is_refilled_from_the_origin_once(self):
-        cache_config = "cache_turbo_valid 2s; cache_turbo_stale_mult 1;"
         for order in load_orders():
             with self.subTest(order=order):
                 self.requests.clear()
                 self.version = 0
-                nginx = self.combined(order, cache_config)
+                nginx = self.combined(order, "cache_turbo_stale_mult 1;", valid="2s")
                 headers = {"X-Test-Response": "versioned"}
                 first = PAGE + b"version 1\n"
                 for _ in range(2):
@@ -204,10 +205,25 @@ class CacheTurbo(unittest.TestCase):
             with self.subTest(order=order):
                 self.requests.clear()
                 nginx = self.combined(order)
-                for accept in ("gzip", "br, gzip", "zstd, gzip", "gzip"):
-                    with self.subTest(accept=accept):
-                        headers = {"Accept-Encoding": accept, "X-Test-Response": "encoded"}
-                        response = fetch(nginx.port, "/pages/upstream", headers)
+                # None: no Accept-Encoding at all. "unasked" is first requested without gzip.
+                for path, accept in (
+                    ("upstream", "gzip"),
+                    ("upstream", "br, gzip"),
+                    ("upstream", "zstd, gzip"),
+                    ("upstream", "gzip"),
+                    ("upstream", "br"),
+                    ("upstream", "identity"),
+                    ("upstream", None),
+                    ("unasked", "identity"),
+                    ("unasked", "identity"),
+                    ("unasked-none", None),
+                    ("unasked-none", "gzip"),
+                ):
+                    with self.subTest(path=path, accept=accept):
+                        headers = {"X-Test-Response": "encoded"}
+                        if accept is not None:
+                            headers["Accept-Encoding"] = accept
+                        response = fetch(nginx.port, f"/pages/{path}", headers)
                         self.assertEqual(response.status, 200)
                         head = response.raw.partition(b"\r\n\r\n")[0].lower()
                         self.assertEqual(head.count(b"\r\ncontent-encoding:"), 1)
@@ -220,11 +236,13 @@ class CacheTurbo(unittest.TestCase):
         order = (MODULE_SO, os.environ["CACHE_TURBO_MISORDERED_SO"])
         nginx = self.combined(order)
         miss = fetch(nginx.port, "/pages/misordered", GZIP)
-        self.assertEqual(miss.headers.get("x-cache"), "MISS")
+        self.assertNotIn("x-cache", miss.headers)
+        self.assertEqual(self.requests["/page/misordered"], 1)
         self.identity(miss, PAGE)
         hit = fetch(nginx.port, "/pages/misordered", GZIP)
         self.assertEqual(hit.headers.get("x-cache"), "HIT")
         self.gzip_page(hit)
+        self.assertEqual(self.requests["/page/misordered"], 1)
 
     def test_public_private_and_reload_in_both_load_orders(self):
         for order in load_orders():
