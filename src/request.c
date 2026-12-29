@@ -23,6 +23,20 @@ uint64_t autocompress_cpu_time(void) {
 
 ngx_uint_t autocompress_header_only(ngx_http_request_t *r) { return r->header_only; }
 
+/* Whether a location that is compared last is a regular expression, and not nginx's
+ * "location $variable". Not every nginx has the second, and Angie has only the first. */
+ngx_uint_t autocompress_regex_location(const ngx_http_core_loc_conf_t *conf) {
+#ifdef ANGIE_VERSION
+    (void)conf;
+    return 1;
+#elif (NGX_PCRE)
+    return conf->regex != NULL;
+#else
+    (void)conf;
+    return 0;
+#endif
+}
+
 /* Optional per-cycle handshake. Read the producer into a stack value so an
  * early indexed variable read, a reload or an absent module needs no state. */
 static ngx_int_t cache_turbo_variable(ngx_http_request_t *r, const ngx_str_t name,
@@ -455,3 +469,39 @@ ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer) {
 
 /* Whether that event is still to come. */
 ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->write->posted; }
+
+/*
+ * Whether the upstream of the request has sent this header, now or when nginx cached the
+ * response. nginx copies the header lines, not the name and the value that they point to. The
+ * value alone proves nothing: another module can use that of any header for its own.
+ */
+ngx_uint_t autocompress_from_upstream(ngx_http_request_t *r, const ngx_table_elt_t *header) {
+    if (r->upstream == NULL || header->value.data == NULL) {
+        return 0;
+    }
+    const ngx_list_part_t *part = &r->upstream->headers_in.headers.part;
+    for (; part != NULL; part = part->next) {
+        const ngx_table_elt_t *headers = part->elts;
+        for (ngx_uint_t i = 0; i < part->nelts; i++) {
+            if (headers[i].key.data == header->key.data &&
+                headers[i].value.data == header->value.data) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Puts a filter before those for the headers of a 103, and returns the next one. nginx has
+ * them since 1.29.0. */
+ngx_http_output_header_filter_pt autocompress_install_early_hints(
+    ngx_http_output_header_filter_pt filter) {
+#if (nginx_version >= 1029000)
+    ngx_http_output_header_filter_pt next = ngx_http_top_early_hints_filter;
+    ngx_http_top_early_hints_filter = filter;
+    return next;
+#else
+    (void)filter;
+    return NULL;
+#endif
+}

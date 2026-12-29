@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Build the pinned zstd and brotli filters as dynamic modules for the test nginx, for
-# the coexistence tests. Needs ci/tools/build-nginx.sh first, and libzstd-dev for zstd.
+# the coexistence tests, with the static modules that come with them. Needs ci/tools/build-nginx.sh first, and libzstd-dev for zstd.
 #
-#   ci/tools/build-filter.sh zstd|brotli|cache-turbo|incompatible|incompatible-order...
+#   ci/tools/build-filter.sh zstd|brotli|cache-turbo|cache-turbo-misordered|incompatible|incompatible-order...
+#
+# cache-turbo-misordered is a negative control: Cache Turbo placed below AutoCompress.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
@@ -31,10 +33,19 @@ build_filter() (
     name="$1"
     fixture=""
     so="ngx_http_${name}_filter_module.so"
+    static=""
     case "$name" in
-        zstd) commits="$ZSTD_COMMIT" ;;
-        brotli) commits="$BROTLI_COMMIT $BROTLI_LIB_COMMIT" ;;
-        cache-turbo) commits="$CACHE_TURBO_COMMIT"; so=ngx_http_cache_turbo_module.so ;;
+        zstd) commits="$ZSTD_COMMIT"; static=ngx_http_zstd_static_module.so ;;
+        brotli)
+            commits="$BROTLI_COMMIT $BROTLI_LIB_COMMIT"
+            static=ngx_http_brotli_static_module.so
+            ;;
+        cache-turbo|cache-turbo-misordered)
+            commits="$CACHE_TURBO_COMMIT"; so=ngx_http_cache_turbo_module.so
+            # This script rewrites the misordered source, so it is an input of that build.
+            [ "$name" = cache-turbo ] ||
+                commits="$commits $(sha256sum <"$ROOT/ci/tools/build-filter.sh")"
+            ;;
         incompatible|incompatible-order)
             fixture="$ROOT/ci/fixtures/incompatible-zstd${name#incompatible}"
             commits="$(sha256sum "$fixture"/*)"
@@ -56,9 +67,9 @@ build_filter() (
         args+=("--with-cc-opt=${cc_opt:+$cc_opt }-DZSTD_STATIC_LINKING_ONLY")
     fi
     stamp="$commits $sha ${args[*]}"
-    if [ -f "$module" ] && built "$work" "$stamp"; then exit 0; fi
+    if [ -f "$module" ] && [ -f "$work/${static:-$so}" ] && built "$work" "$stamp"; then exit 0; fi
     # A failed build leaves no module, not even an older one.
-    rm -f "$module" "$work/.stamp"
+    rm -f "$module" "$work/${static:-$so}" "$work/.stamp"
 
     # Every build starts in a new directory, and in a tree of its own: configuring
     # the test nginx's tree would change it.
@@ -76,8 +87,17 @@ build_filter() (
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON >"$build/cmake.log"
         cmake --build "$lib/out" --parallel "$CARGO_BUILD_JOBS" --target brotlienc \
             >>"$build/cmake.log"
-    elif [ "$name" = cache-turbo ]; then
+    elif [[ $name == cache-turbo* ]]; then
         fetch "$CACHE_TURBO_REPO" "$CACHE_TURBO_COMMIT" "$build/src"
+        if [ "$name" = cache-turbo-misordered ]; then
+            # shellcheck disable=SC2016 # the variable is for nginx configure
+            sed -i 's|^\( *\)\. auto/module$|\1ngx_module_order="$ngx_module_name ngx_http_autocompress_filter_module"\n&|' \
+                "$build/src/config"
+            # shellcheck disable=SC2016 # the same literal line
+            grep -qF 'ngx_module_order="$ngx_module_name ngx_http_autocompress_filter_module"' \
+                "$build/src/config" ||
+                { echo "error: Cache Turbo config has no auto/module line" >&2; exit 1; }
+        fi
     else
         cp -R "$fixture" "$build/src"
     fi
@@ -89,10 +109,11 @@ build_filter() (
         cp "$build/src/docs/autocompress.md" "$work/autocompress.md"
     fi
     cp "$build/nginx/objs/$so" "$module"
+    [ -z "$static" ] || cp "$build/nginx/objs/$static" "$work/$static"
     echo "$stamp" >"$work/.stamp"
 )
 
-[ "$#" -gt 0 ] || { echo "usage: $0 zstd|brotli|cache-turbo|incompatible|incompatible-order..." >&2; exit 2; }
+[ "$#" -gt 0 ] || { echo "usage: $0 zstd|brotli|cache-turbo|cache-turbo-misordered|incompatible|incompatible-order..." >&2; exit 2; }
 for name in "$@"; do
     build_filter "$name"
 done

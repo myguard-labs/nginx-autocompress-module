@@ -33,6 +33,7 @@ BUILD_INPUTS = (
     "ci/t/compare_verdict.py",
     "ci/t/harness.py",
     "ci/t/malloc_trace.c",
+    "ci/t/pool_faults.c",
     "ci/t/request_test.c",
     "ci/tools/adaptive_corpus.py",
     "ci/tools/build-filter.sh",
