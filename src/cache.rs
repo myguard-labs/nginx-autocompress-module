@@ -83,11 +83,15 @@ impl Share {
         self.0 = bytes;
     }
 
-    /// As `set()`, but false and no change if it asks for more and that does not stay within
-    /// the budget. Idle compressors make room for it, as in `reserve()`.
-    pub fn resize(&mut self, bytes: usize, budget: usize) -> bool {
+    /// Counts for this many bytes, unless it already counts for more. False and no change if
+    /// that does not stay within the budget. Idle compressors make room for it, as in
+    /// `reserve()`.
+    pub fn grow(&mut self, bytes: usize, budget: usize) -> bool {
+        if bytes <= self.0 {
+            return true;
+        }
         let others = in_use() - self.0;
-        if bytes > self.0 && !make_room(others.saturating_add(bytes), budget) {
+        if !make_room(others.saturating_add(bytes), budget) {
             return false;
         }
         self.set(bytes);
@@ -120,7 +124,7 @@ fn make_room(used: usize, budget: usize) -> bool {
 /// compressors if need be.
 pub fn reserve(bytes: usize, budget: usize) -> Option<Share> {
     let mut share = Share::default();
-    share.resize(bytes, budget).then_some(share)
+    share.grow(bytes, budget).then_some(share)
 }
 
 /// A compressor at the start of a body, and whether it was used before. An idle

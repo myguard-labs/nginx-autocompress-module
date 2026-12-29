@@ -17,7 +17,8 @@
 //! What a body can cost:
 //!
 //! - Memory: `most_memory()`, which depends on the window. The start of a body tells the
-//!   window, and one that is too large is refused before there is memory for it.
+//!   window, and one that is too large is refused before there is memory for it. A later part
+//!   of a zstd body can need more than the first, and `step()` asks before it takes that.
 //! - Output: `MAX_OUTPUT` for each step, and `ALLOWANCE` and `RATIO` for all steps together.
 
 #[cfg(feature = "brotli")]
@@ -95,6 +96,8 @@ pub enum Error {
     Window,
     /// It is larger than `ALLOWANCE` and `RATIO` allow.
     TooLarge,
+    /// The caller of `Decoder::step()` did not let it have the memory.
+    NoRoom,
     NoMemory,
 }
 
@@ -107,6 +110,7 @@ impl Error {
             Self::Trailing => "there is data after the body",
             Self::Window => "the body needs too large a window",
             Self::TooLarge => "the body becomes too large",
+            Self::NoRoom => "the body needs more memory than there is room for",
             Self::NoMemory => "no memory for a decoder",
         }
     }
@@ -185,12 +189,19 @@ impl Decoder {
         }
     }
 
-    /// Unpacks `input` into `out`, as far as there is room.
-    pub fn step(&mut self, input: &[u8], out: &mut [u8]) -> Result<Step, Error> {
+    /// Unpacks `input` into `out`, as far as there is room. Before a zstd decoder takes memory
+    /// for the next frame, `may_take` gets the most that `size()` can be then. If it says no,
+    /// nothing is taken, and the error is `NoRoom`. The one for Brotli never asks.
+    pub fn step(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        may_take: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Step, Error> {
         if let Some(error) = self.failed {
             return Err(error);
         }
-        let result = self.unpack(input, out);
+        let result = self.unpack(input, out, may_take);
         match result {
             Ok(step) => self.done = step.state == State::Done,
             Err(error) => self.failed = Some(error),
@@ -198,14 +209,19 @@ impl Decoder {
         result
     }
 
-    fn unpack(&mut self, input: &[u8], out: &mut [u8]) -> Result<Step, Error> {
+    fn unpack(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        may_take: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Step, Error> {
         let room = out.len().min(MAX_OUTPUT);
         let out = &mut out[..room];
         let step = match &mut self.inner {
             #[cfg(feature = "brotli")]
             Inner::Brotli(brotli) => brotli.step(input, out),
             #[cfg(feature = "zstd")]
-            Inner::Zstd(zstd) => zstd.step(input, out),
+            Inner::Zstd(zstd) => zstd.step(input, out, may_take),
         }?;
         self.read += step.read as u64;
         self.written += step.written as u64;

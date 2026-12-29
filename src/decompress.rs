@@ -584,22 +584,16 @@ impl Ctx {
                     Decoder::new(self.format, LARGEST_WINDOW).map_err(|error| self.fail(error))?
                 }
             };
-            let step = decoder
-                .step(input, room)
-                .map_err(|error| self.fail(error))?;
             // A later frame can need more than the first. Many responses that were small when
-            // they began must not grow past the limit together, so this one may end here. The
-            // decoder has the memory already, but only until this returns, and a worker has no
-            // second one that does the same at that moment.
-            if decoder.has_window() && !self.share.resize(decoder.size(), (*loc_conf(r)).memory) {
-                log_line!(
-                    NGX_LOG_ERR,
-                    self.log,
-                    "autocompress: cannot unpack the response: \"autocompress_memory\" has no \
-                     room for a larger window, {} bytes are in use",
-                    cache::in_use()
-                );
-                return Err(Failed);
+            // they began must not grow past the limit together, so this one may end here. What
+            // was reserved at the start stays until the window is known: a frame that is skipped
+            // can come first.
+            let budget = (*loc_conf(r)).memory;
+            let step = decoder
+                .step(input, room, &mut |bytes| self.share.grow(bytes, budget))
+                .map_err(|error| self.fail(error))?;
+            if decoder.has_window() {
+                self.share.set(decoder.size());
             }
             self.decoder = Some(decoder);
             self.again = step.state == State::OutputFull;
@@ -683,12 +677,22 @@ impl Ctx {
     fn fail(&self, error: Error) -> Failed {
         // SAFETY: the log is that of the request pool, which is live.
         unsafe {
-            log_line!(
-                NGX_LOG_ERR,
-                self.log,
-                "autocompress: cannot unpack the response: {}",
-                error.text()
-            );
+            if error == Error::NoRoom {
+                log_line!(
+                    NGX_LOG_ERR,
+                    self.log,
+                    "autocompress: cannot unpack the response: \"autocompress_memory\" has no \
+                     room for a larger window, {} bytes are in use",
+                    cache::in_use()
+                );
+            } else {
+                log_line!(
+                    NGX_LOG_ERR,
+                    self.log,
+                    "autocompress: cannot unpack the response: {}",
+                    error.text()
+                );
+            }
         }
         Failed
     }

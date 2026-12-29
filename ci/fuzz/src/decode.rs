@@ -79,12 +79,35 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     compare(format, packed, &plain, &end);
+    refuse(format, window, packed);
 });
+
+/// Fails if a decoder that may not take memory does so, or goes on without it.
+fn refuse(format: Format, window: u8, packed: &[u8]) {
+    let mut decoder = Decoder::new(format, window).expect("no decoder");
+    let (size, mut asked) = (decoder.size(), false);
+    let result = decoder.step(packed, &mut [0; 64], &mut |_| {
+        asked = true;
+        false
+    });
+    assert_eq!(
+        result == Err(Error::NoRoom),
+        asked,
+        "{format:?}: {result:?}"
+    );
+    assert!(decoder.size() <= size, "{format:?}: {result:?}");
+    if format == Format::Zstd {
+        let written = result.map_or(0, |step| step.written);
+        assert_eq!(written, 0, "output without a frame");
+    }
+}
 
 /// Unpacks a body with these steps, again and again. Without them it goes in at once.
 fn unpack(format: Format, window: u8, packed: &[u8], steps: &[u8]) -> (Vec<u8>, End) {
     let mut decoder = Decoder::new(format, window).expect("no decoder");
     let most = decode::most_memory(format, window);
+    // What it said that it takes.
+    let mut told = decoder.size();
     let (mut plain, mut out) = (Vec::new(), vec![0; MAX_OUTPUT + 1]);
     let (mut rest, mut piece) = (packed, &packed[..0]);
     let mut turn = 0;
@@ -101,13 +124,18 @@ fn unpack(format: Format, window: u8, packed: &[u8], steps: &[u8]) -> (Vec<u8>, 
             (piece, rest) = rest.split_at(length.min(rest.len()));
         }
         let given = piece.len();
-        let step = match decoder.step(piece, &mut out[..room]) {
+        let step = decoder.step(piece, &mut out[..room], &mut |bytes| {
+            told = bytes;
+            true
+        });
+        let step = match step {
             Ok(step) => step,
             Err(error) => {
-                assert_eq!(decoder.step(&[], &mut out), Err(error), "it goes on");
+                let again = decoder.step(&[], &mut out, &mut |_| true);
+                assert_eq!(again, Err(error), "it goes on");
                 assert_eq!(decoder.finish(), Err(error));
                 assert!(
-                    !matches!(error, Error::TooLarge | Error::NoMemory),
+                    !matches!(error, Error::TooLarge | Error::NoMemory | Error::NoRoom),
                     "{error:?} after {} bytes",
                     plain.len()
                 );
@@ -115,7 +143,8 @@ fn unpack(format: Format, window: u8, packed: &[u8], steps: &[u8]) -> (Vec<u8>, 
             }
         };
         assert!(step.written <= room.min(MAX_OUTPUT), "{step:?}");
-        assert!(decoder.size() <= most, "{} of {most}", decoder.size());
+        let size = decoder.size();
+        assert!(size <= told && told <= most, "{size} of {told} of {most}");
         plain.extend_from_slice(&out[..step.written]);
         piece = &piece[step.read..];
         if plain.len() > ENOUGH {

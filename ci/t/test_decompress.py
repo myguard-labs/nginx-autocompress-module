@@ -975,35 +975,42 @@ def around(request):
 # The first frame needs little memory. The next one, of the same five bytes, has a window of
 # 8 MiB. After so many small ones libzstd gives that back.
 LARGE_FRAME = bytes.fromhex("28b52ffd 0068 290000") + b"hello"
-GROWS = [b"small ", b"hello", b"x" * 200, b" end"]
-GROWS_PACKED = [zstd(GROWS[0]), LARGE_FRAME, zstd(b"x") * 200, zstd(GROWS[3])]
+GROWS = (b"small ", b"hello", b"x" * 200, b" end")
+GROWS_PACKED = (zstd(GROWS[0]), LARGE_FRAME, zstd(b"x") * 200, zstd(GROWS[3]))
+# One that a decoder skips, with three bytes in it.
+SKIPPED_FRAME = bytes.fromhex("5a2a4d18 03000000 010203")
 
 
 class Growing:
-    """/growing/<number>: a client, and the upstream that sends it GROWS part by part."""
+    """/growing/<number>: a client, and the upstream that sends it GROWS part by part, or these
+    other parts: what is in them, and how they come."""
 
     every = []
 
-    def __init__(self, port):
-        self.turn, self.raw, self.parts = threading.Semaphore(0), b"", iter(GROWS)
+    def __init__(self, port, plain=GROWS, frames=GROWS_PACKED):
+        self.turn, self.sent = threading.Semaphore(0), threading.Semaphore(0)
+        self.raw, self.parts, self.frames = b"", iter(plain), frames
         self.every.append(self)
         self.sock = connect(port, f"/growing/{len(self.every) - 1}")
 
     @classmethod
     def answer(cls, request):
-        turn = cls.every[int(request.argument)].turn
+        client = cls.every[int(request.argument)]
         request.start(headers=headers_of("zstd", Transfer_Encoding="chunked"))
-        for part in GROWS_PACKED:
-            if not turn.acquire(timeout=20):
+        for part in client.frames:
+            if not client.turn.acquire(timeout=20):
                 request.close_connection = True
                 return
             request.chunk(part)
+            client.sent.release()
         request.chunk(b"")
 
     def go_on(self):
         """Whether the next part came."""
         part = next(self.parts)
         self.turn.release()
+        if not self.sent.acquire(timeout=20):
+            return False
         while part not in self.raw:
             data = self.sock.recv(1 << 16)
             if not data:
@@ -1209,6 +1216,15 @@ class Memory(Case):
                     self.assertTrue(three.go_on())
                 self.expect_plain(three.end(), b"".join(GROWS))
                 self.assertEqual(self.in_use(), nothing_else)
+
+    def test_a_skipped_frame_first(self):
+        """It has no window, so this body still counts for the largest one. Without that, the
+        next response could take the room that the first real frame needs."""
+        one = Growing(self.nginx.port, (b"", b"hello"), (SKIPPED_FRAME, LARGE_FRAME))
+        self.assertTrue(one.go_on())
+        self.expect_packed(self.get("/packed/zstd"), "zstd")
+        self.assertTrue(one.go_on())
+        self.expect_plain(one.end(), b"hello")
 
     def test_the_memory_comes_back(self):
         """16 MiB is not enough for two that have not begun."""

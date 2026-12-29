@@ -526,10 +526,22 @@ fn packer(format: Format, level: i32, window: u8) -> Kind {
 /// after every step.
 fn unpack(packed: &[u8], format: Format, piece: usize) -> Result<Vec<u8>, Error> {
     let mut decoder = watch(|| Decoder::new(format, LARGEST_WINDOW))?;
+    // What it said that it takes.
+    let mut told = decoder.size();
     let (mut plain, mut out) = (Vec::new(), vec![0; PIECE]);
     for mut piece in packed.chunks(piece) {
         loop {
-            let step = watch(|| decoder.step(piece, &mut out))?;
+            let step = watch(|| {
+                decoder.step(piece, &mut out, &mut |bytes| {
+                    let now = SEEN.get().now as usize;
+                    assert!(
+                        now <= told + 16 * 1024,
+                        "{format:?}: {now} bytes, not {told}"
+                    );
+                    told = bytes;
+                    true
+                })
+            })?;
             plain.extend_from_slice(&out[..step.written]);
             piece = &piece[step.read..];
             let (size, now) = (decoder.size(), SEEN.get().now as usize);
@@ -538,6 +550,7 @@ fn unpack(packed: &[u8], format: Format, piece: usize) -> Result<Vec<u8>, Error>
                 now <= size + 16 * 1024,
                 "{format:?}: {now} bytes, not {size}"
             );
+            assert!(size <= told, "{format:?}: {size} bytes, but it said {told}");
             if step.state != State::OutputFull {
                 break;
             }
@@ -591,6 +604,21 @@ fn a_refused_window_takes_no_memory() {
         println!("{format:?}: {peak} bytes");
         assert!(peak < 200 * 1024, "{format:?}: {peak} bytes");
     }
+}
+
+/// Fails if a frame gets memory although the caller says that there is no room for it.
+#[test]
+fn a_frame_without_room_takes_no_memory() {
+    let plain = text(100_000);
+    let mut encoder = Encoder::new(zstd(3, 22)).unwrap();
+    let packed = compress(&mut encoder, &plain, PIECE).unwrap();
+    drop(encoder);
+    start(None);
+    let mut decoder = watch(|| Decoder::new(Format::Zstd, LARGEST_WINDOW)).unwrap();
+    let before = SEEN.get().peak;
+    let result = watch(|| decoder.step(&packed, &mut [0; 100], &mut |_| false));
+    assert_eq!(result, Err(Error::NoRoom));
+    assert_eq!(SEEN.get().peak, before);
 }
 
 /// Refuses each request of a decoder in turn: that is an error, not a panic or a body.

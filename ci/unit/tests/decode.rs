@@ -35,11 +35,11 @@ fn unpack_with<'a>(
     let (mut plain, mut out) = (Vec::new(), vec![0; room]);
     for mut piece in pieces {
         loop {
-            let step = match decoder.step(piece, &mut out) {
+            let step = match decoder.step(piece, &mut out, &mut |_| true) {
                 Ok(step) => step,
                 Err(error) => {
                     // Nothing brings it back, and it is never a whole body.
-                    assert_eq!(decoder.step(&[], &mut out), Err(error));
+                    assert_eq!(decoder.step(&[], &mut out, &mut |_| true), Err(error));
                     assert_eq!(decoder.finish(), Err(error));
                     return (plain, Err(error));
                 }
@@ -195,11 +195,15 @@ fn the_size_stays_once_the_window_is_known() {
         let packed = pack(format, 5, 16, &plain);
         let mut decoder = Decoder::new(format, LARGEST_WINDOW).expect("no decoder");
         let mut out = vec![0; MAX_OUTPUT];
-        decoder.step(&[], &mut out).expect("nothing yet");
+        decoder
+            .step(&[], &mut out, &mut |_| true)
+            .expect("nothing yet");
         assert!(!decoder.has_window(), "{format:?} without a byte");
         let (mut known, mut written) = (None, 0);
         for piece in packed.chunks(1) {
-            let step = decoder.step(piece, &mut out).expect("a good body");
+            let step = decoder
+                .step(piece, &mut out, &mut |_| true)
+                .expect("a good body");
             assert_eq!(step.read, 1);
             written += step.written;
             if decoder.has_window() {
@@ -228,15 +232,21 @@ fn a_buffer_without_room_changes_nothing() {
         // More often than libzstd accepts a call that does nothing.
         let mut read = 0;
         for _ in 0..40 {
-            let step = decoder.step(&packed[read..], &mut []).expect("no room");
+            let step = decoder
+                .step(&packed[read..], &mut [], &mut |_| true)
+                .expect("no room");
             assert_eq!((step.written, step.state), (0, State::OutputFull));
             read += step.read;
         }
-        let step = decoder.step(&packed[read..], &mut out).expect("room");
+        let step = decoder
+            .step(&packed[read..], &mut out, &mut |_| true)
+            .expect("room");
         assert!(out[..step.written] == plain, "{format:?}: {step:?}");
         assert_eq!(step.state, State::Done);
         for _ in 0..40 {
-            let step = decoder.step(&[], &mut out).expect("nothing more");
+            let step = decoder
+                .step(&[], &mut out, &mut |_| true)
+                .expect("nothing more");
             assert_eq!((step.written, step.state), (0, State::Done));
         }
     }
@@ -372,7 +382,7 @@ fn check_bomb(format: Format, packed: &[u8]) {
     let mut out = vec![0; 1 << 20];
     let (mut read, mut written) = (0, 0);
     let error = loop {
-        match decoder.step(&packed[read..], &mut out) {
+        match decoder.step(&packed[read..], &mut out, &mut |_| true) {
             Ok(step) => {
                 assert!(step.written <= MAX_OUTPUT, "{step:?}");
                 assert_ne!(step.state, State::Done, "{written} bytes were allowed");
@@ -432,7 +442,9 @@ mod brotli {
             let mut decoder = Decoder::new(Format::Brotli, LARGEST_WINDOW).expect("no decoder");
             let most = decode::most_memory(Format::Brotli, LARGEST_WINDOW);
             assert_eq!(decoder.size(), most);
-            decoder.step(&packed[..1], &mut [0; 9]).expect("damaged");
+            decoder
+                .step(&packed[..1], &mut [0; 9], &mut |_| true)
+                .expect("damaged");
             let right = decode::most_memory(Format::Brotli, window);
             assert_eq!(decoder.size(), right, "window {window}");
         }
@@ -485,6 +497,121 @@ mod zstd {
         // The second frame has the same limit.
         let two = [pack(Format::Zstd, 3, 19, b"text"), frame(9 << 20)].concat();
         assert_eq!(both(&two).1, Err(Error::Window));
+    }
+
+    /// Gives this to the decoder in two parts. The answer to its questions is `yes`. Returns
+    /// those, and what became of the second part.
+    fn ask(
+        decoder: &mut Decoder,
+        parts: (&[u8], &[u8]),
+        yes: bool,
+    ) -> (Vec<usize>, Result<State, Error>) {
+        let mut asked = Vec::new();
+        let mut may_take = |bytes| {
+            asked.push(bytes);
+            yes
+        };
+        let mut out = [0; 4096];
+        let step = decoder.step(parts.0, &mut out, &mut may_take);
+        assert_eq!(step.expect("the first part").read, parts.0.len());
+        let step = decoder.step(parts.1, &mut out, &mut may_take);
+        (asked, step.map(|step| step.state))
+    }
+
+    /// Fails if libzstd has the memory before the decoder asks for it, or takes more than
+    /// that, for any header and wherever it is split.
+    #[test]
+    fn it_asks_before_it_takes_memory() {
+        let new = || Decoder::new(Format::Zstd, LARGEST_WINDOW).expect("no decoder");
+        let mut headers = vec![
+            // The length alone, in 1, 2, 4 and 8 bytes. It is the window too.
+            vec![0x20, 0],
+            vec![0x20, 200],
+            vec![0x60, 0, 9],
+            [&[0xa0][..], &(8_u32 << 20).to_le_bytes()].concat(),
+            [&[0xe0][..], &(3_u64 << 20).to_le_bytes()].concat(),
+        ];
+        for window in 0..=(23 - 10) << 3 {
+            headers.push(vec![0, window]);
+            headers.push([&[0x40, window][..], &44_u16.to_le_bytes()].concat());
+            headers.push([&[0xc0, window][..], &u64::MAX.to_le_bytes()].concat());
+        }
+        for header in headers {
+            let header = [&MAGIC[..], &header].concat();
+            for cut in 0..header.len() {
+                let what = format!("{header:02x?}, cut at {cut}");
+                let parts = header.split_at(cut);
+                let mut decoder = new();
+                let before = decoder.size();
+                let (refused, end) = ask(&mut decoder, parts, false);
+                assert_eq!(end, Err(Error::NoRoom), "{what}");
+                assert_eq!(decoder.size(), before, "{what}");
+
+                let mut decoder = new();
+                let (asked, end) = ask(&mut decoder, parts, true);
+                assert_eq!(end, Ok(State::NeedInput), "{what}");
+                assert_eq!(asked, [decoder.size()], "{what}");
+                assert_eq!(asked, refused, "{what}");
+                assert!(
+                    asked[0] <= most_memory(Format::Zstd, LARGEST_WINDOW),
+                    "{what}"
+                );
+            }
+        }
+        // One that it skips, with and without something in it. This may ask for a little more.
+        for length in [0, 9, 1 << 30] {
+            let header = [&SKIPPED[..4], &u32::to_le_bytes(length)].concat();
+            let mut decoder = new();
+            let (asked, end) = ask(&mut decoder, header.split_at(5), true);
+            let right = if length == 0 {
+                State::Done
+            } else {
+                State::NeedInput
+            };
+            assert_eq!(end, Ok(right), "{length} bytes to skip");
+            let [asked] = asked[..] else {
+                panic!("{asked:?}")
+            };
+            assert!(
+                (decoder.size()..=decoder.size() + 2048).contains(&asked),
+                "{asked}"
+            );
+        }
+        // There is nothing to ask for one that is refused.
+        let header = [&MAGIC[..], &[0, (23 - 10) << 3 | 1]].concat();
+        for yes in [true, false] {
+            let (asked, end) = ask(&mut new(), header.split_at(0), yes);
+            assert_eq!((asked, end), (vec![], Err(Error::Window)));
+        }
+    }
+
+    /// Fails if it asks only for the first frame, or for less than what it keeps from there.
+    #[test]
+    fn it_asks_again_for_each_frame() {
+        let frame = |window: u8| {
+            let header = [&MAGIC[..], &[0, (window - 10) << 3]].concat();
+            [header, block(true, &[b'x'; 3000], None)].concat()
+        };
+        let (small, large) = (frame(12), frame(20));
+        let mut decoder = Decoder::new(Format::Zstd, LARGEST_WINDOW).expect("no decoder");
+        let (first, end) = ask(&mut decoder, (&small, &[]), true);
+        assert_eq!((&first[..], end), (&[decoder.size()][..], Ok(State::Done)));
+        let (second, end) = ask(&mut decoder, (&[], &large), true);
+        assert_eq!((&second[..], end), (&[decoder.size()][..], Ok(State::Done)));
+        assert!(
+            second[0] > first[0] + (1 << 20),
+            "{second:?} after {first:?}"
+        );
+        // It keeps the memory of the large one.
+        let (third, end) = ask(&mut decoder, (&[], &small), true);
+        assert_eq!((third, end), (second, Ok(State::Done)));
+
+        let mut decoder = Decoder::new(Format::Zstd, LARGEST_WINDOW).expect("no decoder");
+        let mut out = [0; 4096];
+        let step = decoder.step(&small, &mut out, &mut |_| true);
+        assert_eq!(step.expect("a good frame").written, 3000);
+        let (_, end) = ask(&mut decoder, (&[], &large), false);
+        assert_eq!((end, decoder.size()), (Err(Error::NoRoom), first[0]));
     }
 
     /// RFC 8878, section 3.1: the output of several frames is one body. Fails if the decoder
