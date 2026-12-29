@@ -201,7 +201,8 @@ pub fn most_own(level: i32, window: u8, body: usize) -> usize {
 /// Only levels 10 and 11 have it. There the library divides a meta-block into up to 256 types,
 /// where the letters, commands or distances differ, and only it finds out how many. An ordinary
 /// page has few and takes far less. The number is not measured but follows from the source of the
-/// library (brotli/c/enc in brotlic-sys 0.2.5), so it holds for any body:
+/// library (brotli/c/enc in brotlic-sys 0.2.5), so it holds for any body. A test in
+/// ci/unit/tests/share.rs fails with another version, until somebody has compared its source:
 ///
 /// - `BrotliBuildMetaBlock()` in metablock.c takes 64 histograms of 1040 bytes for each type of
 ///   literals, twice. A type of distances has 4 of 2192 bytes, and one of commands has 1 of 2832.
@@ -244,8 +245,9 @@ pub fn most_passing(level: i32, window: u8, body: usize) -> usize {
         let pairs = (64 * left + 1).next_power_of_two().max(2048);
         HISTOGRAMS + 24 * pairs + 5 * bytes
     };
-    let parts = 1700 * bytes;
-    types.max(parts) + FIXED
+    // On a 32-bit system this can be more than a number holds. Then no budget has room for it.
+    let parts = bytes.saturating_mul(1700);
+    types.max(parts).saturating_add(FIXED)
 }
 
 /// The most bytes for which level 11 notes the matches at once.

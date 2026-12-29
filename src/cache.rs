@@ -119,6 +119,25 @@ impl Share {
         need.own <= self.0.own && self.change(need, budget)
     }
 
+    /// `Kind::settle_if()` for the compressor of this response, when its body turns out to have
+    /// this length: with the other level only if `change_level()` allows it. After that it counts
+    /// for what it has then, which is less than before if that level did not fit.
+    pub fn settle(
+        &mut self,
+        kind: &mut Kind,
+        known: &mut Option<u64>,
+        level: Option<i8>,
+        length: usize,
+        certain: bool,
+        budget: usize,
+    ) {
+        kind.settle_if(known, level, length, certain, |other, known| {
+            self.change_level(other.need(known), budget)
+        });
+        // Never refused: a shorter body or a smaller window needs no more of either part.
+        self.change(kind.need(*known), budget);
+    }
+
     /// False, and nothing has changed, if there is no memory to note it.
     fn set_passing(&mut self, bytes: usize) -> bool {
         if self.0.passing == bytes {
@@ -145,6 +164,7 @@ impl Share {
     /// Counts for this many bytes itself, unless it already counts for more. False and no
     /// change if that does not stay within the budget. Idle compressors make room for it, as in
     /// `reserve()`.
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
     pub fn grow(&mut self, bytes: usize, budget: usize) -> bool {
         let need = Need {
             own: bytes,

@@ -119,6 +119,35 @@ fn a_body_without_copies_counts_with_its_longest_meta_block() {
     assert_eq!(brotli(10).need(None).passing, 1_783_103_488);
 }
 
+/// Fails if the passing part of the longest meta-block is more than a number holds on a 32-bit
+/// system, and comes out as a small one.
+#[test]
+fn the_passing_part_never_wraps() {
+    let kind = Kind {
+        window: 24,
+        ..brotli(10)
+    };
+    let most = 1700 * (16_u64 << 20) + (512 << 10);
+    assert_eq!(kind.need(None).passing as u64, most.min(usize::MAX as u64));
+}
+
+/// Fails when Cargo.lock has another Brotli than the one whose source `most_passing()` in
+/// src/codec/brotli.rs was derived from. Compare what its comment names with the new source
+/// (brotli/c/enc: metablock.c, cluster_inc.h, block_splitter_inc.h, quality.h, encode.c), correct
+/// the bound if it changed, and only then the version here and there.
+#[test]
+fn the_bound_is_for_this_version_of_brotli() {
+    const COMPARED: &str = "0.2.5";
+    let lock = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
+    let lock = std::fs::read_to_string(lock).expect("no Cargo.lock");
+    let versions: Vec<_> = lock
+        .split("[[package]]")
+        .filter(|package| package.contains("\nname = \"brotlic-sys\"\n"))
+        .filter_map(|package| package.split("version = \"").nth(1)?.split('"').next())
+        .collect();
+    assert_eq!(versions, [COMPARED], "see the comment of this test");
+}
+
 /// Fails if levels 10 and 11 take a longer body than what is sure to fit, or refuse a shorter
 /// one, with the default of `autocompress_memory` and nothing else under way.
 #[test]
@@ -197,9 +226,7 @@ fn a_refused_change_keeps_the_share() {
 
 /// As src/filter.rs does when the body turns out to have this length and could have this level.
 fn settle(kind: &mut Kind, share: &mut Share, level: i8, length: usize, budget: usize) {
-    let mut known = None;
-    let fits = |kind: Kind, known| share.change_level(kind.need(known), budget);
-    kind.settle_if(&mut known, Some(level), length, true, fits);
+    share.settle(kind, &mut None, Some(level), length, true, budget);
 }
 
 /// Fails if a body of unknown length gets level 10 without room for its passing part, or with
@@ -211,11 +238,18 @@ fn a_short_body_gets_level_10_only_if_the_worker_has_room() {
     assert!(before.passing == 0 && short.own < before.own);
     let used = short.own + short.passing;
 
+    // Refused: it stays at its level, but counts only for a body of this length.
+    let less = need(5, 8192);
+    assert!(less.own < before.own);
     let mut kind = first;
     let mut share = reserve(before, PLENTY).expect("plenty of room");
     settle(&mut kind, &mut share, 10, 8192, used - 1);
-    assert_eq!((kind.level, share.get()), (5, before.own), "a byte too few");
-    assert_eq!(in_use(), before.own);
+    assert_eq!((kind.level, share.get()), (5, less.own), "a byte too few");
+    assert_eq!(in_use(), less.own);
+    drop(share);
+
+    let mut kind = first;
+    let mut share = reserve(before, PLENTY).expect("plenty of room");
     settle(&mut kind, &mut share, 10, 8192, used);
     assert_eq!((kind.level, share.get()), (10, short.own), "just enough");
     assert_eq!(in_use(), used);
@@ -234,7 +268,11 @@ fn a_short_body_gets_level_10_only_if_the_worker_has_room() {
     assert!(least.own < short.own);
     let mut last = reserve(least, PLENTY).expect("plenty of room");
     settle(&mut kind, &mut last, 10, 8192, PLENTY);
-    assert_eq!((kind.level, last.get()), (0, least.own), "more for itself");
+    assert_eq!(
+        (kind.level, last.get()),
+        (0, need(0, 8192).own),
+        "more for itself"
+    );
 
     drop((share, next, last));
     assert_eq!(in_use(), 0);

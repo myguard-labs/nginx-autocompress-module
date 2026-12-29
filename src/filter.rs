@@ -2239,13 +2239,14 @@ impl Ctx {
                         self.kind
                             .settle(&mut self.length, level, waiting, ended, most);
                     } else {
-                        let (share, budget) = (&mut self.share, self.budget);
-                        let fits =
-                            |kind: Kind, length| share.change_level(kind.need(length), budget);
-                        self.kind
-                            .settle_if(&mut self.length, level, waiting, ended, fits);
-                        // Less than before if that level did not fit: for this length only.
-                        self.share.change(self.kind.need(self.length), budget);
+                        self.share.settle(
+                            &mut self.kind,
+                            &mut self.length,
+                            level,
+                            waiting,
+                            ended,
+                            self.budget,
+                        );
                     }
                 }
                 self.kind.most_output(waiting)
