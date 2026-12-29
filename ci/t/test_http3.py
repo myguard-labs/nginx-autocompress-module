@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 import harness
-from codings import decoder
+from codings import decoder, unpack
 from h3client import H3, HOST, NoQuic, TlsH2
 from harness import Nginx, Upstream, free_port, wait_for, web_root
 
@@ -58,6 +58,7 @@ class Records:
             ],
             "release": threading.Semaphore(0),
             "sent": 0,
+            "written": 0,
             "timed_out": False,
         }
         return key
@@ -71,6 +72,7 @@ class Records:
             # Before the write: the client must never see a record that is not counted.
             response["sent"] += 1
             request.chunk(line)
+            response["written"] += 1
             # Longer than the client waits, so that its failure says what did not happen.
             if not response["release"].acquire(timeout=2 * PATIENCE):
                 response["timed_out"] = True
@@ -103,6 +105,11 @@ class Reader:
             count += 1
         return count
 
+    def whole(self, body, coding):
+        """The finished body is every record and nothing more, in one complete stream."""
+        if unpack(body, coding) != b"".join(self.response["lines"]):
+            raise AssertionError("the body is not exactly the records of the upstream")
+
     def release(self):
         self.response["release"].release()
 
@@ -122,7 +129,8 @@ def certificate(root):
 def setUpModule():
     global cert, records, upstream, server, tcp_only, access_log, tcp_log
     root = web_root({"page.html": PAGE}, unittest.addModuleCleanup)
-    cert, key = certificate(root)
+    # Not in the document root: the server must not give out its key.
+    cert, key = certificate(web_root({}, unittest.addModuleCleanup))
     records = Records()
     upstream = Upstream({"records": records}, unittest.addModuleCleanup)
     access_log, tcp_log = root / "access.log", root / "tcp.log"
@@ -194,6 +202,29 @@ class Http3(unittest.TestCase):
         self.assertEqual(decoder("gzip").decompress(client.streams[stream]["body"]), PAGE)
         require_h3(client.alpn, [line[0] for line in log_lines(access_log, 1)])
 
+    def test_the_key_is_not_served(self):
+        client = self.connect()
+        stream = client.request("/key.pem")
+        client.finish(stream)
+        self.assertEqual(client.streams[stream]["headers"][b":status"], b"404")
+
+    def release_until_given_back(self, client, reader, start):
+        """Releases records of a cancelled stream until its compressor is returned.
+
+        nginx learns of the cancel when it next writes, and a record can reach it before
+        the STOP_SENDING does, so one more record may be needed. Too few are released to
+        complete the response, which would return the compressor without a cancel.
+        """
+        deadline = time.monotonic() + PATIENCE
+        for _ in range(RECORDS - 2):
+            reader.release()
+            again = min(time.monotonic() + 1, deadline)
+            while time.monotonic() < again:
+                if events(start) == 1:
+                    return
+                client.pump(again)
+        wait_for(lambda: events(start) == 1, "the cancelled stream's compressor", PATIENCE)
+
     def test_each_record_arrives_before_the_next_is_sent(self):
         """All codings on one connection, with a cancelled stream and an ordinary request."""
         start = len(server.module_log())
@@ -214,10 +245,7 @@ class Http3(unittest.TestCase):
         self.assertEqual(events(start), 0)
 
         client.cancel(cancelled)
-        # nginx learns of it when it writes the next record, and then gives the compressor back.
-        readers[cancelled].release()
-        client.pump_until(lambda: events(start) == 1, "the cancelled stream's compressor")
-        readers[cancelled].release()
+        self.release_until_given_back(client, readers[cancelled], start)
 
         ordinary = client.request("/page.html", "br")
         client.finish(ordinary)
@@ -239,7 +267,7 @@ class Http3(unittest.TestCase):
             self.assertEqual(
                 headers.get(b"content-encoding"), coding.encode() if coding else None, name(coding)
             )
-            self.assertEqual(readers[stream].pending, b"", name(coding))
+            readers[stream].whole(client.streams[stream]["body"], coding)
             self.assertFalse(readers[stream].response["timed_out"], name(coding))
         # The ordinary page, the four streams and the cancelled one.
         require_h3(client.alpn, [line[0] for line in log_lines(access_log, len(live) + 2)])
@@ -256,7 +284,7 @@ class Http3(unittest.TestCase):
                 stream = client.request(f"/held/{key}", coding)
                 reader = Reader(records, key, coding)
                 wait_for(
-                    lambda response=reader.response: response["sent"] == 1,
+                    lambda response=reader.response: response["written"] == 1,
                     "the first record",
                     PATIENCE,
                 )
@@ -270,10 +298,7 @@ class Http3(unittest.TestCase):
                 for _ in range(RECORDS):
                     reader.release()
                 client.finish(stream)
-                body = client.streams[stream]["body"]
-                self.assertEqual(
-                    decoder(coding).decompress(body), b"".join(reader.response["lines"])
-                )
+                reader.whole(client.streams[stream]["body"], coding)
 
     def test_control_a_server_without_quic_is_rejected(self):
         with self.assertRaises(NoQuic):
@@ -291,10 +316,11 @@ class Http3(unittest.TestCase):
 
     def test_a_port_in_use_for_udp_is_not_given_out(self):
         port = free_port()
-        harness._claims.pop(port).close()
         with mock.patch.object(harness, "PORTS", [port]):
             with socket.socket(type=socket.SOCK_DGRAM) as taken:
+                # Bound while the claim is still held, so no other test can take the port.
                 taken.bind(("127.0.0.1", port))
+                harness._claims.pop(port).close()
                 with self.assertRaisesRegex(RuntimeError, "no free port"):
                     free_port()
             self.assertEqual(free_port(), port)
@@ -323,6 +349,7 @@ class Http3(unittest.TestCase):
                         for _ in range(reader.feed(data, arrived)):
                             reader.release()
                     client.finish(stream)
+                    reader.whole(client.streams[stream]["body"], coding)
                     first.append(1000 * (reader.times[0] - started))
                     gaps.extend(
                         1000 * (b - a) for a, b in zip(reader.times, reader.times[1:], strict=False)

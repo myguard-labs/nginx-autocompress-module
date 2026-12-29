@@ -151,7 +151,8 @@ stage_http3() {
     local module="$ROOT/target/quic/release/${MODULE_SO##*/}" venv="$ROOT/.build/http3-venv"
     NGINX_BUILD_DIR="$NGINX_DIR-quic/objs" CARGO_TARGET_DIR="$ROOT/target/quic" \
         build_module "$module" cargo build --locked --release
-    python3 -m venv "$venv"
+    # Cleared: pip does not check the hashes of what is installed already.
+    python3 -m venv --clear "$venv"
     "$venv/bin/pip" install --quiet --require-hashes --only-binary=:all: \
         -r ci/t/http3-requirements.txt
     NGINX_BIN="$NGINX_DIR-quic/objs/${NGINX_BIN##*/}" MODULE_SO="$module" \
