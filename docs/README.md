@@ -685,6 +685,8 @@ establishes a particular behavior.
 | The test stage fails when the settings matrix does not run, without a server build | `test_matrix_ran.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
 | Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
+| The go/no-go verdict of the evaluation of compressed response reuse, without a server | `test_reuse_verdict.py` |
+| The prototype that keeps compressed Cache Turbo responses, for its evaluation | `test_variant_reuse.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 `test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
@@ -770,7 +772,64 @@ recommended for that workload.
   A run in which the sidecars were not served is invalid. The files are in the page cache; a cold one and
   reloads are not measured.
 
-Not measured yet: HTTP/3, bandwidth shaping, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
+Not measured yet: HTTP/3, bandwidth shaping, cold or reloaded sidecars, mixed virtual hosts and offline algorithms.
+
+#### Reuse of compressed responses (evaluation)
+
+This is an evaluation, not a feature. With Cache Turbo every hit is compressed again. `ci/t/variant_reuse.py`
+holds a prototype configuration that keeps the compressed bytes too, to find out whether that pays. It changes
+no default, and it is not a recipe for production.
+
+**Who owns what.** Cache Turbo owns the source object: the identity body, its lifetime and its purge. The
+compressed variants are in a `proxy_cache` in front of it, behind a loopback hop. A variant has no lifetime of
+its own. It is stored as already expired, so each use first asks the source with `If-None-Match`, and only a 304
+releases it. The source gets a new `ETag` each time it is filled from the origin. So a variant ends with the
+source object it was made from: on expiry, on a purge, and when the origin changes the body but not its `ETag`.
+
+**Key.** Scheme, host, request URI and the set of codings the client takes, out of `zstd`, `br` and `gzip`. The
+source's `ETag` is the validator. The compression level is not in the key: the one of the fill stays as long as
+the source object. A response whose `Vary` names anything but `Accept-Encoding` has no variant.
+
+**What goes past the variants.** Requests with weights or `*` in `Accept-Encoding`, with a dictionary, `Range`,
+`Authorization`, a cookie, `Cache-Control` or `Pragma`, and all but `GET`. Cache Turbo answers those as it does
+without the prototype.
+
+**What is stored.** Only a complete 200 that this module compressed from a fresh Cache Turbo hit. So the second
+request for a page makes the variant, not the first. `private`, `no-store`, `Set-Cookie`, `no-transform`,
+partial and origin-encoded responses never meet that condition.
+
+**Bounds.** `keys_zone` limits the number of variants, and nginx evicts the least recently used one when it is
+full. `max_size` limits their bytes, which nginx checks periodically and so can exceed for a short time.
+
+The comparison is between four servers with the same requests and the same total cache size:
+
+| Server | What a hit does |
+| --- | --- |
+| `plain` | Cache Turbo sends the identity body. The difference with the others is the cost of compression. |
+| `recompress` | Cache Turbo hit, compressed per request. The baseline. |
+| `reuse` | The prototype. |
+| `ceiling` | Cache Turbo sends stored compressed bytes that are not tied to the source. Unsafe to use. It is the most that a version without the hop could gain. |
+
+The criteria were fixed before the first measurement. They are in `ci/t/reuse_verdict.py`, which computes the
+verdict. Ratios are against `recompress`, by the median of the rounds.
+
+| Criterion | Limit | Reason |
+| --- | ---: | --- |
+| Server CPU time per response, warm | 0.70 | A second cache to configure, size and purge has to give clearly more than the 5% that the comparison matrix calls equal. |
+| Encodings per public response, warm | 0.05 | Otherwise the CPU result does not come from reuse. |
+| Response time, warm, p95 and p99 | 1.05 and 1.10 | The hop must not cost the client time. The p99 of a round rests on few responses. |
+| Response time, cold, p95 | 1.25 | Every expiry and purge makes a page cold again. |
+| Server CPU time per response, private only | 1.05 | Traffic that can never gain must not pay. |
+| Bytes sent | 1.02 | The tolerance of the comparison matrix. |
+| Bytes kept for variants, against the identity bodies | 0.50 | Beyond that the memory is better spent on more source objects. |
+| Peak memory of the worker | +16 MiB | A quarter of the default `autocompress_memory`. |
+| Reused share at which CPU time breaks even | 0.50 | A site whose pages change often must not lose. |
+| Wrong, stale or private bytes served from a cache | 0 | Not negotiable, whatever the gain. |
+
+The verdict is *go* if `reuse` meets all of them. It is *native only* if `reuse` does not but `ceiling` meets
+those for CPU time, response time, bytes and memory: then only a version inside the modules, without the hop,
+can be worth it. Otherwise it is *no-go*. There is no verdict without five rounds on a host named
+`--dedicated`, rounds that agree within 10%, and a worker that was at least 90% busy under full load.
 
 ### CI and releases
 
