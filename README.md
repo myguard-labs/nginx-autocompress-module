@@ -239,6 +239,15 @@ for contexts, defaults and coexistence rules.
   you expect this filter to compress it. An upstream
   `Content-Encoding` is left alone.
 
+### Hints from the application
+
+With `autocompress_upstream_hint on;` in a location, its upstream can send
+`X-Autocompress-Hint: low-latency` (cheapest level, flushed at once) or
+`bypass` (plain response). The client never sees the header. Use it only for an
+upstream that you trust; `Cache-Control: no-transform` remains the way to
+forbid compression altogether. See
+[the details and the cache rules](docs/README.md#hints-from-a-trusted-upstream).
+
 ### Response eligibility and upstream compression
 
 #### An upstream that compresses by itself
