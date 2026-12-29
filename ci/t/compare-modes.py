@@ -30,7 +30,8 @@ compare_verdict.py, against the equal-work baseline of AC-54, and only on a --de
 runner. --dimension sizes is the response sizes over HTTP/1.1, http2 the shortlisted
 policies with several streams of a connection, and the latency of streamed records, and
 stream the shortlisted policies on proxied responses that have no length, and dcz a
-policy with a dictionary (RFC 9842) against the same one without.
+policy with a dictionary (RFC 9842) against the same one without, and static the dynamic
+policies against sidecars written beforehand.
  The exit status is 0 for any complete run, and 3 for one that failed.
 """
 
@@ -519,6 +520,8 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
                     requests, offers, digest = compare_matrix.corpus(root, workload, split, made)
                     (root / "dictionary.bin").write_bytes(DICTIONARY)
                     result["inputs"]["workloads"][f"{workload}/{split}"] = digest
+                    if policies.keys() & compare_matrix.STATIC_POLICIES.keys():
+                        compare_matrix.sidecars(root)
                     cells = {
                         scenario: {
                             "workload": workload,
@@ -553,9 +556,10 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
                                 {*cells[scenario]["codings"][name]}
                                 | {coding for _, _, coding in bodies if coding}
                             )
-                    for name in compare_matrix.DCZ_POLICIES.keys() & policies.keys():
-                        if any("dcz" not in cell["codings"][name] for cell in cells.values()):
-                            raise AssertionError(f"{name}: no response was dcz")
+                    for name in policies:
+                        for coding in sorted(compare_matrix.needed_codings(name, offers)):
+                            if any(coding not in cell["codings"][name] for cell in cells.values()):
+                                raise AssertionError(f"{name}: no response was {coding}")
                     result["cells"] += cells.values()
     except Exception as error:
         traceback.print_exc()

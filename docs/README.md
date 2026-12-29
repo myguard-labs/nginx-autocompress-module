@@ -718,8 +718,12 @@ under full load is "does not hold" on either set of fixtures is not recommended 
   without it. The dictionary is a separate sample of the JSON the fixtures are made of, so the gain is an upper
   case for data that repeats like this. Every dcz body is decoded, and a run in which the dictionary policy sent
   none is invalid. TLS is not measured: `zstd_dcz_assume_secure_transport` is on.
+- `static`: zstd 3 and the automatic modes against `.zst`, `.br` and `.gz` sidecars that
+  `tools/precompress.py` wrote at its levels before the server started, so their CPU time has no encoding in it.
+  A run in which the sidecars were not served is invalid. The files are in the page cache; a cold one and
+  reloads are not measured.
 
-Not measured yet: HTTP/3, bandwidth shaping, burst and recovery, precompressed files, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
+Not measured yet: HTTP/3, bandwidth shaping, burst and recovery, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
 
 ### CI and releases
 

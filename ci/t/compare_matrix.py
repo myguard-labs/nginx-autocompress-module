@@ -5,10 +5,11 @@ import os
 import platform
 import random
 import subprocess
+import sys
 import zlib
 from pathlib import Path
 
-from compare_verdict import BASELINE, CONTROL
+from compare_verdict import BASELINE, CONTROL, expected_codings
 
 KIB = 1024
 # Raise it when the bytes of a corpus or the request sequence change.
@@ -90,6 +91,11 @@ DCZ_POLICIES = {
 }
 POLICIES.update(DCZ_POLICIES)
 
+# Sidecars that are there before the server starts: the codings of the baseline and Brotli.
+STATIC_POLICIES = {"static": "zstd_static on; brotli_static on; gzip_static on;"}
+POLICIES.update(STATIC_POLICIES)
+PRECOMPRESS = Path(__file__).resolve().parents[2] / "tools" / "precompress.py"
+
 # The smallest run that goes through every part. No verdict can come from it.
 SMOKE = {"workloads": ["json"], "policies": [BASELINE, "auto-balanced"], "splits": ["explore"]}
 
@@ -100,17 +106,24 @@ SHORTLIST = [CONTROL, BASELINE, "auto-balanced", "auto-smaller", "auto-faster", 
 DIMENSIONS = {
     "sizes": {
         "workloads": [name for name, (_, offer, _) in WORKLOADS.items() if offer != "dictionary"],
-        "policies": [name for name in POLICIES if name not in DCZ_POLICIES],
+        "policies": [name for name in POLICIES if name not in DCZ_POLICIES | STATIC_POLICIES],
     },
     "http2": {"workloads": ["json", "html"], "policies": SHORTLIST},
     "stream": {"workloads": ["json", "html"], "policies": SHORTLIST},
+    "static": {
+        "workloads": ["json", "html", "jscss"],
+        "policies": [CONTROL, BASELINE, "auto-balanced", "auto-smaller", *STATIC_POLICIES],
+    },
     "dcz": {
         "workloads": ["json-dcz"],
         "policies": [CONTROL, BASELINE, "auto-balanced", *DCZ_POLICIES],
     },
 }
 # What a smoke run takes instead, where SMOKE would leave nothing of the dimension.
-DIMENSION_SMOKE = {"dcz": {"workloads": ["json-dcz"], "policies": [BASELINE, f"dcz-{BASELINE}"]}}
+DIMENSION_SMOKE = {
+    "static": {"policies": [BASELINE, *STATIC_POLICIES]},
+    "dcz": {"workloads": ["json-dcz"], "policies": [BASELINE, f"dcz-{BASELINE}"]},
+}
 RECORDS_POLICY = "auto-balanced"
 
 
@@ -137,6 +150,18 @@ def corpus(root, workload, split, made):
     requests = list(zip(paths, accepts, strict=True))
     digest.update(repr(requests).encode())
     return requests, sorted(OFFERS[offer], key=str), digest.hexdigest()
+
+
+def needed_codings(name, offers):
+    """The codings that the policy has to have sent, or it was not what it stands for."""
+    if name in DCZ_POLICIES:
+        return {"dcz"}
+    return expected_codings(offers) if name in STATIC_POLICIES else set()
+
+
+def sidecars(root):
+    """Writes the .zst, .br and .gz files next to those of the corpus."""
+    subprocess.run([sys.executable, PRECOMPRESS, root], check=True, timeout=600)
 
 
 def output(*command):
@@ -182,6 +207,7 @@ def inputs(nginx, module, worker_cpu):
         "module_sha256": sha256(Path(module).read_bytes()),
         "rustc": output("rustc", "--version"),
         "zstd": output("zstd", "--version"),
+        "gzip": output("gzip", "--version"),
         "brotli": output("brotli", "--version"),
         "zlib": zlib.ZLIB_RUNTIME_VERSION,
         "python": platform.python_version(),

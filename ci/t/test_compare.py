@@ -190,7 +190,7 @@ class Recommendations(unittest.TestCase):
 class FailedDecoding(unittest.TestCase):
     """A run of run_matrix() with a measurement that answers from the files."""
 
-    def run_matrix(self, damage, selected=compare_matrix.SMOKE):
+    def run_matrix(self, damage, selected=compare_matrix.SMOKE, offer="gzip"):
         def measure_one(root, directives, requests, scenario, number):
             path, accept = requests[0]
             body = gzip.compress((root / path[1:]).read_bytes() + damage)
@@ -217,11 +217,12 @@ class FailedDecoding(unittest.TestCase):
             dedicated=True,
             order_seed=0,
         )
-        # A client that takes gzip, so that the coding of the answer is allowed.
+        # A client that takes gzip, so that the coding of the answer is allowed; `offer`
+        # may add codings that the answers then lack.
         offers = compare_matrix.OFFERS["mixed"]
         saved = dict(offers)
         offers.clear()
-        offers["gzip"] = 1
+        offers[offer] = 1
         try:
             with contextlib.redirect_stderr(io.StringIO()):
                 return modes["run_matrix"](
@@ -263,6 +264,24 @@ class FailedDecoding(unittest.TestCase):
         found = self.run_matrix(b"", {**compare_matrix.SMOKE, "policies": selected["policies"]})
         self.assertEqual(found["status"], "invalid", found)
         self.assertIn("no response was dcz", found["error"])
+
+    def test_static_policy_without_sidecars_is_invalid(self):
+        written = []
+        sidecars, compare_matrix.sidecars = compare_matrix.sidecars, written.append
+        try:
+            selected = {**compare_matrix.SMOKE, "policies": [BASELINE, "static"]}
+            found = self.run_matrix(b"", selected, "zstd, gzip")
+        finally:
+            compare_matrix.sidecars = sidecars
+        # The measurement of this test answers with gzip only.
+        self.assertEqual(len(written), 1)
+        self.assertEqual(found["status"], "invalid", found)
+        self.assertIn("static: no response was zstd", found["error"])
+
+    def test_needed_codings(self):
+        offers = list(compare_matrix.OFFERS["mixed"])
+        self.assertEqual(compare_matrix.needed_codings("static", offers), {"zstd", "gzip"})
+        self.assertEqual(compare_matrix.needed_codings(BASELINE, offers), set())
 
     def test_right_body_gives_verdicts(self):
         found = self.run_matrix(b"")
@@ -329,6 +348,7 @@ class Dictionary(unittest.TestCase):
     def test_sizes_leaves_the_dictionary_out(self):
         sizes = compare_matrix.DIMENSIONS["sizes"]
         self.assertNotIn("json-dcz", sizes["workloads"])
+        self.assertNotIn("static", sizes["policies"])
         self.assertFalse(compare_matrix.DCZ_POLICIES.keys() & set(sizes["policies"]))
         self.assertIn(BASELINE, sizes["policies"])
 
