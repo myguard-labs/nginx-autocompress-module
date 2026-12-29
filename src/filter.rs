@@ -294,7 +294,7 @@ unsafe fn choose(
                 let dcz = dcz(r, conf, &client);
                 let choice = match dcz {
                     // The client has part of the body already, which no level makes up for.
-                    Some(_) => table.level(Coding::Zstd, length, step).map(|level| Choice {
+                    Some(_) => table.dcz_level(length, step).map(|level| Choice {
                         coding: Coding::Zstd,
                         level,
                     }),
@@ -2000,8 +2000,13 @@ impl Ctx {
                     let level = match self.levels {
                         Levels::Small(level) => (waiting <= SMALL_BODY).then_some(level),
                         Levels::Chosen(step) => {
-                            let coding = (*self.facts).coding;
-                            conf.table().level(coding, Some(waiting as u64), step)
+                            let facts = &*self.facts;
+                            let length = Some(waiting as u64);
+                            if facts.dcz {
+                                conf.table().dcz_level(length, step)
+                            } else {
+                                conf.table().level(facts.coding, length, step)
+                            }
                         }
                         Levels::Set(level) => Some(level),
                         Levels::Fixed => None,

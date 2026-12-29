@@ -64,6 +64,11 @@ STALL, HOLDS = (64 << 10, "64k") if CODING == "gzip" else (200 << 10, "256k")
 BUFFERS = {"up": (32, 4096), "smallest": (1, 1024), "uneven": (3, 10240), "one": (1, 65536)}
 FIRST = 8192  # the most for the first buffer if nginx cannot know the length
 MARGIN = 64  # what the first buffer has more than a length that nginx knows, and 1/256
+# nginx starts this timeout again only when a good part of the socket's send buffer, up to
+# 4 MiB, is free again. So the default of 60 s cuts off a client that never stops reading but
+# gets only some 10 KB/s on a busy host, also with nginx's own gzip. A response that really
+# stands still fails the test after the 30 s that connect() sets.
+PATIENT = "send_timeout 1h;"
 
 
 def unknown_first(name):
@@ -262,6 +267,7 @@ def setUpModule():
         f"""
         {buffers}
         {TUNED}
+        {PATIENT}
         gzip_min_length 0;
         gzip_http_version 1.0;
         location /sendfile/ {{ alias {root}/; sendfile on; }}
@@ -632,6 +638,7 @@ class NoBuffer(unittest.TestCase):
                 proxy_pass {origin}/unknown/;
                 gzip_no_buffer on;
                 gzip_buffers 1 1k;
+                {PATIENT}
             }}
             """,
             "/",
