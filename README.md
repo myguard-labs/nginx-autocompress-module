@@ -290,7 +290,9 @@ client does accept. Caches keep what the upstream sent.
 A response stays as it came, with its `Content-Encoding`, if it has
 `Cache-Control: no-transform` or a digest header, is a partial response or made
 by the `slice` module, or has more than one coding. That is also so if
-`autocompress_memory` has no room; the error log then has a warning. Before the
+`autocompress_memory` has no room; the error log then has a warning. A part of
+an SSI page cannot stay as it came, because the page does not have that header:
+without room the page is cut off there, and the error log says so. Before the
 first byte of a body arrives a Brotli response counts for almost 15 MiB, so the
 default of 64 MiB admits four at that moment. After that byte it counts for its
 real window. Raise the budget if many slow responses start at once.

@@ -133,7 +133,7 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
         contained(r, "header filter that unpacks", || {
             if (*out).content_encoding.is_null() {
                 like_the_page(r);
-            } else if let Some((format, share)) = choose(r, Admission::Reserve) {
+            } else if let Some((format, share)) = choose(r, Admission::Reserve)? {
                 start(r, format, share)?;
             }
             next_header(r)
@@ -148,7 +148,8 @@ unsafe fn like_the_page(r: *mut ngx_http_request_t) {
     // SAFETY: r is live. nginx has already compared the client's conditions.
     unsafe {
         let unpacks = not_modified::with_page(r, || {
-            !(*r).headers_out.content_encoding.is_null() && choose(r, Admission::Check).is_some()
+            !(*r).headers_out.content_encoding.is_null()
+                && matches!(choose(r, Admission::Check), Ok(Some(_)))
         });
         if unpacks == Some(true) {
             ngx_http_weak_etag(r);
@@ -157,11 +158,16 @@ unsafe fn like_the_page(r: *mut ngx_http_request_t) {
 }
 
 /// How to unpack the response, and the memory that it counts for. None if it goes on as it
-/// came.
-unsafe fn choose(r: *mut ngx_http_request_t, admission: Admission) -> Option<(Format, Share)> {
+/// came. An error if there is no memory and it must not do that.
+unsafe fn choose(
+    r: *mut ngx_http_request_t,
+    admission: Admission,
+) -> Result<Option<(Format, Share)>, Failed> {
     // SAFETY: r is live.
     unsafe {
-        let format = format(r)?;
+        let Some(format) = format(r) else {
+            return Ok(None);
+        };
         let out = &(*r).headers_out;
         // A part of a body cannot be unpacked alone, and a 204 or 304 has none.
         if [
@@ -175,27 +181,41 @@ unsafe fn choose(r: *mut ngx_http_request_t, admission: Admission) -> Option<(Fo
             || is_sliced(r)
             || fixed(r, admission)
         {
-            return None;
+            return Ok(None);
         }
         // From here on the answer depends on the client.
         autocompress_vary(r);
-        if r == (*r).main && accepts(r, format) {
-            return None;
+        let is_main = r == (*r).main;
+        if is_main && accepts(r, format) {
+            return Ok(None);
         }
         // The answer to HEAD has the headers of GET, but no body to unpack.
         if (*r).method == NGX_HTTP_HEAD {
-            return Some((format, Share::default()));
+            return Ok(Some((format, Share::default())));
         }
         let (most, budget) = (most_memory(format, LARGEST_WINDOW), (*loc_conf(r)).memory);
         if admission == Admission::Check {
             let fits = cache::in_use().saturating_add(most) <= budget;
-            return fits.then(|| (format, Share::default()));
+            return Ok(fits.then(|| (format, Share::default())));
         }
         let share = cache::reserve(most, budget);
         if share.is_none() {
-            warn_of_memory((*(*r).connection).log, "passed on as it came");
+            let log = (*(*r).connection).log;
+            if !is_main {
+                // The page around it goes out without this header, so nobody could tell that
+                // these bytes are packed. The page ends here, as with a damaged body.
+                log_line!(
+                    NGX_LOG_ERR,
+                    log,
+                    "autocompress: cannot unpack the response: \"autocompress_memory\" has no \
+                     room for a subrequest, {} bytes are in use",
+                    cache::in_use()
+                );
+                return Err(Failed);
+            }
+            warn_of_memory(log, "passed on as it came");
         }
-        share.map(|share| (format, share))
+        Ok(share.map(|share| (format, share)))
     }
 }
 

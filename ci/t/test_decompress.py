@@ -883,11 +883,23 @@ class Files(Case):
                 self.assertEqual((response.status, response.wire), (206, PACKED[coding][:10]))
 
 
+def around(request):
+    """/around/<path>: a page that is not packed, with that part in it."""
+    request.reply(b'start <!--# include virtual="/%s" --> end' % request.argument.encode())
+
+
 class Memory(Case):
     """A response counts for autocompress_memory while its decoder is there."""
 
     OUTER = "autocompress_memory 16m; proxy_cache_path cache keys_zone=pages:1m;"
-    ROUTES = {"packed": packed, "steps": steps, "broken": broken, "stuck": stuck, "kept": kept}
+    ROUTES = {
+        "packed": packed,
+        "steps": steps,
+        "broken": broken,
+        "stuck": stuck,
+        "kept": kept,
+        "around": around,
+    }
     MORE = """
     location /stuck/ {
         proxy_cache pages;
@@ -896,6 +908,15 @@ class Memory(Case):
         proxy_pass http://127.0.0.1:%(port)d;
     }
     location /kept/ { proxy_cache pages; proxy_pass http://127.0.0.1:%(port)d; }
+    location /around/ { ssi on; proxy_pass http://127.0.0.1:%(port)d; }
+    # Another cache in front of that one.
+    location ~ ^/front(/around/.*) {
+        proxy_cache pages;
+        proxy_cache_valid 1h;
+        proxy_http_version 1.1;
+        add_header X-Cache $upstream_cache_status;
+        proxy_pass http://127.0.0.1:$server_port$1;
+    }
     """
     WARNING = "is used up"
 
@@ -932,6 +953,42 @@ class Memory(Case):
                 steps.go_on()
             raw += read_all(sock)
         self.expect_plain(Response(raw), b"".join(PIECES))
+
+    def expect_cut_off(self, path, sent, reason):
+        """The page around this part must not look whole, with or without its first bytes."""
+        for place in ("/around/", "/front/around/"):
+            start = len(self.nginx.module_log())
+            raw = read_all(connect(self.nginx.port, place + path))
+            self.assertNotIn(sent, raw)
+            if raw and not raw.startswith(b"HTTP/1.1 502 "):
+                with self.assertRaisesRegex(AssertionError, "cut short"):
+                    _ = Response(raw).body
+            (line,) = self.nginx.module_log(start)
+            self.assertRegex(line, f"^cannot unpack the response: {reason}")
+
+    def test_a_part_of_a_page(self):
+        """The page has no place to say that this part is packed, so without memory for it the
+        page is cut off, as with a part that is damaged. No cache takes that for the page."""
+        no_room = '"autocompress_memory" has no room for a subrequest, [0-9]+ bytes are in use'
+        with connect(self.nginx.port, "/steps/br") as sock:
+            raw = b""
+            while b"\r\n\r\n" not in raw:
+                raw += sock.recv(1 << 16)
+            for coding in PACK:
+                with self.subTest(coding=coding):
+                    self.expect_cut_off(f"packed/{coding}", PACKED[coding][:40], no_room)
+            for _ in range(len(PIECES) + 1):
+                steps.go_on()
+            read_all(sock)
+        for name in ("br-damaged", "zstd-damaged"):
+            with self.subTest(name=name):
+                self.expect_cut_off(f"broken/{name}", BROKEN[name][0], DAMAGED)
+        for coding in PACK:
+            for state in ("MISS", "HIT"):
+                with self.subTest(coding=coding, state=state):
+                    page = self.get(f"/front/around/packed/{coding}")
+                    self.expect_plain(page, b"start " + PAGE + b" end")
+                    self.assertEqual(page.headers["x-cache"], state)
 
     def test_the_memory_after_an_error(self):
         """nginx reads on for its cache after the client is lost, so the request stays. What
