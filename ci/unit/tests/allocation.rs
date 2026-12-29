@@ -521,7 +521,7 @@ fn beginnings(blocks: usize, is_noise: bool) -> Vec<u8> {
     }
     let mut body = Vec::with_capacity((blocks + 1) * BLOCK);
     'full: for end in (1..126).rev() {
-        for string in strings.chunks_exact(126) {
+        for string in strings.as_chunks::<126>().0 {
             if body.len() + end + 1 > blocks * BLOCK {
                 break 'full;
             }
@@ -802,5 +802,56 @@ fn brotli_with_a_dictionary_takes_no_more_than_its_size() {
             let too_much = size > 2 * peak + 150 * 1024;
             assert!(!too_much, "{case}: only {peak} bytes, not {size}");
         }
+    }
+}
+
+/// Parts of 80 bytes, each with 8 letters of its own, so that the encoder finds many types.
+fn unlike_parts(length: usize) -> Vec<u8> {
+    let noise = noise(length + 4096);
+    let letter = |i: usize| noise[i / 80 * 13 % 4000 + usize::from(noise[i + 4095] % 8)];
+    (0..length).map(letter).collect()
+}
+
+/// Fails if `Need::passing` leaves out the histograms that levels 10 and 11 take for the types of
+/// a body with many unlike parts, or if `Need::own` leaves out what is there between two steps.
+#[test]
+fn brotli_takes_no_more_than_its_need_with_many_types() {
+    for (level, window, length) in [
+        (10, 10, 24_000),
+        (10, 14, 9000),
+        (10, 15, 24_000),
+        (11, 10, 9000),
+        (11, 14, 9000),
+    ] {
+        let kind = brotli(level, window);
+        let body = unlike_parts(length);
+        let case = format!("level {level}, window {window}, {length} bytes");
+        let (peak, own) = brotli_takes(kind, &body, PIECE);
+        let need = kind.need(Some(length as u64));
+        assert_eq!(need.own, own, "{case}");
+        let most = own + need.passing;
+        assert!(peak <= most, "{case}: {peak} bytes, not {most}");
+
+        start(None);
+        let mut encoder = watch(|| Encoder::new(kind)).expect("no compressor");
+        let mut most = 0;
+        let mut out = vec![0; 1 << 16];
+        for (piece, op) in [(&body[..5000], Op::Run), (&body[5000..], Op::End)] {
+            let mut read = 0;
+            loop {
+                let step = watch(|| encoder.step(&piece[read..], &mut out, op)).unwrap();
+                read += step.read;
+                most = most.max(SEEN.get().now as usize);
+                if step.done {
+                    break;
+                }
+            }
+        }
+        watch(|| drop(encoder));
+        assert!(
+            most <= own,
+            "{case}: {most} bytes between two steps, not {own}"
+        );
+        assert!(peak > own, "{case}: {peak} bytes do not show the types");
     }
 }

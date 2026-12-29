@@ -43,11 +43,12 @@ impl Brotli {
         self.length = length;
     }
 
-    /// The most that it takes for a body of the announced length, or of any length. The
-    /// encoder does not tell what it has, and it takes more as the body goes on.
+    /// The most that it takes for a body of the announced length, or of any length, without
+    /// `most_passing()`. The encoder does not tell what it has, and it takes more as the body
+    /// goes on.
     pub fn size(&self) -> usize {
         let body = usize::try_from(self.length).unwrap_or(usize::MAX);
-        most_memory(self.level, self.window, body)
+        most_own(self.level, self.window, body)
     }
 
     pub fn step(&mut self, input: &[u8], out: &mut [u8], op: Op) -> Result<Step, CodecError> {
@@ -132,14 +133,14 @@ fn check(encoder: &mut impl Google) -> Result<(), CodecError> {
         .map(drop)
 }
 
-/// `Brotli::size()` for a body of this length.
+/// `Brotli::size()` for a body of this length, which a response needs for itself until it ends:
+/// all that the encoder holds between two steps, and what it takes within a step besides
+/// `most_passing()`.
 ///
 /// These are measured numbers, a little above the body that took the most: random hex
-/// digits, or at level 11 one with many matches. A usual page takes about two thirds, and
-/// less than half at level 11. ci/unit/tests/allocation.rs compares. A body of many short
-/// parts that share no letters takes more at levels 10 and 11, up to 37 MB: each part gets
-/// tables of its own at the end, and those are not counted.
-pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
+/// digits, or at level 11 one with many matches. A usual page takes about two thirds, and less
+/// than half at level 11. ci/unit/tests/allocation.rs compares.
+pub fn most_own(level: i32, window: u8, body: usize) -> usize {
     const KIB: usize = 1024;
     let window = 1 << window;
     if level < 2 {
@@ -170,7 +171,8 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
         4..=8 => (10, 64 * KIB),
         9 => (10, 256 * KIB),
         10 => (25, 256 * KIB),
-        _ => (matches(window, body), window.clamp(64 * KIB, 256 * KIB)),
+        // The matches, which every body has, their number and the commands.
+        _ => (matches(window, body) + 9, block_of_matches(window)),
     };
     let (block, tree) = match level {
         2 | 3 => (16 * KIB, 0),
@@ -192,12 +194,70 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
     tables * KIB + kept + ahead + each * held + first * held.min(up_to) + waiting + tree
 }
 
-/// What level 11 takes for each byte of a block of up to 256 KiB, besides the usual.
+/// What an encoder can take for a part of one step, and has given back when that step ends. It
+/// comes on top of `most_own()`. A worker does one step at a time, so all its encoders
+/// together never have more of this than the one with the most.
 ///
-/// It notes all matches of a block, 8 bytes for each, in an array with room for 4 at each byte.
-/// That doubles when it is full, and the old one is there until the new one has its contents:
-/// 96 bytes the first time, 192 the second, 384 the third and 768 the fourth. The other 9 are
-/// for the number of matches and for the commands.
+/// Only levels 10 and 11 have it. There the library divides a meta-block into up to 256 types,
+/// where the letters, commands or distances differ, and only it finds out how many. An ordinary
+/// page has few and takes far less. The number is not measured but follows from the source of the
+/// library (brotli/c/enc in brotlic-sys 0.2.5), so it holds for any body:
+///
+/// - `BrotliBuildMetaBlock()` in metablock.c takes 64 histograms of 1040 bytes for each type of
+///   literals, twice. A type of distances has 4 of 2192 bytes, and one of commands has 1 of 2832.
+/// - `BrotliClusterHistograms()` in cluster_inc.h looks for alike ones among them. Its array of
+///   pairs, 24 bytes each, has room for 2048, doubled until there are 64 for each histogram
+///   that is left of the first pass, and one more. That pass takes the 64 of one type, and joins
+///   two of them when that is cheaper. It always is while both have only one letter, or one of
+///   them has one and the other two. So all that are left but one have two letters or more.
+/// - Before that, `ClusterBlocks()` in block_splitter_inc.h does the same with the parts of the
+///   body, 64 at a time. For one that is left it takes up to three histograms while its array
+///   grows, or two and 64 pairs. A part of the literals has two letters or more, as a shorter one
+///   does not pay for the change of type; only the first 2000 letters of a very long body can. A
+///   distance belongs to a copy, so to two bytes or more. Distances take the most: 1669 bytes for
+///   each byte of the body, and the lists beside them 11.
+///
+/// This is more than any known body takes, as no proof for less is known.
+pub fn most_passing(level: i32, window: u8, body: usize) -> usize {
+    const KIB: usize = 1024;
+    /// The most types of each kind.
+    const TYPES: usize = 256;
+    const HISTOGRAMS: usize = TYPES * (2 * 64 * 1040 + 4 * 2192 + 2832);
+    /// The tables that do not depend on the body.
+    const FIXED: usize = 512 * KIB;
+    if level < 10 {
+        return 0;
+    }
+    let window = 1 << window;
+    let block = block_of_matches(window);
+    // The longest meta-block, `MaxMetablockSize()` in quality.h. Most end earlier, after the
+    // block in which they get an eighth of that in literals or in commands. But the library
+    // counts literals only when a copy follows them (`last_insert_len_` in encode.c), so one
+    // without copies does get this long.
+    let whole = (2 * window.max(block)).min(1 << 24);
+    let bytes = body.min(whole);
+    // Shorter ones are not divided.
+    let types = if bytes < 530 {
+        0
+    } else {
+        let left = (bytes + TYPES).div_ceil(2).min(64 * TYPES);
+        let pairs = (64 * left + 1).next_power_of_two().max(2048);
+        HISTOGRAMS + 24 * pairs + 5 * bytes
+    };
+    let parts = 1700 * bytes;
+    types.max(parts) + FIXED
+}
+
+/// The most bytes for which level 11 notes the matches at once.
+fn block_of_matches(window: usize) -> usize {
+    window.clamp(64 * 1024, 256 * 1024)
+}
+
+/// What the matches of such a block take at level 11, for each byte of it.
+///
+/// They are in an array, 8 bytes for each, with room for 4 at each byte. That doubles when it is
+/// full, and the old one is there until the new one has its contents: 96 bytes the first time,
+/// 192 the second, 384 the third and 768 the fourth.
 ///
 /// How often it doubles was measured, with bodies made for it. Two random letters are enough
 /// for the second time. For the third and the fourth, a body must lay out its matches in the
@@ -206,13 +266,12 @@ pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
 /// no budget has room for them.
 fn matches(window: usize, body: usize) -> usize {
     const KIB: usize = 1024;
-    let array = match window.min(body).div_ceil(KIB) {
+    match window.min(body).div_ceil(KIB) {
         _ if window <= 8 * KIB || body <= 16 * KIB => 96,
         0..=1024 => 192,
         1025..=8192 => 384,
         _ => 768,
-    };
-    array + 9
+    }
 }
 
 pub(super) const FAILED: CodecError = CodecError("brotli: no memory, or a wrong call");

@@ -501,10 +501,10 @@ impl Offer {
         self.dictionary().window(length, self.window)
     }
 
-    /// The memory for a compressor of this kind and a body of this length.
+    /// The memory for a compressor of this kind and a body of this length: `Need::own`.
     pub fn memory(self, kind: Kind, length: Option<u64>) -> usize {
         if self.brotli {
-            return kind.most_memory(length);
+            return kind.need(length).own;
         }
         self.dictionary()
             .most_memory(kind.level, kind.window, length)

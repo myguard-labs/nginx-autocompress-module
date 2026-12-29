@@ -146,6 +146,23 @@ pub struct Kind {
     pub window: u8,
 }
 
+/// The memory for a compressor, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Need {
+    /// What the response has for itself until it ends.
+    pub own: usize,
+    /// What a step can take besides, and has given back when it ends. A worker does one step at
+    /// a time, so all its responses together need no more of this than the one with the most.
+    pub passing: usize,
+}
+
+/// A compressor that gives nothing back after a step: any but Brotli at levels 10 and 11.
+impl From<usize> for Need {
+    fn from(own: usize) -> Self {
+        Self { own, passing: 0 }
+    }
+}
+
 /// The bytes that go before a dcz body: RFC 9842, section 5.
 pub const PROLOGUE: usize = 40;
 
@@ -156,13 +173,26 @@ pub const PROLOGUE: usize = 40;
 const MAX_INPUT: usize = 64 * 1024;
 
 impl Kind {
-    /// The memory that a new compressor takes for a body of this length, or of any length:
+    /// The memory that a new compressor takes for a body of this length, or of any length.
+    pub fn need(self, length: Option<u64>) -> Need {
+        Need {
+            own: self.most_own(length),
+            passing: self.most_passing(length),
+        }
+    }
+
+    /// Both parts of `need()`: the most that one compressor has at any moment.
+    pub fn most_memory(self, length: Option<u64>) -> usize {
+        let Need { own, passing } = self.need(length);
+        own.saturating_add(passing)
+    }
+
     /// `Encoder::size()` after the first step, or somewhat more.
     #[cfg_attr(
         not(any(feature = "brotli", feature = "zstd")),
         expect(unused_variables)
     )]
-    pub fn most_memory(self, length: Option<u64>) -> usize {
+    fn most_own(self, length: Option<u64>) -> usize {
         let body = length.map_or(usize::MAX, |n| n.try_into().unwrap_or(usize::MAX));
         match self.codec {
             Codec::Gzip => gzip::size(self.window),
@@ -172,12 +202,22 @@ impl Kind {
             #[cfg(feature = "zstd")]
             Codec::ZstdDictionary => zstd::most_memory(self.level, self.window, usize::MAX),
             #[cfg(feature = "brotli")]
-            Codec::Brotli => brotli::most_memory(self.level, self.window, body),
+            Codec::Brotli => brotli::most_own(self.level, self.window, body),
             #[cfg(feature = "brotli")]
-            Codec::BrotliDictionary => {
-                brotli_dictionary::most_memory(self.level, self.window, body)
-            }
+            Codec::BrotliDictionary => brotli_dictionary::most_own(self.level, self.window, body),
             #[cfg(not(all(feature = "brotli", feature = "zstd")))]
+            _ => 0,
+        }
+    }
+
+    #[cfg_attr(not(feature = "brotli"), expect(unused_variables))]
+    fn most_passing(self, length: Option<u64>) -> usize {
+        match self.codec {
+            #[cfg(feature = "brotli")]
+            Codec::Brotli | Codec::BrotliDictionary => {
+                let body = length.map_or(usize::MAX, |n| n.try_into().unwrap_or(usize::MAX));
+                brotli::most_passing(self.level, self.window, body)
+            }
             _ => 0,
         }
     }
@@ -208,13 +248,27 @@ impl Kind {
         certain: bool,
         most: usize,
     ) {
+        self.settle_if(known, level, length, certain, |other, known| {
+            other.most_memory(known) <= most
+        });
+    }
+
+    /// As `settle()`, where `fits` tells whether there is memory for the other level.
+    pub fn settle_if(
+        &mut self,
+        known: &mut Option<u64>,
+        level: Option<i8>,
+        length: usize,
+        certain: bool,
+        fits: impl FnOnce(Self, Option<u64>) -> bool,
+    ) {
         self.fit(known, length, certain);
         if let Some(level) = level {
             let other = Self {
                 level: level.into(),
                 ..*self
             };
-            if other.most_memory(*known) <= most {
+            if fits(other, *known) {
                 *self = other;
             }
         }
@@ -388,7 +442,8 @@ impl Encoder {
     }
 
     /// The memory that it takes, in bytes. For zstd that is now, and most of it comes with
-    /// the first step. For Brotli it is the most that it can become.
+    /// the first step. For Brotli it is the most that it can become, without
+    /// `Need::passing`.
     pub fn size(&self) -> usize {
         match self {
             Self::Gzip(gzip) => gzip.size(),

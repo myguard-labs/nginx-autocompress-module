@@ -97,11 +97,12 @@ impl WithDictionary {
         self.length = length;
     }
 
-    /// The most that it takes for a body of the announced length, or of any length. What
-    /// `Dictionary::prepare()` made is not in it, because all compressors share that.
+    /// The most that it takes for a body of the announced length, or of any length, without
+    /// `brotli::most_passing()`. What `Dictionary::prepare()` made is not in it, because all
+    /// compressors share that.
     pub fn size(&self) -> usize {
         let body = usize::try_from(self.length).unwrap_or(usize::MAX);
-        most_memory(self.level, self.window, body)
+        most_own(self.level, self.window, body)
     }
 
     /// Takes the memory for the compressor too: it goes with the body.
@@ -160,6 +161,6 @@ impl Body {
 
 /// `WithDictionary::size()` for a body of this length, with any dictionary. At these levels one
 /// makes no difference of note, which ci/unit/tests/allocation.rs measures.
-pub fn most_memory(level: i32, window: u8, body: usize) -> usize {
-    brotli::most_memory(level, window, body)
+pub fn most_own(level: i32, window: u8, body: usize) -> usize {
+    brotli::most_own(level, window, body)
 }

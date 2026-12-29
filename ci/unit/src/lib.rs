@@ -10,6 +10,7 @@
 #![cfg(test)]
 
 #[path = "../../../src/cache.rs"]
+#[expect(dead_code, reason = "tests/share.rs has the change of a level")]
 mod cache;
 #[path = "../../../src/codec/mod.rs"]
 #[expect(dead_code, reason = "tests/allocation.rs has the estimates of memory")]

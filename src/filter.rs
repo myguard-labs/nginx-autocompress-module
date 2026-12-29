@@ -42,7 +42,7 @@ use crate::accept::{LOWEST, Weights, weights};
 use crate::budget::Budget;
 use crate::cache::{self, Compressor, Share};
 use crate::choose::{Choice, Coding, STEPS};
-use crate::codec::{Codec, CodecError, Kind, Op, Step, Wrapper};
+use crate::codec::{Codec, CodecError, Kind, Need, Op, Step, Wrapper};
 use crate::hint::{self, Hint};
 use crate::legacy::Settings;
 use crate::offer::Offer;
@@ -432,12 +432,11 @@ unsafe fn choose(
         let mut plan = Plan::new(r, conf, choice, levels, dictionary);
         // The last test, because it takes the memory. The answer to HEAD needs none.
         if conf.mode == Mode::On && (*r).method != NGX_HTTP_HEAD {
-            if cache::in_use().saturating_add(plan.memory()) > conf.memory / 4 * 3 {
+            if plan.in_use_with() > conf.memory / 4 * 3 {
                 plan = plan.or_lightest(r, conf);
             }
-            let memory = plan.memory();
             if admission == Admission::Check {
-                if cache::in_use().saturating_add(memory) > conf.memory {
+                if plan.in_use_with() > conf.memory {
                     return Ok(Err(Reason::Memory));
                 }
             } else {
@@ -783,7 +782,7 @@ unsafe fn choose_old(
             plan.reuse_limit = cap;
             // HEAD must honor the configured limit without reserving worker memory.
             if (*r).method == NGX_HTTP_HEAD {
-                if cap != usize::MAX && !plan.shrink(cap) {
+                if cap != usize::MAX && !plan.shrink(cap, usize::MAX) {
                     continue;
                 }
                 return Ok(Ok(plan));
@@ -794,8 +793,7 @@ unsafe fn choose_old(
                 plan.buffers = BUFFERS;
             }
             plan.no_buffer = false;
-            let left = conf.memory.saturating_sub(cache::in_use()).min(cap);
-            if !plan.shrink(left) {
+            if !plan.shrink(cap, conf.memory) {
                 continue;
             }
             if admission == Admission::Check {
@@ -917,51 +915,67 @@ impl Plan {
         plan
     }
 
-    fn memory(&self) -> usize {
-        most_memory(self.kind, self.length, self.dictionary)
+    /// The memory for its compressor.
+    fn need(&self) -> Need {
+        let need = self.kind.need(self.length);
+        match self.dictionary {
+            Some(dictionary) => Need {
+                own: dictionary.memory(self.kind, self.length),
+                ..need
+            },
+            None => need,
+        }
+    }
+
+    /// What the worker would count with this response, in bytes.
+    fn in_use_with(&self) -> usize {
+        cache::in_use_with(self.need(), &Share::default())
     }
 
     /// Counts the response, None if its memory does not fit in what is left of the budget. With
     /// a dictionary it can count for a little more until its first step, but only while no
     /// response has to do with less.
     fn reserve(&self, budget: usize) -> Option<Share> {
-        let mut memory = self.memory();
+        let mut need = self.need();
         if let (Some(offer), None) = (self.dictionary, self.length) {
             let more = self
                 .kind
                 .reserve_with(|kind, length| offer.memory(kind, length), WINDOW);
-            let used = cache::in_use().saturating_add(more);
-            if more <= self.reuse_limit && used <= budget / 4 * 3 {
-                memory = more;
+            let more = Need { own: more, ..need };
+            let used = cache::in_use_with(more, &Share::default());
+            if more.own <= self.reuse_limit && used <= budget / 4 * 3 {
+                need = more;
             }
         }
-        cache::reserve(memory, budget)
+        cache::reserve(need, budget)
     }
 
-    /// Takes a smaller window and then a lower level, until this is all the memory that it
-    /// needs. False if the lowest one needs more. A dictionary is only prepared for the levels of
-    /// the configuration in zstd, so with one the level stays.
-    fn shrink(&mut self, memory: usize) -> bool {
-        if self.memory() <= memory {
+    /// Takes a smaller window and then a lower level, until it needs no more than `most` for
+    /// itself and the worker stays within its budget. False if the lowest one needs more. A
+    /// dictionary is only prepared for the levels of the configuration in zstd, so with one the
+    /// level stays.
+    fn shrink(&mut self, most: usize, budget: usize) -> bool {
+        let fits = |plan: &Self| plan.need().own <= most && plan.in_use_with() <= budget;
+        if fits(self) {
             return true;
         }
         if self.kind.codec == Codec::ZstdDictionary {
-            while self.memory() > memory && self.kind.window > LEAST_WINDOW {
+            while !fits(self) && self.kind.window > LEAST_WINDOW {
                 self.kind.window -= 1;
             }
             let window = self.kind.window;
             self.dictionary = self
                 .dictionary
                 .map(|dictionary| dictionary.with_window(window));
-            return self.memory() <= memory;
+            return fits(self);
         }
         // Up to this window it is the length of a page that counts.
         self.kind.window = self.kind.window.min(WINDOW);
         let least = self.dictionary.map_or(1, |offer| offer.level(1));
-        while self.memory() > memory && self.kind.level > least.into() {
+        while !fits(self) && self.kind.level > least.into() {
             self.kind.level -= 1;
         }
-        self.memory() <= memory
+        fits(self)
     }
 
     /// This one, or the one that takes the least memory, of the codings that the client likes
@@ -979,21 +993,13 @@ impl Plan {
                 if let Some(level) = conf.table().level(coding, length, LAST) {
                     let choice = Choice { coding, level };
                     let plan = Self::new(r, conf, choice, Levels::Chosen(LAST), None);
-                    if plan.memory() < lightest.memory() {
+                    if plan.in_use_with() < lightest.in_use_with() {
                         lightest = plan;
                     }
                 }
             }
         }
         lightest
-    }
-}
-
-/// The memory for a compressor of this kind and a body of this length, None if that is unknown.
-fn most_memory(kind: Kind, length: Option<u64>, dictionary: Option<Offer>) -> usize {
-    match dictionary {
-        Some(dictionary) => dictionary.memory(kind, length),
-        None => kind.most_memory(length),
     }
 }
 
@@ -1994,7 +2000,7 @@ impl Ctx {
     /// counted for. Not inlined, like `acquire()`.
     #[inline(never)]
     fn release(&mut self) {
-        self.share.set(0);
+        self.share = Share::default();
         if let Some(compressor) = self.compressor.take() {
             // done is set when the compressor reports the end, and only then.
             cache::put(compressor, self.done, self.budget);
@@ -2226,10 +2232,18 @@ impl Ctx {
                             ended.then_some(waiting as u64),
                             most,
                         );
-                    } else {
+                    } else if self.kind.codec == Codec::Zstd {
                         let most = self.share.get();
                         self.kind
                             .settle(&mut self.length, level, waiting, ended, most);
+                    } else {
+                        let (share, budget) = (&mut self.share, self.budget);
+                        let fits =
+                            |kind: Kind, length| share.change_level(kind.need(length), budget);
+                        self.kind
+                            .settle_if(&mut self.length, level, waiting, ended, fits);
+                        // Less than before if that level did not fit: for this length only.
+                        self.share.change(self.kind.need(self.length), budget);
                     }
                 }
                 self.kind.most_output(waiting)
