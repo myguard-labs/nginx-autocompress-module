@@ -120,6 +120,7 @@ fn check(costs: &[Cost], codings: &[Coding], levels: [core::ops::RangeInclusive<
     let [gzip, zstd, br] = levels;
     let settings = |prefer| Settings {
         codings,
+        dcz: false,
         gzip: gzip.clone(),
         zstd: zstd.clone(),
         br: br.clone(),
@@ -300,6 +301,28 @@ fn every_accepted_set_has_an_answer() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn dictionary_level_is_available_without_a_plain_zstd_offer() {
+    let dictionary = Table::new(&Settings {
+        codings: &[Gzip],
+        dcz: true,
+        ..Settings::default()
+    });
+    let plain = Table::new(&Settings {
+        codings: &[Gzip, Zstd],
+        ..Settings::default()
+    });
+    let zstd = takes(&[Zstd]);
+    for size in BODIES {
+        for step in 0..STEPS {
+            let level = plain.level(Zstd, size, step).unwrap();
+            assert_eq!(dictionary.dcz_level(size, step), Some(level));
+            assert_eq!(dictionary.level(Zstd, size, step), None);
+            assert_eq!(dictionary.choose(&zstd, size, step), None);
         }
     }
 }

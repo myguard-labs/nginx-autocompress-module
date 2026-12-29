@@ -369,19 +369,42 @@ class Response:
             return self.wire
         parts, position = [], 0
         while True:
-            line_end = self.wire.index(b"\r\n", position)
-            size = int(self.wire[position:line_end], 16)
-            if size < 0:
-                raise AssertionError(f"negative chunk size: {self.wire[position:line_end]!r}")
+            line_end = self.wire.find(b"\r\n", position)
+            line = self.wire[position : line_end if line_end >= 0 else None]
+            if line_end < 0:
+                if not re.fullmatch(rb"[0-9A-Fa-f]*\r?", line):
+                    raise AssertionError(f"not a chunk size: {line[:200]!r}")
+                raise self.cut_short(f"in or before the size of chunk {len(parts) + 1}")
+            if re.fullmatch(rb"-[0-9A-Fa-f]+", line):
+                raise AssertionError(f"negative chunk size: {line!r}")
+            # int() also takes a sign, spaces, "0x" and "_".
+            if not re.fullmatch(rb"[0-9A-Fa-f]+", line):
+                raise AssertionError(f"not a chunk size: {line[:200]!r}")
+            size = int(line, 16)
             position = line_end + 2
             if size == 0:
-                if self.wire[position:] != b"\r\n":
+                rest = self.wire[position:]
+                if rest in (b"", b"\r"):
+                    raise self.cut_short("after the last chunk, before the final empty line")
+                if rest != b"\r\n":
                     raise AssertionError("data after the last chunk")
                 return b"".join(parts)
-            parts.append(self.wire[position : position + size])
-            if self.wire[position + size : position + size + 2] != b"\r\n":
-                raise AssertionError("a chunk is not followed by CRLF")
-            position += size + 2
+            data = self.wire[position : position + size]
+            parts.append(data)
+            position += size
+            delimiter = self.wire[position : position + 2]
+            if delimiter in (b"", b"\r"):
+                raise self.cut_short(f"in chunk {len(parts)}, with {len(data)} of {size} bytes")
+            if delimiter != b"\r\n":
+                raise AssertionError(
+                    f"a chunk is not followed by CRLF: chunk {len(parts)}, {delimiter!r}"
+                )
+            position += 2
+
+    def cut_short(self, where):
+        """All framing up to the end is right, but the connection closed too early: look
+        for a timeout or a reset, not for wrong bytes."""
+        return AssertionError(f"the response was cut short after {len(self.raw)} bytes, {where}")
 
 
 def gunzip(data):

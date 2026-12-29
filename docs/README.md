@@ -224,9 +224,10 @@ The ranges and admission paths below describe this implementation.
 | Encoder reuse | Yes, when safe to reset | Yes, when safe to reset | A fresh encoder per response |
 
 These are range bounds. The adaptive table uses measured choices within those bounds. Brotli and zstd encoders
-are optional Cargo features, both enabled by default. A build without an encoder excludes it from the default
-offer, rejects it in `autocompress_codings` and rejects enabling that encoder through the module in legacy
-mode. The static content handler serves precompressed bytes and needs no encoder for those files.
+are optional Cargo features, both enabled by default. A build without an encoder excludes its codings from
+the default offer and rejects positive names for them in `autocompress_codings`. It also rejects enabling
+that encoder through the module in legacy mode. The static content handler serves precompressed bytes and
+needs no encoder for those files.
 
 There is one encoder accounting budget per worker. `autocompress_memory` is set in `http`, defaults to
 64 MiB, and accepts a minimum of 1 MiB. It covers reservations and encoder memory rather than everything the
@@ -315,7 +316,7 @@ http {
         text/javascript js;
     }
     autocompress on;
-    autocompress_codings zstd br gzip deflate;
+    autocompress_codings all;
     server {
         listen 127.0.0.1:8080;
         root /srv/www;
@@ -333,12 +334,28 @@ http {
 | Directive | Where and what it changes |
 | --- | --- |
 | `autocompress` | `http`, `server`, `location`, or `if` in a location. `on` enables adaptive selection. `off` returns the location to its independently enabled gzip, Brotli and zstd filters. |
-| `autocompress_codings` | `http`, `server` or `location`. Restricts the offered list. The default order is `zstd br gzip deflate`, limited to built-in encoders. Order is a near-tie decision. |
+| `autocompress_codings` | `http`, `server` or `location`. Selects dynamic codings in adaptive mode. An unset child inherits its parent's selection. |
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
 | `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
+
+An unset directive at `http` scope has the same effect as `all`. This enables every built-in coding,
+with plain codings in `zstd br gzip deflate` order and `dcz` for eligible requests. Start with `all`
+and append exclusions such as `all -br -dcz`. An exclusion may name an encoder absent from the build.
+A positive allowlist keeps its configured order for near-ties among the plain codings. For compatibility,
+`zstd` in an allowlist also permits `dcz` unless the list includes `-dcz`. A positive `dcz` can appear
+on its own or with other codings. Eligible `dcz` keeps its existing priority when it ties the highest
+client weight among the offered codings. `all -zstd` allows `dcz` while `all -zstd -dcz` omits both.
+Unknown names, duplicate or conflicting switches, and positive names after `all` are configuration errors.
+
+An explicit child `all` replaces its inherited coding list. Build availability,
+legacy opt-outs, `autocompress_bypass`, and request and response eligibility
+still apply. If no static handler serves an accepted sidecar, a client that
+accepts only an excluded coding and permits identity gets a plain response. With
+`autocompress off`, the legacy filters follow their own settings. The `*_static`
+directives continue to select precompressed files independently.
 
 #### Compatibility with nginx, Brotli and zstd settings
 
@@ -348,8 +365,9 @@ Brotli or zstd filter is enabled through this module. `On` uses the adaptive sel
 module leaves an old filter's coding, directives and variables with that filter if it is loaded separately.
 The startup log identifies it.
 
-In automatic mode, a child `gzip off` excludes all dynamic codings handled here. A child `brotli off` or
-`zstd off` excludes just that coding. A same-block `autocompress on` takes precedence over a legacy
+In automatic mode, a child `gzip off` excludes all dynamic codings handled here. A child `brotli off`
+excludes `br`, and a child `zstd off` excludes plain zstd and `dcz`. A same-block
+`autocompress on` takes precedence over a legacy
 `off`. See `test_legacy.py` for inheritance, re-enabling in a deeper
 location and coexistence. With `autocompress off` the legacy switches can still enable compression.
 
@@ -480,7 +498,8 @@ loading dictionaries. By default supplied hashes are verified. Enable trusted ha
 with supplied hashes only when a trusted process has already verified them. Trusting a wrong hash can give
 clients undecodable responses.
 With `zstd_static_dict_bypass` enabled, a dcz-eligible request skips Brotli and zstd sidecars; `gzip_static`
-can still serve a gzip sidecar under the gzip selection rules described above. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
+can still serve a gzip sidecar under the gzip selection rules described above. If adaptive coding switches
+disable `dcz`, dictionary bypass does not apply. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
 configuration, request admission, reload and TLS cases.
 
 ### Build and platform limits
@@ -524,6 +543,7 @@ establishes a particular behavior.
 | Cache reuse, interrupted requests, allocation and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helper behavior, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
+| The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
@@ -551,9 +571,9 @@ of the figures in this guide.
 
 | Where | What runs |
 | --- | --- |
-| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml`, `security-scanners.yml` and `codeql.yml`. Build and test use the pinned server matrix. The linter self-test includes failure cases. |
+| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
-| Monthly and on demand | `ci-deep.yml` dispatches the ordinary checks plus `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison and coverage, including the clang recipe. `codeql.yml` also has its own schedule. |
+| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe and the ordinary checks. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |
 
@@ -613,6 +633,33 @@ These scripts are in `ci/tools/`.
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 
 The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI profile.
+
+### Compare a CDN with its origin
+
+`tools/cdn-check.py` takes the URL of one stable resource at the origin and its URL at the CDN.
+It needs Python 3.11 or newer; br and zstd also need the system libraries `libbrotlidec` and `libzstd`.
+
+```sh
+tools/cdn-check.py https://origin.example/app.js https://cdn.example/app.js
+```
+
+Both URLs are asked for identity, gzip, br and zstd with GET, HEAD and a conditional GET that carries
+that endpoint's own validator. Each endpoint and coding gets one line, and the decoded bytes are compared
+with the origin's identity response.
+
+| Verdict | Meaning | Exit status |
+| --- | --- | --- |
+| `pass` | Legal coding and headers, same decoded bytes, validator honoured | 0 |
+| `expected-transformation` | The CDN sent another coding, other encoded bytes or another ETag | 0 |
+| `mismatch` | Coding the client did not ask for, missing `Vary`, other or damaged body, unexpected status, ignored validator | 1 |
+| `inconclusive` | Timeout, connection or TLS failure, redirect, 408, 429, 502 to 504, size limit, missing decoder or validator, or a resource that changed during the check | 3 |
+
+A usage error exits with 2. Only the two given URLs are contacted: redirects are reported and not
+followed, and proxy environment variables are ignored. `--timeout` (seconds per request, default 10),
+`--max-bytes` (body as sent, default 16 MiB) and `--max-decoded` (default 64 MiB) bound the work.
+A run makes at most 26 requests; name lookup and connecting come before the
+per-request time and are bounded by the system and per address. A warm cache that holds only the identity response passes with
+`sent unencoded`, so read the lines, not only the result.
 
 ### Check a change
 

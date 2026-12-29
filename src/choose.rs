@@ -74,6 +74,8 @@ pub enum Prefer {
 pub struct Settings<'a> {
     /// The codings that may be used. The first one wins if the totals are about equal.
     pub codings: &'a [Coding],
+    /// dcz needs zstd levels even when plain zstd is absent from the list.
+    pub dcz: bool,
     /// The lowest and the highest level, for deflate too. One level is a fixed one.
     pub gzip: RangeInclusive<i8>,
     pub zstd: RangeInclusive<i8>,
@@ -85,6 +87,7 @@ impl Default for Settings<'_> {
     fn default() -> Self {
         Self {
             codings: &Coding::ALL,
+            dcz: false,
             gzip: 1..=6,
             zstd: -1..=6,
             br: 1..=6,
@@ -155,10 +158,17 @@ impl Table {
         for (set, classes) in picks.iter_mut().enumerate() {
             // `set` never returns a set with a coding that the site does not allow.
             if set & !codings == 0 {
-                for (class, steps) in classes.iter_mut().enumerate() {
-                    *steps = pick(settings, costs, set, class);
-                }
+                *classes = core::array::from_fn(|class| pick(settings, costs, set, class));
             }
+        }
+        let zstd = bit(Zstd);
+        if settings.dcz && codings & zstd == 0 {
+            // Only the dictionary path uses this row. Plain zstd still has no weight.
+            let dictionary = Settings {
+                codings: &[Zstd],
+                ..settings.clone()
+            };
+            picks[zstd] = core::array::from_fn(|class| pick(&dictionary, costs, zstd, class));
         }
         let ordinary = picks[codings][ORDINARY].map(|pick| {
             let cost = costs.iter().find(|cost| Some(cost.choice) == unpack(pick));
@@ -181,6 +191,11 @@ impl Table {
     /// The level for a body that has this coding already. None if the site does not allow it.
     pub fn level(&self, coding: Coding, size: Option<u64>, step: usize) -> Option<i8> {
         unpack(self.picks[bit(coding) & self.codings][class(size)][step]).map(|pick| pick.level)
+    }
+
+    /// The zstd level for a dictionary response, independent of the plain zstd offer.
+    pub fn dcz_level(&self, size: Option<u64>, step: usize) -> Option<i8> {
+        unpack(self.picks[bit(Zstd)][class(size)][step]).map(|pick| pick.level)
     }
 
     /// The codings that `choose` chooses from for this client.

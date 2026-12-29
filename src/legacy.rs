@@ -207,8 +207,8 @@ unsafe fn read_dictionary(cf: *mut ngx_conf_t, line: DictionaryLine<'_>) -> Resu
 }
 
 /// Prepares the dictionaries of the block that nginx is merging now, in which responses can
-/// get zstd at these levels. None if that is wrong, which is logged. `automatic` is whether
-/// `autocompress on` holds.
+/// get plain zstd or dcz at these levels. None if that is wrong, which is logged.
+/// `automatic` is whether `autocompress on` holds.
 ///
 /// `zstd_dict_file` counts only where `zstd on` does, as in the zstd module: a client without the
 /// dictionary cannot read such a body, so `autocompress on` must not bring it to more pages.
@@ -220,18 +220,24 @@ pub unsafe fn dictionaries(
     levels: &[i8],
     window: Option<u8>,
     automatic: bool,
+    [plain, dcz]: [bool; 2],
 ) -> Option<Location> {
     const NONE: ngx_str_t = ngx_str_t::empty();
     // SAFETY: as in ignore_tuning(). The list is from read_dictionary().
     unsafe {
         let zstd = &settings(cf).zstd;
         let main = &mut *main_conf(cf);
-        if automatic && !zstd.on.value && !levels.is_empty() && !zstd.dictionary.is_empty() {
+        if automatic && plain && !zstd.on.value && !levels.is_empty() && !zstd.dictionary.is_empty()
+        {
             main.dictionary_left_out = true;
         }
         let rules = Rules {
-            list: zstd.dictionaries.value.1,
-            plain: if zstd.on.value {
+            list: if dcz {
+                zstd.dictionaries.value.1
+            } else {
+                ptr::null_mut()
+            },
+            plain: if plain && zstd.on.value {
                 &zstd.dictionary
             } else {
                 &NONE
