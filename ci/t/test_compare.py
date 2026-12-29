@@ -181,6 +181,12 @@ class Recommendations(unittest.TestCase):
             one["size"][AUTO] = 1000
             self.assertEqual(len(result(one)["recommendations"]), claims, loaded)
 
+    def test_smaller_idle_output_but_larger_under_load(self):
+        for runner in ("dedicated", "shared"):
+            one = cell(rows(size=1100))
+            one["size"][AUTO] = 900
+            self.assertEqual(result(one, runner=runner)["recommendations"], [], runner)
+
     def test_slower_under_full_load_is_not_recommended(self):
         [item] = self.found(rows(960, size=900), rows(960, size=900))
         self.assertEqual(item["policy"], AUTO)

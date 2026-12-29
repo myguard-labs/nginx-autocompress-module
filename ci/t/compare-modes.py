@@ -437,7 +437,7 @@ def probe(port, requests, first, begin, end, interval):
         time.sleep(max(0.0, due - time.monotonic()))
         start = time.monotonic()
         # A late one does not have the next sent sooner: the rate stays the quiet one.
-        due = max(due, start - interval) + interval
+        due = (start if start - due > interval else due) + interval
         if start >= end:
             return results, bodies
         path, accept = requests[number % len(requests)]

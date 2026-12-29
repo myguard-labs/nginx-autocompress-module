@@ -701,7 +701,8 @@ did not decode, the baseline is not that one or did not send the codings, the wo
 under 90% busy or the quiet server got under 90% of the requests, the rounds spread more than 10% or their
 differences span the 5% margin, there are fewer than five rounds, or the host is not named `--dedicated`.
 GitHub's runners are shared, so the scheduled run gives measurements and output sizes only. A recommendation
-says whether the held-out fixtures confirm it, and none of them changes a default. A policy whose verdict
+says whether the held-out fixtures confirm it, and none of them changes a default. Smaller
+output is claimed only if the output under load is not more than 2% larger than the baseline's. A policy whose verdict
 under full load is "does not hold" on either set of fixtures is not recommended for that workload.
 
 `--dimension` says what varies, and the workflow runs each one into a directory of its own:

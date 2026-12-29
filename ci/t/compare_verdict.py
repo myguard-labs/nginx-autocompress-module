@@ -206,7 +206,8 @@ def claims(cells, split, context):
 def claimed(claim):
     """What these figures allow to say for the policy, or None."""
     gain, cheap = TOLERANCES["size_gain"], TOLERANCES["cpu_gain"]
-    if claim["size"] <= 1 - gain:
+    # The idle size says nothing if the output under load is larger.
+    if claim["size"] <= 1 - gain and claim["loaded"] <= 1 + gain:
         # Without a sure CPU time, only the size is claimed.
         if not claim["sure"]:
             return "smaller output; CPU time not established"
