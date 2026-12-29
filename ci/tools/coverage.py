@@ -28,6 +28,7 @@ BUILD_INPUTS = (
     "ci/t/compare-modes.py",
     "ci/t/harness.py",
     "ci/t/malloc_trace.c",
+    "ci/t/pool_faults.c",
     "ci/t/request_test.c",
     "ci/tools/build-filter.sh",
     "ci/tools/build-nginx.sh",

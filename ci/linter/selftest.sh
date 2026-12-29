@@ -899,6 +899,7 @@ case "$0:$*" in
     */test-flags.sh:--list) echo current ;;
     */python3:ci/tools/memcheck.py*) echo 2 ;;
     */python3:ci/t/test_header.py) exit "${HEADER_STATUS:-0}" ;;
+    */python3:ci/t/test_matrix.py) echo 1 > "$MATRIX_RAN" ;;
 esac
 STUB
 chmod +x "$profiles/bin/stub"
