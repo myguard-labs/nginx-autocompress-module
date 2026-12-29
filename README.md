@@ -226,7 +226,7 @@ for contexts, defaults and coexistence rules.
   transforming `Cache-Control: no-transform` responses and responses carrying
   supported integrity digest headers.
 - Compression can be skipped because of status, media type, size, client
-  policy, a configured bypass, or encoder memory admission. The response can
+  policy, a configured bypass, a CPU budget, or encoder memory admission. The response can
   stay plain even when a client sends `identity;q=0` and considers identity
   unacceptable.
 - Adaptive mode enables the gzip breach guard by default. It checks request
@@ -342,6 +342,11 @@ Log `$autocompress_coding`, `$autocompress_level`, `$autocompress_step` and
 plain. `autocompress_memory` is a per-worker encoder admission budget, with a
 default of 64 MiB. Buffers and other worker allocations are accounted for
 separately.
+
+`autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that the
+compressors of one server use in each worker. It is off by default and soft: as
+the budget fills, new responses get cheaper codings and then a plain body. See
+[the details](docs/README.md#a-cpu-budget-for-each-server).
 
 For a log format you can select in `access_log`, add this in `http`:
 
