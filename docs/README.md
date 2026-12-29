@@ -584,7 +584,8 @@ stdout, in the order of the configuration; the usual messages of `nginx -t` stay
 `-T`, nginx also writes the configuration to stdout. An empty value or `0` means no report, and a start or a
 reload never prints one. A configuration that nginx refuses gets no report. A module whose `init_module` runs
 after this one can still fail the test after the report was printed, so read the exit status too. If the report
-cannot be written, the test fails.
+cannot be written, the test fails. Keep stdout open: if it is closed, nginx can give its descriptor to a file
+that it opens, such as the error log, and the report goes there.
 
 The report does not have the values of `autocompress_bypass` or `zstd_bypass`, the names of bypass headers,
 dictionary paths or hashes, or type lists. It does have server names, location names and configuration file
@@ -603,7 +604,7 @@ paths as written. A location name can hold a token or another secret; check the 
 | `codings` | The codings that this module can give a response here while it is sent, `dcz` first, then in order of preference. Not those of a standalone filter, which is `active` in `filters`, nor those of ready-made files, see `static`. |
 | `codings_from` | Origin of `autocompress_codings` in automatic mode, else `null`. |
 | `excluded` | For each coding that is not in `codings`, one reason: `gzip-off`, `brotli-off`, `zstd-off`, `not-built`, `other-module`, `not-listed`, `no-dictionary` or `not-enabled`. |
-| `static` | `gzip`, `br` and `zstd` say `off`, `on` or `always`; `dictionary_bypass` is `true` or `false`. |
+| `static` | `gzip`, `br` and `zstd` say `off`, `on` or `always`; `dictionary_bypass` is `true` or `false`. If a static module that is loaded before this one has the directive, they say `other-module` and `null`: the report does not know what that module does here, and `depends_on_request` leaves it out. |
 | `filters` | For `gzip`, `brotli` and `zstd`: `suppressed` (on, but `autocompress on` takes over), `replaced` (gzip is on and this module does it), `active` (the standalone filter runs), `off`, `unrecognized` or `absent`. |
 | `depends_on_request` | What a request or the state of the worker can change here, see below. |
 
