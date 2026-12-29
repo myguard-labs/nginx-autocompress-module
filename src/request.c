@@ -455,3 +455,37 @@ ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer) {
 
 /* Whether that event is still to come. */
 ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->write->posted; }
+
+/*
+ * Whether this value is that of a header which the upstream of the request has sent, now or
+ * when nginx cached the response. nginx copies the header lines, not what they point to.
+ */
+ngx_uint_t autocompress_from_upstream(ngx_http_request_t *r, const u_char *value) {
+    if (r->upstream == NULL || value == NULL) {
+        return 0;
+    }
+    const ngx_list_part_t *part = &r->upstream->headers_in.headers.part;
+    for (; part != NULL; part = part->next) {
+        const ngx_table_elt_t *headers = part->elts;
+        for (ngx_uint_t i = 0; i < part->nelts; i++) {
+            if (headers[i].value.data == value) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Puts a filter before those for the headers of a 103, and returns the next one. nginx has
+ * them since 1.29.0. */
+ngx_http_output_header_filter_pt autocompress_install_early_hints(
+    ngx_http_output_header_filter_pt filter) {
+#if (nginx_version >= 1029000)
+    ngx_http_output_header_filter_pt next = ngx_http_top_early_hints_filter;
+    ngx_http_top_early_hints_filter = filter;
+    return next;
+#else
+    (void)filter;
+    return NULL;
+#endif
+}

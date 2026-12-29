@@ -19,6 +19,7 @@ mod dcz;
 mod dictionaries;
 mod filter;
 mod forced;
+mod hint;
 mod legacy;
 mod load;
 mod not_modified;
@@ -159,6 +160,7 @@ struct Directives {
     /// `NGX_CONF_UNSET`, 0 or 1, as in the other flag.
     autocompress: ngx_flag_t,
     breach_guard: ngx_flag_t,
+    upstream_hint: ngx_flag_t,
     codings: Option<Codings>,
     prefer: Option<Prefer>,
     forced: Forced,
@@ -268,6 +270,11 @@ impl LocConf {
         self.own.autocompress == 1 && self.own.bypass != UNSET_LIST && !self.own.bypass.is_null()
     }
 
+    /// Whether the location takes the header with a hint out of its responses, see src/hint.rs.
+    fn reads_hint(&self) -> bool {
+        self.own.upstream_hint == 1
+    }
+
     /// What the tests fix.
     fn forced(&self) -> Forced {
         if cfg!(feature = "test-directive") {
@@ -299,9 +306,9 @@ const fn directive(
 }
 
 const DIRECTIVES: usize = if cfg!(feature = "test-directive") {
-    8
+    9
 } else {
-    7
+    8
 };
 
 static mut COMMANDS: [ngx_command_t; DIRECTIVES + 1] = [
@@ -353,6 +360,12 @@ static mut COMMANDS: [ngx_command_t; DIRECTIVES + 1] = [
         BLOCKS | NGX_CONF_1MORE,
         ngx_http_set_predicate_slot,
         offset_of!(LocConf, own.bypass),
+    ),
+    directive(
+        ngx_string!("autocompress_upstream_hint"),
+        BLOCKS | NGX_CONF_FLAG,
+        ngx_conf_set_flag_slot,
+        offset_of!(LocConf, own.upstream_hint),
     ),
     #[cfg(feature = "test-directive")]
     directive(
@@ -691,6 +704,7 @@ unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
         if let Some(conf) = conf.as_mut() {
             conf.own.autocompress = NGX_CONF_UNSET;
             conf.own.breach_guard = NGX_CONF_UNSET;
+            conf.own.upstream_hint = NGX_CONF_UNSET;
             conf.own.codings = None;
             conf.own.bypass = UNSET_LIST;
             conf.own.prefer = None;
@@ -781,6 +795,7 @@ impl Directives {
         for (own, parent) in [
             (&mut self.autocompress, parent.autocompress),
             (&mut self.breach_guard, parent.breach_guard),
+            (&mut self.upstream_hint, parent.upstream_hint),
         ] {
             if *own == NGX_CONF_UNSET {
                 *own = parent;
