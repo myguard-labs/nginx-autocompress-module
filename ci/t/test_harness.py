@@ -160,7 +160,9 @@ class Lifecycle(unittest.TestCase):
         with mock.patch("shutil.rmtree"):
             nginx.stop()
         self.addCleanup(shutil.rmtree, nginx.work)
-        self.assertIn("closed keepalive connection", nginx.log_text())
+        # What nginx writes, or Angie.
+        closed = "closed keepalive connection|client closed connection while keepalive"
+        self.assertRegex(nginx.log_text(), closed)
 
     def test_stop_leaves_time_to_end_for_a_worker_that_stays_busy(self):
         nginx, handles = self.start()
