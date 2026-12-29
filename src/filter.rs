@@ -441,8 +441,9 @@ unsafe fn choose(
                 plan.share = share;
             }
         }
-        // Not before, because the lightest plan is another one.
-        (plan.charge, plan.early) = (charge, early);
+        // Not before: the lightest plan is a new one.
+        plan.charge = charge;
+        plan.early = early;
         Ok(Ok(plan))
     }
 }

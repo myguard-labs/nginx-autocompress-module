@@ -15,7 +15,8 @@ OBJS = Path(os.environ["NGINX_BUILD_DIR"])
 
 class Request(unittest.TestCase):
     def test_allowed_leaves_the_request_as_it_was(self):
-        """Fails if autocompress_allowed() keeps nginx's answer or the header it made."""
+        """Fails if autocompress_allowed() keeps nginx's answer or the header it made, or if
+        a headers probe that failed leaves something of itself in the response."""
         makefile = (OBJS / "Makefile").read_text()
         includes = re.search(r"^ALL_INCS = ((?:.*\\\n)*.*)", makefile, re.MULTILINE)[1]
         includes = shlex.split(includes.replace("\\\n", " "))

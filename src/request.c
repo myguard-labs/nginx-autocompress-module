@@ -23,6 +23,20 @@ uint64_t autocompress_cpu_time(void) {
 
 ngx_uint_t autocompress_header_only(ngx_http_request_t *r) { return r->header_only; }
 
+/* Whether a location that is compared last is a regular expression, and not nginx's
+ * "location $variable". Not every nginx has the second, and Angie has only the first. */
+ngx_uint_t autocompress_regex_location(const ngx_http_core_loc_conf_t *conf) {
+#ifdef ANGIE_VERSION
+    (void)conf;
+    return 1;
+#elif (NGX_PCRE)
+    return conf->regex != NULL;
+#else
+    (void)conf;
+    return 0;
+#endif
+}
+
 /* Optional per-cycle handshake. Read the producer into a stack value so an
  * early indexed variable read, a reload or an absent module needs no state. */
 static ngx_int_t cache_turbo_variable(ngx_http_request_t *r, const ngx_str_t name,

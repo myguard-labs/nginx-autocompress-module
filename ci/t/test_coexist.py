@@ -31,6 +31,11 @@ BROTLI_SO = os.environ.get("BROTLI_SO") or str(
 INCOMPATIBLE_SO = str(
     Path(__file__).resolve().parents[2] / ".build/incompatible/ngx_http_zstd_filter_module.so"
 )
+# The static modules that come with the two filters.
+ZSTD_STATIC_SO, BROTLI_STATIC_SO = (
+    str(Path(so).with_name(f"ngx_http_{name}_static_module.so"))
+    for name, so in (("zstd", ZSTD_SO), ("brotli", BROTLI_SO))
+)
 MANY = 1 << 20
 
 
@@ -353,9 +358,9 @@ class TwoWorkerNginx(Nginx):
 class ReportOwnership(unittest.TestCase):
     """What AUTOCOMPRESS_REPORT=1 nginx -t says of the standalone filters."""
 
-    def report(self, modules, http, outer):
+    def report(self, modules, http, outer, files=None):
         """The server, and the records by location."""
-        root = web_root({"page.html": LINES}, self.addCleanup)
+        root = web_root(files or {"page.html": LINES}, self.addCleanup)
         with load_order(*modules):
             server = Nginx(http.format(root=root), root, self.addCleanup, outer=outer)
         with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
@@ -401,6 +406,46 @@ class ReportOwnership(unittest.TestCase):
         self.assertEqual(
             found[None]["filters"], {"gzip": "off", "brotli": "absent", "zstd": "unrecognized"}
         )
+
+    def test_owner_of_ready_made_files(self):
+        """The first module with a static directive has it, and the report only knows ours."""
+        frame = b"\x28\xb5\x2f\xfd\x20\x02\x11\x00\x00hi"
+        files = {"page.html": LINES, "page.html.br": b"br", "page.html.zst": frame}
+        http = """
+            location / {{ root {root}; }}
+            location /off/ {{ zstd_static off; brotli_static off; alias {root}/; }}
+        """
+        ours = harness.MODULE_SO
+        theirs = (ZSTD_STATIC_SO, BROTLI_STATIC_SO)
+        outer = "zstd_static on; zstd_static_dict_bypass on; brotli_static on;"
+        on = {"gzip": "off", "br": "on", "zstd": "on", "dictionary_bypass": True}
+        off = {**on, "br": "off", "zstd": "off"}
+        other = {**on, "br": "other-module", "zstd": "other-module", "dictionary_bypass": None}
+        for name, modules, wanted, words in (
+            ("theirs first", (*theirs, ours), (other, other, other), []),
+            ("ours first", (ours, *theirs), (on, on, off), ["accept-encoding"]),
+            (
+                "only zstd first",
+                (ZSTD_STATIC_SO, ours, BROTLI_STATIC_SO),
+                ({**other, "br": "on"}, {**other, "br": "on"}, {**other, "br": "off"}),
+                ["accept-encoding"],
+            ),
+        ):
+            with self.subTest(name):
+                server, found = self.report(modules, http, outer, files)
+                self.assertEqual(
+                    {location: r["static"] for location, r in found.items()},
+                    dict(zip((None, "/", "/off/"), wanted, strict=True)),
+                )
+                self.assertEqual(found["/"]["depends_on_request"], words)
+                for path, served in (("/", True), ("/off/", False)):
+                    for coding in ("br", "zstd"):
+                        response = fetch(
+                            server.port, f"{path}page.html", {"Accept-Encoding": coding}
+                        )
+                        self.assertEqual(
+                            response.headers.get("content-encoding"), coding if served else None
+                        )
 
 
 class CompressionOwnership(Case):

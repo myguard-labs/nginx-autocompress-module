@@ -14,10 +14,12 @@ use core::ffi::{CStr, c_void};
 use core::mem::size_of;
 use core::ptr;
 use std::env;
+use std::fs::File;
 use std::io::{self, Write as _};
+use std::os::fd::AsFd as _;
 
 use nginx_sys::{
-    NGX_CONF_UNSET, NGX_HTTP_LOC_CONF_OFFSET, ngx_array_t, ngx_conf_t, ngx_flag_t,
+    NGX_CONF_UNSET, NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MODULE, ngx_array_t, ngx_conf_t, ngx_flag_t,
     ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_module, ngx_http_core_srv_conf_t,
     ngx_http_location_queue_t, ngx_module_t, ngx_palloc, ngx_queue_t, ngx_str_t, ngx_test_config,
     ngx_uint_t,
@@ -25,10 +27,15 @@ use nginx_sys::{
 
 use crate::choose::Coding;
 use crate::legacy::values::{Origin, Set};
-use crate::legacy::{self, Settings};
+use crate::legacy::{self, Settings, ngx_http_autocompress_legacy_module};
 use crate::ngx_http_autocompress_filter_module as AUTOCOMPRESS_MODULE;
 use crate::static_files::ngx_http_autocompress_static_module as STATIC_MODULE;
 use crate::{Codings, Directives, LocConf, Mode, SrvConf, UNSET_LIST, built_in, current_conf};
+
+unsafe extern "C" {
+    /// In src/request.c.
+    fn autocompress_regex_location(conf: *const ngx_http_core_loc_conf_t) -> ngx_uint_t;
+}
 
 /// The environment variable. Empty and `0` are no.
 const VARIABLE: &str = "AUTOCOMPRESS_REPORT";
@@ -94,7 +101,8 @@ pub struct Entry {
 struct Settled {
     brotli_static: &'static str,
     zstd_static: &'static str,
-    dictionary_bypass: bool,
+    /// None if another module has the directive.
+    dictionary_bypass: Option<bool>,
     /// In the order of `FILTERS`.
     filters: [&'static str; FILTERS.len()],
     /// Whether nginx has the module whose compression policy this one obeys.
@@ -108,7 +116,7 @@ const FILTERS: [(&str, &str, &str); 3] = [
     ("zstd", "ngx_http_zstd_filter_module", "zstd"),
 ];
 
-/// All codings that a response can have.
+/// All codings that this module can give a response while it is sent.
 const NAMES: [&str; 5] = ["dcz", "zstd", "br", "gzip", "deflate"];
 
 /// A location in nginx's list of them.
@@ -179,11 +187,10 @@ const _: () = {
 /// which are those of the list, one is null.
 ///
 /// # Safety
-/// The other must be live.
+/// The other must be live, and so must `conf`.
 unsafe fn matching<T: Listed>(
     exact: *const T,
     inclusive: *const T,
-    name: &[u8],
     conf: *const ngx_http_core_loc_conf_t,
 ) -> Option<&'static str> {
     // SAFETY: see above.
@@ -196,6 +203,8 @@ unsafe fn matching<T: Listed>(
     if !ptr::eq(listed.conf(), conf) {
         return None;
     }
+    // SAFETY: see above.
+    let regex = || unsafe { autocompress_regex_location(conf) } != 0;
     Some(if listed.named() {
         "named"
     } else if listed.exact() {
@@ -204,18 +213,10 @@ unsafe fn matching<T: Listed>(
         "no-regex"
     } else if prefix {
         "prefix"
-    } else if is_variable(name) {
-        "variable"
-    } else {
+    } else if regex() {
         "regex"
-    })
-}
-
-/// Whether this is nginx's `location $variable`, and not a regular expression: as one, it
-/// would match nothing. The fields that tell them apart are not in every nginx.
-fn is_variable(name: &[u8]) -> bool {
-    name.strip_prefix(b"$").is_some_and(|name| {
-        !name.is_empty() && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    } else {
+        "variable"
     })
 }
 
@@ -238,9 +239,8 @@ unsafe fn places(
         let mut entry: *const ngx_queue_t = (*head).next;
         while entry != head {
             let listed = &*entry.cast::<ngx_http_location_queue_t>();
-            let name = *listed.name;
-            if let Some(matching) = matching(listed.exact, listed.inclusive, name.as_bytes(), conf)
-            {
+            if let Some(matching) = matching(listed.exact, listed.inclusive, conf) {
+                let name = *listed.name;
                 places.push(Place { name, matching });
             }
             entry = (*entry).next;
@@ -342,17 +342,42 @@ pub unsafe fn record(
     Some(())
 }
 
+/// All modules that nginx has, in its order.
+///
+/// # Safety
+/// `cf` must be live.
+unsafe fn modules<'a>(cf: *mut ngx_conf_t) -> impl Iterator<Item = &'a ngx_module_t> {
+    // SAFETY: see above; the list ends with a null pointer.
+    unsafe {
+        let list = (*(*cf).cycle).modules;
+        (0..).map_while(move |place| (*list.add(place)).as_ref())
+    }
+}
+
 /// nginx's module of this name, if it has it.
 ///
 /// # Safety
 /// `cf` must be live.
 unsafe fn module<'a>(cf: *mut ngx_conf_t, name: &str) -> Option<&'a ngx_module_t> {
-    // SAFETY: see above; the list ends with a null pointer, and every module has a name.
+    // SAFETY: see above; every module has a name.
+    unsafe { modules(cf).find(|module| CStr::from_ptr(module.name).to_bytes() == name.as_bytes()) }
+}
+
+/// Whether nginx gives the directive `name` of our static module to another one, which it
+/// does if that comes first.
+///
+/// # Safety
+/// `cf` must be live.
+unsafe fn taken(cf: *mut ngx_conf_t, name: &str) -> bool {
+    let own = &raw const ngx_http_autocompress_legacy_module;
+    // SAFETY: see above.
     unsafe {
-        let list = (*(*cf).cycle).modules;
-        (0..)
-            .map_while(|place| (*list.add(place)).as_ref())
-            .find(|module| CStr::from_ptr(module.name).to_bytes() == name.as_bytes())
+        modules(cf)
+            .take_while(|module| !ptr::eq(*module, &raw const STATIC_MODULE))
+            .filter(|module| !ptr::eq(*module, own) && module.type_ == NGX_HTTP_MODULE)
+            .any(|module| {
+                legacy::commands(module).any(|command| command.name.as_bytes() == name.as_bytes())
+            })
     }
 }
 
@@ -393,13 +418,23 @@ fn static_word(value: Option<ngx_uint_t>) -> &'static str {
 pub unsafe fn settle(cf: *mut ngx_conf_t, list: *const Entry) {
     // SAFETY: see above.
     unsafe {
-        let ours = &*&raw const STATIC_MODULE;
+        let ours = (&raw const STATIC_MODULE)
+            .as_ref()
+            .expect("a static has an address");
         let recognized = legacy::recognized_filters(cf);
         let cache_turbo = module(cf, "ngx_http_cache_turbo_module").is_some();
         let modules = FILTERS.map(|(_, name, _)| module(cf, name));
+        let [brotli_taken, zstd_taken, bypass_taken] =
+            ["brotli_static", "zstd_static", "zstd_static_dict_bypass"].map(|name| taken(cf, name));
         for entry in entries(list) {
             let conf = &*entry.conf;
-            let value = |name| static_word(directive(entry.location, ours, name));
+            let value = |name, taken| {
+                if taken {
+                    "other-module"
+                } else {
+                    static_word(directive(entry.location, ours, name))
+                }
+            };
             let elsewhere = [
                 false,
                 conf.old().brotli.elsewhere,
@@ -422,13 +457,12 @@ pub unsafe fn settle(cf: *mut ngx_conf_t, list: *const Entry) {
                 };
             }
             entry.settled.set(Some(Settled {
-                brotli_static: value("brotli_static"),
-                zstd_static: value("zstd_static"),
-                dictionary_bypass: directive::<ngx_flag_t>(
-                    entry.location,
-                    ours,
-                    "zstd_static_dict_bypass",
-                ) == Some(1),
+                brotli_static: value("brotli_static", brotli_taken),
+                zstd_static: value("zstd_static", zstd_taken),
+                dictionary_bypass: (!bypass_taken).then(|| {
+                    directive::<ngx_flag_t>(entry.location, ours, "zstd_static_dict_bypass")
+                        == Some(1)
+                }),
                 filters,
                 cache_turbo,
             }));
@@ -450,7 +484,7 @@ unsafe fn entries<'a>(list: *const Entry) -> impl Iterator<Item = &'a Entry> {
     })
 }
 
-/// What a response can have here, as far as the configuration says.
+/// What this module can give a response here, as far as the configuration says.
 fn codings(conf: &LocConf, old: &Settings, recognized: [bool; 2]) -> Codings {
     let mut codings = match conf.mode {
         Mode::Off => Codings::NONE,
@@ -575,9 +609,9 @@ pub unsafe fn print(list: *const Entry) -> io::Result<()> {
         // SAFETY: see above.
         unsafe { line(&mut out, entry) };
     }
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(out.as_bytes())?;
-    stdout.flush()
+    // Rust's own stdout says that all is well if the descriptor is closed.
+    let stdout = io::stdout().as_fd().try_clone_to_owned()?;
+    File::from(stdout).write_all(out.as_bytes())
 }
 
 fn word(origin: Origin) -> &'static str {
@@ -680,9 +714,14 @@ unsafe fn line(out: &mut String, entry: &Entry) {
         excluded.join(","),
     ));
     let settled = entry.settled.get().expect("settle() has run");
+    let bypass = match settled.dictionary_bypass {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
     out.push_str(&format!(
-        ",\"static\":{{\"gzip\":\"{}\",\"br\":\"{}\",\"zstd\":\"{}\",\"dictionary_bypass\":{}}}",
-        entry.gzip_static, settled.brotli_static, settled.zstd_static, settled.dictionary_bypass,
+        ",\"static\":{{\"gzip\":\"{}\",\"br\":\"{}\",\"zstd\":\"{}\",\"dictionary_bypass\":{bypass}}}",
+        entry.gzip_static, settled.brotli_static, settled.zstd_static,
     ));
     let filters: Vec<String> = FILTERS
         .iter()

@@ -14,10 +14,15 @@ from unittest import mock
 
 from harness import GZIP, MODULE_SO, Nginx, Upstream, fetch, gunzip, wait_for, web_root
 from test_coexist import BROTLI_SO, ZSTD_SO, config_test, load_order, unbrotli, unzstd
+from test_dictionaries import MAGIC, VARY, named, vary_of
+from test_dictionaries import unzstd as unzstd_with
 
 PAGE = b"<p>public catalogue and availability</p>\n" * 150
 PRIVATE = b"<p>account details</p>\n" * 250
 ENCODED = gzip.compress(PAGE)
+# A part of the page, as an earlier version of it would be.
+DICTIONARY = b"<p>public catalogue and availability</p>\n" * 40 + b"<footer>shop</footer>\n"
+CODINGS = ("identity", "gzip", "deflate", "br", "zstd", "dcz")
 GUARD_NOTICE = "autocompress: Cache Turbo compression policy detected with gzip_breach_guard on"
 
 
@@ -31,6 +36,7 @@ class CacheTurbo(unittest.TestCase):
         self.root = web_root({}, self.addCleanup)
         self.requests = Counter()
         self.offered = {}
+        self.version = 0
         routes = ("page", "shop", "wp-admin", "cart", "checkout", "api")
         self.upstream = Upstream(dict.fromkeys(routes, self.page), self.addCleanup)
 
@@ -55,9 +61,12 @@ class CacheTurbo(unittest.TestCase):
             headers["X-Autocompress-Hint"] = "bypass"
             if mode == "hint-briefly":
                 headers["Cache-Control"] = "public, max-age=1"
+        elif mode == "versioned":
+            self.version += 1
+            body = PAGE + b"version %d\n" % self.version
         request.reply(body, headers)
 
-    def combined(self, order, cache_config="", compression_config="", *, outer="", valid="60s"):
+    def combined(self, order, cache_config="", compression_config="", *, valid="60s", outer=""):
         proxy = f"proxy_pass http://127.0.0.1:{self.upstream.port}/page/;"
         http = f"""
             autocompress on;
@@ -89,6 +98,166 @@ class CacheTurbo(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertNotIn("content-encoding", response.headers)
         self.assertEqual(response.body, body)
+
+    def coded_request(self, coding):
+        headers = {"Accept-Encoding": coding}
+        if coding == "dcz":
+            headers = {"Accept-Encoding": "zstd, dcz", "Available-Dictionary": named(DICTIONARY)}
+        return headers
+
+    def coded(self, response, coding, body=PAGE):
+        """The response has this one coding, on one line, and decodes to the body."""
+        self.assertEqual(response.status, 200)
+        head = response.raw.partition(b"\r\n\r\n")[0].lower()
+        expected = 0 if coding == "identity" else 1
+        self.assertEqual(head.count(b"\r\ncontent-encoding:"), expected)
+        self.assertEqual(response.headers.get("content-encoding", "identity"), coding)
+        self.assertEqual(vary_of(response), ["Accept-Encoding", VARY])
+        self.assertEqual(response.headers["etag"].startswith("W/"), coding != "identity")
+        wire = response.body
+        if coding == "dcz":
+            self.assertEqual(wire[:8], MAGIC)
+            plain = unzstd_with(wire, DICTIONARY)
+        else:
+            decode = {"identity": bytes, "gzip": gunzip, "deflate": zlib.decompress}
+            plain = {**decode, "br": unbrotli, "zstd": unzstd}[coding](wire)
+        self.assertEqual(plain, body)
+
+    def variants(self, port, path, body=PAGE):
+        """Every coding from the stored object: GET, HEAD and the conditional 304."""
+        for coding in CODINGS:
+            with self.subTest(coding=coding):
+                headers = self.coded_request(coding)
+                response = fetch(port, path, headers)
+                self.coded(response, coding, body)
+                self.assertEqual(response.headers.get("x-cache"), "HIT")
+
+                head = fetch(port, path, headers, method="HEAD")
+                self.assertEqual(head.status, 200)
+                self.assertEqual(head.headers.get("x-cache"), "HIT")
+                self.assertEqual(head.body, b"")
+                for name in ("content-encoding", "etag"):
+                    self.assertEqual(head.headers.get(name), response.headers.get(name), name)
+                self.assertEqual(vary_of(head), vary_of(response))
+
+                conditional = {**headers, "If-None-Match": response.headers["etag"]}
+                same = fetch(port, path, conditional)
+                self.assertEqual(same.status, 304)
+                self.assertEqual(same.headers.get("x-cache"), "HIT")
+                self.assertEqual(same.headers.get("etag"), response.headers["etag"])
+                self.assertEqual(vary_of(same), vary_of(response))
+                self.assertNotIn("content-encoding", same.headers)
+                self.assertEqual(same.body, b"")
+
+    def with_dictionary(self, order, cache_config=""):
+        dictionary = self.root / "catalogue.dict"
+        dictionary.write_bytes(DICTIONARY)
+        files = f"zstd_dcz_dict_file {dictionary}; zstd_dcz_assume_secure_transport on;"
+        return self.combined(order, cache_config, files)
+
+    def test_one_origin_fill_serves_every_coding_on_miss_and_hit(self):
+        for order in load_orders():
+            with self.subTest(order=order):
+                self.requests.clear()
+                nginx = self.with_dictionary(order)
+                # The first request of a URI, whatever its coding, is answered like the HIT.
+                for coding in CODINGS:
+                    with self.subTest(first=coding):
+                        path = f"/pages/first-{coding}"
+                        headers = self.coded_request(coding)
+                        miss = fetch(nginx.port, path, headers)
+                        self.coded(miss, coding)
+                        # Cache Turbo marks only what it serves from the cache.
+                        self.assertNotIn("x-cache", miss.headers)
+                        self.assertEqual(self.requests[f"/page/first-{coding}"], 1)
+                        hit = fetch(nginx.port, path, headers)
+                        self.coded(hit, coding)
+                        self.assertEqual(hit.headers.get("x-cache"), "HIT")
+                        self.assertEqual(hit.headers.get("etag"), miss.headers.get("etag"))
+                        # Whatever coding filled the entry, it holds the identity body.
+                        plain = fetch(nginx.port, path, self.coded_request("identity"))
+                        self.coded(plain, "identity")
+                        self.assertEqual(plain.headers.get("x-cache"), "HIT")
+                        self.assertEqual(self.requests[f"/page/first-{coding}"], 1)
+
+                self.variants(nginx.port, "/pages/first-gzip")
+                self.reload(nginx)
+                self.variants(nginx.port, "/pages/first-gzip")
+                self.assertEqual(self.requests["/page/first-gzip"], 1)
+
+    def test_expired_object_is_refilled_from_the_origin_once(self):
+        for order in load_orders():
+            with self.subTest(order=order):
+                self.requests.clear()
+                self.version = 0
+                nginx = self.combined(order, "cache_turbo_stale_mult 1;", valid="5s")
+                headers = {"X-Test-Response": "versioned"}
+                first = PAGE + b"version 1\n"
+                for _ in range(2):
+                    response = fetch(nginx.port, "/pages/expiring", {**GZIP, **headers})
+                    self.assertEqual(gunzip(response.body), first)
+                self.assertEqual(self.requests["/page/expiring"], 1)
+
+                def refilled(port=nginx.port, headers=headers, first=first):
+                    return fetch(port, "/pages/expiring", headers).body != first
+
+                wait_for(refilled, "expiry")
+                second = PAGE + b"version 2\n"
+                hit = fetch(nginx.port, "/pages/expiring", {**GZIP, **headers})
+                self.assertEqual(hit.headers.get("x-cache"), "HIT")
+                self.assertEqual(hit.headers.get("content-encoding"), "gzip")
+                self.assertEqual(gunzip(hit.body), second)
+                plain = fetch(nginx.port, "/pages/expiring", headers)
+                self.identity(plain, second)
+                self.assertEqual(self.requests["/page/expiring"], 2)
+
+    def test_origin_encoded_response_is_never_encoded_twice(self):
+        for order in load_orders():
+            with self.subTest(order=order):
+                self.requests.clear()
+                nginx = self.combined(order)
+                asked = Counter()
+                # None: no Accept-Encoding at all. "unasked" is first requested without gzip.
+                for path, accept in (
+                    ("upstream", "gzip"),
+                    ("upstream", "br, gzip"),
+                    ("upstream", "zstd, gzip"),
+                    ("upstream", "gzip"),
+                    ("upstream", "br"),
+                    ("upstream", "identity"),
+                    ("upstream", None),
+                    ("unasked", "identity"),
+                    ("unasked", "identity"),
+                    ("unasked-none", None),
+                    ("unasked-none", "gzip"),
+                ):
+                    with self.subTest(path=path, accept=accept):
+                        headers = {"X-Test-Response": "encoded"}
+                        if accept is not None:
+                            headers["Accept-Encoding"] = accept
+                        response = fetch(nginx.port, f"/pages/{path}", headers)
+                        # An encoded response is not stored: the origin answers every time.
+                        asked[path] += 1
+                        self.assertEqual(self.requests[f"/page/{path}"], asked[path])
+                        self.assertEqual(response.status, 200)
+                        head = response.raw.partition(b"\r\n\r\n")[0].lower()
+                        self.assertEqual(head.count(b"\r\ncontent-encoding:"), 1)
+                        self.assertEqual(response.headers["content-encoding"], "gzip")
+                        self.assertEqual(response.body, ENCODED)
+
+    def test_cache_turbo_below_autocompress_fails_the_contract(self):
+        # Negative control: a Cache Turbo built to sit below AutoCompress has decided nothing
+        # when AutoCompress reads its policy on a MISS, so MISS and HIT no longer agree.
+        order = (MODULE_SO, os.environ["CACHE_TURBO_MISORDERED_SO"])
+        nginx = self.combined(order)
+        miss = fetch(nginx.port, "/pages/misordered", GZIP)
+        self.assertNotIn("x-cache", miss.headers)
+        self.assertEqual(self.requests["/page/misordered"], 1)
+        self.identity(miss, PAGE)
+        hit = fetch(nginx.port, "/pages/misordered", GZIP)
+        self.assertEqual(hit.headers.get("x-cache"), "HIT")
+        self.gzip_page(hit)
+        self.assertEqual(self.requests["/page/misordered"], 1)
 
     def test_public_private_and_reload_in_both_load_orders(self):
         for order in load_orders():
@@ -301,6 +470,7 @@ class CacheTurbo(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
             result = config_test(nginx.work, nginx.work / "nginx.conf", "stderr", check=True)
         records = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertIn("/pages/", [record["location"] for record in records])
         for record in records:
             with self.subTest(record["location"]):
                 self.assertEqual(record["mode"], "automatic")
