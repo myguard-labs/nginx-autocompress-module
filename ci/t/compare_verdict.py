@@ -153,7 +153,8 @@ def cell_reasons(cell, name, context):
 def verdict(cell, name, context):
     """ "holds", "does not hold" or "no verdict" with the reasons, against the baseline."""
     reasons = cell_reasons(cell, name, context)
-    result = {"workload": cell["workload"], "load": cell["load"], "policy": name}
+    result = {key: cell[key] for key in ("workload", "split", "load")}
+    result["policy"] = name
     if not reasons:
         higher = saturated(cell["load"])
         key = "rps" if higher else "link"
@@ -342,7 +343,8 @@ def markdown(result):
     for item in result["verdicts"]:
         why = f": {'; '.join(item['reasons'])}" if item["reasons"] else ""
         lines.append(
-            f"- {item['workload']} {item['load']} {item['policy']}: {item['verdict']}{why}"
+            f"- {item['workload']} ({item['split']}) {item['load']} {item['policy']}:"
+            f" {item['verdict']}{why}"
         )
     lines += ["", "## Recommendations", ""]
     lines += [

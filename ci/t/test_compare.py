@@ -10,6 +10,7 @@ import os
 import runpy
 import socket
 import tempfile
+import time
 import types
 import unittest
 import zlib
@@ -70,6 +71,12 @@ def result(*cells, runner="dedicated", sha=None, status="ok"):
     return compare_verdict.judge(
         {"status": status, "error": None, "inputs": inputs, "cells": list(cells)}
     )
+
+
+class Markdown(unittest.TestCase):
+    def test_verdicts_name_the_split(self):
+        found = result(cell(rows()), cell(rows(), split="holdout"))
+        self.assertEqual([item["split"] for item in found["verdicts"]], ["explore", "holdout"])
 
 
 class Case(unittest.TestCase):
@@ -225,6 +232,33 @@ class Burst(Case):
         plain = [{**row, "fallbacks": 0.2} for row in rows()]
         self.refused("plain responses", cell(plain, load="full-c16-mem1m"))
         self.assertEqual(self.verdict(cell(plain, load="full-c16"))["verdict"], "holds")
+
+    def test_late_probe_does_not_catch_up(self):
+        sent = []
+
+        class Slow:
+            first = 0.0
+
+            def __init__(self, port):
+                pass
+
+            def get(self, path, accept):
+                sent.append(time.monotonic())
+                if len(sent) == 1:
+                    time.sleep(0.2)
+                return None, b"", 1
+
+        probe = modes["probe"]
+        saved = probe.__globals__["Connection"]
+        probe.__globals__["Connection"] = Slow
+        try:
+            begin = time.monotonic()
+            probe(0, [("/x", None)], 0, begin, begin + 0.4, 0.05)
+        finally:
+            probe.__globals__["Connection"] = saved
+        # One right after the late one, then each after the interval again.
+        gaps = [b - a for a, b in zip(sent[1:], sent[2:], strict=False)]
+        self.assertGreater(min(gaps), 0.03, gaps)
 
     def test_one_run_gives_burst_and_recovery(self):
         selected = {**compare_matrix.SMOKE, **compare_matrix.DIMENSIONS["burst"]}

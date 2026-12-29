@@ -435,8 +435,9 @@ def probe(port, requests, first, begin, end, interval):
     number, due = first, begin
     while True:
         time.sleep(max(0.0, due - time.monotonic()))
-        due += interval
         start = time.monotonic()
+        # A late one does not have the next sent sooner: the rate stays the quiet one.
+        due = max(due, start - interval) + interval
         if start >= end:
             return results, bodies
         path, accept = requests[number % len(requests)]
@@ -769,7 +770,7 @@ def matrix(options, parser):
                 parser.error(f"no such {key}: {', '.join(sorted(unknown))}")
             selected[key] = given
     pin(options)
-    facts = compare_matrix.inputs(NGINX_BIN, MODULE_SO, options.worker_cpu)
+    facts = compare_matrix.inputs(NGINX_BIN, MODULE_SO, options.worker_cpu, options.cpus)
     facts["dimension"] = options.dimension
     send, connect, more = client, Connection, ""
     if options.dimension == "http2":
@@ -812,6 +813,7 @@ def pin(options):
     # Such as "0,16" or "0-1".
     ends = [[int(cpu) for cpu in part.split("-")] for part in siblings.split(",")]
     own = {cpu for part in ends for cpu in range(part[0], part[-1] + 1)}
+    options.cpus = len(os.sched_getaffinity(0))
     os.sched_setaffinity(0, os.sched_getaffinity(0) - own)
 
 

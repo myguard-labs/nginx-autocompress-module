@@ -200,7 +200,7 @@ def read(path):
         return "unknown"
 
 
-def inputs(nginx, module, worker_cpu):
+def inputs(nginx, module, worker_cpu, cpus):
     """What is needed to run the same again."""
     cpuinfo = read("/proc/cpuinfo").splitlines()
     model = next((line.split(":", 1)[1].strip() for line in cpuinfo if "model name" in line), "")
@@ -233,7 +233,8 @@ def inputs(nginx, module, worker_cpu):
         "kernel": platform.release(),
         "arch": platform.machine(),
         "cpu_model": model or "unknown",
-        "cpus": len(os.sched_getaffinity(0)),
+        # Those of the run, before the worker's core was taken from the clients.
+        "cpus": cpus,
         "cpu_quota": read("/sys/fs/cgroup/cpu.max"),
         "governor": governor,
         "worker_cpu": worker_cpu,
