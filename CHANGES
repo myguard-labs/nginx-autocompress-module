@@ -46,6 +46,11 @@ Changes with nginx-autocompress-module
        weights in Accept-Encoding. A .zst file that needs a window over 8 MB,
        or a dictionary, is not sent.
 
+    *) Feature: "tools/precompress.py" writes the .br, .zst and .gz files for
+       these directives when a site is deployed, and "--check" fails if one is
+       stale or missing. It does not touch files that it did not write. The
+       README has the details.
+
     *) Feature: the "autocompress_memory" directive limits the memory of all
        compressors of a worker, 64m by default. With "autocompress on",
        above three quarters of the budget the module looks for a lighter
@@ -55,7 +60,9 @@ Changes with nginx-autocompress-module
 
     *) Change: a 304 response has the "Vary" that its 200 has, and the weak
        "ETag" if the client gets that 200 compressed. This is so for "gzip on"
-       too. A 304 of an upstream is passed on as it is.
+       too. A 304 of an upstream is passed on as it is. With "add_header" and
+       $status the two can have other "Cache-Control" and digest headers; those
+       of the 200 decide.
 
     *) Change: a large body no longer holds up the other connections of its
        worker: after about a millisecond they go first. This is so for
