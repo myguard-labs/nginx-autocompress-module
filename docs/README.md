@@ -593,6 +593,30 @@ compression policy is detected and at least one effective automatic
 location has `gzip_breach_guard` enabled. The notice also covers locations
 that inherit the guard or use its default setting.
 
+Configuration contract for a recipe that uses both modules:
+
+- Load both as dynamic modules. Either `load_module` order works: AutoCompress
+  places itself below Cache Turbo, which therefore stores the identity body. A
+  build that places Cache Turbo below AutoCompress is not supported, because a
+  MISS then stays plain while the HIT is compressed.
+- Set `autocompress on;` for the cached locations and keep one Cache Turbo entry
+  per public object. Do not add `Accept-Encoding` or `Available-Dictionary` to
+  the cache key.
+- Keep the upstream on identity, with `proxy_set_header Accept-Encoding "";`.
+  A response that arrives encoded passes through unchanged, also to clients
+  that did not ask for that coding, and Cache Turbo does not store it.
+- Use `cache_turbo off;`, the bypass and no-store predicates, or
+  `Cache-Control: private`, `no-store` or `no-transform` for responses that
+  have to stay plain.
+- Dictionary clients need the usual `zstd_dcz_dict_file` settings. The cache
+  still holds the identity body.
+
+`ci/run.sh cache_turbo` tests this with Cache Turbo
+[`a6b4d25b`](https://github.com/myguard-labs/nginx-cache-turbo-module/commit/a6b4d25b06c11f8ca64c8b4bffe695b8e295a34a)
+(the pin in `ci/tools/build-filter.sh`) and one server, nginx mainline unless `NGINX` names
+another. CI Deep runs it on nginx mainline, stable and oldest, and on Angie, in the versions of
+`.github/versions.env`. The quick checks of a pull request leave it out.
+
 #### Dictionaries
 
 `zstd_dcz_dict_file` configures a dictionary for eligible clients that offer `dcz` and identify it. The

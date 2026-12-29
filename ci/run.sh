@@ -139,8 +139,9 @@ with_filters() {
 
 stage_cache_turbo() {
     local cache_turbo="$ROOT/.build/cache-turbo"
-    ./ci/tools/build-filter.sh cache-turbo zstd brotli
+    ./ci/tools/build-filter.sh cache-turbo cache-turbo-misordered zstd brotli
     CACHE_TURBO_SO="$cache_turbo/ngx_http_cache_turbo_module.so" \
+        CACHE_TURBO_MISORDERED_SO="$cache_turbo-misordered/ngx_http_cache_turbo_module.so" \
         CACHE_TURBO_GUIDE="$cache_turbo/autocompress.md" python3 ci/t/test_cache_turbo.py
 }
 
