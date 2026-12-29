@@ -128,7 +128,9 @@ dynamic compression would apply. The headers that rule out compression, such as
 `Cache-Control: no-transform` and `Content-Digest`, are those that nginx's
 headers filter gives the 200. An `add_header` whose value depends on `$status`
 can give the 304 other ones, which do not count. This check uses the current
-memory budget and leaves the encoder cache alone. Static sidecars keep their own
+memory budget and leaves the encoder cache alone. Where `autocompress_decompress`
+is on, the coding of the page is saved too, and the filter that unpacks does the
+same as the compression filter. Static sidecars keep their own
 strong ETags and range support.
 
 An upstream 304 carries the metadata supplied by the upstream. Body transforms
@@ -670,8 +672,9 @@ on, the filter is not in the chain. It takes a proxied or static response with o
 | The client does not accept it | The plain body, or that body in another coding if `autocompress on` or `gzip on` chooses one. No `Content-Length` or `Accept-Ranges`, a weak `ETag`, and `Vary: Accept-Encoding`. |
 | A subrequest, such as an SSI include | The plain body, whatever the client accepts: the page around it has a coding of its own. |
 
-It leaves alone a 204, 206 or 304, an empty body, a part of a `slice` response, a response with several codings,
-and one with `no-transform` or a digest header. A decoder reserves the most that its format can take, about
+A 304 that nginx makes, for example of a page in `proxy_cache`, has the `Vary` and `ETag` of its 200. The
+filter leaves alone a 204, a 206, a 304 of the upstream, an empty body, a part of a `slice` response, a
+response with several codings, and one with `no-transform` or a digest header. A decoder reserves the most that its format can take, about
 15 MiB for br and 8 MiB for zstd, from `autocompress_memory` before the header goes out. Without room for that
 the response goes on as it came, and the error log has a warning. Once the window of the body is known, the
 decoder counts for its real size.

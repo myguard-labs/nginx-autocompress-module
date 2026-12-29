@@ -12,7 +12,7 @@ import threading
 import unittest
 
 from codings import function, unpack
-from harness import Nginx, Response, Upstream, connect, fetch, read_all
+from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
 from test_cdn_check import brotli, zstd
 
 # Text that packs well, and far more than one output buffer of 4 KiB holds.
@@ -384,6 +384,17 @@ def broken(request):
     request.reply(BROKEN[request.argument][0], headers_of(request.argument.partition("-")[0]))
 
 
+def stuck(request):
+    """/stuck/<name>: a body of BROKEN, and its end only when the test wants it."""
+    coding = request.argument.partition("-")[0]
+    request.start(headers=headers_of(coding, Transfer_Encoding="chunked"))
+    request.chunk(BROKEN[request.argument][0])
+    stuck.go_on.acquire(timeout=20)
+    stuck.ended.release()
+    request.chunk(b"")
+
+
+stuck.go_on, stuck.ended = threading.Semaphore(0), threading.Semaphore(0)
 steps = Steps()
 
 
@@ -628,11 +639,203 @@ class Page(Case):
                 self.expect_packed(self.get(f"/sub/{coding}", coding), coding)
 
 
+def kept(request):
+    """/<place>/<coding>/<anything>: what a cache keeps, with a Vary only where it has to be."""
+    kept.asked.append(request.path)
+    coding = request.argument.partition("/")[0]
+    request.reply(
+        PACKED[coding] if coding in PACKED else gzip.compress(PAGE),
+        headers_of(coding, Cache_Control="max-age=600", Last_Modified=CHANGED),
+    )
+
+
+def kept_fixed(request):
+    request.reply(PACKED["br"], headers_of("br", Cache_Control="no-transform, max-age=600"))
+
+
+kept.asked = []
+CHANGED = "Mon, 02 Nov 2026 10:00:00 GMT"
+# What a client can send: nothing, each coding, and what no page here is in.
+CLIENTS = (None, "br", "zstd", "gzip", "deflate", "br;q=0, zstd;q=0, *", "gzip, br, zstd")
+
+
+class Cached(Case):
+    """nginx's cache keeps what the upstream sent, and a 304 is like its 200."""
+
+    OUTER = """
+    proxy_cache_path cache keys_zone=pages:1m;
+    map $status $digest { 200 "sha-256=:AAAA:"; }
+    """
+    CACHE = "proxy_cache pages; add_header X-Cache $upstream_cache_status;"
+    PLACES = ("only", "again", "legacy")
+    ROUTES = {
+        **dict.fromkeys((*PLACES, "without", "ruled", "guarded"), kept),
+        "fixed": kept_fixed,
+        "packed": packed,
+    }
+    MORE = f"""
+    location /only/ {{ {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /again/ {{ autocompress on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /legacy/ {{ gzip on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /fixed/ {{ autocompress on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /ruled/ {{
+        {CACHE}
+        add_header Repr-Digest $digest;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    location /guarded/ {{
+        autocompress on;
+        autocompress_bypass $arg_stay;
+        {CACHE}
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    location /without/ {{
+        autocompress_decompress off;
+        autocompress on;
+        {CACHE}
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    """
+
+    def coding_for(self, place, coding, accept):
+        """What the client gets at this place, None for a plain body."""
+        accepted = {
+            None: (),
+            "br;q=0, zstd;q=0, *": ("gzip", "deflate"),
+            "gzip, br, zstd": ("br", "zstd", "gzip"),
+        }.get(accept, (accept,))
+        if coding in accepted:
+            return coding
+        if place == "legacy" and "gzip" not in (accept or ""):
+            # nginx's own gzip wants to see its name.
+            return None
+        packs = {"only": (), "again": ("zstd", "br", "gzip", "deflate"), "legacy": ("gzip",)}
+        return next((other for other in packs[place] if other in accepted), None)
+
+    def test_the_cache_keeps_what_came(self):
+        """Whoever comes first, the upstream is asked once and each client gets its own."""
+        for place in self.PLACES:
+            for coding in PACK:
+                for first in (None, coding, "gzip"):
+                    with self.subTest(place=place, coding=coding, first=first):
+                        path = f"/{place}/{coding}/first-{first}"
+                        before = len(kept.asked)
+                        for number, accept in enumerate((first, *CLIENTS)):
+                            response = self.get(path, accept)
+                            state = "HIT" if number else "MISS"
+                            self.assertEqual(response.headers["x-cache"], state)
+                            self.assertEqual(response.headers["vary"], "Accept-Encoding")
+                            sent = self.coding_for(place, coding, accept)
+                            self.assertEqual(response.headers.get("content-encoding"), sent)
+                            self.assertEqual(unpack(response.body, sent), PAGE)
+                            if sent == coding:
+                                self.assertEqual(response.body, PACKED[coding])
+                        self.assertEqual(kept.asked[before:], [path])
+
+    def expect_like_its_200(self, path, accept, etag, vary="Accept-Encoding", **options):
+        """The headers that RFC 9110, section 15.4.5, wants in a 304."""
+        page = self.get(path, accept, **options)
+        self.assertEqual(page.status, 200)
+        self.assertEqual((page.headers.get("vary"), page.headers["etag"]), (vary, etag))
+        for condition in (("If-None-Match", etag), ("If-Modified-Since", CHANGED)):
+            if condition[0] == "If-Modified-Since" and "last-modified" not in page.headers:
+                continue
+            same = self.get(path, accept, headers=[condition], **options)
+            self.assertEqual((same.status, same.wire), (304, b""), condition)
+            for name in ("vary", "etag", "cache-control", "last-modified"):
+                self.assertEqual(same.headers.get(name), page.headers.get(name), name)
+            for name in ("content-encoding", "content-length", "accept-ranges"):
+                self.assertNotIn(name, same.headers)
+
+    def test_a_304_is_like_its_200(self):
+        for place in self.PLACES:
+            for coding in PACK:
+                for accept in CLIENTS:
+                    for method in ("GET", "HEAD"):
+                        with self.subTest(place=place, coding=coding, accept=accept, method=method):
+                            sent = self.coding_for(place, coding, accept)
+                            self.expect_like_its_200(
+                                f"/{place}/{coding}/304",
+                                accept,
+                                ETAG if sent == coding else f"W/{ETAG}",
+                                method=method,
+                            )
+
+    def test_the_304_of_a_page_that_stays(self):
+        """The headers that rule it out come from the upstream or from nginx, and one that
+        only the 200 has counts for the 304 as well."""
+        for path in ("/fixed/br", "/ruled/br/a", "/without/br/a"):
+            for accept in (None, "br", "gzip"):
+                with self.subTest(path=path, accept=accept):
+                    vary = self.get(path, accept).headers.get("vary")
+                    self.expect_packed(self.get(path, accept), "br")
+                    self.expect_like_its_200(path, accept, ETAG, vary)
+
+    def test_the_304_of_a_page_in_gzip(self):
+        """That is gunzip's work, which is not on here."""
+        for place in self.PLACES:
+            with self.subTest(place=place):
+                vary = self.get(f"/{place}/gzip/a").headers.get("vary")
+                self.expect_like_its_200(f"/{place}/gzip/a", None, ETAG, vary)
+
+    def test_the_304_of_a_page_that_is_not_packed_again(self):
+        """The bypass is for the compressor: the page is unpacked all the same."""
+        for path in ("/guarded/br/a", "/guarded/br/a?stay=1"):
+            with self.subTest(path=path):
+                self.expect_like_its_200(path, "gzip", f"W/{ETAG}")
+                self.expect_like_its_200(path, "br", ETAG)
+
+
+class Files(Case):
+    """A file that is there in one coding only, for clients of every kind."""
+
+    MORE = """
+    location /files/ { brotli_static always; zstd_static always; alias %(files)s/; }
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        files = {
+            f"page.{coding}{end}": PACKED[coding]
+            for coding, end in (("br", ".br"), ("zstd", ".zst"))
+        }
+        cls.MORE = cls.MORE.replace("%(files)s", str(web_root(files, cls.addClassCleanup)))
+        super().setUpClass()
+
+    def test_file(self):
+        """Its 304 has the headers of its 200, too."""
+        for coding in PACK:
+            path = f"/files/page.{coding}"
+            for accept in (None, "gzip", coding):
+                with self.subTest(coding=coding, accept=accept):
+                    page = self.get(path, accept)
+                    tag = page.headers["etag"]
+                    self.assertEqual(tag.startswith("W/"), accept != coding)
+                    self.assertEqual(page.headers["vary"], "Accept-Encoding")
+                    if accept == coding:
+                        self.expect_packed(page, coding)
+                    else:
+                        self.expect_plain(page)
+                    same = self.get(path, accept, headers=[("If-None-Match", tag)])
+                    self.assertEqual((same.status, same.wire), (304, b""))
+                    self.assertEqual(same.headers["etag"], tag)
+                    self.assertEqual(same.headers["vary"], "Accept-Encoding")
+
+
 class Memory(Case):
     """A response counts for autocompress_memory while its decoder is there."""
 
-    OUTER = "autocompress_memory 16m;"
-    ROUTES = {"packed": packed, "steps": steps, "broken": broken}
+    OUTER = "autocompress_memory 16m; proxy_cache_path cache keys_zone=pages:1m;"
+    ROUTES = {"packed": packed, "steps": steps, "broken": broken, "stuck": stuck, "kept": kept}
+    MORE = """
+    location /stuck/ {
+        proxy_cache pages;
+        proxy_cache_valid 1h;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /kept/ { proxy_cache pages; proxy_pass http://127.0.0.1:%(port)d; }
+    """
     WARNING = "is used up"
 
     def test_a_response_too_many(self):
@@ -650,6 +853,15 @@ class Memory(Case):
             warnings = [line for line in self.nginx.module_log() if self.WARNING in line]
             self.assertEqual(len(warnings), 1)
             self.assertIn("this one is passed on as it came", warnings[0])
+            # Its 304 says the same, and needs no memory itself.
+            self.expect_packed(self.get("/kept/br/a"), "br")
+            warnings = [line for line in self.nginx.module_log() if self.WARNING in line]
+            same = self.get("/kept/br/a", headers=[("If-None-Match", ETAG)])
+            self.assertEqual(same.status, 304)
+            self.assertEqual(same.headers["vary"], "Accept-Encoding")
+            self.assertEqual(same.headers["etag"], ETAG)
+            again = [line for line in self.nginx.module_log() if self.WARNING in line]
+            self.assertEqual(again, warnings)
 
             steps.go_on()
             while PIECES[0] not in raw:
@@ -659,6 +871,26 @@ class Memory(Case):
                 steps.go_on()
             raw += read_all(sock)
         self.expect_plain(Response(raw), b"".join(PIECES))
+
+    def test_the_memory_after_an_error(self):
+        """nginx reads on for its cache after the client is lost, so the request stays. What
+        it held for the body must not."""
+        for name in ("br-damaged", "zstd-damaged"):
+            with self.subTest(name=name):
+                start = len(self.nginx.module_log())
+                try:
+                    with connect(self.nginx.port, f"/stuck/{name}"):
+                        wait_for(
+                            lambda start=start: any(
+                                "cannot unpack" in line for line in self.nginx.module_log(start)
+                            ),
+                            "the error",
+                        )
+                        self.expect_plain(self.get("/packed/br"))
+                        self.assertFalse(stuck.ended.acquire(blocking=False))
+                finally:
+                    stuck.go_on.release()
+                self.assertTrue(stuck.ended.acquire(timeout=20))
 
     def test_the_memory_comes_back(self):
         """16 MiB is not enough for two that have not begun."""

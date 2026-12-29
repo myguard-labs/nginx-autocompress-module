@@ -255,9 +255,9 @@ unsafe fn like_the_page(r: *mut ngx_http_request_t) -> Result<(), Failed> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Admission {
+pub(crate) enum Admission {
     Reserve,
-    /// Apply the same limits for the 304 without reserving or evicting encoder memory.
+    /// Apply the same limits for the 304 without reserving memory or evicting an encoder.
     Check,
 }
 
@@ -986,7 +986,7 @@ unsafe fn old_type(r: *mut ngx_http_request_t, conf: &LocConf) -> bool {
 
 /// Whether the response has a header that forbids another body or that is only true
 /// for this one. Stock gzip has no such rule.
-unsafe fn fixed(r: *mut ngx_http_request_t, admission: Admission) -> bool {
+pub(crate) unsafe fn fixed(r: *mut ngx_http_request_t, admission: Admission) -> bool {
     // SAFETY: r is live. Check uses the snapshot for the corresponding 200.
     unsafe {
         let page_policy = match admission {

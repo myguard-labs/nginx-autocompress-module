@@ -30,17 +30,17 @@ use nginx_sys::{
     NGX_HTTP_PARTIAL_CONTENT, NGX_LOG_ERR, NGX_OK, ngx_alloc_chain_link, ngx_buf_t,
     ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_conf_t, ngx_create_temp_buf,
     ngx_http_module_t, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
-    ngx_http_request_t, ngx_http_top_body_filter, ngx_http_top_header_filter, ngx_int_t, ngx_log_t,
-    ngx_module_t, ngx_pcalloc, ngx_pool_cleanup_add, ngx_uint_t,
+    ngx_http_request_t, ngx_http_top_body_filter, ngx_http_top_header_filter, ngx_http_weak_etag,
+    ngx_int_t, ngx_log_t, ngx_module_t, ngx_pcalloc, ngx_pool_cleanup_add, ngx_uint_t,
 };
 
 use crate::cache::{self, Share};
 use crate::decode::{Decoder, Error, Format, LARGEST_WINDOW, State, most_memory};
 use crate::filter::{
-    AGAIN, ERROR, Failed, OK, allocated, client_weights, contained, flush_buf, has_fixed_header,
+    AGAIN, Admission, ERROR, Failed, OK, allocated, client_weights, contained, fixed, flush_buf,
     has_response_header, loc_conf, log_line, pop, unread, warn_of_memory,
 };
-use crate::{MainConf, main_conf};
+use crate::{MainConf, main_conf, not_modified};
 
 unsafe extern "C" {
     fn autocompress_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
@@ -123,11 +123,17 @@ unsafe fn next_body(
 unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     // SAFETY: r is live. Nothing here can panic.
     unsafe {
-        if (*loc_conf(r)).own.decompress != 1 || (*r).headers_out.content_encoding.is_null() {
+        let out = &raw const (*r).headers_out;
+        if (*loc_conf(r)).own.decompress != 1
+            || ((*out).content_encoding.is_null()
+                && (*out).status != NGX_HTTP_NOT_MODIFIED as ngx_uint_t)
+        {
             return next_header(r).unwrap_or(ERROR);
         }
         contained(r, "header filter that unpacks", || {
-            if let Some((format, share)) = choose(r) {
+            if (*out).content_encoding.is_null() {
+                like_the_page(r);
+            } else if let Some((format, share)) = choose(r, Admission::Reserve) {
                 start(r, format, share)?;
             }
             next_header(r)
@@ -135,9 +141,24 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
     }
 }
 
+/// Gives the 304 that nginx has made of a page what the page would have had: `Vary`, and the
+/// weak `ETag` if the client gets it unpacked. Packed again or not, the page has both then.
+#[cold]
+unsafe fn like_the_page(r: *mut ngx_http_request_t) {
+    // SAFETY: r is live. nginx has already compared the client's conditions.
+    unsafe {
+        let unpacks = not_modified::with_page(r, || {
+            !(*r).headers_out.content_encoding.is_null() && choose(r, Admission::Check).is_some()
+        });
+        if unpacks == Some(true) {
+            ngx_http_weak_etag(r);
+        }
+    }
+}
+
 /// How to unpack the response, and the memory that it counts for. None if it goes on as it
 /// came.
-unsafe fn choose(r: *mut ngx_http_request_t) -> Option<(Format, Share)> {
+unsafe fn choose(r: *mut ngx_http_request_t, admission: Admission) -> Option<(Format, Share)> {
     // SAFETY: r is live.
     unsafe {
         let format = format(r)?;
@@ -152,7 +173,7 @@ unsafe fn choose(r: *mut ngx_http_request_t) -> Option<(Format, Share)> {
             || out.content_length_n == 0
             || autocompress_header_only(r) != 0
             || is_sliced(r)
-            || has_fixed_header(r)
+            || fixed(r, admission)
         {
             return None;
         }
@@ -165,7 +186,12 @@ unsafe fn choose(r: *mut ngx_http_request_t) -> Option<(Format, Share)> {
         if (*r).method == NGX_HTTP_HEAD {
             return Some((format, Share::default()));
         }
-        let share = cache::reserve(most_memory(format, LARGEST_WINDOW), (*loc_conf(r)).memory);
+        let (most, budget) = (most_memory(format, LARGEST_WINDOW), (*loc_conf(r)).memory);
+        if admission == Admission::Check {
+            let fits = cache::in_use().saturating_add(most) <= budget;
+            return fits.then(|| (format, Share::default()));
+        }
+        let share = cache::reserve(most, budget);
         if share.is_none() {
             warn_of_memory((*(*r).connection).log, "passed on as it came");
         }
@@ -336,8 +362,8 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
             } else {
                 ctx.release();
             }
-            // nginx comes back for the rest while this is set, also for a subrequest that
-            // waits for its turn: that one has nothing buffered in the connection.
+            // While this is set nginx comes back for the rest, and does not end a subrequest
+            // of which the client has not taken all yet.
             autocompress_hold_unpacked(r, (!ctx.failed && ctx.has_work()).into());
             result
         })

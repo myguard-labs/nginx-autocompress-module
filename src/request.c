@@ -398,8 +398,10 @@ void autocompress_mark_decompressed(ngx_http_request_t *r) {
 }
 
 /* Whether the filter that unpacks still holds a part of the body. nginx then calls the filters
- * again, also for a subrequest that waits for its turn. The bit is free in r->buffered: only
- * image_filter has the same one, on the connection. */
+ * again. Without it nginx would end a subrequest as soon as its whole input is read, while a
+ * slow client still has to take output that has no buffer yet: what c->buffered says counts
+ * for the main request only. The bit is free in r->buffered: only image_filter has the same
+ * one, on the connection. */
 void autocompress_hold_unpacked(ngx_http_request_t *r, ngx_uint_t holds) {
     static const unsigned bit = 0x08;
     if (holds) {
