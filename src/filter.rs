@@ -988,23 +988,20 @@ unsafe fn fixed(r: *mut ngx_http_request_t, admission: Admission) -> bool {
     // SAFETY: r is live. Check uses the snapshot for the corresponding 200.
     unsafe {
         let page_policy = match admission {
-            Admission::Check => not_modified::no_transform(r),
+            // The 304 can have other headers than its 200, so they do not count.
+            Admission::Check => not_modified::fixed(r),
             Admission::Reserve => None,
         };
-        page_policy == Some(true)
-            || has_response_header(r, |header| {
-                let name = header.key.as_bytes();
-                (page_policy.is_none() || !name.eq_ignore_ascii_case(b"Cache-Control"))
-                    && fixes(name, header.value.as_bytes())
-            })
+        page_policy.unwrap_or_else(|| has_fixed_header(r))
     }
 }
 
-pub(crate) unsafe fn has_no_transform(r: *mut ngx_http_request_t) -> bool {
-    // SAFETY: the headers probe calls this with live header storage.
+/// `fixed()` for the headers that the request has now.
+pub(crate) unsafe fn has_fixed_header(r: *mut ngx_http_request_t) -> bool {
+    // SAFETY: r and its outgoing headers are live in the header filter or probe.
     unsafe {
         has_response_header(r, |header| {
-            cache_control_fixes(header.key.as_bytes(), header.value.as_bytes())
+            fixes(header.key.as_bytes(), header.value.as_bytes())
         })
     }
 }
@@ -1035,7 +1032,7 @@ pub(super) unsafe fn has_response_header(
     false
 }
 
-/// `fixed()` for one header.
+/// `has_fixed_header()` for one header.
 fn fixes(name: &[u8], value: &[u8]) -> bool {
     // Most names have another length, so few are compared.
     match name.len() {
