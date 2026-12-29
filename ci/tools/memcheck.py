@@ -53,7 +53,10 @@ CHECKED = {
         )
     },
     "autocompress": [
-        ["Rules", "Accept", "Offer", "Memory", "Deflate", "Directives", "Variables"],
+        [
+            *("Rules", "Accept", "Offer", "Memory", "Deflate", "Directives", "Variables"),
+            "CacheVariants",
+        ],
     ],
     "automatic": [["Http2", "SetAndForgetInFull"], ["EveryStep"]],
     "legacy": [["Blocks", "Variables", "OldModules"], ["DropIn", "Together"]],
@@ -61,6 +64,9 @@ CHECKED = {
         ["Choice", "LikeGzipStatic", "ZstdFiles", "Together", "StaticValidators", "ProbeLifetime"],
     ],
     "memory": [["Lifecycle"]],
+    # With TEST_PROFILE=quick, see run_group(): its own cases only. Those it names from
+    # other files run here in their own groups.
+    "matrix": [[]],
 }
 # The groups that also run for other codings, see ci/t/codings.py. The long classes of body
 # are left out: they are about nginx's buffers, which do not depend on the coding.
@@ -72,7 +78,8 @@ CODED = {
 CODINGS = ("zstd", "br")
 # Left out on purpose: FlatMemory measures the process, Load is about time, SameAsBefore
 # compares sizes, SetAndForgetInFull does all that SetAndForget does, and the others run
-# "nginx -t", which never frees the memory of a configuration.
+# "nginx -t", which never frees the memory of a configuration. A file that is not in CHECKED
+# at all has no entry here: test_matrix_ran.py, for one, starts no nginx.
 UNCHECKED = {
     "memory": {"FlatMemory"},
     "autocompress": {"Refused"},
@@ -247,6 +254,8 @@ def run_group(tool, nginx, logs, name, classes, coding):
                 "NGINX_BIN": str(start),
                 "PYTHONUNBUFFERED": "1",
                 "CODING": coding,
+                # Only test_matrix.py reads it.
+                "TEST_PROFILE": "quick",
             },
             stdout=output,
             stderr=subprocess.STDOUT,
