@@ -638,6 +638,36 @@ class Options(unittest.TestCase):
         self.assertIn("a smoke run gives no verdict", said.getvalue())
         ran.assert_called_once()
 
+    def test_refuses_numbers_without_meaning(self):
+        refused = [
+            (option, value)
+            for option in ("--seconds", "--warm", "--rate", "--link")
+            for value in ("nan", "inf", "-inf", "1e999", "-1", "x")
+        ]
+        refused += [(option, "0") for option in ("--seconds", "--rate", "--link")]
+        refused += [("--rounds", "1"), ("--rounds", "nan"), ("--clients", "0")]
+        refused += [("--clients", "inf"), ("--order-seed", "nan")]
+        accepted = [("--warm", "0"), ("--seconds", "0.1"), ("--rounds", "2"), ("--clients", "1")]
+        main = modes["main"]
+        for mode in (["--matrix", "full", "--out", "x"], [__file__]):
+            for option, value in refused + accepted:
+                # Both modes pin first: the end of what is checked here.
+                pinned = mock.Mock(side_effect=InterruptedError)
+                words = ["compare-modes.py", *mode, f"{option}={value}"]
+                with (
+                    self.subTest(words=words),
+                    mock.patch.object(sys, "argv", words),
+                    mock.patch.dict(main.__globals__, pin=pinned),
+                    contextlib.redirect_stderr(io.StringIO()) as said,
+                ):
+                    if (option, value) in accepted:
+                        self.assertRaises(InterruptedError, main)
+                        continue
+                    with self.assertRaises(SystemExit) as ended:
+                        main()
+                    self.assertEqual(ended.exception.code, 3)
+                    self.assertIn(option, said.getvalue())
+
 
 class TimedClient(unittest.TestCase):
     def test_uses_the_connection_of_the_dimension(self):

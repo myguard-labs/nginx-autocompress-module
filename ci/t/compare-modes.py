@@ -40,6 +40,7 @@ import contextlib
 import functools
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import random
@@ -831,16 +832,24 @@ class Parser(argparse.ArgumentParser):
         self.exit(3, f"{self.prog}: error: {message}\n")
 
 
+def finite(text):
+    """The number in an option. NaN is neither more nor less than any limit."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError
+    return number
+
+
 def main():
     parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", type=Path, metavar="FILE", help="a fixed setting")
     parser.add_argument("--auto", type=Path, metavar="FILE", help="the automatic mode")
     parser.add_argument("--rounds", type=int, default=5)
-    parser.add_argument("--seconds", type=float, default=0.8, help="each measurement counts")
-    parser.add_argument("--warm", type=float, default=1.0, help="seconds before that")
-    parser.add_argument("--rate", type=float, default=100, help="requests/s, quiet server")
+    parser.add_argument("--seconds", type=finite, default=0.8, help="each measurement counts")
+    parser.add_argument("--warm", type=finite, default=1.0, help="seconds before that")
+    parser.add_argument("--rate", type=finite, default=100, help="requests/s, quiet server")
     parser.add_argument("--clients", type=int, default=6, help="connections, full server")
-    parser.add_argument("--link", type=float, default=50, help="Mbit/s of each client")
+    parser.add_argument("--link", type=finite, default=50, help="Mbit/s of each client")
     parser.add_argument("--matrix", choices=("smoke", "full"), help="the extended matrix")
     parser.add_argument(
         "--dimension",
