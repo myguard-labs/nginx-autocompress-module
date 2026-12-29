@@ -6,9 +6,9 @@ The headers of HTTP/2 need the Python package hpack, which only a run with a ser
 """
 
 import json
-import os
 import random
 import re
+import secrets
 import socket
 import statistics
 import struct
@@ -40,6 +40,8 @@ STREAMS = 8
 # Large enough that no stream of a response of the corpus waits for a window.
 WINDOW = 1 << 24
 DEFAULT_WINDOW = 65535
+# What the files upstream is asked with.
+TOKEN = secrets.token_hex(16)
 RECORDS = 20
 # Seconds a client waits for a record. The server sends the next one only after that.
 PATIENCE = 30
@@ -340,8 +342,8 @@ CONTENT_TYPES = {
 def file_route(request):
     """Answers /file/NAME with the file of the directory in X-Root, chunked."""
     name, root = request.argument, Path(request.headers["X-Root"])
-    # Any local process can ask: only corpus files, from a directory of this user.
-    if not re.fullmatch(r"[0-9]+\.[a-z]+", name) or root.stat().st_uid != os.geteuid():
+    # Any local process can ask: only the nginx of this run knows the token.
+    if request.headers.get("X-Token") != TOKEN or not re.fullmatch(r"[0-9]+\.[a-z]+", name):
         request.start(status=403, headers={"Content-Length": "0"})
         return
     body = (root / name).read_bytes()
@@ -362,7 +364,8 @@ def proxied(port):
     """The directives that have every response come from that upstream, as it arrives."""
     return (
         f"location / {{ proxy_pass http://127.0.0.1:{port}/file/; proxy_buffering off;"
-        " proxy_http_version 1.1; proxy_set_header X-Root $document_root; }\n"
+        " proxy_http_version 1.1; proxy_set_header X-Root $document_root;"
+        f" proxy_set_header X-Token {TOKEN}; }}\n"
     )
 
 

@@ -37,6 +37,7 @@ policies against sidecars written beforehand.
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import json
 import multiprocessing
@@ -250,11 +251,11 @@ class Unlengthed(Connection):
         return found
 
 
-def client(port, requests, first, begin, counted, end, interval):
+def client(port, requests, first, begin, counted, end, interval, connect=None):
     """One client process: requests from `begin` to `end`, one each `interval` seconds or
     as fast as they come. Returns what was sent and answered between `counted` and `end`,
     and the first body of each kind of response."""
-    connection = Connection(port)
+    connection = (connect or Connection)(port)
     results, bodies = [], {}
     number, due = first, begin
     time.sleep(max(0.0, begin - time.monotonic()))
@@ -324,7 +325,7 @@ def check(bodies, root, unpack, checked):
 
 
 def start_nginx(root, directives, more="", memory=None):
-    directives = directives.replace("DICTIONARY", str(root / "dictionary.bin"))
+    directives = directives.replace("@DICTIONARY@", str(root / "dictionary.bin"))
     outer = f"autocompress_memory {memory};" if memory else ""
     nginx = Nginx(COMMON + directives + more, root, outer=outer)
     try:
@@ -785,6 +786,7 @@ def matrix(options, parser):
             # Started after the clients forked: it has threads.
             origin = compare_streams.files_upstream(cleanup.append)
             connect, more = Unlengthed, compare_streams.proxied(origin.port)
+            send = functools.partial(client, connect=Unlengthed)
             facts.update(length="unknown", upstream_chunk=compare_streams.CHUNK)
 
         def measure_one(root, directives, requests, unit, number):

@@ -490,10 +490,16 @@ class Unlengthed(unittest.TestCase):
                 (Path(directory) / "1.json").write_bytes(body)
                 (Path(directory) / "other.json").write_bytes(body)
                 connection = http.client.HTTPConnection("127.0.0.1", origin.port, timeout=30)
-                connection.request("GET", "/file/other.json", headers={"X-Root": directory})
-                refused = connection.getresponse()
-                self.assertEqual((refused.status, refused.read()), (403, b""))
-                connection.request("GET", "/file/1.json", headers={"X-Root": directory})
+                asked = {"X-Root": directory, "X-Token": compare_streams.TOKEN}
+                for path, headers in (
+                    ("/file/other.json", asked),
+                    ("/file/1.json", {"X-Root": directory}),
+                ):
+                    connection.request("GET", path, headers=headers)
+                    refused = connection.getresponse()
+                    self.assertEqual((refused.status, refused.read()), (403, b""), path)
+                self.assertIn(compare_streams.TOKEN, compare_streams.proxied(1))
+                connection.request("GET", "/file/1.json", headers=asked)
                 found = connection.getresponse()
                 self.assertEqual(found.read(), body)
                 self.assertEqual(found.getheader("Transfer-Encoding"), "chunked")
@@ -502,6 +508,23 @@ class Unlengthed(unittest.TestCase):
         finally:
             for stop in cleanup:
                 stop()
+
+
+class TimedClient(unittest.TestCase):
+    def test_uses_the_connection_of_the_dimension(self):
+        made = []
+
+        class Fake:
+            def __init__(self, port):
+                made.append(port)
+
+            def get(self, path, accept):
+                raise AssertionError("the response has a length")
+
+        now = time.monotonic()
+        with self.assertRaisesRegex(AssertionError, "has a length"):
+            modes["client"](7, [("/x", None)], 0, now, now, now + 1, 0, connect=Fake)
+        self.assertEqual(made, [7])
 
 
 class Records(unittest.TestCase):

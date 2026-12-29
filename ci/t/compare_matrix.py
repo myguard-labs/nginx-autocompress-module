@@ -84,7 +84,7 @@ POLICIES = {
 }
 
 # Stands for the dictionary file of the run.
-_DCZ = " zstd_dcz_dict_file DICTIONARY; zstd_dcz_assume_secure_transport on;"
+_DCZ = " zstd_dcz_dict_file @DICTIONARY@; zstd_dcz_assume_secure_transport on;"
 # Each is the policy of the name after "dcz-", with the dictionary.
 DCZ_POLICIES = {f"dcz-{name}": POLICIES[name] + _DCZ for name in (BASELINE, "auto-balanced")}
 POLICIES.update(DCZ_POLICIES)
@@ -218,8 +218,10 @@ def inputs(nginx, module, worker_cpu, cpus):
         dirty = bool(status.strip())
     except (OSError, subprocess.SubprocessError):
         dirty = None
+    head = output(*git, "rev-parse", "HEAD")
     return {
-        "commit": os.environ.get("GITHUB_SHA") or output(*git, "rev-parse", "HEAD"),
+        # What is checked out; GITHUB_SHA only where git cannot say.
+        "commit": head if head != "unknown" else os.environ.get("GITHUB_SHA", head),
         # Whether tracked files differed from that commit; None if git cannot say.
         "dirty": dirty,
         "server": output(nginx, "-v"),
