@@ -1,11 +1,13 @@
 """autocompress on: which client gets which coding, the directives, and the variables."""
 
+import collections
 import gzip
 import itertools
 import json
 import os
 import random
 import re
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -23,6 +25,7 @@ from harness import (
     Upstream,
     connect,
     fetch,
+    free_port,
     module_for,
     read_all,
     wait_for,
@@ -37,7 +40,17 @@ NOISE = random.Random(1).randbytes(100_000)
 # A client without gzip: nginx's function with its other rules always says no to this header.
 DEFLATE = {"Accept-Encoding": "deflate"}
 README = Path(__file__).resolve().parents[2] / "README.md"
-VARIABLES = ("coding", "level", "step", "ratio", "bytes_in", "bytes_out", "reason", "accept")
+VARIABLES = (
+    "coding",
+    "level",
+    "step",
+    "ratio",
+    "bytes_in",
+    "bytes_out",
+    "reason",
+    "cpu_budget",
+    "accept",
+)
 
 
 def packed(request):
@@ -529,6 +542,194 @@ class Memory(Case):
         self.assertEqual(self.get("/on/page.html", GZIP), "gzip")
 
 
+class CpuBudget(Case):
+    """autocompress_cpu_budget, with a clock and a cost of the test's own.
+
+    The budget of 10% has room for 100 ms, and every response counts for 10 ms: 10% of that."""
+
+    CLIENT = {"Accept-Encoding": "gzip, br, zstd"}
+    LARGE = PAGE * (2**20 // len(PAGE) + 1)
+    WORK = "autocompress_test step=0 cpu=10000 clock=1000;"
+
+    @classmethod
+    def files(cls):
+        return super().files() | {"large.html": cls.LARGE}
+
+    def setUp(self):
+        self.other, self.off = free_port(), free_port()
+        locations = f"""
+            autocompress on;
+            add_header X-Pid $pid;
+            location /a/ {{ ROOT {self.WORK} }}
+            location /b/ {{ ROOT {self.WORK} autocompress_bypass $arg_bypass; }}
+        """
+        log = "access_log LOG facts;"
+        self.start(
+            f"""
+            {locations}
+            location /soon/ {{ ROOT autocompress_test step=0 cpu=0 clock=1300; }}
+            location /later/ {{ ROOT autocompress_test step=0 cpu=0 clock=1650; }}
+            location /load/ {{ ROOT autocompress_test step=3 cpu=0 clock=1000; }}
+            location /real/ {{ ROOT autocompress_test step=0 clock=1000; }}
+            location /gzip/ {{ ROOT autocompress off; gzip on; }}
+            """,
+            f"""
+            autocompress_cpu_budget 10%;
+            server {{ listen 127.0.0.1:{self.other}; {log} {locations} }}
+            server {{
+                listen 127.0.0.1:{self.off}; {log} {locations}
+                autocompress_cpu_budget off;
+                {" ".join(f"location /{n}/ {{ ROOT autocompress_test step={n}; }}" for n in range(6))}
+            }}
+            """,
+        )
+
+    @classmethod
+    def start(cls, http, outer=""):
+        # The servers in `outer` need what Case puts into the first one.
+        root = web_root(cls.files(), cls.addClassCleanup)
+        outer = outer.replace("ROOT", f"alias {root}/;").replace("LOG", f"{root}/access.log")
+        with mock.patch(f"{__name__}.web_root", return_value=root):
+            super().start(http, outer)
+
+    def on(self, port, path, headers=None, **options):
+        with mock.patch.object(self.nginx, "port", port):
+            return self.facts(path, headers or self.CLIENT, **options)
+
+    def seen(self, path, headers=None, **options):
+        facts = self.on(self.nginx.port, path, headers, **options)
+        return facts["step"], facts["cpu_budget"], facts["reason"]
+
+    def fill(self, count=10):
+        for _ in range(count):
+            self.seen("/a/page.html")
+
+    def test_each_threshold_and_the_recovery(self):
+        for used in range(10):
+            # Both locations use the same budget.
+            facts = self.on(self.nginx.port, f"/{'ab'[used % 2]}/page.html")
+            step = max(0, used - 4)
+            with self.subTest(used=used):
+                self.assertEqual(facts["step"], str(step))
+                self.assertEqual(facts["cpu_budget"], "cheaper" if step else "-")
+                # What the load would give at that step.
+                same = self.on(self.off, f"/{step}/page.html")
+                self.assertEqual((facts["coding"], facts["level"]), (same["coding"], same["level"]))
+        for path in ("/a/page.html", "/b/page.html"):
+            self.assertEqual(self.seen(path), ("-", "plain", "cpu-budget"))
+            # With Vary, and the whole body.
+            self.assertIsNone(self.get(path, self.CLIENT))
+        self.assertEqual(self.seen("/soon/page.html"), ("3", "cheaper", "-"))
+        self.assertEqual(self.seen("/later/page.html"), ("0", "-", "-"))
+
+    def test_the_client_decides_what_is_acceptable(self):
+        self.fill()
+        # Without the plain body there is only the cheapest coding, and that counts too.
+        strict = {"Accept-Encoding": "gzip, identity;q=0"}
+        for _ in range(3):
+            self.assertEqual(self.get("/a/page.html", strict), "gzip")
+        self.assertEqual(self.seen("/a/page.html", strict), ("5", "cheaper", "-"))
+        # The weights come first.
+        ordered = {"Accept-Encoding": "br, zstd;q=0.9, gzip;q=0.8, *;q=0"}
+        self.assertEqual(self.get("/a/page.html", ordered), "br")
+        rather_plain = {"Accept-Encoding": "gzip;q=0.5, identity"}
+        self.assertEqual(self.seen("/a/page.html", rather_plain), ("-", "-", "client"))
+        self.assertEqual(self.seen("/b/page.html?bypass=1"), ("-", "-", "bypass"))
+
+    def test_servers_do_not_share(self):
+        self.fill()
+        self.assertEqual(self.seen("/a/page.html")[1], "plain")
+        for used in range(10):
+            facts = self.on(self.other, "/a/page.html")
+            self.assertEqual(facts["step"], str(max(0, used - 4)), used)
+        self.assertEqual(self.on(self.other, "/a/page.html")["cpu_budget"], "plain")
+        for _ in range(15):
+            facts = self.on(self.off, "/a/page.html")
+            self.assertEqual((facts["step"], facts["cpu_budget"]), ("0", "-"))
+
+    def test_the_higher_step_counts(self):
+        self.fill(6)
+        self.assertEqual(self.seen("/load/page.html"), ("3", "-", "-"))
+        self.fill(2)
+        self.assertEqual(self.seen("/load/page.html"), ("4", "cheaper", "-"))
+
+    def test_a_response_in_progress_keeps_its_coding(self):
+        before = self.on(self.off, "/0/large.html")
+        sock = connect(
+            self.nginx.port,
+            "/a/large.html",
+            {**self.CLIENT, "X-Id": "held"},
+            receive_buffer=4096,
+        )
+        self.addCleanup(sock.close)
+        wait_for(lambda: "compressor created" in self.nginx.log_text(), "the compressor")
+        self.fill()
+        self.assertEqual(self.seen("/a/page.html")[1], "plain")
+        response = Response(read_all(sock))
+        self.assertEqual(response.headers["content-encoding"], before["coding"])
+        self.assertTrue(unpack(response.body, before["coding"]) == self.LARGE, "another body")
+        wait_for(lambda: "id=held" in self.log.read_text(), "the log line")
+        line = re.search(r"^id=held (.*)", self.log.read_text(), re.MULTILINE)[1]
+        facts = dict(re.findall(r"(\w+)=(\S+)", line))
+        self.assertEqual((facts["step"], facts["cpu_budget"]), ("0", "-"))
+        self.assertEqual(facts["level"], before["level"])
+
+    def test_the_compressors_count(self):
+        # The real cost, by a clock that stands still. HEAD compresses nothing.
+        for _ in range(200):
+            head = self.seen("/real/large.html", method="HEAD")
+            self.assertEqual(head[1:], ("-", "-"))
+        for _ in range(500):
+            if self.seen("/real/large.html")[1] == "plain":
+                break
+        self.assertEqual(self.seen("/real/large.html")[1], "plain")
+        # And now HEAD has the headers of the plain body.
+        self.assertEqual(self.seen("/real/large.html", method="HEAD")[1], "plain")
+        self.assertEqual(int(self.response.headers["content-length"]), len(self.LARGE))
+
+    def test_each_worker_has_its_own_and_a_reload_starts_again(self):
+        self.fill()
+        self.assertEqual(self.seen("/a/page.html")[1], "plain")
+        old = self.nginx.workers()
+        config = self.nginx.work / "nginx.conf"
+        text = config.read_text()
+        for before, after in (
+            ("worker_processes 1;", "worker_processes 2;"),
+            (
+                f"listen 127.0.0.1:{self.nginx.port} ;",
+                f"listen 127.0.0.1:{self.nginx.port} reuseport;",
+            ),
+        ):
+            self.assertIn(before, text)
+            text = text.replace(before, after)
+        config.write_text(text)
+        self.nginx.process.send_signal(signal.SIGHUP)
+        wait_for(
+            lambda: len(new := self.nginx.workers()) == 2 and not set(new) & set(old),
+            "the new workers",
+        )
+        used = collections.Counter()
+        for _ in range(40):
+            facts = self.on(self.nginx.port, "/a/page.html")
+            pid = self.response.headers["x-pid"]
+            expected = "-" if used[pid] >= 10 else str(max(0, used[pid] - 4))
+            self.assertEqual(facts["step"], expected, used)
+            used[pid] += 1
+        self.assertEqual(len(used), 2, used)
+
+    def test_the_report_says_where_it_holds(self):
+        config = self.nginx.work / "nginx.conf"
+        with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
+            report = config_test(self.nginx.work, config, "stderr", check=True).stdout
+        found = [
+            (r["location"], "cpu-budget" in r["depends_on_request"])
+            for r in map(json.loads, report.splitlines())
+            if r["location"] in ("/a/", "/gzip/")
+        ]
+        # The servers in the order of the file: that of the http block, off, and the first one.
+        self.assertEqual(found, [("/a/", True), ("/a/", False), ("/a/", True), ("/gzip/", False)])
+
+
 class Deflate(Case):
     """The second coding: the format of RFC 1950, only for a client that likes it better."""
 
@@ -1010,6 +1211,22 @@ class Refused(unittest.TestCase):
             (
                 "autocompress_memory 1023k;",
                 'invalid size "1023k" in "autocompress_memory", it must be 1m or more',
+            ),
+            *(
+                (
+                    f"autocompress_cpu_budget {value};",
+                    f'invalid value "{value}" in "autocompress_cpu_budget", it must be "off" or '
+                    "1% to 100% of a CPU, without a fraction",
+                )
+                for value in ("0%", "101%", "10", "1.5%", "+5%", "%", "4294967297%")
+            ),
+            (
+                "autocompress_cpu_budget off; autocompress_cpu_budget 5%;",
+                '"autocompress_cpu_budget" directive is duplicate',
+            ),
+            (
+                "server { location / { autocompress_cpu_budget 5%; } }",
+                '"autocompress_cpu_budget" directive is not allowed here',
             ),
             ("autocompress_bypass $nope;", 'unknown "nope" variable'),
         ):
