@@ -227,6 +227,34 @@ fn encoders_share_a_dictionary() {
     }
 }
 
+/// Google's decoder can ask for more input while it still has output. Fails if `undcb` stops
+/// there, or if the flush itself is not complete: more goes in than one step reads, and more
+/// comes out than `undcb` has room for at a time.
+#[test]
+fn a_large_flush_can_be_unpacked() {
+    let old = text(1000);
+    let plain = old.repeat(140);
+    for level in LEVELS {
+        for window in [10, 14, 24] {
+            let mut encoder = encoder(&dictionary(&old), level, window);
+            let mut out = vec![0; plain.len()];
+            let (mut read, mut written, mut done) = (0, 0, false);
+            while !done {
+                let step = encoder.step(&plain[read..], &mut out[written..], Op::Flush);
+                let step = step.unwrap();
+                (read, written) = (read + step.read, written + step.written);
+                done = step.done;
+            }
+            let unpacked = undcb(&out[..written], &old).unwrap();
+            assert!(
+                unpacked == (plain.clone(), false),
+                "level {level}, window {window}: {} bytes",
+                unpacked.0.len()
+            );
+        }
+    }
+}
+
 /// nginx can drop a configuration while a response still runs. Fails if an encoder does not
 /// keep the dictionary, or keeps it for longer than its body.
 #[test]

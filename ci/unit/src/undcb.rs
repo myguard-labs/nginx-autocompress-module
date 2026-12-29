@@ -8,8 +8,8 @@ use core::ptr::null_mut;
 
 use brotlic_sys::{
     BrotliDecoderAttachDictionary, BrotliDecoderCreateInstance, BrotliDecoderDecompressStream,
-    BrotliDecoderDestroyInstance, BrotliDecoderResult_BROTLI_DECODER_RESULT_ERROR as ERROR,
-    BrotliDecoderResult_BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT as MORE_OUTPUT,
+    BrotliDecoderDestroyInstance, BrotliDecoderHasMoreOutput,
+    BrotliDecoderResult_BROTLI_DECODER_RESULT_ERROR as ERROR,
     BrotliDecoderResult_BROTLI_DECODER_RESULT_SUCCESS as SUCCESS,
     BrotliSharedDictionaryType_BROTLI_SHARED_DICTIONARY_RAW as RAW,
 };
@@ -54,7 +54,8 @@ pub fn unpack(stream: &[u8], dictionary: &[u8]) -> Result<(Vec<u8>, bool), &'sta
                 null_mut(),
             );
             plain.extend_from_slice(&piece[..piece.len() - room]);
-            if result != MORE_OUTPUT {
+            // It can ask for more input while it still has output.
+            if BrotliDecoderHasMoreOutput(decoder) == 0 {
                 break result;
             }
         };
