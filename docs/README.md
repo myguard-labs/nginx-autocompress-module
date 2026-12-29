@@ -613,8 +613,9 @@ Configuration contract for a recipe that uses both modules:
 
 `ci/run.sh cache_turbo` tests this with Cache Turbo
 [`a6b4d25b`](https://github.com/myguard-labs/nginx-cache-turbo-module/commit/a6b4d25b06c11f8ca64c8b4bffe695b8e295a34a)
-(the pin in `ci/tools/build-filter.sh`) and the nginx mainline version in
-`.github/versions.env`, currently 1.31.11.
+(the pin in `ci/tools/build-filter.sh`) and one server, nginx mainline unless `NGINX` names
+another. CI Deep runs it on nginx mainline, stable and oldest, and on Angie, in the versions of
+`.github/versions.env`. The quick checks of a pull request leave it out.
 
 #### Dictionaries
 
