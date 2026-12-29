@@ -130,11 +130,10 @@ class Verdicts(Case):
 
 class Recommendations(unittest.TestCase):
     def found(self, explore, holdout, runner="dedicated"):
+        # Rows of its own for each cell: those of a quiet one get the rate of the server.
         cells = [
-            cell(explore, load=load, split=split)
-            if split == "explore"
-            else cell(holdout, load=load, split=split)
-            for split in ("explore", "holdout")
+            cell([dict(row) for row in candidate], load=load, split=split)
+            for split, candidate in (("explore", explore), ("holdout", holdout))
             for load in (QUIET, FULL)
         ]
         for one in cells:
@@ -171,6 +170,14 @@ class Recommendations(unittest.TestCase):
             one = cell(rows(cpu=80, size=loaded))
             one["size"][AUTO] = 1000
             self.assertEqual(len(result(one)["recommendations"]), claims, loaded)
+
+    def test_slower_under_full_load_is_not_recommended(self):
+        [item] = self.found(rows(960, size=900), rows(960, size=900))
+        self.assertEqual(item["policy"], AUTO)
+        for explore, holdout in ((900, 1000), (1000, 900)):
+            with self.subTest(explore=explore, holdout=holdout):
+                found = self.found(rows(explore, size=900), rows(holdout, size=900))
+                self.assertEqual(found, [])
 
     def test_shared_runner_claims_only_the_size(self):
         self.assertEqual(self.found(rows(cpu=80), rows(cpu=80), runner="shared"), [])

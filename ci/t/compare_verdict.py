@@ -216,7 +216,17 @@ def judge(result):
         for name in cell["policies"]
         if name not in (BASELINE, CONTROL)
     ]
-    result["recommendations"] = recommendations(result["cells"], context)
+    # A policy that does not hold under full load is never recommended for that workload.
+    slower = {
+        (item["workload"], item["policy"])
+        for item in result["verdicts"]
+        if item["load"] == FULL and item["verdict"] == "does not hold"
+    }
+    result["recommendations"] = [
+        item
+        for item in recommendations(result["cells"], context)
+        if (item["workload"], item["policy"]) not in slower
+    ]
     return result
 
 
