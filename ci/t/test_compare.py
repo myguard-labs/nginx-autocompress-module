@@ -77,6 +77,70 @@ class Markdown(unittest.TestCase):
     def test_verdicts_name_the_split(self):
         found = result(cell(rows()), cell(rows(), split="holdout"))
         self.assertEqual([item["split"] for item in found["verdicts"]], ["explore", "holdout"])
+        text = self.render(found)
+        self.assertIn(f"\n- json (explore) full {AUTO}: holds\n", text)
+        self.assertIn(f"\n- json (holdout) full {AUTO}: holds\n", text)
+
+    def render(self, found, **more):
+        inputs = {"commit": "c", "server": "s", "rounds": 5, "seconds": 1, "link": 20}
+        return compare_verdict.markdown({**found, **more, "inputs": {**inputs, **found["inputs"]}})
+
+    def table(self, text, title):
+        """The rows below this heading, each as its columns by name."""
+        lines = text.partition(f"## {title}\n\n")[2].partition("\n\n")[0].splitlines()
+        head, _, *body = [[part.strip() for part in line.split("|")[1:-1]] for line in lines]
+        return [dict(zip(head, row, strict=True)) for row in body]
+
+    def test_figures_are_in_their_columns(self):
+        candidate = [
+            {**row, "fallbacks": 0.25, "peak": 7000, "ttfb95": 0.002, "ttlb99": 0.003}
+            for row in rows(1200, size=800.0, cpu=90.0)
+        ]
+        found = result(cell(candidate))
+        row = self.table(self.render(found), "json (explore), full")[1]
+        self.assertEqual(
+            row,
+            {
+                "policy": AUTO,
+                "req/s": "1200",
+                "TTFB p50/p95/p99 ms": "1.000/2.000/1.000",
+                "TTLB p50/p95/p99 ms": "1.000/1.000/3.000",
+                "bytes/resp": "800",
+                "CPU us/resp": "90",
+                "peak RSS KiB": "7000",
+                "fallbacks": "25.0%",
+                "rps spread": "0%",
+            },
+        )
+        self.assertIn(
+            f"\n- json: {AUTO}, smaller output at comparable CPU time"
+            " (80% of the idle output size; held-out corpus: not measured)\n",
+            self.render(found),
+        )
+
+    def test_recovery_and_records(self):
+        fixed = [{**row, "recovery_ms": 5.0} for row in rows(100)]
+        lost = [*fixed[1:], {**fixed[0], "recovery_ms": None}]
+        found = result(cell(lost, fixed, load=compare_verdict.RECOVERY))
+        record = {
+            "protocol": "h2",
+            "policy": AUTO,
+            "coding": "br",
+            "first_record_median_ms": 1.5,
+            "inter_record_median_ms": 2.5,
+            "record_latency_median_ms": 3.5,
+        }
+        text = self.render(found, records=[record])
+        self.assertEqual(
+            [row["recovery ms"] for row in self.table(text, "json (explore), recovery")],
+            ["5", "not in every round"],
+        )
+        self.assertEqual(
+            [list(row.values()) for row in self.table(text, "Streamed records, medians in ms")],
+            [["h2", AUTO, "br", "1.5", "2.5", "3.5"]],
+        )
+        self.assertIn(": no verdict: no recovery", text)
+        self.assertIn("\n- none\n", text)
 
 
 class Case(unittest.TestCase):
