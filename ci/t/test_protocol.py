@@ -1,6 +1,8 @@
 """What HTTP asks of a coding filter: the responses that must not be coded, and the
 headers of HEAD and 304. For gzip, and for the coding that CODING names."""
 
+import base64
+import hashlib
 import re
 import unittest
 
@@ -332,6 +334,67 @@ class NotModified(unittest.TestCase):
                     self.assertEqual(response.headers["cache-control"], actual)
                     self.assertEqual(response.headers["etag"], tag)
                     self.assertEqual(response.headers.get("vary"), full.headers.get("vary"))
+
+    def test_status_dependent_digest_keeps_its_validator(self):
+        """The digest headers of the 200 decide for its 304, not those that the 304 has itself."""
+        sha256 = base64.b64encode(hashlib.sha256(PAGE).digest()).decode()
+        digests = {
+            "Content-Digest": f"sha-256=:{sha256}:",
+            "Repr-Digest": f"sha-256=:{sha256}:",
+            "Digest": f"sha-256={sha256}",
+            "Content-MD5": base64.b64encode(hashlib.md5(PAGE).digest()).decode(),
+        }
+        # The statuses that have the header.
+        policies = {"on200": (200,), "on304": (304,), "always": (200, 304), "never": ()}
+        modes = {"own": ON}
+        if CODING in ("br", "zstd"):
+            old = {"br": "brotli", "zstd": "zstd"}[CODING]
+            modes["legacy"] = f"autocompress off; {old} on;"
+        root = web_root({"page.html": PAGE}, self.addCleanup)
+        maps, locations, cases = "", "", []
+        for number, (name, value) in enumerate(digests.items()):
+            for policy, statuses in policies.items():
+                variable = f"$digest_{number}_{policy}"
+                lines = "".join(f'{status} "{value}"; ' for status in statuses)
+                maps += f'map $status {variable} {{ {lines}default ""; }}\n'
+                for mode, directives in modes.items():
+                    path = f"/{mode}/{policy}/{name}/"
+                    locations += f"""
+                        location {path} {{
+                            alias {root}/;
+                            add_header {name} {variable} always;
+                            {directives}
+                        }}
+                    """
+                    cases.append((f"{path}page.html", name.lower(), value, statuses))
+        server = Nginx(locations, root, self.addCleanup, outer=maps)
+        methods = ("GET", "HEAD")
+        for path, name, value, statuses in cases:
+            fixed = 200 in statuses
+            for method in methods:
+                full = fetch(server.port, path, ACCEPT, method=method)
+                tag = full.headers["etag"]
+                with self.subTest(path, status=200, method=method):
+                    self.assertEqual(full.status, 200)
+                    self.assertEqual(full.headers.get(name), value if fixed else None)
+                    self.assertEqual(
+                        full.headers.get("content-encoding"), None if fixed else CODING
+                    )
+                    self.assertEqual(tag.startswith("W/"), not fixed)
+                    self.assertEqual("vary" in full.headers, not fixed)
+                for again in methods:
+                    with self.subTest(path, status=304, method=again, after=method):
+                        response = fetch(
+                            server.port, path, {**ACCEPT, "If-None-Match": tag}, method=again
+                        )
+                        self.assertEqual((response.status, response.wire), (304, b""))
+                        self.assertEqual(
+                            response.headers.get(name), value if 304 in statuses else None
+                        )
+                        self.assertEqual(
+                            (response.headers["etag"], response.headers.get("vary")),
+                            (tag, full.headers.get("vary")),
+                        )
 
     def test_status_dependent_expires_preserves_different_cache_control(self):
         def origin(request):

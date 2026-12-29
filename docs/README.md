@@ -124,9 +124,12 @@ the length and type after the slice filter and before nginx evaluates conditions
 against the original validators. If nginx makes a 304, the compression filter
 temporarily restores those fields and the status to evaluate the same
 negotiation and admission rules. It sets `Vary` and weakens the `ETag` when
-dynamic compression would apply. This check uses the current memory budget and
-leaves the encoder cache alone. Static sidecars keep their own strong ETags and
-range support.
+dynamic compression would apply. The headers that rule out compression, such as
+`Cache-Control: no-transform` and `Content-Digest`, are those that nginx's
+headers filter gives the 200. An `add_header` whose value depends on `$status`
+can give the 304 other ones, which do not count. This check uses the current
+memory budget and leaves the encoder cache alone. Static sidecars keep their own
+strong ETags and range support.
 
 An upstream 304 carries the metadata supplied by the upstream. Body transforms
 such as SSI and sub_filter can change the length of a 200 or remove its
@@ -138,7 +141,7 @@ filter leaves for the 200, for example the captures of a map in `add_header`.
 That needs this module's two filters directly next to the headers filter. If the
 filter of another module is between them, the bypass still reads the state from
 before that filter and the headers filter, so it can decide otherwise than for
-the 200.
+the 200. The headers that rule out compression are then those of the 304.
 
 A plan reserves encoder memory where required before the headers promise a coding. The encoder is opened or
 reused when the body filter first needs it. A response waiting on its upstream can therefore have a reservation

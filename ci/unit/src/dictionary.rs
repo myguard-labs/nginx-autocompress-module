@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use zstd_safe::zstd_sys::{
     ZSTD_CCtx_refCDict, ZSTD_CCtx_setParameter, ZSTD_cParameter, ZSTD_compress2, ZSTD_createCCtx,
     ZSTD_createCDict_advanced, ZSTD_customMem, ZSTD_dictContentType_e, ZSTD_dictLoadMethod_e,
-    ZSTD_freeCCtx, ZSTD_freeCDict, ZSTD_getCParams, ZSTD_isError,
+    ZSTD_estimateCDictSize, ZSTD_freeCCtx, ZSTD_freeCDict, ZSTD_getCParams, ZSTD_isError,
 };
 use zstd_safe::{
     DCtx, DParameter, DictContentType, FrameHeader, FrameHeaderStatus, get_error_name,
@@ -678,4 +678,66 @@ fn a_dcz_frame_is_as_that_of_http_zstd() {
             );
         }
     }
+}
+
+/// Fails if the room for a dcz body leaves out the 40 bytes before the frame (RFC 9842,
+/// section 5: a skippable frame of 8 bytes and the SHA-256).
+#[test]
+fn the_room_for_a_dcz_body_has_its_prologue() {
+    for length in [0, 1, 1000, 100_000] {
+        let plain = kind(Wrapper::None, 3, 19).most_output(length);
+        let dcz_room = kind(Wrapper::Dcz, 3, 19).most_output(length);
+        assert_eq!(dcz_room - plain, 8 + 32, "{length} bytes");
+
+        let body = noise(length);
+        let dictionary = dcz(TRAINED);
+        let mut encoder = encoder(&dictionary, 3, 19);
+        encoder.set_dictionary(&dictionary).unwrap();
+        let mut out = vec![0; dcz_room + 1024];
+        let (mut read, mut written) = (0, 0);
+        loop {
+            // One step takes no more than a part of a long body.
+            let step = encoder
+                .step(&body[read..], &mut out[written..], Op::End)
+                .unwrap();
+            (read, written) = (read + step.read, written + step.written);
+            if step.done {
+                break;
+            }
+            assert!(step.read > 0 || step.written > 0);
+        }
+        assert!(written <= dcz_room, "{length} bytes: {written}");
+        assert_eq!(undcz(&out[..written], TRAINED), (body, true));
+    }
+}
+
+/// Fails if `prepare` refuses what takes exactly the room that is left, or takes more.
+#[test]
+fn a_dictionary_is_prepared_if_it_takes_no_more_than_the_room() {
+    let bytes = noise(30_000);
+    // SAFETY: it only calculates with these two numbers.
+    let estimate = unsafe { ZSTD_estimateCDictSize(bytes.len(), 3) };
+    let room = estimate - bytes.len();
+    let dictionary = dcz(&bytes);
+    assert_eq!(dictionary.prepare(3, room - 1), Ok(None));
+    assert!(matches!(dictionary.prepare(3, room), Ok(Some(_))));
+}
+
+/// Fails if `most_memory` takes a body of 8 KiB for one that libzstd copies the prepared
+/// tables for: it searches them where they are up to that length.
+#[test]
+fn prepared_tables_are_searched_in_place_up_to_8_kib() {
+    let dictionary = prepared(dcz(&noise(30_000)), &[19]);
+    let at = |length| dictionary.most_memory(19, 23, Some(length));
+    assert_eq!(at(8192), at(8191));
+    assert!(at(8192) < at(8193), "{} {}", at(8192), at(8193));
+}
+
+/// Fails if the large tables are foreseen already for a dictionary that, with the 513 bytes
+/// that libzstd adds for an unknown length, is 256 KiB and no more.
+#[test]
+fn a_dictionary_of_256_kib_has_the_small_tables_for_an_unknown_length() {
+    let at = |size| dcz(&noise(size)).most_memory(19, 23, None);
+    let largest = (256 << 10) - 513;
+    assert!(at(largest) < at(largest + 1));
 }

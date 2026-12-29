@@ -60,7 +60,9 @@ Changes with nginx-autocompress-module
 
     *) Change: a 304 response has the "Vary" that its 200 has, and the weak
        "ETag" if the client gets that 200 compressed. This is so for "gzip on"
-       too. A 304 of an upstream is passed on as it is.
+       too. A 304 of an upstream is passed on as it is. With "add_header" and
+       $status the two can have other "Cache-Control" and digest headers; those
+       of the 200 decide.
 
     *) Change: a large body no longer holds up the other connections of its
        worker: after about a millisecond they go first. This is so for

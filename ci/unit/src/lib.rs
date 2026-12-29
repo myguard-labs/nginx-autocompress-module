@@ -724,3 +724,111 @@ fn clear_frees_all() {
     put(take(3).0, true);
     assert_eq!(idle(), 1);
 }
+
+/// Fails if an announced length changes a gzip body. Only zstd and Brotli use it.
+#[test]
+fn gzip_takes_no_notice_of_an_announced_length() {
+    let plain = text();
+    let mut encoder = codec::Encoder::new(gzip_kind(6, 15)).expect("no memory");
+    encoder.set_length(1).unwrap();
+    let packed = finish(&mut encoder, &plain, 0);
+    assert_eq!(gunzip(&packed, plain.len()), plain);
+}
+
+/// Fails if a dictionary compressor is changed although no way fits in the memory, or if
+/// the shorter window or the lower level are not tried in turn.
+#[test]
+fn a_dictionary_way_is_chosen_only_if_it_fits() {
+    let start = Kind {
+        codec: Codec::ZstdDictionary,
+        wrapper: Wrapper::Dcz,
+        level: 3,
+        window: 20,
+    };
+    // The cost of a way is its level and, once announced, one more.
+    let cost = |kind: Kind, known: Option<u64>| kind.level as usize + usize::from(known.is_some());
+    // Level 5 wanted, window 18, length 100: ways are 5+len, 5, 3+len, 3.
+    for (most, level, window, known) in [
+        (6, 5, 18, Some(100)),
+        (5, 5, 18, None),
+        (4, 3, 18, Some(100)),
+        (3, 3, 18, None),
+        (2, 3, 20, Some(7)),
+    ] {
+        let mut kind = start;
+        let mut length = Some(7);
+        kind.settle_with(18, cost, &mut length, Some(5), Some(100), most);
+        assert_eq!(
+            (kind.level, kind.window, length),
+            (level, window, known),
+            "{most}"
+        );
+    }
+}
+
+/// Fails if `fit` picks a window that does not hold the body, or a larger one than it
+/// needs: a window has 16 bytes less than its power of two, and 1 KiB is the least.
+#[test]
+fn the_window_of_a_known_length_is_the_least_that_holds_it() {
+    let brotli = Kind {
+        codec: Codec::Brotli,
+        ..gzip_kind(3, 22)
+    };
+    for (length, window) in [(0, 10), (1008, 10), (1009, 11), (4080, 12), (4081, 13)] {
+        for certain in [false, true] {
+            let mut kind = brotli;
+            let mut known = None;
+            kind.fit(&mut known, length, certain);
+            assert_eq!(kind.window, window, "{length} bytes");
+            assert_eq!(known, certain.then_some(length as u64));
+        }
+    }
+}
+
+/// Fails if `most_output` forgets gzip's frame at level 1: zlib-ng takes 9 bits for each
+/// of these bytes and finds no match in them, the most that a body can grow.
+#[test]
+fn the_body_that_grows_most_at_level_1_fits_in_the_room() {
+    let worst: Vec<u8> = noise(65_536).iter().map(|byte| 144 + byte % 112).collect();
+    let kind = gzip_kind(1, 15);
+    for length in [1000, 5000, 65_536] {
+        // The end with the input, or in a call of its own: that makes a second block.
+        for first in [Op::End, Op::Run] {
+            let mut encoder = codec::Encoder::new(kind).expect("no compressor");
+            let mut out = vec![0; kind.most_output(length)];
+            let step = encoder.step(&worst[..length], &mut out, first).unwrap();
+            assert_eq!(step.read, length);
+            if first == Op::Run {
+                let rest = &mut out[step.written..];
+                let step = encoder.step(&[], rest, Op::End).unwrap();
+                assert!(step.done, "{length} bytes, two calls");
+            } else {
+                assert!(step.done, "{length} bytes, one call");
+            }
+        }
+    }
+}
+
+/// Fails if the one idle longest is kept although exactly `FREE_EVERY` responses did not
+/// need it, or is freed one response earlier.
+#[test]
+fn a_compressor_is_unneeded_after_exactly_free_every_responses() {
+    // The response that brings the compressor of level 2 back, and how many are idle
+    // after the second time that `put` looks for one to free.
+    for (came_back, left) in [(FREE_EVERY, 1), (FREE_EVERY + 1, 2)] {
+        // A thread of its own, so that the count of responses starts at 0.
+        let idle_then = std::thread::spawn(move || {
+            for _ in 1..came_back {
+                at_once(&[3]);
+            }
+            at_once(&[2]);
+            for _ in came_back..2 * FREE_EVERY {
+                at_once(&[3]);
+            }
+            idle()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(idle_then, left, "back as response {came_back}");
+    }
+}
