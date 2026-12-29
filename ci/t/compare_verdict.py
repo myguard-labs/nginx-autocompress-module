@@ -60,6 +60,7 @@ def recovery_ms(before, after, ended):
         request: [statistics.median(column) for column in zip(*values, strict=True)]
         for request, values in known.items()
     }
+    # A response to a request that was not sent before has nothing to be held against.
     ratios = [
         (start, took / known[request][0], wire / known[request][1])
         for start, request, took, wire in after

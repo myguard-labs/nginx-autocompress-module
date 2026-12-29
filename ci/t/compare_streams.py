@@ -6,7 +6,9 @@ The headers of HTTP/2 need the Python package hpack, which only a run with a ser
 """
 
 import json
+import os
 import random
+import re
 import socket
 import statistics
 import struct
@@ -337,8 +339,12 @@ CONTENT_TYPES = {
 
 def file_route(request):
     """Answers /file/NAME with the file of the directory in X-Root, chunked."""
-    name = request.argument
-    body = (Path(request.headers["X-Root"]) / name).read_bytes()
+    name, root = request.argument, Path(request.headers["X-Root"])
+    # Any local process can ask: only corpus files, from a directory of this user.
+    if not re.fullmatch(r"[0-9]+\.[a-z]+", name) or root.stat().st_uid != os.geteuid():
+        request.start(status=403, headers={"Content-Length": "0"})
+        return
+    body = (root / name).read_bytes()
     # Otherwise the end of a response can wait for an acknowledgment.
     request.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     kind = CONTENT_TYPES[name.rpartition(".")[2]]

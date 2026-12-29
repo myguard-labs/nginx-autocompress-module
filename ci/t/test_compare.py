@@ -487,9 +487,13 @@ class Unlengthed(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as directory:
                 body = bytes(range(256)) * 40
-                (Path(directory) / "a.json").write_bytes(body)
+                (Path(directory) / "1.json").write_bytes(body)
+                (Path(directory) / "other.json").write_bytes(body)
                 connection = http.client.HTTPConnection("127.0.0.1", origin.port, timeout=30)
-                connection.request("GET", "/file/a.json", headers={"X-Root": directory})
+                connection.request("GET", "/file/other.json", headers={"X-Root": directory})
+                refused = connection.getresponse()
+                self.assertEqual((refused.status, refused.read()), (403, b""))
+                connection.request("GET", "/file/1.json", headers={"X-Root": directory})
                 found = connection.getresponse()
                 self.assertEqual(found.read(), body)
                 self.assertEqual(found.getheader("Transfer-Encoding"), "chunked")

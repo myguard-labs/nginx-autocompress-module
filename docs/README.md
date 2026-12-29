@@ -701,7 +701,8 @@ did not decode, the baseline is not that one or did not send the codings, the wo
 under 90% busy or the quiet server got under 90% of the requests, the rounds spread more than 10% or their
 differences span the 5% margin, there are fewer than five rounds, or the host is not named `--dedicated`.
 GitHub's runners are shared, so the scheduled run gives measurements and output sizes only. A recommendation
-says whether the held-out fixtures confirm it, and none of them changes a default. Smaller
+says whether the held-out fixtures confirm it, and none of them changes a default. Each
+kind of response (file, `Accept-Encoding`, coding) is decoded once per policy, not every response. Smaller
 output is claimed only if the output under load is not more than 2% larger than the baseline's. A policy whose verdict
 under full load is "does not hold" on either set of fixtures is not recommended for that workload.
 
@@ -722,7 +723,7 @@ under full load is "does not hold" on either set of fixtures is not recommended 
 - `burst`: the shortlist with one client at the quiet rate all along, and `--clients` more for `--seconds` in
   the middle. The table `burst` is what those got. The table `recovery` is what the one client got in three
   times `--seconds` after it, with `recovery ms`: the time from the end of the burst to the first response that,
-  with the 19 after it in the median, was within 10% of the time and 2% of the size of the same requests before it. A run that never
+  with the 19 after it in the median (of those whose request was also sent before the burst), was within 10% of the time and 2% of the size of the same requests before it. A run that never
   got there gives `not in every round` and no verdict. On loopback an idle worker is back at once unless the
   load controller still holds a lighter level.
 - `sweep`: the automatic modes and zstd 3 on a full server with 2 and 16 connections, and with 16 under
