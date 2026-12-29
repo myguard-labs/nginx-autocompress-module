@@ -1,0 +1,544 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_AUTOCOMPRESS",
+      "label": "AutoCompress log database",
+      "type": "datasource",
+      "pluginId": "frser-sqlite-datasource",
+      "pluginName": "SQLite"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "datasource",
+      "id": "frser-sqlite-datasource",
+      "name": "SQLite",
+      "version": "3.0.0"
+    },
+    {
+      "type": "panel",
+      "id": "table",
+      "name": "Table",
+      "version": ""
+    }
+  ],
+  "id": null,
+  "uid": "autocompress-logs",
+  "title": "nginx compression (access logs)",
+  "tags": [
+    "nginx",
+    "compression"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Totals and weighted savings per vhost",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "${DS_AUTOCOMPRESS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "unavailable"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "savings"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_in"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_out"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "${DS_AUTOCOMPRESS}"
+          },
+          "queryType": "table",
+          "queryText": "SELECT vhost, COUNT(*) AS responses, COUNT(bytes_in) AS measured,\n  SUM(bytes_in) AS bytes_in, SUM(bytes_out) AS bytes_out,\n  1.0 - 1.0 * SUM(bytes_out) / NULLIF(SUM(bytes_in), 0) AS savings\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0\nGROUP BY vhost ORDER BY vhost",
+          "rawQueryText": "SELECT vhost, COUNT(*) AS responses, COUNT(bytes_in) AS measured,\n  SUM(bytes_in) AS bytes_in, SUM(bytes_out) AS bytes_out,\n  1.0 - 1.0 * SUM(bytes_out) / NULLIF(SUM(bytes_in), 0) AS savings\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0\nGROUP BY vhost ORDER BY vhost",
+          "timeColumns": []
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Codings per vhost",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "${DS_AUTOCOMPRESS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "unavailable"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "savings"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_in"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_out"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "${DS_AUTOCOMPRESS}"
+          },
+          "queryType": "table",
+          "queryText": "SELECT vhost, COALESCE(coding, 'none recorded') AS coding, COUNT(*) AS responses,\n  SUM(bytes_in) AS bytes_in, SUM(bytes_out) AS bytes_out,\n  1.0 - 1.0 * SUM(bytes_out) / NULLIF(SUM(bytes_in), 0) AS savings\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0\nGROUP BY 1, 2 ORDER BY 1, 2",
+          "rawQueryText": "SELECT vhost, COALESCE(coding, 'none recorded') AS coding, COUNT(*) AS responses,\n  SUM(bytes_in) AS bytes_in, SUM(bytes_out) AS bytes_out,\n  1.0 - 1.0 * SUM(bytes_out) / NULLIF(SUM(bytes_in), 0) AS savings\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0\nGROUP BY 1, 2 ORDER BY 1, 2",
+          "timeColumns": []
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Bypass and memory fallback per vhost",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "${DS_AUTOCOMPRESS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "unavailable"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "savings"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_in"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_out"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "${DS_AUTOCOMPRESS}"
+          },
+          "queryType": "table",
+          "queryText": "SELECT vhost, COUNT(CASE WHEN reason = 'bypass' THEN 1 END) AS bypass,\n  COUNT(CASE WHEN reason = 'memory' THEN 1 END) AS memory_fallback\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0\nGROUP BY vhost ORDER BY vhost",
+          "rawQueryText": "SELECT vhost, COUNT(CASE WHEN reason = 'bypass' THEN 1 END) AS bypass,\n  COUNT(CASE WHEN reason = 'memory' THEN 1 END) AS memory_fallback\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0\nGROUP BY vhost ORDER BY vhost",
+          "timeColumns": []
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "All reasons for a plain response",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "${DS_AUTOCOMPRESS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 17,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "unavailable"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "savings"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_in"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_out"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "${DS_AUTOCOMPRESS}"
+          },
+          "queryType": "table",
+          "queryText": "SELECT vhost, reason, COUNT(*) AS responses\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0 AND reason IS NOT NULL\nGROUP BY 1, 2 ORDER BY 1, 2",
+          "rawQueryText": "SELECT vhost, reason, COUNT(*) AS responses\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0 AND reason IS NOT NULL\nGROUP BY 1, 2 ORDER BY 1, 2",
+          "timeColumns": []
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "Load step distribution per vhost",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "${DS_AUTOCOMPRESS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 25,
+        "w": 18,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "unavailable"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "savings"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_in"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_out"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "${DS_AUTOCOMPRESS}"
+          },
+          "queryType": "table",
+          "queryText": "SELECT vhost, step, COUNT(*) AS responses\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0 AND step IS NOT NULL\nGROUP BY 1, 2 ORDER BY 1, 2",
+          "rawQueryText": "SELECT vhost, step, COUNT(*) AS responses\nFROM requests WHERE time >= $__from / 1000.0 AND time <= $__to / 1000.0 AND step IS NOT NULL\nGROUP BY 1, 2 ORDER BY 1, 2",
+          "timeColumns": []
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Log lines skipped at the last load (all times)",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "${DS_AUTOCOMPRESS}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 25,
+        "w": 6,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "unavailable"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "savings"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_in"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bytes_out"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "${DS_AUTOCOMPRESS}"
+          },
+          "queryType": "table",
+          "queryText": "SELECT lines FROM skipped",
+          "rawQueryText": "SELECT lines FROM skipped",
+          "timeColumns": []
+        }
+      ]
+    }
+  ]
+}

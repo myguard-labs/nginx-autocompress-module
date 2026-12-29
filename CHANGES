@@ -133,6 +133,10 @@ in the Git history up to a04f6602 are those of that repository.
 
     *) Feature: the module builds for Angie.
 
+    *) Feature: a Grafana dashboard over the JSON access logs, in dashboard/,
+       with tools/log-to-sqlite.py to load them. It shows codings, bytes,
+       savings, bypasses and load steps for each virtual host.
+
     *) Feature: on Angie, a 207 (Multi-Status) response is compressed by this
        module, as other responses are. One with "no-transform" or a checksum
        header is no longer compressed.
