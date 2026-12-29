@@ -350,7 +350,17 @@ def percentiles(values, name):
     return {f"{name}{p}": ordered[len(ordered) * p // 100] for p in (50, 95, 99)}
 
 
-def measure(pool, root, directives, requests, scenario, options, number, send=client, more=""):
+def measure(
+    pool,
+    root,
+    directives,
+    requests,
+    scenario,
+    options,
+    number,
+    send=client,
+    more="",
+):
     """One measurement of one configuration."""
     nginx = start_nginx(root, directives, more)
     try:
@@ -361,14 +371,12 @@ def measure(pool, root, directives, requests, scenario, options, number, send=cl
         begin = time.monotonic() + 0.1
         counted = begin + options.warm
         end = counted + options.seconds
-        # The same requests for every configuration of a round.
-        firsts = [
-            (number * REQUESTS // options.rounds + n * REQUESTS // clients) % REQUESTS
-            for n in range(clients)
-        ]
         running = pool.starmap_async(
             send,
-            [(nginx.port, requests, first, begin, counted, end, interval) for first in firsts],
+            [
+                (nginx.port, requests, first, begin, counted, end, interval)
+                for first in firsts(options, number, clients)
+            ],
             chunksize=1,
         )
         time.sleep(max(0.0, counted - time.monotonic()))
@@ -376,27 +384,121 @@ def measure(pool, root, directives, requests, scenario, options, number, send=cl
         time.sleep(max(0.0, end - time.monotonic()))
         after = worker_times(worker)
         done = running.get(60)
-        status = Path(f"/proc/{worker}/status").read_text()
-        peak = int(status.split("VmHWM:")[1].split()[0])
+        peak = peak_rss(worker)
     finally:
         nginx.stop()
     results = [result for part, _ in done for result in part]
+    bodies = {kind: body for _, part in done for kind, body in part.items()}
+    row = row_of(results, options.seconds, before, after, options.link)
+    return {**row, "peak": peak}, bodies
+
+
+def firsts(options, number, clients):
+    """Where each client starts: the same requests for every configuration of a round."""
+    return [
+        (number * REQUESTS // options.rounds + n * REQUESTS // clients) % REQUESTS
+        for n in range(clients)
+    ]
+
+
+def peak_rss(pid):
+    return int(Path(f"/proc/{pid}/status").read_text().split("VmHWM:")[1].split()[0])
+
+
+def row_of(results, seconds, before, after, mbit, others=0):
+    """The figures of the responses of `seconds`, between these worker_times(). `others`
+    responses used the worker too."""
     if not results:
         raise AssertionError("no response in the time that counts; give more --seconds")
-    link = [ttlb + wire * 8 / (options.link * 1e6) for ttlb, wire, _, _ in results]
+    link = [ttlb + wire * 8 / (mbit * 1e6) for ttlb, wire, _, _ in results]
     ran, waited = (now - old for old, now in zip(before, after, strict=True))
-    bodies = {kind: body for _, part in done for kind, body in part.items()}
     return {
-        "rps": len(results) / options.seconds,
+        "rps": len(results) / seconds,
         "ttlb": [ttlb for ttlb, _, _, _ in results],
         "ttfb": [ttfb for _, _, ttfb, _ in results],
         "fallbacks": sum(fallback for *_, fallback in results) / len(results),
         "link": statistics.median(link),
         "bytes": statistics.fmean(wire for _, wire, _, _ in results),
-        "cpu": ran / len(results) / 1000,
-        "busy": (ran + waited) / 1e9 / options.seconds,
-        "peak": peak,
-    }, bodies
+        "cpu": ran / (len(results) + others) / 1000,
+        "busy": (ran + waited) / 1e9 / seconds,
+    }
+
+
+def probe(port, requests, first, begin, end, interval):
+    """One request each `interval` seconds from `begin` to `end`, with when it was sent
+    and for what, so that a burst in between can be seen in it."""
+    connection = Connection(port)
+    results, bodies = [], {}
+    number, due = first, begin
+    while True:
+        time.sleep(max(0.0, due - time.monotonic()))
+        due += interval
+        start = time.monotonic()
+        if start >= end:
+            return results, bodies
+        path, accept = requests[number % len(requests)]
+        number += 1
+        coding, body, wire = connection.get(path, accept)
+        done = time.monotonic()
+        bodies.setdefault((path, accept, coding), body)
+        fallback = coding is None and accept is not None
+        results.append(
+            (start, (path, accept), done - start, wire, connection.first - start, fallback)
+        )
+
+
+def measure_burst(pool, root, directives, requests, options, number):
+    """A burst of --clients on a server that a probe asks at the quiet rate all along:
+    what the burst got, and what the probe got after it. The pool needs a process more
+    than --clients."""
+    nginx = start_nginx(root, directives)
+    try:
+        worker = nginx.worker()
+        os.sched_setaffinity(worker, {options.worker_cpu})
+        begin = time.monotonic() + 0.1
+        burst = begin + options.warm + options.seconds
+        calm = burst + options.seconds
+        end = calm + compare_matrix.RECOVERY_SPAN * options.seconds
+        starts = firsts(options, number, options.clients)
+        probing = pool.apply_async(
+            probe, (nginx.port, requests, starts[0], begin, end, 1 / options.rate)
+        )
+        bursting = pool.starmap_async(
+            client,
+            [(nginx.port, requests, first, burst, burst, calm, 0) for first in starts],
+            chunksize=1,
+        )
+        times = []
+        for moment in (burst, calm, end):
+            time.sleep(max(0.0, moment - time.monotonic()))
+            times.append(worker_times(worker))
+        done = bursting.get(60)
+        probed, bodies = probing.get(60)
+        peak = peak_rss(worker)
+    finally:
+        nginx.stop()
+    bodies.update({kind: body for _, part in done for kind, body in part.items()})
+
+    def between(low, high):
+        return [item for item in probed if low <= item[0] and item[0] + item[2] <= high]
+
+    during, after = between(burst, calm), between(calm, end)
+    results = [result for part, _ in done for result in part]
+    loaded = row_of(results, options.seconds, times[0], times[1], options.link, len(during))
+    recovery = row_of(
+        [(took, wire, first, fallback) for _, _, took, wire, first, fallback in after],
+        end - calm,
+        times[1],
+        times[2],
+        options.link,
+    )
+    recovery["recovery_ms"] = compare_verdict.recovery_ms(
+        [item[:4] for item in between(begin + options.warm, burst)],
+        [item[:4] for item in after],
+        calm,
+    )
+    rows = {compare_verdict.BURST: loaded, compare_verdict.RECOVERY: recovery}
+    return {load: {**row, "peak": peak} for load, row in rows.items()}, bodies
 
 
 def median(rows, key):
@@ -490,6 +592,7 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
         if name in selected["policies"]
     }
     keys = ("rounds", "seconds", "warm", "rate", "clients", "link")
+    loads = selected.get("loads", compare_matrix.LOADS)
     result = {
         "schema": compare_verdict.SCHEMA,
         "status": "ok",
@@ -502,6 +605,7 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
             "seed": compare_matrix.SPLITS,
             "tolerances": compare_verdict.TOLERANCES,
             "policies": policies,
+            "loads": list(loads),
             "workloads": {},
             "load_start": load(),
         },
@@ -531,9 +635,10 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
                             "policies": {name: [] for name in policies},
                             "codings": {name: [] for name in policies},
                         }
-                        for scenario in (QUIET, FULL)
+                        for produced in loads.values()
+                        for scenario in produced
                     }
-                    runs = [(name, scenario) for name in policies for scenario in (QUIET, FULL)]
+                    runs = [(name, unit) for name in policies for unit in loads]
                     checked = {name: set() for name in policies}
                     sizes = {}
                     for name in policies:
@@ -542,20 +647,22 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
                     for cell in cells.values():
                         cell["size"] = sizes
                     for number in range(options.rounds):
-                        for name, scenario in order.sample(runs, len(runs)):
+                        for name, unit in order.sample(runs, len(runs)):
                             row, bodies = measure_one(
                                 root,
                                 policies[name]["directives"],
                                 requests,
-                                scenario,
+                                unit,
                                 number,
                             )
                             check(bodies, root, unpack, checked[name])
-                            cells[scenario]["policies"][name].append(summarized(row))
-                            cells[scenario]["codings"][name] = sorted(
-                                {*cells[scenario]["codings"][name]}
-                                | {coding for _, _, coding in bodies if coding}
-                            )
+                            rows = row if len(loads[unit]) > 1 else {unit: row}
+                            for scenario in loads[unit]:
+                                cells[scenario]["policies"][name].append(summarized(rows[scenario]))
+                                cells[scenario]["codings"][name] = sorted(
+                                    {*cells[scenario]["codings"][name]}
+                                    | {coding for _, _, coding in bodies if coding}
+                                )
                     for name in policies:
                         for coding in sorted(compare_matrix.needed_codings(name, offers)):
                             if any(coding not in cell["codings"][name] for cell in cells.values()):
@@ -572,7 +679,8 @@ def run_matrix(measure_one, size_one, unpack, options, selected, facts):
         for workload in selected["workloads"]
         for split in selected["splits"]
         if split in compare_matrix.WORKLOADS[workload][2]
-        for scenario in (QUIET, FULL)
+        for produced in loads.values()
+        for scenario in produced
     }
     found = {(cell["workload"], cell["split"], cell["load"]) for cell in result["cells"]}
     if result["status"] == "ok" and (missing := wanted - found or not wanted):
@@ -664,15 +772,21 @@ def matrix(options, parser):
     if options.dimension == "http2":
         send, connect, more = compare_streams.client, compare_streams.Connection, HTTP2
         facts.update(protocol="h2", streams=compare_streams.STREAMS)
-    with multiprocessing.get_context("fork").Pool(options.clients) as pool, closing() as cleanup:
+    # A process more than --clients, for the probe of a burst.
+    with (
+        multiprocessing.get_context("fork").Pool(options.clients + 1) as pool,
+        closing() as cleanup,
+    ):
         if options.dimension == "stream":
             # Started after the clients forked: it has threads.
             origin = compare_streams.files_upstream(cleanup.append)
             connect, more = Unlengthed, compare_streams.proxied(origin.port)
             facts.update(length="unknown", upstream_chunk=compare_streams.CHUNK)
 
-        def measure_one(root, directives, requests, scenario, number):
-            return measure(pool, root, directives, requests, scenario, options, number, send, more)
+        def measure_one(root, directives, requests, unit, number):
+            if unit == compare_verdict.BURST:
+                return measure_burst(pool, root, directives, requests, options, number)
+            return measure(pool, root, directives, requests, unit, options, number, send, more)
 
         def size_one(root, directives, requests):
             return size_of(root, directives, requests, connect, more)

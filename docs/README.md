@@ -718,12 +718,18 @@ under full load is "does not hold" on either set of fixtures is not recommended 
   without it. The dictionary is a separate sample of the JSON the fixtures are made of, so the gain is an upper
   case for data that repeats like this. Every dcz body is decoded, and a run in which the dictionary policy sent
   none is invalid. TLS is not measured: `zstd_dcz_assume_secure_transport` is on.
+- `burst`: the shortlist with one client at the quiet rate all along, and `--clients` more for `--seconds` in
+  the middle. The table `burst` is what those got. The table `recovery` is what the one client got in three
+  times `--seconds` after it, with `recovery ms`: the time from the end of the burst to the first response that,
+  with the 19 after it in the median, was within 10% of the time and 2% of the size of the same requests before it. A run that never
+  got there gives `not in every round` and no verdict. On loopback an idle worker is back at once unless the
+  load controller still holds a lighter level.
 - `static`: zstd 3 and the automatic modes against `.zst`, `.br` and `.gz` sidecars that
   `tools/precompress.py` wrote at its levels before the server started, so their CPU time has no encoding in it.
   A run in which the sidecars were not served is invalid. The files are in the page cache; a cold one and
   reloads are not measured.
 
-Not measured yet: HTTP/3, bandwidth shaping, burst and recovery, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
+Not measured yet: HTTP/3, bandwidth shaping, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
 
 ### CI and releases
 

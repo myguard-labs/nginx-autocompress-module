@@ -187,10 +187,51 @@ class Recommendations(unittest.TestCase):
         self.assertIsNone(item["cpu_of_baseline"])
 
 
+class Burst(Case):
+    def probes(self, *after):
+        """20 responses of 1 s and 100 bytes before a burst that ended at 10 s, and
+        `after` as (start, seconds, bytes)."""
+        before = [(n / 100, "r", 1.0, 100) for n in range(20)]
+        return before, [(start, "r", took, wire) for start, took, wire in after], 10.0
+
+    def test_recovery_time(self):
+        slow = [(10 + n / 10, 2.0, 100) for n in range(10)]
+        good = [(11 + n / 10, 1.0, 100) for n in range(20)]
+        self.assertAlmostEqual(
+            compare_verdict.recovery_ms(*self.probes(*slow, *good)), 1000, delta=100
+        )
+        # Smaller output is back only when its size is.
+        large = [(10 + n / 10, 1.0, 200) for n in range(10)]
+        self.assertGreater(compare_verdict.recovery_ms(*self.probes(*large, *good)), 500)
+        self.assertEqual(compare_verdict.recovery_ms(*self.probes(*good)), 1000)
+        self.assertIsNone(compare_verdict.recovery_ms(*self.probes(*slow)))
+        self.assertIsNone(compare_verdict.recovery_ms(*self.probes(*good[:19])))
+
+    def test_no_recovery_gives_no_verdict(self):
+        fixed = [{**row, "recovery_ms": 5.0} for row in rows(100)]
+        for value, expected in ((5.0, "holds"), (None, "no verdict")):
+            found = [{**row, "recovery_ms": value} for row in rows(100)]
+            item = self.verdict(cell(found, fixed, load=compare_verdict.RECOVERY))
+            self.assertEqual(item["verdict"], expected, item)
+
+    def test_burst_is_judged_by_throughput(self):
+        found = self.verdict(cell(rows(500), load=compare_verdict.BURST))
+        self.assertEqual(found["verdict"], "does not hold", found)
+
+    def test_one_run_gives_burst_and_recovery(self):
+        selected = {**compare_matrix.SMOKE, **compare_matrix.DIMENSIONS["burst"]}
+        selected.update(workloads=["json"], policies=[BASELINE, AUTO], splits=["explore"])
+        found = FailedDecoding().run_matrix(
+            b"", selected, loads=(compare_verdict.BURST, compare_verdict.RECOVERY)
+        )
+        self.assertEqual(found["status"], "ok", found["error"])
+        self.assertEqual([item["load"] for item in found["cells"]], ["burst", "recovery"])
+
+
 class FailedDecoding(unittest.TestCase):
     """A run of run_matrix() with a measurement that answers from the files."""
 
-    def run_matrix(self, damage, selected=compare_matrix.SMOKE, offer="gzip"):
+    def run_matrix(self, damage, selected=compare_matrix.SMOKE, offer="gzip", loads=()):
         def measure_one(root, directives, requests, scenario, number):
             path, accept = requests[0]
             body = gzip.compress((root / path[1:]).read_bytes() + damage)
@@ -201,6 +242,11 @@ class FailedDecoding(unittest.TestCase):
             }
             for key in [f"{kind}{p}" for kind in ("ttfb", "ttlb") for p in (50, 95, 99)]:
                 del row[key]
+            if loads:
+                row = {
+                    load: {**row, "ttlb": [0.002], "ttfb": [0.001], "recovery_ms": 1.0}
+                    for load in loads
+                }
             return row, {(path, accept, "gzip"): body}
 
         def size_one(root, directives, requests):

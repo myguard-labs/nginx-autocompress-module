@@ -9,7 +9,7 @@ import sys
 import zlib
 from pathlib import Path
 
-from compare_verdict import BASELINE, CONTROL, expected_codings
+from compare_verdict import BASELINE, BURST, CONTROL, FULL, QUIET, RECOVERY, expected_codings
 
 KIB = 1024
 # Raise it when the bytes of a corpus or the request sequence change.
@@ -100,6 +100,10 @@ SMOKE = {"workloads": ["json"], "policies": [BASELINE, "auto-balanced"], "splits
 
 # What is left of the policies for the further dimensions.
 SHORTLIST = [CONTROL, BASELINE, "auto-balanced", "auto-smaller", "auto-faster", "gzip1"]
+# A run of a policy, and the loads it gives figures for.
+LOADS = {QUIET: (QUIET,), FULL: (FULL,)}
+# A burst lasts --seconds, and what follows it this many times that.
+RECOVERY_SPAN = 3
 # What a --dimension takes of the workloads and policies; "sizes" takes all of them.
 DIMENSIONS = {
     "sizes": {
@@ -108,6 +112,11 @@ DIMENSIONS = {
     },
     "http2": {"workloads": ["json", "html"], "policies": SHORTLIST},
     "stream": {"workloads": ["json", "html"], "policies": SHORTLIST},
+    "burst": {
+        "workloads": ["json", "html"],
+        "policies": SHORTLIST,
+        "loads": {BURST: (BURST, RECOVERY)},
+    },
     "static": {
         "workloads": ["json", "html", "jscss"],
         "policies": [CONTROL, BASELINE, "auto-balanced", "auto-smaller", *STATIC_POLICIES],

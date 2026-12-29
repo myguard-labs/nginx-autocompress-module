@@ -17,6 +17,8 @@ BASELINE_SHA256 = "8ce8aaf757a155da1b2be0e78c22c47d8bd6f6097484173ec67cf95105101
 # The compression-free control, which gets no verdict and no recommendation.
 CONTROL = "identity"
 QUIET, FULL = "quiet", "full"
+# The two loads of a burst: during it, and on the quiet server after it.
+BURST, RECOVERY = "burst", "recovery"
 
 # All fixed before a run, and recorded in the result.
 TOLERANCES = {
@@ -33,7 +35,45 @@ TOLERANCES = {
     "size_gain": 0.02,
     # CPU time lower by at least this share counts as cheaper.
     "cpu_gain": 0.05,
+    # After a burst the server has recovered at a response that, and the median of this
+    # many from it, takes and weighs what the same requests did before, within these.
+    "recovery_window": 20,
+    "recovery_margin": 1.10,
 }
+
+
+def saturated(load):
+    """Whether the server was asked for all it can do."""
+    return load == BURST or load.startswith(FULL)
+
+
+def recovery_ms(before, after, ended):
+    """The milliseconds from the end of a burst to the first window of responses that are
+    as before it, or None. `before` and `after` are (start, request, seconds, bytes)."""
+    known = {}
+    for _, request, took, wire in before:
+        known.setdefault(request, []).append((took, wire))
+    known = {
+        request: [statistics.median(column) for column in zip(*values, strict=True)]
+        for request, values in known.items()
+    }
+    ratios = [
+        (start, took / known[request][0], wire / known[request][1])
+        for start, request, took, wire in after
+        if request in known
+    ]
+    size = TOLERANCES["recovery_window"]
+    for at in range(len(ratios) - size + 1):
+        starts, times, sizes = zip(*ratios[at : at + size], strict=True)
+        # The first of the window too: half of it could otherwise still be the burst.
+        if (
+            times[0] <= TOLERANCES["recovery_margin"]
+            and sizes[0] <= 1 + TOLERANCES["size_gain"]
+            and statistics.median(times) <= TOLERANCES["recovery_margin"]
+            and statistics.fmean(sizes) <= 1 + TOLERANCES["size_gain"]
+        ):
+            return max(0.0, (starts[0] - ended) * 1000)
+    return None
 
 
 def quartiles(values):
@@ -82,10 +122,12 @@ def cell_reasons(cell, name, context):
         return ["baseline mismatch: not the same rounds"]
     if not context["dedicated"]:
         reasons.append("shared runner: measurements only")
+    if cell["load"] == RECOVERY and any(row["recovery_ms"] is None for row in rows + fixed):
+        reasons.append("no recovery: not as before the burst within the time measured")
     if len(rows) < TOLERANCES["min_rounds"]:
         reasons.append(f"too few rounds: {len(rows)}")
         return reasons
-    if cell["load"] == FULL:
+    if saturated(cell["load"]):
         busy = min(median(rows, "busy"), median(fixed, "busy"))
         if busy < TOLERANCES["min_busy"]:
             reasons.append(f"throughput limit: the worker was only {busy:.0%} busy")
@@ -106,7 +148,7 @@ def verdict(cell, name, context):
     reasons = cell_reasons(cell, name, context)
     result = {"workload": cell["workload"], "load": cell["load"], "policy": name}
     if not reasons:
-        higher = cell["load"] == FULL
+        higher = saturated(cell["load"])
         key = "rps" if higher else "link"
         pairs = zip(cell["policies"][name], cell["policies"][BASELINE], strict=True)
         # Above 1 is worse.
@@ -220,7 +262,7 @@ def judge(result):
     slower = {
         (item["workload"], item["policy"])
         for item in result["verdicts"]
-        if item["load"] == FULL and item["verdict"] == "does not hold"
+        if saturated(item["load"]) and item["verdict"] == "does not hold"
     }
     result["recommendations"] = [
         item
@@ -228,6 +270,13 @@ def judge(result):
         if (item["workload"], item["policy"]) not in slower
     ]
     return result
+
+
+def recovered(rows):
+    """The recovery time of the rounds, for the table."""
+    if any(row["recovery_ms"] is None for row in rows):
+        return "not in every round"
+    return f"{median(rows, 'recovery_ms'):.0f}"
 
 
 def markdown(result):
@@ -245,12 +294,14 @@ def markdown(result):
     if result["status"] != "ok":
         return "\n".join([*lines, f"**Invalid run, no verdict:** {result['error']}", ""])
     for cell in result["cells"]:
+        recovery = cell["load"] == RECOVERY
         lines += [
             f"## {cell['workload']} ({cell['split']}), {cell['load']}",
             "",
             "| policy | req/s | TTFB p50/p95/p99 ms | TTLB p50/p95/p99 ms | bytes/resp |"
-            " CPU us/resp | peak RSS KiB | fallbacks | rps spread |",
-            "|---|---|---|---|---|---|---|---|---|",
+            " CPU us/resp | peak RSS KiB | fallbacks | rps spread |"
+            + (" recovery ms |" if recovery else ""),
+            "|---|---|---|---|---|---|---|---|---|" + ("---|" if recovery else ""),
         ]
         for name, rows in cell["policies"].items():
             times = [
@@ -263,7 +314,7 @@ def markdown(result):
                 f"| {label} | {median(rows, 'rps'):.0f} | {times[0]} | {times[1]} |"
                 f" {median(rows, 'bytes'):.0f} | {median(rows, 'cpu'):.0f} |"
                 f" {median(rows, 'peak'):.0f} | {median(rows, 'fallbacks'):.1%} |"
-                f" {rps_spread:.0%} |"
+                f" {rps_spread:.0%} |" + (f" {recovered(rows)} |" if recovery else "")
             )
         lines.append("")
     if records := result.get("records"):

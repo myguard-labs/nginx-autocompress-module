@@ -52,7 +52,7 @@ jobs:
           source ci/tools/env.sh
           export NGINX_BIN MODULE_SO
           failed=
-          for dimension in sizes http2 stream dcz static; do
+          for dimension in sizes http2 stream dcz static burst; do
             python3 ci/t/compare-modes.py --matrix full --dimension "$dimension" \
               --out "compare-result/$dimension" --rounds "$ROUNDS" || failed="$failed $dimension"
             test -f "compare-result/$dimension/result.json" || failed="$failed $dimension:no-result"
