@@ -389,6 +389,26 @@ void autocompress_mark_compressed(ngx_http_request_t *r) {
     ngx_http_weak_etag(r);
 }
 
+/* What a response needs that is unpacked: the filters after gunzip's place get another body. */
+void autocompress_mark_decompressed(ngx_http_request_t *r) {
+    r->filter_need_in_memory = 1;
+    ngx_http_clear_content_length(r);
+    ngx_http_clear_accept_ranges(r);
+    ngx_http_weak_etag(r);
+}
+
+/* Whether the filter that unpacks still holds a part of the body. nginx then calls the filters
+ * again, also for a subrequest that waits for its turn. The bit is free in r->buffered: only
+ * image_filter has the same one, on the connection. */
+void autocompress_hold_unpacked(ngx_http_request_t *r, ngx_uint_t holds) {
+    static const unsigned bit = 0x08;
+    if (holds) {
+        r->buffered |= bit;
+    } else {
+        r->buffered &= ~bit;
+    }
+}
+
 /* Whether a filter such as SSI or sub_filter rewrites this body. */
 ngx_uint_t autocompress_rewritten(ngx_http_request_t *r) { return r->filter_need_in_memory; }
 

@@ -47,9 +47,9 @@ use crate::offer::Offer;
 use crate::{BUFFERS, LocConf, Mode, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module};
 use crate::{not_modified, types, worker};
 
-const OK: ngx_int_t = NGX_OK as ngx_int_t;
-const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
-const AGAIN: ngx_int_t = NGX_AGAIN as ngx_int_t;
+pub(crate) const OK: ngx_int_t = NGX_OK as ngx_int_t;
+pub(crate) const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
+pub(crate) const AGAIN: ngx_int_t = NGX_AGAIN as ngx_int_t;
 
 /// The most for the first output buffer if nothing tells how long the response is and
 /// there are more buffers.
@@ -71,10 +71,10 @@ const LEAST_WINDOW: u8 = 10;
 const WARN_EVERY: ngx_msec_t = 60_000;
 
 /// The request cannot go on; nginx gets `NGX_ERROR`.
-struct Failed;
+pub(crate) struct Failed;
 
 /// A pointer from nginx, which gives null if there is no memory.
-fn allocated<T>(p: *mut T) -> Result<NonNull<T>, Failed> {
+pub(crate) fn allocated<T>(p: *mut T) -> Result<NonNull<T>, Failed> {
     NonNull::new(p).ok_or(Failed)
 }
 
@@ -123,22 +123,24 @@ macro_rules! log_line {
     ($level:expr, $log:expr, $($text:tt)+) => {{
         let log: *mut ngx_log_t = $log;
         if (*log).log_level >= $level as ngx_uint_t {
-            write_line($level as ngx_uint_t, log, format_args!($($text)+));
+            $crate::filter::write_line($level as ngx_uint_t, log, format_args!($($text)+));
         }
     }};
 }
+#[cfg(any(feature = "brotli", feature = "zstd"))]
+pub(crate) use log_line;
 
 /// # Safety
 /// `log` must be live.
 #[cold]
 #[inline(never)]
-unsafe fn write_line(level: ngx_uint_t, log: *mut ngx_log_t, text: fmt::Arguments<'_>) {
+pub(crate) unsafe fn write_line(level: ngx_uint_t, log: *mut ngx_log_t, text: fmt::Arguments<'_>) {
     ngx_log_error!(level, log, "{text}");
 }
 
 /// Runs a filter so that a panic ends this request, not the worker. The panic
 /// message goes to stderr, which nginx points at its error log.
-unsafe fn contained(
+pub(crate) unsafe fn contained(
     r: *mut ngx_http_request_t,
     place: &str,
     filter: impl FnOnce() -> Result<ngx_int_t, Failed>,
@@ -345,7 +347,7 @@ unsafe fn choose(
                 }
             } else {
                 let Some(share) = plan.reserve(conf.memory) else {
-                    warn_of_memory((*(*r).connection).log);
+                    warn_of_memory((*(*r).connection).log, "not compressed");
                     return Ok(Err(Reason::Memory));
                 };
                 plan.share = share;
@@ -646,7 +648,7 @@ unsafe fn choose_old(
             }
         }
         if admission == Admission::Reserve {
-            warn_of_memory((*(*r).connection).log);
+            warn_of_memory((*(*r).connection).log, "not compressed");
         }
         Ok(Err(Reason::Memory))
     }
@@ -850,14 +852,14 @@ fn fit(
     kind.fit(known, length, certain);
 }
 
-/// Logs that a response stays plain for want of memory, if the last such line of this
+/// Logs what becomes of a response for want of memory, if the last such line of this
 /// worker is old enough. The log is that of the request's location, so one that drops
 /// warnings does not start the quiet minute.
 ///
 /// # Safety
 /// `log` must be live.
 #[cold]
-unsafe fn warn_of_memory(log: *mut ngx_log_t) {
+pub(crate) unsafe fn warn_of_memory(log: *mut ngx_log_t, fate: &str) {
     // The test of log_line!.
     // SAFETY: log is live, see above.
     if unsafe { (*log).log_level } < NGX_LOG_WARN as ngx_uint_t {
@@ -881,7 +883,7 @@ unsafe fn warn_of_memory(log: *mut ngx_log_t) {
             NGX_LOG_WARN,
             log,
             "autocompress: \"autocompress_memory\" is used up, {} bytes by responses under way: \
-             this one is not compressed, and others may follow without a line for a minute",
+             this one is {fate}, and others may follow without a line for a minute",
             cache::in_use()
         );
     }
@@ -1670,7 +1672,7 @@ unsafe fn next_body(
 
 /// Takes the first buffer off a chain that is not empty. Its link goes back to the pool,
 /// as with `ngx_free_chain()`, which is a macro.
-unsafe fn pop(pool: *mut ngx_pool_t, chain: &mut *mut ngx_chain_t) -> *mut ngx_buf_t {
+pub(crate) unsafe fn pop(pool: *mut ngx_pool_t, chain: &mut *mut ngx_chain_t) -> *mut ngx_buf_t {
     // SAFETY: the caller owns the chain, whose links came from this pool.
     unsafe {
         let link = *chain;
@@ -1681,13 +1683,13 @@ unsafe fn pop(pool: *mut ngx_pool_t, chain: &mut *mut ngx_chain_t) -> *mut ngx_b
 }
 
 /// The unread bytes in a buffer. Both pointers are null in one that only marks the end.
-fn unread(b: &ngx_buf_t) -> usize {
+pub(crate) fn unread(b: &ngx_buf_t) -> usize {
     b.last.addr() - b.pos.addr()
 }
 
 /// An empty buffer that only passes on a flush. The filters after this one can hold
 /// on to it, so it is never one of the output buffers, which are used again.
-unsafe fn flush_buf(r: *mut ngx_http_request_t) -> Result<*mut ngx_buf_t, Failed> {
+pub(crate) unsafe fn flush_buf(r: *mut ngx_http_request_t) -> Result<*mut ngx_buf_t, Failed> {
     // SAFETY: r is live, and zeroed memory is a valid buffer without data.
     unsafe {
         let b = allocated(ngx_pcalloc((*r).pool, size_of::<ngx_buf_t>()))?;

@@ -50,6 +50,11 @@ impl Brotli {
         most_memory(self.window)
     }
 
+    /// Whether the window is known.
+    pub fn begun(&self) -> bool {
+        self.begun
+    }
+
     pub fn step(&mut self, input: &[u8], out: &mut [u8]) -> Result<Step, Error> {
         if let (false, Some(first)) = (self.begun, input.first()) {
             let window = window(*first).ok_or(Error::Damaged)?;

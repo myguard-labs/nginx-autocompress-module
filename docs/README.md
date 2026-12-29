@@ -71,8 +71,7 @@ measured. The repository has a [comparison harness](#performance-evidence) for t
 
 The module supports adaptive gzip, deflate, Brotli and zstd, legacy gzip/Brotli/zstd configuration,
 static Brotli and zstd sidecars, and dynamic zstd dictionaries. The static handler can also select nginx's
-`gzip_static` sidecars when that module is available. The module does not decompress responses yet: it has
-bounded decoders for Brotli and zstd in `src/decode/`, but no filter or directive uses them.
+`gzip_static` sidecars when that module is available. It has bounded decoders for Brotli and zstd in `src/decode/`, which `autocompress_decompress` uses.
 
 ## 2. How it works
 
@@ -381,6 +380,7 @@ http {
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
 | `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
+| `autocompress_decompress` | `http`, `server` or `location`. Off by default. Unpacks a br or zstd response for a client that does not accept that coding. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
 
 An unset directive at `http` scope has the same effect as `all`. This enables every built-in coding,
@@ -716,6 +716,7 @@ establishes a particular behavior.
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
+| br and zstd responses unpacked for clients that do not accept them, damaged bodies and their memory | `test_decompress.py` |
 | Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
@@ -801,7 +802,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
 | Configuration report | `src/report.rs` for the records of `AUTOCOMPRESS_REPORT=1 nginx -t`, `src/report/json.rs` for JSON strings |
-| Decoders | `src/decode/mod.rs` for the streaming contract and the limits, `src/decode/brotli.rs` and `src/decode/zstd.rs` for each format. No directive uses them yet. |
+| Decoders | `src/decode/mod.rs` for the streaming contract and the limits, `src/decode/brotli.rs` and `src/decode/zstd.rs` for each format. `src/decompress.rs` has the filters of `autocompress_decompress`, and `src/no_decompress.rs` is for a build without a decoder. |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |
 
 To change the modeled choice, start with the corpus measurements in `ci/tools/codec-costs.csv` and regenerate

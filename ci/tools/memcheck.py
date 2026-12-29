@@ -50,6 +50,7 @@ CHECKED = {
             "acme",
             "slice",
             "dictionaries",
+            "decompress",
         )
     },
     "autocompress": [

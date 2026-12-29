@@ -173,6 +173,18 @@ impl Decoder {
         }
     }
 
+    /// Whether the body has told its window, so that `size()` is what this part of it takes.
+    /// Until then it can still grow to `most_memory()`.
+    pub fn has_window(&self) -> bool {
+        match &self.inner {
+            #[cfg(feature = "brotli")]
+            Inner::Brotli(brotli) => brotli.begun(),
+            // With the header of a frame libzstd takes its memory, before the first output.
+            #[cfg(feature = "zstd")]
+            Inner::Zstd(_) => self.written != 0,
+        }
+    }
+
     /// Unpacks `input` into `out`, as far as there is room.
     pub fn step(&mut self, input: &[u8], out: &mut [u8]) -> Result<Step, Error> {
         if let Some(error) = self.failed {
