@@ -649,6 +649,7 @@ establishes a particular behavior.
 | Legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
+| Brotli with a shared dictionary (`dcb`), which no response uses yet: output, limits, sharing and lifetime | `ci/unit/tests/dcb.rs` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
@@ -706,6 +707,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | --- | --- | --- |
 | A complete encoded body decodes to the original. An encoder failure or a stalled operation must take the error path. | `src/filter.rs`, `src/codec/mod.rs` | `ci/t/test_body.py`, `ci/unit/src/contract.rs` |
 | Each encoder has one active owner. A reused encoder must match the plan and be safe to reset. | `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_cache.py`, `ci/fuzz/` |
+| A Brotli encoder keeps its shared dictionary until its body ends. | `src/codec/shared_brotli.rs` | `ci/unit/tests/dcb.rs`, `ci/fuzz/` |
 | Automatic selection applies its cost model after selecting the highest eligible coding weight. | `src/accept.rs`, `src/choose.rs`, `src/filter.rs` | `ci/unit/tests/accept.rs`, `ci/unit/tests/choose.rs`, `ci/t/test_automatic.py` |
 | Dynamic negotiation sets Vary on the eligible code paths, including a negotiated plain response. Check transformed metadata, conditional responses and static handling separately. | `src/filter.rs`, `src/request.c`, `src/static_files.rs` | `ci/t/test_header.py`, `ci/t/test_proxy_cache.py`, `ci/t/test_static.py` |
 | The dynamic filter bypasses protected bodies. Stock gzip must see the same decision when the module suppresses it. | `src/filter.rs`, `src/request.c` | `ci/t/test_header.py`, `ci/t/test_breach_guard.py` |
@@ -723,7 +725,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
 | Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/cache.rs` for encoder ownership and accounting |
-| Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior, `src/codec/brotli_dictionary.rs` and `src/codec/shared_brotli.rs` for Brotli with a shared dictionary, which no response uses yet |
+| Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior, `src/codec/brotli_dictionary.rs` and `src/codec/shared_brotli.rs` for Brotli with a shared dictionary (levels 5 to 10), which no response uses yet |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |
 
 To change the modeled choice, start with the corpus measurements in `ci/tools/codec-costs.csv` and regenerate

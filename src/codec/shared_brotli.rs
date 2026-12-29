@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Thijs Eilander
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Google's Brotli encoder with a dictionary that many encoders share. brotlic has no way to
+//! Google's Brotli encoder with a dictionary that many encoders share. brotlic cannot do
 //! that, so this calls the C library itself. All unsafe code for it is in this file.
 //!
 //! The library copies nothing here. What it prepares points to the bytes of the dictionary, an
