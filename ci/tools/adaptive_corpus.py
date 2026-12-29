@@ -65,7 +65,8 @@ def json_detail(split, rng, say):
     if split == "train":
         return (
             f'{{"order":{{"number":"A{number(10**8)}","lines":[{{"product":"{say(2, 4)}",'
-            f'"quantity":{number(1, 9)},"total":{number(10**6) / 100}}}],"note":"{say(5, 20)}"}}}}\n'
+            f'"quantity":{number(1, 9)},"total":{number(10**6) / 100}}}],'
+            f'"note":"{say(5, 20)}"}}}}\n'
         )
     return (
         f'{{"ticket": {number(10**6)}, "history": [{{"author": "{say(1, 2)}", '

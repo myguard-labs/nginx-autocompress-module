@@ -53,19 +53,20 @@ def versions(lock):
     return ", ".join(f"{name} {' and '.join(found[name])}" for name in ENCODERS)
 
 
-def header(split, cpu, trial, facts):
+def header(split, cpu, trial, known):
     """The first lines of costs.csv."""
     lines = ["# What one body costs with each coding and level, per class of body."]
     if trial:
         lines.append("# trial: yes, a proof that it runs; the figures mean nothing")
     lines += [
-        f"# date: {facts['date']}",
-        f"# cpu: {facts['model']}, CPU {cpu}",
-        f"# libraries: {facts['libraries']}; windows of 32 KiB for gzip, 512 KiB for zstd and br",
-        f"# commit: {facts['commit']}",
-        f"# kernel: {facts['kernel']}; rustc: {facts['rustc']}",
+        f"# date: {known['date']}",
+        f"# cpu: {known['model']}, CPU {cpu}",
+        f"# libraries: {known['libraries']}",
+        "# windows: 32 KiB for gzip, 512 KiB for zstd and br",
+        f"# commit: {known['commit']}",
+        f"# kernel: {known['kernel']}; rustc: {known['rustc']}",
         f"# split: {split}",
-        "# coding, level; known: 1 if the encoder was told the length; class, file, size: the body;",
+        "# coding, level; known: 1 if the encoder got the length; class, file, size: the body;",
         "# us: microseconds of CPU time; out: bytes after compression; mem: Encoder::size()",
     ]
     return "".join(f"{line}\n" for line in lines)
@@ -77,8 +78,8 @@ def facts():
 
     return {
         "date": datetime.datetime.now(datetime.UTC).date().isoformat(),
-        "model": cpu_model(Path("/proc/cpuinfo").read_text()),
-        "libraries": versions((ROOT / "Cargo.lock").read_text()),
+        "model": cpu_model(Path("/proc/cpuinfo").read_text(encoding="utf-8")),
+        "libraries": versions((ROOT / "Cargo.lock").read_text(encoding="utf-8")),
         "commit": said("git", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), "rev-parse", "HEAD"),
         "kernel": platform.release(),
         "rustc": said("rustc", "--version"),

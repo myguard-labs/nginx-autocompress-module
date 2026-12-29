@@ -145,8 +145,12 @@ fn main() {
             let document = fs::read(&file).expect("unreadable document");
             let file = file.file_name().expect("a name").to_string_lossy();
             for size in SIZES {
-                let at = (document.len().checked_sub(size).expect("document too short") / 3)
-                    .min(8192);
+                let at = (document
+                    .len()
+                    .checked_sub(size)
+                    .expect("document too short")
+                    / 3)
+                .min(8192);
                 let data = &document[at..at + size];
                 for (coding, level) in &options {
                     let unknown = coding == "zstd" && size == UNKNOWN;

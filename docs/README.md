@@ -661,6 +661,7 @@ establishes a particular behavior.
 | The test stage fails when the settings matrix does not run, without a server build | `test_matrix_ran.py` |
 | The log dashboard, its sample log and the tool that loads it, without a server build | `test_dashboard.py` |
 | Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
+| The verdict on a new cost table, its documents and its limits, without a server | `test_selector.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
 
 `test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
@@ -748,6 +749,56 @@ recommended for that workload.
 
 Not measured yet: HTTP/3, bandwidth shaping, cold or reloaded sidecars, Cache Turbo reuse, mixed virtual hosts and offline algorithms.
 
+#### Refresh of the adaptive selection
+
+The cost table in `src/choose.rs` comes from measurements of one CPU and one set of documents. These tools
+measure them again and decide whether a new table is better than the current one. They change no table, and no
+new figures are part of the repository yet.
+
+- `ci/tools/adaptive_corpus.py` makes six training and six held-out documents of API JSON, HTML and JS/CSS, each
+  264 KiB. `ci/fixtures/adaptive.json` fixes their hashes, and a run of 64 bytes that both sets have is refused.
+  Curves come from the training set; the held-out set only judges.
+- `ci/tools/measure-costs.py --out DIR` builds `ci/tools/codec_costs.rs`, which uses the encoders of the module,
+  and measures the CPU time, output and encoder memory of each coding and level on one CPU. `cost-table.py
+  --data DIR/costs.csv` prints the table of each class. `--trial` only shows that it runs.
+- `ci/t/compare-modes.py --matrix full --dimension adaptive` measures the held-out documents end to end with the
+  three `autocompress_prefer` settings: on a quiet and a full server, in a burst and the recovery after it, and
+  full under `autocompress_memory 1m`. The scheduled workflow does not run it.
+- `ci/t/compare_selector.py` compares the runs of the current and the candidate module of one host, taken in
+  turn, and with `--hosts` joins the verdicts of two different CPU types.
+
+Each class of body gets `win`, `no-go` or `no verdict`. A win means that no limit is passed in latency, CPU,
+bytes, memory or recovery, and that the default setting clearly gains at least 2% in bytes or 5% in CPU time
+under full load. A table that only keeps within the limits is no reason for a change. A cell that cannot be
+judged (a shared runner, fewer than five rounds, noise, a server that was not busy or not fast enough) rules
+out a win, and a class goes into the selector only with a win on both CPU types.
+
+The limits are the candidate over the current figure, fixed in `ci/t/compare_selector.py` before any
+measurement:
+
+| Figure | Limit | Reason |
+| --- | --- | --- |
+| Median response time, modeled time over the link | 1.05 | the margin that the comparison matrix already accepts as no change |
+| 95th and 99th percentile of the response time | 1.10 and 1.15 | few responses make up the tail, so it varies more |
+| Requests per second (current over candidate), CPU time per response | 1.05 | as for the median |
+| Bytes sent | 1.02 | they do not depend on the host; 2% is what the matrix calls no difference in size |
+| Peak worker memory | 1.05 | about what one level costs |
+| Responses sent plain | 0.01 more | another 1% without compression is a loss of its own |
+| Recovery after a burst | 10% of the current time later, at least 200 ms | two requests of a probe at 100 requests/s and the 20 responses the measure is taken over |
+
+Run it on each of the two CPU types, on a quiet host, with `A` the current module and `B` the candidate:
+
+```sh
+ci/tools/measure-costs.py --out curves --cpu CPU
+# Three times each, in the order A B, B A, A B, with OUT one of A1 to A3 and B1 to B3.
+MODULE_SO=MODULE NGINX_BIN=NGINX python3 ci/t/compare-modes.py --matrix full --dimension adaptive \
+  --dedicated --rounds 2 --seconds 5 --out OUT
+python3 ci/t/compare_selector.py --current A1/result.json A2/result.json A3/result.json \
+  --candidate B1/result.json B2/result.json B3/result.json --out HOST.json
+# With the verdicts of both hosts.
+python3 ci/t/compare_selector.py --hosts HOST1.json HOST2.json
+```
+
 ### CI and releases
 
 | Where | What runs |
@@ -811,6 +862,7 @@ These scripts are in `ci/tools/`.
 | Coverage builds, source maps and the comparison with the base | `coverage.sh`, `coverage.py`, `coverage_compare.py` |
 | Rust coverage compiler flags | `coverage-rustc.sh` |
 | Memory checking and choice table | `memcheck.py`, `test_memcheck_env.py`, `cost-table.py` |
+| Refresh of the adaptive selection | `adaptive_corpus.py`, `measure-costs.py` |
 | Version updates | `bump-actions.sh`, `bump-tools.sh`, `bump-cargo.sh`, `bump-pr.sh` |
 | Workflow dispatch, release gate and scheduled failures | `dispatch-run.sh`, `release-check.sh`, `notify-failure.sh` |
 

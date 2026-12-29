@@ -209,6 +209,35 @@ def ineligible(load, current, candidate, runner, rate):
     return None
 
 
+def of_cell(load, policy, before, after, sizes):
+    """For one judged cell of a policy: its losses, what is unsure and its gains."""
+    losses, unsure, gains = [], [], []
+    where = f"{load} {policy}"
+    # The same requests sent once to an idle server: there is no noise in it.
+    if round(sizes, 9) > LIMITS["bytes"]:
+        losses.append(f"{where}: bytes of the sequence {sizes:.3f}")
+    elif policy == DEFAULT and round(sizes, 9) <= 1 - LIMITS["bytes_gain"]:
+        gains.append(f"{where}: bytes of the sequence {sizes:.3f}")
+    for metric, limit, values in figures(load, before, after):
+        if values is None:
+            unsure.append(f"{where}: no recovery of the current table in time")
+            continue
+        if float("inf") in values and values.count(float("inf")) > len(values) / 2:
+            losses.append(f"{where}: no recovery of the candidate in time")
+            continue
+        values = [min(value, 1e12) for value in values]
+        status, middle = judged(values, limit)
+        if status == "loss":
+            losses.append(f"{where}: {metric} {middle:.3f} above {limit}")
+        elif status == "noisy":
+            unsure.append(f"{where}: {metric} noisy around {limit}")
+        elif metric == "cpu" and load == FULL and policy == DEFAULT:
+            _, middle, high = quartiles(values)
+            if round(middle, 9) <= 1 - LIMITS["cpu_gain"] and high < 1:
+                gains.append(f"{where}: cpu {middle:.3f}")
+    return losses, unsure, gains
+
+
 def of_class(name, current, candidate, inputs):
     """The verdict of one class of body with its reasons."""
     workload = f"adaptive-{name}"
@@ -226,32 +255,12 @@ def of_class(name, current, candidate, inputs):
             except KeyError:
                 unsure.append(f"{load} {policy}: not measured")
                 continue
-            where = f"{load} {policy}"
             if why := ineligible(load, before, after, inputs["runner"], inputs["rate"]):
-                unsure.append(f"{where}: {why}")
+                unsure.append(f"{load} {policy}: {why}")
                 continue
-            # The same requests sent once to an idle server: there is no noise in it.
-            if round(sizes, 9) > LIMITS["bytes"]:
-                losses.append(f"{where}: bytes of the sequence {sizes:.3f}")
-            elif policy == DEFAULT and round(sizes, 9) <= 1 - LIMITS["bytes_gain"]:
-                gains.append(f"{where}: bytes of the sequence {sizes:.3f}")
-            for metric, limit, values in figures(load, before, after):
-                if values is None:
-                    unsure.append(f"{where}: no recovery of the current table in time")
-                    continue
-                if float("inf") in values and values.count(float("inf")) > len(values) / 2:
-                    losses.append(f"{where}: no recovery of the candidate in time")
-                    continue
-                values = [min(value, 1e12) for value in values]
-                status, middle = judged(values, limit)
-                if status == "loss":
-                    losses.append(f"{where}: {metric} {middle:.3f} above {limit}")
-                elif status == "noisy":
-                    unsure.append(f"{where}: {metric} noisy around {limit}")
-                elif metric == "cpu" and load == FULL and policy == DEFAULT:
-                    low, middle, high = quartiles(values)
-                    if round(middle, 9) <= 1 - LIMITS["cpu_gain"] and high < 1:
-                        gains.append(f"{where}: cpu {middle:.3f}")
+            found = of_cell(load, policy, before, after, sizes)
+            for all_, one in zip((losses, unsure, gains), found, strict=True):
+                all_ += one
     # The CPU time of a run that could not be judged says nothing.
     if losses:
         return {"verdict": NO_GO, "reasons": losses, "gains": gains, "unsure": unsure}
