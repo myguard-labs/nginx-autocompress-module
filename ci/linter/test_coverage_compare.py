@@ -426,6 +426,12 @@ class FailClosed(Tree):
 
         self.rejected("malformed build input hashes", change)
 
+    def test_report_without_a_compiler(self):
+        def change(report):
+            del report["rustc"]
+
+        self.rejected("malformed coverage report", change)
+
     def test_truncated_report(self):
         head = self.commit({})
         head_dir = self.reports(head)

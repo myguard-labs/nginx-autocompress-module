@@ -99,6 +99,8 @@ def check_report(report, label, commit, hashes, lengths):
     if VERSIONS not in inputs:
         raise Incomparable(f"{label}: no {VERSIONS} among the build inputs")
     server = report["server"]
+    if not isinstance(report["rustc"], str):
+        raise Incomparable(f"{label}: malformed compiler identity")
     if not isinstance(report["tools"], dict) or not (server is None or isinstance(server, dict)):
         raise Incomparable(f"{label}: malformed tools or server identity")
     for path, record in report["files"].items():
