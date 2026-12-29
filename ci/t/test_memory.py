@@ -85,18 +85,20 @@ class Held:
 
 
 class Kept:
-    """A route that sends half of its body, and goes on once the test says so, by the last
-    part of the path: "end" with the rest, "break" and "leave" with a closed connection."""
+    """A route that sends half of its body, and goes on once the test says so. The last two
+    parts of the path, "<coding>/<end>", name the response, so that the test wakes only the
+    one it reads next: "end" goes on with the rest, "break" and "leave" with a closed
+    connection."""
 
     ENDS = ("end", "break", "leave")
 
     def __init__(self):
-        self.go = {end: threading.Semaphore(0) for end in self.ENDS}
+        self.go = {f"{coding}/{end}": threading.Event() for coding in CODED for end in self.ENDS}
 
     def __call__(self, request):
         request.start_chunked()
         request.chunk(DATA[:5000])
-        if self.go[request.argument].acquire(timeout=120) and request.argument == "end":
+        if self.go[request.argument].wait(120) and request.argument.endswith("/end"):
             request.chunk(DATA[5000:10000])
             request.chunk(b"")
         request.close_connection = True
@@ -543,7 +545,7 @@ class Lifecycle(Server):
         cases = [(coding, end) for coding in CODED for end in Kept.ENDS]
         socks = {}
         for coding, end in cases:
-            path, accept = f"/{coding}/up/kept/{end}", {"Accept-Encoding": coding}
+            path, accept = f"/{coding}/up/kept/{coding}/{end}", {"Accept-Encoding": coding}
             socks[coding, end] = connect(self.nginx.port, path, accept)
             self.addCleanup(socks[coding, end].close)
         wait_for(lambda: self.taken() == len(cases), "a compressor for each response", 60)
@@ -559,7 +561,7 @@ class Lifecycle(Server):
             if end == "leave":
                 sock.close()
                 continue
-            kept.go[end].release()
+            kept.go[f"{coding}/{end}"].set()
             with self.subTest(coding=coding, end=end):
                 response = harness.Response(harness.read_all(sock))
                 if end == "break":
