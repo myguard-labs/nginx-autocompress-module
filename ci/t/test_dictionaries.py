@@ -708,11 +708,19 @@ class WholeAtOnce(Case):
     """A page of unknown length that is all there at the first step. The frame can announce its
     length then, for which libzstd takes more memory: only if that was reserved, before the
     first byte. SSI takes the length out of the header, and output_buffers gives the file as
-    one piece."""
+    one piece.
+
+    "autocompress on" takes its level from the load, so each step has a location of its own."""
 
     # A small dictionary, with which that is a quarter more for the long page at level 5.
     SMALL = text(7, 150)
     PAGES = {"short": text(8, 1600), "long": text(8, 16_000)}
+    # Whether each step of the load announces the length, with enough memory and with little.
+    # Step 1 reserves for the lower level of a body of unknown length. The page gets level 5
+    # then, which goes before the length: there is no room for both. From step 2 on the page
+    # has level 1, where the length takes no more than was reserved.
+    ENOUGH = (True, False, True, True, True, True)
+    LITTLE = (False, False, True, True, True, True)
 
     def server(self, memory):
         root = web_root(
@@ -720,6 +728,10 @@ class WholeAtOnce(Case):
             self.addCleanup,
         )
         page = f"alias {root}/; ssi on; output_buffers 1 512k; zstd_dcz_dict_file {root}/a.dict;"
+        steps = "\n".join(
+            f"location /step{step}/ {{ {page} autocompress on; autocompress_test step={step}; }}"
+            for step in range(len(self.ENOUGH))
+        )
         return Nginx(
             f"""
             zstd_dcz_assume_secure_transport on;
@@ -727,7 +739,7 @@ class WholeAtOnce(Case):
             location /old/ {{ {page} zstd on; }}
             location /limit/ {{ {page} zstd on; zstd_max_cctx_memory 4m; }}
             location /high/ {{ {page} zstd on; zstd_comp_level 9; }}
-            location /auto/ {{ {page} autocompress on; }}
+            {steps}
             """,
             root,
             self.addCleanup,
@@ -750,9 +762,12 @@ class WholeAtOnce(Case):
 
     def test_with_enough_memory(self):
         nginx = self.server("64m")
-        for path, coding in (("old", "dcz"), ("old", "zstd"), ("auto", "dcz")):
-            with self.subTest(path, coding=coding):
-                self.check(nginx, path, coding, True)
+        for coding in ("dcz", "zstd"):
+            with self.subTest(coding=coding):
+                self.check(nginx, "old", coding, True)
+        for step, announced in enumerate(self.ENOUGH):
+            with self.subTest(step=step):
+                self.check(nginx, f"step{step}", "dcz", announced)
 
     def test_at_a_high_level(self):
         """There the length of a long page takes more than anything is reserved for."""
@@ -764,9 +779,12 @@ class WholeAtOnce(Case):
     def test_with_little_memory_left(self):
         """The room for the length would take more than three quarters of autocompress_memory."""
         nginx = self.server("5m")
-        for path, coding in (("old", "dcz"), ("old", "zstd"), ("auto", "dcz")):
-            with self.subTest(path, coding=coding):
-                self.check(nginx, path, coding, False)
+        for coding in ("dcz", "zstd"):
+            with self.subTest(coding=coding):
+                self.check(nginx, "old", coding, False)
+        for step, announced in enumerate(self.LITTLE):
+            with self.subTest(step=step):
+                self.check(nginx, f"step{step}", "dcz", announced)
 
     def test_within_the_limit_of_zstd(self):
         """That is enough at level 5 without the length, but not with it."""

@@ -1,0 +1,18 @@
+{"time":"1796126400.000","vhost":"a.example","coding":"gzip","level":"3","step":"1","bytes_in":"1000","bytes_out":"200","reason":""}
+{"time":"1796126460.000","vhost":"a.example","coding":"br","level":"3","step":"1","bytes_in":"9000","bytes_out":"4500","reason":""}
+{"time":"1796126520.000","vhost":"a.example","coding":"zstd","level":"3","step":"3","bytes_in":"100","bytes_out":"130","reason":""}
+this line is not JSON
+{"time":"1796126580.000","vhost":"a.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":""}
+{"time":"1796126640.000","vhost":"a.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":"bypass"}
+{"time":"1796126700.000","vhost":"a.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":"bypass"}
+{"time":"1796126760.000","vhost":"a.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":"memory"}
+{"time":"1796126820.000","vhost":"b.example","coding":"zstd","level":"3","step":"2","bytes_in":"50000","bytes_out":"5000","reason":""}
+{"time":"1796126880.000","vhost":"b.example","coding":"gzip","level":"3","step":"5","bytes_in":"200","bytes_out":"260","reason":""}
+{"time":"1796126999.000","vhost":"a.example","coding":"gz
+{"time":"1796126940.000","vhost":"b.example","coding":"zstd","level":"3","step":"2","bytes_in":"30000","bytes_out":"6000","reason":""}
+{"time":"1796127000.000","vhost":"b.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":"client"}
+{"time":"1796127060.000","vhost":"b.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":"bypass"}
+{"time":"1796127120.000","vhost":"b.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":"memory"}
+{"time":"1796127180.000","vhost":"b.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":"memory"}
+{"time":"1796127240.000","vhost":"b.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":""}
+{"time":"1796127300.000","vhost":"c.example","coding":"","level":"","step":"","bytes_in":"","bytes_out":"","reason":""}

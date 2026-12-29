@@ -441,7 +441,9 @@ class Memory(Case):
                 ROOT autocompress on; autocompress_test level=3; error_log loud.log warn;
             }
             """,
-            "autocompress_memory 4m;",
+            # With the default of 60 s nginx can close the held response on a slow host while a
+            # test still needs it, and then there is room again.
+            "autocompress_memory 4m; send_timeout 1h;",
         )
 
     def test_plain_while_others_hold_it(self):
