@@ -26,6 +26,7 @@ mod offer;
 #[cfg(not(feature = "zstd"))]
 #[path = "no_offer.rs"]
 mod offer;
+mod report;
 mod static_files;
 mod types;
 mod worker;
@@ -180,6 +181,9 @@ struct MainConf {
     automatic: *mut LocConf,
     /// Whether this cycle should log the Cache Turbo guard notice once it is installed.
     cache_turbo_guard_notice: bool,
+    /// Whether the user wants src/report.rs, and what it has so far, last one first.
+    reporting: bool,
+    report: *const report::Entry,
 }
 
 /// The table for the choices of all locations with the same settings, and the next one.
@@ -639,13 +643,14 @@ unsafe fn main_conf(ctx: *const ngx_http_conf_ctx_t) -> *mut c_void {
 
 /// Runs just before nginx merges this module's configurations. That never fills
 /// in the one of the http block itself, which is only a parent.
-unsafe extern "C" fn init_main_conf(cf: *mut ngx_conf_t, _: *mut c_void) -> *mut c_char {
+unsafe extern "C" fn init_main_conf(cf: *mut ngx_conf_t, main: *mut c_void) -> *mut c_char {
     // SAFETY: nginx passes a live configuration, now in the http block itself,
-    // and this module's entry comes from create_loc_conf.
+    // and this module's entries come from create_loc_conf and create_main_conf.
     unsafe {
         let conf: *mut LocConf =
             current_conf(cf, &raw const ngx_http_autocompress_filter_module).cast();
         (*conf).gzip = current_conf(cf, &raw const ngx_http_gzip_filter_module);
+        (*main.cast::<MainConf>()).reporting = report::wanted();
     }
     ptr::null_mut()
 }
@@ -852,6 +857,7 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
         let old = legacy::settings(cf);
         conf.old = old;
         let external = legacy::external_enables(cf);
+        let written = report::Written::new(&conf.own);
         conf.own
             .take_out(&prev.own, conf.own.autocompress, old, external);
         conf.own.inherit(&prev.own);
@@ -957,6 +963,9 @@ unsafe fn merge(cf: *mut ngx_conf_t, prev: *mut LocConf, conf: *mut LocConf) -> 
         if conf.mode != Mode::Off {
             core.gzip_vary = 1;
         }
+        if (*main).reporting {
+            report::record(cf, &mut (*main).report, prev, conf, written)?;
+        }
     }
     Some(())
 }
@@ -989,6 +998,8 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
     unsafe {
         let ctx: *mut ngx_http_conf_ctx_t = (*cf).ctx.cast();
         let main: *mut MainConf = main_conf(ctx).cast();
+        // Before the filters that it reports are turned off.
+        report::settle(cf, (*main).report);
         let mut automatic = (*main).automatic;
         let mut guarded_automatic = false;
         while let Some(location) = automatic.as_ref() {
@@ -1023,15 +1034,26 @@ unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     // SAFETY: nginx passes the live cycle and installed log. The http slot is null
     // without an http block. Configuration tests reach here without installing the cycle.
     unsafe {
-        if ngx_test_config == 0 {
-            let ctx: *mut ngx_http_conf_ctx_t =
-                (*(*cycle).conf_ctx.add(ngx_http_module.index)).cast();
-            if !ctx.is_null() && (*main_conf(ctx).cast::<MainConf>()).cache_turbo_guard_notice {
+        let ctx: *mut ngx_http_conf_ctx_t = (*(*cycle).conf_ctx.add(ngx_http_module.index)).cast();
+        if !ctx.is_null() {
+            let main = &*main_conf(ctx).cast::<MainConf>();
+            if ngx_test_config == 0 && main.cache_turbo_guard_notice {
                 ngx_log_error!(
                     NGX_LOG_NOTICE,
                     (*cycle).log,
                     "autocompress: Cache Turbo compression policy detected with gzip_breach_guard on"
                 );
+            }
+            // Only ever in a configuration test, see report::wanted().
+            if main.reporting {
+                if let Err(error) = report::print(main.report) {
+                    ngx_log_error!(
+                        NGX_LOG_EMERG,
+                        (*cycle).log,
+                        "autocompress: cannot write the report: {error}"
+                    );
+                    return NGX_ERROR as ngx_int_t;
+                }
             }
         }
     }

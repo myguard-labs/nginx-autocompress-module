@@ -2,6 +2,7 @@
 
 import gzip
 import itertools
+import json
 import os
 import random
 import re
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 from codings import unpack
 from harness import (
@@ -26,6 +28,7 @@ from harness import (
     wait_for,
     web_root,
 )
+from test_coexist import config_test
 from test_header import DEGRADATION
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
@@ -445,6 +448,16 @@ class Memory(Case):
             # test still needs it, and then there is room again.
             "autocompress_memory 4m; send_timeout 1h;",
         )
+
+    def test_the_report_names_the_memory(self):
+        config = self.nginx.work / "nginx.conf"
+        with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
+            report = config_test(self.nginx.work, config, "stderr", check=True).stdout
+        words = {
+            r["location"]: r["depends_on_request"] for r in map(json.loads, report.splitlines())
+        }
+        self.assertIn("memory", words["/on/"])
+        self.assertNotIn("memory", words["/gzip/"])
 
     def test_plain_while_others_hold_it(self):
         sock = self.hold("/on/large.html", self.ZSTD)

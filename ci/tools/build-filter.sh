@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the pinned zstd and brotli filters as dynamic modules for the test nginx, for
-# the coexistence tests. Needs ci/tools/build-nginx.sh first, and libzstd-dev for zstd.
+# the coexistence tests, with the static modules that come with them. Needs ci/tools/build-nginx.sh first, and libzstd-dev for zstd.
 #
 #   ci/tools/build-filter.sh zstd|brotli|cache-turbo|cache-turbo-misordered|incompatible|incompatible-order...
 #
@@ -33,9 +33,13 @@ build_filter() (
     name="$1"
     fixture=""
     so="ngx_http_${name}_filter_module.so"
+    static=""
     case "$name" in
-        zstd) commits="$ZSTD_COMMIT" ;;
-        brotli) commits="$BROTLI_COMMIT $BROTLI_LIB_COMMIT" ;;
+        zstd) commits="$ZSTD_COMMIT"; static=ngx_http_zstd_static_module.so ;;
+        brotli)
+            commits="$BROTLI_COMMIT $BROTLI_LIB_COMMIT"
+            static=ngx_http_brotli_static_module.so
+            ;;
         cache-turbo|cache-turbo-misordered)
             commits="$CACHE_TURBO_COMMIT"; so=ngx_http_cache_turbo_module.so
             # This script rewrites the misordered source, so it is an input of that build.
@@ -63,9 +67,9 @@ build_filter() (
         args+=("--with-cc-opt=${cc_opt:+$cc_opt }-DZSTD_STATIC_LINKING_ONLY")
     fi
     stamp="$commits $sha ${args[*]}"
-    if [ -f "$module" ] && built "$work" "$stamp"; then exit 0; fi
+    if [ -f "$module" ] && [ -f "$work/${static:-$so}" ] && built "$work" "$stamp"; then exit 0; fi
     # A failed build leaves no module, not even an older one.
-    rm -f "$module" "$work/.stamp"
+    rm -f "$module" "$work/${static:-$so}" "$work/.stamp"
 
     # Every build starts in a new directory, and in a tree of its own: configuring
     # the test nginx's tree would change it.
@@ -105,6 +109,7 @@ build_filter() (
         cp "$build/src/docs/autocompress.md" "$work/autocompress.md"
     fi
     cp "$build/nginx/objs/$so" "$module"
+    [ -z "$static" ] || cp "$build/nginx/objs/$static" "$work/$static"
     echo "$stamp" >"$work/.stamp"
 )
 

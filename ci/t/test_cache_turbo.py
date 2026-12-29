@@ -1,6 +1,7 @@
 """Cache Turbo captures identity before AutoCompress negotiates the wire coding."""
 
 import gzip
+import json
 import os
 import re
 import signal
@@ -8,9 +9,10 @@ import unittest
 import zlib
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 from harness import GZIP, MODULE_SO, Nginx, Upstream, fetch, gunzip, wait_for, web_root
-from test_coexist import BROTLI_SO, ZSTD_SO, load_order, unbrotli, unzstd
+from test_coexist import BROTLI_SO, ZSTD_SO, config_test, load_order, unbrotli, unzstd
 from test_dictionaries import MAGIC, VARY, named, vary_of
 from test_dictionaries import unzstd as unzstd_with
 
@@ -420,6 +422,22 @@ class CacheTurbo(unittest.TestCase):
                         self.identity(fetch(nginx.port, path, {**same_origin, **headers}), PAGE)
                         self.assertEqual(self.requests[path], before + 1)
                         self.assertIsNone(self.offered[path])
+
+    def test_report_names_the_cache_policy(self):
+        """ "cache-turbo": with "autocompress on", what the cache makes of a response can
+        keep it as it is."""
+        nginx = self.combined(load_orders()[0])
+        with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}):
+            result = config_test(nginx.work, nginx.work / "nginx.conf", "stderr", check=True)
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertIn("/pages/", [record["location"] for record in records])
+        for record in records:
+            with self.subTest(record["location"]):
+                self.assertEqual(record["mode"], "automatic")
+                self.assertIn("cache-turbo", record["depends_on_request"])
+        self.gzip_page(fetch(nginx.port, "/pages/public", GZIP))
+        private = {**GZIP, "X-Test-Response": "private"}
+        self.identity(fetch(nginx.port, "/pages/private", private), PRIVATE)
 
     def test_missing_cache_turbo_keeps_automatic_compression(self):
         nginx = Nginx(
