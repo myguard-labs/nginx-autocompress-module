@@ -1,12 +1,17 @@
 """How nginx's gzip directives reach this module: defaults, inheritance, override. And what
 AUTOCOMPRESS_REPORT=1 with "nginx -t" says of the result."""
 
+import contextlib
 import json
 import os
 import random
 import re
+import signal
 import subprocess
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
 from harness import (
     GZIP,
@@ -210,6 +215,19 @@ CODINGS = ["zstd", "br", "gzip", "deflate"]
 SWITCHES = ("autocompress", "gzip", "brotli", "zstd")
 
 
+@contextlib.contextmanager
+def stdout_to(file):
+    """Gives fd 1, which a server from harness.py inherits, to `file`."""
+    sys.stdout.flush()
+    saved = os.dup(1)
+    os.dup2(file.fileno(), 1)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
 def records(table):
     """What a report must say, from one line for each block. A `*` is every coding, and
     a `-` nothing, or for a switch that there is no directive."""
@@ -282,13 +300,6 @@ class Report(unittest.TestCase):
             self.assertEqual(file, str(self.config))
             self.assertIn("server {", lines[int(line) - 1])
         return records
-
-    def coded(self, host, path, coding):
-        """The coding of the response for a client that takes only this one, or None."""
-        headers = {"Host": host, "Accept-Encoding": coding}
-        response = fetch(self.nginx.port, path, headers)
-        self.assertEqual(response.status, 200, path)
-        return response.headers.get("content-encoding")
 
     def check(self, table, arguments=None):
         """Compares the records with the literal ones, and each with real responses.
@@ -416,6 +427,23 @@ class Report(unittest.TestCase):
                 result = self.run_nginx("-t", report=value)
                 self.assertEqual((result.returncode, result.stdout), (0, ""))
                 self.assertEqual(result.stderr, asked.stderr)
+
+    def test_start_and_reload(self):
+        """Only a configuration test prints: not a start or a reload with the variable set."""
+        with tempfile.TemporaryFile() as output:
+            with mock.patch.dict(os.environ, {"AUTOCOMPRESS_REPORT": "1"}), stdout_to(output):
+                self.start("autocompress on;")
+            master = self.nginx.process.pid
+            worker = self.nginx.worker()
+            os.kill(master, signal.SIGHUP)
+            wait_for(
+                lambda: self.nginx.workers() and worker not in self.nginx.workers(),
+                "the reload",
+            )
+            response = fetch(self.nginx.port, "/page.html", {"Accept-Encoding": "gzip"})
+            self.assertEqual(response.headers.get("content-encoding"), "gzip")
+            output.seek(0)
+            self.assertEqual(output.read(), b"")
 
     def test_refused_configuration(self):
         """The report is of a configuration that nginx takes, or there is none. The errors are
