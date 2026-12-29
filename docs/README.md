@@ -760,7 +760,7 @@ These scripts are in `ci/tools/`.
 The `test_memcheck_env.py` fixture checks that instrumented server wrappers do not inherit nginx's CI
 profile. It also reads the test files, without running them, and fails when a test class of a file that
 `memcheck.py` checks is in none of its groups and not left out there, or when its tables name what does not
-exist. The full profile of `ci/run.sh` runs it.
+exist. The test stage of `ci/run.sh` runs it, for a pull request too.
 
 ### Compare a CDN with its origin
 
