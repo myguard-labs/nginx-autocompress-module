@@ -267,7 +267,10 @@ class Dcz(Case):
 
 class CodingVhosts(Nginx):
     def _config(self, *args):
-        self.second_port = free_port()
+        # The first port is free again by now, so it can come back.
+        while (port := free_port()) == self.port:
+            pass
+        self.second_port = port
         return super()._config(*args).replace("SECOND_PORT", str(self.second_port))
 
 
