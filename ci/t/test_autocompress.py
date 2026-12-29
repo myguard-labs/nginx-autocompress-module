@@ -977,8 +977,13 @@ class UpstreamHint(Case):
         response = fetch(nginx.port, "/", self.CLIENT)
         self.assertTrue(response.raw.startswith(b"HTTP/1.1 103 "), response.raw[:100])
         self.assertIn(b"</style.css>; rel=preload", response.raw)
-        self.assertIn(b"HTTP/1.1 200 ", response.raw)
         self.assertNotIn(self.NAME.lower().encode(), response.raw.lower())
+        # Its "bypass" is no hint for the page after it.
+        page = Response(response.wire)
+        self.assertEqual(page.status, 200)
+        coding = page.headers.get("content-encoding")
+        self.assertIsNotNone(coding)
+        self.assertTrue(unpack(page.body, coding) == PAGE, "another body")
 
     def test_the_report_names_the_hint(self):
         config = self.nginx.work / "nginx.conf"
