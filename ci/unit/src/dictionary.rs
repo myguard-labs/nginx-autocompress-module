@@ -679,3 +679,34 @@ fn a_dcz_frame_is_as_that_of_http_zstd() {
         }
     }
 }
+
+/// Fails if the room for a dcz body leaves out the 40 bytes before the frame (RFC 9842,
+/// section 5: a skippable frame of 8 bytes and the SHA-256).
+#[test]
+fn the_room_for_a_dcz_body_has_its_prologue() {
+    for length in [0, 1, 1000, 100_000] {
+        let plain = kind(Wrapper::None, 3, 19).most_output(length);
+        let dcz_room = kind(Wrapper::Dcz, 3, 19).most_output(length);
+        assert_eq!(dcz_room - plain, 8 + 32, "{length} bytes");
+
+        let body = noise(length);
+        let dictionary = dcz(TRAINED);
+        let mut encoder = encoder(&dictionary, 3, 19);
+        encoder.set_dictionary(&dictionary).unwrap();
+        let mut out = vec![0; dcz_room + 1024];
+        let (mut read, mut written) = (0, 0);
+        loop {
+            // One step takes no more than a part of a long body.
+            let step = encoder
+                .step(&body[read..], &mut out[written..], Op::End)
+                .unwrap();
+            (read, written) = (read + step.read, written + step.written);
+            if step.done {
+                break;
+            }
+            assert!(step.read > 0 || step.written > 0);
+        }
+        assert!(written <= dcz_room, "{length} bytes: {written}");
+        assert_eq!(undcz(&out[..written], TRAINED), (body, true));
+    }
+}

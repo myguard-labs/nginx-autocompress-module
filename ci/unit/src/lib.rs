@@ -724,3 +724,44 @@ fn clear_frees_all() {
     put(take(3).0, true);
     assert_eq!(idle(), 1);
 }
+
+/// Fails if an announced length changes a gzip body. Only zstd and Brotli use it.
+#[test]
+fn gzip_takes_no_notice_of_an_announced_length() {
+    let plain = text();
+    let mut encoder = codec::Encoder::new(gzip_kind(6, 15)).expect("no memory");
+    encoder.set_length(1).unwrap();
+    let packed = finish(&mut encoder, &plain, 0);
+    assert_eq!(gunzip(&packed, plain.len()), plain);
+}
+
+/// Fails if a dictionary compressor is changed although no way fits in the memory, or if
+/// the shorter window or the lower level are not tried in turn.
+#[test]
+fn a_dictionary_way_is_chosen_only_if_it_fits() {
+    let start = Kind {
+        codec: Codec::ZstdDictionary,
+        wrapper: Wrapper::Dcz,
+        level: 3,
+        window: 20,
+    };
+    // The cost of a way is its level and, once announced, one more.
+    let cost = |kind: Kind, known: Option<u64>| kind.level as usize + usize::from(known.is_some());
+    // Level 5 wanted, window 18, length 100: ways are 5+len, 5, 3+len, 3.
+    for (most, level, window, known) in [
+        (6, 5, 18, Some(100)),
+        (5, 5, 18, None),
+        (4, 3, 18, Some(100)),
+        (3, 3, 18, None),
+        (2, 3, 20, Some(7)),
+    ] {
+        let mut kind = start;
+        let mut length = Some(7);
+        kind.settle_with(18, cost, &mut length, Some(5), Some(100), most);
+        assert_eq!(
+            (kind.level, kind.window, length),
+            (level, window, known),
+            "{most}"
+        );
+    }
+}
