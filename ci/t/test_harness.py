@@ -215,6 +215,8 @@ class Lifecycle(unittest.TestCase):
 
     def test_start_timeout_kills_the_workers_of_a_paused_master(self):
         handles, paused = [], set()
+        clock = harness.time
+        passed = [0]
 
         def pause_instead(nginx):
             """Pauses the master once it has a worker, and never reports that worker."""
@@ -223,9 +225,13 @@ class Lifecycle(unittest.TestCase):
                 paused.add(nginx.process.pid)
                 handles.extend(self.watch(pid) for pid in (nginx.process.pid, *children))
                 os.kill(nginx.process.pid, signal.SIGSTOP)
+                # The limit of this attempt runs out now, however long the start took.
+                # START_SECONDS stays as it is: it ends the wait if no worker comes.
+                passed[0] += harness.START_SECONDS
 
+        later = SimpleNamespace(monotonic=lambda: clock.monotonic() + passed[0], sleep=clock.sleep)
         with (
-            mock.patch.object(harness, "START_SECONDS", 1),
+            mock.patch.object(harness, "time", later),
             mock.patch.object(Nginx, "worker", pause_instead),
             self.assertRaisesRegex(RuntimeError, "nginx did not start"),
         ):

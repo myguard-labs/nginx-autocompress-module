@@ -1250,6 +1250,21 @@ broken_ 's|run: ci/tools/bump-pr.sh crates|run: ci/tools/bump-pr.sh|' "pull requ
     "crates without the argument is noticed"
 broken_ 's|BUMP_NOTES: .*|GH_TOKEN: x|' "may get a token" "a token for cargo is noticed"
 
+# Request tests with the directive autocompress_test need the second module that build_module
+# makes. So ci/run.sh builds the module no other way; the fuzz programs are no module.
+# Succeeds if a command of <script> breaks that.
+unbuilt_() {
+    sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' -e 's/\(^\|[[:space:]]\)#.*//' "$1" |
+        grep -E '\bcargo\b.* build\b' |
+        grep -vE 'build_module |-p autocompress-fuzz'
+}
+case_ 1 "ci/run.sh builds the module only through build_module" unbuilt_ ci/run.sh
+sed 's/build_module "$MODULE_SO" cargo build --locked --release --target/cargo build --target/' \
+    ci/run.sh >"$badroot/run.sh"
+case_ 0 "a stage that builds the module with plain cargo is noticed" unbuilt_ "$badroot/run.sh"
+sed -i 's/cargo build --target.*/& # not with build_module yet/' "$badroot/run.sh"
+case_ 0 "a comment does not excuse plain cargo" unbuilt_ "$badroot/run.sh"
+
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="
 else
