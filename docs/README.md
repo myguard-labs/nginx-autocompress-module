@@ -686,8 +686,9 @@ paths as written. A location name can hold a token or another secret; check the 
 
 The words in `depends_on_request` are `status`, `type`, `length`, `headers` (headers of the response),
 `accept-encoding`, `bypass`, `breach-guard`, `gzip-conditions` (`gzip_http_version`, `gzip_proxied` and
-`gzip_disable`), `cache-turbo`, `memory` (`autocompress_memory`), `load`, `cpu-budget` (automatic mode in a server
-with [`autocompress_cpu_budget`](#a-cpu-budget-for-each-server)), `dictionary` (the client's
+`gzip_disable`), `cache-turbo`, `memory` (`autocompress_memory`), `load`, `upstream-hint` (automatic mode in a
+location with [`autocompress_upstream_hint on`](#hints-from-a-trusted-upstream)), `cpu-budget` (automatic mode
+in a server with [`autocompress_cpu_budget`](#a-cpu-budget-for-each-server)), `dictionary` (the client's
 `Available-Dictionary`) and `block` (whether nginx takes this `if` or `limit_except` block at all). The list
 names what can change the response; it does not say which value a given request gets. Use the log variables
 for that.
@@ -757,14 +758,17 @@ on, the filter is not in the chain. It takes a proxied or static response with o
 
 A 304 that nginx makes, for example of a page in `proxy_cache`, has the `Vary` and `ETag` of its 200. The
 filter leaves alone a 204, a 206, a 304 of the upstream, an empty body, a part of a `slice` response, a
-response with several codings, and one with `no-transform` or a digest header. As a part of an SSI page, such a
-response brings its packed bytes into the page, as it does without this directive. A decoder reserves the most
-that its format can take, about 15 MiB for br and 8 MiB for zstd, from `autocompress_memory` before the header
-goes out. Without room for that the response goes on as it came, with its `Content-Encoding`, and the error log
-has a warning. A subrequest cannot do that, because the page around it does not have that header: the page is
-cut off there, like one with a bad body. Once the window of the body is known, the decoder counts for its real
-size. In zstd a later frame can have a larger window than the first. If there is no room for that, the response
-is cut off, so many that were small when they began cannot grow past the limit together.
+response with several codings, and one with `no-transform` or a digest header. As a part of an SSI page, such
+a response brings its packed bytes into the page, as it does without this directive. `bypass` of the
+[hint from a trusted upstream](#hints-from-a-trusted-upstream) is about compression only: the response is
+unpacked all the same for a client that does not accept its coding. The time to unpack does not count for
+`autocompress_cpu_budget`. A decoder reserves the most that its format can take, about 15 MiB for br and 8 MiB
+for zstd, from `autocompress_memory` before the header goes out. Without room for that the response goes on as
+it came, with its `Content-Encoding`, and the error log has a warning. A subrequest cannot do that, because
+the page around it does not have that header: the page is cut off there, like one with a bad body. Once the
+window of the body is known, the decoder counts for its real size. In zstd a later frame can have a larger
+window than the first. If there is no room for that, the response is cut off, so many that were small when
+they began cannot grow past the limit together.
 
 The headers are out before the body is read, so a bad body can only be cut off. The error log says
 `cannot unpack the response` and the reason, and the client never gets the end of the body: no last chunk in

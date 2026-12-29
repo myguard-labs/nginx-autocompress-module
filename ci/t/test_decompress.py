@@ -6,10 +6,12 @@ The upstream is a server of Python, so that it can also send what is damaged or 
 
 import ctypes
 import gzip
+import http.client
 import random
 import re
 import threading
 import unittest
+import zlib
 from pathlib import Path
 
 from codings import function, unpack
@@ -331,14 +333,17 @@ def empty(request):
 
 
 class Steps:
-    """/steps/<coding>: sends a part of IN_PIECES each time that the test calls go_on()."""
+    """/steps/<coding>: sends a part of IN_PIECES each time that the test calls go_on().
+    `more` are headers for headers_of()."""
 
-    def __init__(self):
+    def __init__(self, **more):
+        self.more = more
         self.turn = threading.Semaphore(0)
         self.go_on = self.turn.release
 
     def __call__(self, request):
-        request.start(headers=headers_of(request.argument, Transfer_Encoding="chunked"))
+        headers = headers_of(request.argument, Transfer_Encoding="chunked", **self.more)
+        request.start(headers=headers)
         for part in IN_PIECES[request.argument]:
             if not self.turn.acquire(timeout=20):
                 request.close_connection = True
@@ -398,6 +403,7 @@ def stuck(request):
 
 stuck.go_on, stuck.ended = threading.Semaphore(0), threading.Semaphore(0)
 steps = Steps()
+hurried = Steps(X_Autocompress_Hint="low-latency")
 
 
 class Body(Case):
@@ -409,10 +415,18 @@ class Body(Case):
         "bytewise": bytewise,
         "empty": empty,
         "steps": steps,
+        "hurried": hurried,
         "broken": broken,
         "zeros": zeros,
     }
     MORE = """
+    # nginx buffers here: only the hint makes the compressor send what it has.
+    location /hurried/ {
+        autocompress on;
+        autocompress_upstream_hint on;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
     location /unbuffered/ {
         proxy_buffering off;
         proxy_buffer_size 4k;
@@ -472,6 +486,35 @@ class Body(Case):
                     steps.go_on()
                     raw += read_all(sock)
                 self.expect_plain(Response(raw), b"".join(PIECES))
+
+    def test_low_latency(self):
+        """The upstream asks for low latency: each piece is unpacked, compressed in gzip and
+        sent before the next one is there."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                sock = connect(self.nginx.port, f"/hurried/{coding}", {"Accept-Encoding": "gzip"})
+                with sock:
+                    # Less than the upstream waits for go_on(), after which it gives up.
+                    sock.settimeout(10)
+                    hurried.go_on()
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    self.assertEqual(response.getheader("content-encoding"), "gzip")
+                    self.assertIsNone(response.getheader("x-autocompress-hint"))
+                    unpacker, got, sent = zlib.decompressobj(31), b"", b""
+                    for number, piece in enumerate(PIECES):
+                        if number:
+                            hurried.go_on()
+                        sent += piece
+                        while len(got) < len(sent):
+                            data = response.read1(1 << 16)
+                            self.assertTrue(data, "the response ended")
+                            got += unpacker.decompress(data)
+                        self.assertEqual(got, sent)
+                    hurried.go_on()
+                    got += unpacker.decompress(response.read())
+                self.assertTrue(unpacker.eof)
+                self.assertEqual(got, b"".join(PIECES))
 
     def test_broken(self):
         """The client must see that it does not have the whole body."""
@@ -699,6 +742,15 @@ def kept_fixed(request):
     request.reply(PACKED["br"], headers_of("br", Cache_Control="no-transform, max-age=600"))
 
 
+def hinted(request):
+    """/hinted/<coding>/<anything>: as kept, and the upstream asks for a plain response."""
+    coding = request.argument.partition("/")[0]
+    headers = headers_of(
+        coding, Cache_Control="max-age=600", Last_Modified=CHANGED, X_Autocompress_Hint="bypass"
+    )
+    request.reply(PACKED[coding], headers)
+
+
 kept.asked = []
 CHANGED = "Mon, 02 Nov 2026 10:00:00 GMT"
 # What a client can send: nothing, each coding, and what no page here is in.
@@ -717,6 +769,7 @@ class Cached(Case):
     ROUTES = {
         **dict.fromkeys((*PLACES, "without", "ruled", "guarded"), kept),
         "fixed": kept_fixed,
+        "hinted": hinted,
         "packed": packed,
     }
     MORE = f"""
@@ -724,6 +777,12 @@ class Cached(Case):
     location /again/ {{ autocompress on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
     location /legacy/ {{ gzip on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
     location /fixed/ {{ autocompress on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /hinted/ {{
+        autocompress on;
+        autocompress_upstream_hint on;
+        {CACHE}
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
     location /ruled/ {{
         {CACHE}
         add_header Repr-Digest $digest;
@@ -823,6 +882,30 @@ class Cached(Case):
             with self.subTest(place=place):
                 vary = self.get(f"/{place}/gzip/a").headers.get("vary")
                 self.expect_like_its_200(f"/{place}/gzip/a", None, ETAG, vary)
+
+    def test_the_hint_to_leave_a_page_plain(self):
+        """`bypass` of the hint is about compression: the page is unpacked all the same, from
+        the upstream and from the cache."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                path = f"/hinted/{coding}/a"
+                for state in ("MISS", "HIT"):
+                    response = self.get(path, "gzip")
+                    self.assertEqual(response.headers["x-cache"], state)
+                    self.expect_plain(response)
+                    self.assertEqual(response.headers["etag"], f"W/{ETAG}")
+                    self.assertNotIn("x-autocompress-hint", response.headers)
+                came = self.get(path, coding)
+                self.expect_packed(came, coding)
+                self.assertEqual(came.body, PACKED[coding])
+                self.assertEqual(came.headers["etag"], ETAG)
+                self.assertNotIn("x-autocompress-hint", came.headers)
+                # The client refuses the plain body, so the hint counts for nothing.
+                self.expect_packed(self.get(path, "gzip, identity;q=0"), "gzip")
+                self.expect_like_its_200(path, "gzip", f"W/{ETAG}")
+                self.expect_like_its_200(path, coding, ETAG)
+                # Without the hint the same client gets gzip.
+                self.expect_packed(self.get(f"/again/{coding}/a", "gzip"), "gzip")
 
     def test_the_304_of_a_page_that_is_not_packed_again(self):
         """The bypass is for the compressor: the page is unpacked all the same."""

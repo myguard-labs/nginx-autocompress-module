@@ -602,6 +602,36 @@ class Report(unittest.TestCase):
                         )
                         self.assertEqual(response.body, body if unpacks else brotli(body))
 
+    def test_unpacking_beside_compression(self):
+        """Where a location compresses as well, the report has the words of both; where it
+        only unpacks, those of unpacking, whatever the hint and the CPU budget say."""
+        root = web_root({"page.html": PAGE}, self.addCleanup)
+        both = f"alias {root}/; autocompress_decompress on; autocompress_upstream_hint on;"
+        self.start(
+            f"""
+            autocompress_cpu_budget 10%;
+            location /on/ {{ {both} autocompress on; }}
+            location /off/ {{ {both} autocompress off; }}
+            """
+        )
+        found = {
+            record["location"]: (record["decompress"], record["depends_on_request"])
+            for record in self.report()
+            if record["location"]
+        }
+        compressed = (
+            "status type length headers accept-encoding breach-guard gzip-conditions memory "
+            "load upstream-hint cpu-budget"
+        )
+        unpacked = "status length headers accept-encoding memory"
+        self.assertEqual(
+            found,
+            {
+                "/on/": (["on", "here"], compressed.split()),
+                "/off/": (["on", "here"], unpacked.split()),
+            },
+        )
+
     def test_dictionaries(self):
         self.dictionaries()
         found = {r["location"]: r for r in self.report()}
