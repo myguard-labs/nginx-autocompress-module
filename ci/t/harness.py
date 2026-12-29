@@ -3,6 +3,7 @@
 import atexit
 import contextlib
 import os
+import random
 import re
 import resource
 import shutil
@@ -79,10 +80,40 @@ BAD_LOG = ("exited on signal", "[alert]", "autocompress: panic")
 signal.signal(signal.SIGTERM, signal.default_int_handler)
 
 
+def _ports():
+    """The larger part above port 9999 that the kernel never gives out by itself: an
+    outgoing connection or a bind to port 0 cannot take a port from there. A host that
+    gives out nearly all of them leaves every one from 10000 on."""
+    low, high = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    ports = max(range(10000, low), range(max(high + 1, 10000), 65536), key=len)
+    return ports if len(ports) >= 1000 else range(10000, 65536)
+
+
+PORTS = _ports()
+# The claims of this process, by port.
+_claims = {}
+
+
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    """A port that no other test gets while this process holds its claim: a name in the
+    abstract socket namespace, which has the same scope as the ports, the network
+    namespace, for all users, and ends with the process. The bind sees a server without
+    a claim, on the loopback address or on all.
+
+    nginx that does not start on its port ends with its memory not freed, which Valgrind
+    reports as lost."""
+    for port in random.SystemRandom().sample(PORTS, len(PORTS)):
+        claim = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            claim.bind(f"\0autocompress-test-port-{port}")
+            with socket.socket() as sock:
+                sock.bind(("0.0.0.0", port))
+        except OSError:
+            claim.close()
+            continue
+        _claims[port] = claim
+        return port
+    raise RuntimeError(f"no free port in {PORTS}")
 
 
 def web_root(files, add_cleanup):
@@ -115,11 +146,14 @@ class Nginx:
         self.work = Path(tempfile.mkdtemp(prefix="autocompress-test-"))
         self.log = self.work / "error.log"
         self.process = None
+        self.claim = None
         self.expected_log = []
         atexit.register(self.stop, EXIT_SECONDS)
         for _ in range(5):
             self.port = free_port()
             if self._start(http, root, module, listen, outer):
+                # Until stop(); those of other ports and failed starts until the end.
+                self.claim = _claims.pop(self.port, None)
                 if add_cleanup:
                     add_cleanup(self.stop)
                 return
@@ -294,6 +328,8 @@ http {{
             # Not 0 after a crash, and when it had to be killed here.
             if self.process.returncode:
                 problems.append(f"nginx did not stop cleanly: status {self.process.returncode}")
+        if self.claim:
+            self.claim.close()
         try:
             problems += self._bad_log_lines()
         finally:
