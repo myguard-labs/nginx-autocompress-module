@@ -178,7 +178,7 @@ stage_test() {
     done
     parts+=("python3 ci/t/test_cdn_check.py" "python3 ci/t/test_dashboard.py"
         "python3 ci/t/test_matrix_ran.py" "python3 ci/t/test_offline_replay.py"
-        "python3 ci/tools/test_memcheck_env.py")
+        "python3 ci/t/test_bench.py" "python3 ci/tools/test_memcheck_env.py")
     if [ "$profile" = full ]; then
         # The settings matrix runs the named tests of other files too, with the filters.
         parts+=("with_filters python3 ci/t/test_matrix.py")
