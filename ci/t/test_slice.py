@@ -84,7 +84,9 @@ def setUpModule():
     )
     application = FastCgi(unittest.addModuleCleanup)
     up = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
-    # The buffers are large, so that not nginx makes the pauses.
+    # The buffers are large, so that not nginx makes the pauses. nginx also holds back one that
+    # is not full: however slowly the upstream sends, the filter gets 1 MiB of the body at once,
+    # which takes the compressor longer than its time slice.
     nginx = Nginx(
         f"""
         {TUNED}
@@ -100,7 +102,12 @@ def setUpModule():
             proxy_buffers 256 32k;
             proxy_busy_buffers_size 7m;
         }}
-        location /fastcgi {{ fastcgi_pass 127.0.0.1:{application.port}; }}
+        location /fastcgi {{
+            fastcgi_pass 127.0.0.1:{application.port};
+            fastcgi_buffers 16 1m;
+            fastcgi_busy_buffers_size 8m;
+        }}
+        location /small_buffers {{ fastcgi_pass 127.0.0.1:{application.port}; }}
         """,
         root,
         unittest.addModuleCleanup,
@@ -120,11 +127,12 @@ class Slice(unittest.TestCase):
                 self.assertTrue(unpack(fetch(nginx.port, path, ACCEPT).body) == DATA)
                 self.assertGreater(len(self.pauses(start)), 5)
 
-    def test_without_proxy_buffering(self):
-        """nginx has little of the body at a time then, so there may be no pause."""
-        for name in ("large", "chunked"):
-            with self.subTest(name):
-                self.assertTrue(unpack(fetch(nginx.port, f"/flushed/{name}", ACCEPT).body) == DATA)
+    def test_without_large_buffers(self):
+        """nginx has little of the body at a time then. How often the filter pauses depends on how
+        fast the upstream sends, and there may be no pause."""
+        for path in ("/flushed/large", "/flushed/chunked", "/small_buffers"):
+            with self.subTest(path):
+                self.assertTrue(unpack(fetch(nginx.port, path, ACCEPT).body) == DATA)
 
     def test_other_connections_get_their_turn(self):
         """Without the pause the filter would compress all of the large body in one go: nginx
