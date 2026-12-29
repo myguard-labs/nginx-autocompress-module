@@ -354,7 +354,6 @@ unsafe fn choose(
             return Ok(Err(Reason::CpuBudget));
         }
         let mut plan = Plan::new(r, conf, choice, levels, dictionary);
-        plan.charge = charge;
         // The last test, because it takes the memory. The answer to HEAD needs none.
         if conf.mode == Mode::On && (*r).method != NGX_HTTP_HEAD {
             if cache::in_use().saturating_add(plan.memory()) > conf.memory / 4 * 3 {
@@ -373,6 +372,8 @@ unsafe fn choose(
                 plan.share = share;
             }
         }
+        // Not before: the lightest plan is a new one.
+        plan.charge = charge;
         Ok(Ok(plan))
     }
 }

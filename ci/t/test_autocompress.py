@@ -553,7 +553,7 @@ class CpuBudget(Case):
 
     @classmethod
     def files(cls):
-        return super().files() | {"large.html": cls.LARGE}
+        return super().files() | {"large.html": cls.LARGE, "noise.html": Memory.LARGE}
 
     def setUp(self):
         self.other, self.off = free_port(), free_port()
@@ -686,6 +686,21 @@ class CpuBudget(Case):
         # And now HEAD has the headers of the plain body.
         self.assertEqual(self.seen("/real/large.html", method="HEAD")[1], "plain")
         self.assertEqual(int(self.response.headers["content-length"]), len(self.LARGE))
+
+    def test_the_lightest_plan_counts(self):
+        # As in Memory: beside the held response there is only room for gzip at step 5.
+        self.start(
+            "location /a/ { ROOT autocompress on;"
+            " autocompress_test step=0 level=3 cpu=10000 clock=1000; }",
+            "autocompress_memory 4m; send_timeout 1h; autocompress_cpu_budget 10%;",
+        )
+        self.hold("/a/noise.html", {"Accept-Encoding": "zstd"})
+        for used in range(1, 10):
+            facts = self.on(self.nginx.port, "/a/noise.html")
+            with self.subTest(used=used):
+                self.assertEqual((facts["coding"], facts["step"]), ("gzip", "5"))
+                self.assertEqual(facts["cpu_budget"], "cheaper" if used > 4 else "-")
+        self.assertEqual(self.seen("/a/noise.html"), ("-", "plain", "cpu-budget"))
 
     def test_each_worker_has_its_own_and_a_reload_starts_again(self):
         self.fill()

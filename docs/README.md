@@ -497,9 +497,10 @@ module's gzip compression or buffering.
 The module provides `$autocompress_coding`, `$autocompress_level`, `$autocompress_ratio`,
 `$autocompress_bytes_in`, `$autocompress_bytes_out`, `$autocompress_reason`, `$autocompress_accept`,
 `$autocompress_step` and `$autocompress_cpu_budget`. The last is `cheaper` when the server's CPU budget asked
-for a higher step than the load did, `plain` when it left the body unencoded, and unavailable otherwise. Log coding, level and step together. A plain response can have a `reason` such as
-`client`, `bypass`, `guard`, `cpu-budget` or `memory`. A bodyless `HEAD` can advertise compression headers without reporting
-encoder facts. Legacy variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and
+for a higher step than the load did, `plain` when it left the body unencoded, and unavailable otherwise. Log
+coding, level and step together. A plain response can have a `reason` such as `client`, `bypass`, `guard`,
+`cpu-budget` or `memory`. A bodyless `HEAD` can advertise compression headers without reporting encoder facts.
+Legacy variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and
 `$zstd_bytes_out`; dictionary variables include `$zstd_dcz_dicts_hashed` and `$zstd_dcz_dict_hit`.
 
 For example, define this format in `http` and select it with `access_log`:
@@ -636,7 +637,8 @@ paths as written. A location name can hold a token or another secret; check the 
 
 The words in `depends_on_request` are `status`, `type`, `length`, `headers` (headers of the response),
 `accept-encoding`, `bypass`, `breach-guard`, `gzip-conditions` (`gzip_http_version`, `gzip_proxied` and
-`gzip_disable`), `cache-turbo`, `memory` (the encoder budget), `load`, `dictionary` (the client's
+`gzip_disable`), `cache-turbo`, `memory` (the encoder budget), `load`, `cpu-budget` (automatic mode in a server
+with [`autocompress_cpu_budget`](#a-cpu-budget-for-each-server)), `dictionary` (the client's
 `Available-Dictionary`) and `block` (whether nginx takes this `if` or `limit_except` block at all). The list
 names what can change the response; it does not say which value a given request gets. Use the log variables
 for that.

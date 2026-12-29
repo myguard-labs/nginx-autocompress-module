@@ -230,9 +230,9 @@ for contexts, defaults and coexistence rules.
   transforming `Cache-Control: no-transform` responses and responses carrying
   supported integrity digest headers.
 - Compression can be skipped because of status, media type, size, client
-  policy, a configured bypass, a CPU budget, or encoder memory admission. The response can
-  stay plain even when a client sends `identity;q=0` and considers identity
-  unacceptable.
+  policy, a configured bypass, a CPU budget, or encoder memory admission. The
+  response can stay plain even when a client sends `identity;q=0` and considers
+  identity unacceptable.
 - Adaptive mode enables the gzip breach guard by default. It checks request
   headers, but cannot know whether an application reflects a secret beside
   attacker-controlled text. Keep sensitive routes uncompressed when needed,
