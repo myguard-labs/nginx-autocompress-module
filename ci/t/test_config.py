@@ -305,8 +305,8 @@ class Report(unittest.TestCase):
         self.nginx = Nginx(server, self.root, self.addCleanup, outer=outer)
         self.config = self.nginx.work / "nginx.conf"
 
-    def run_nginx(self, *arguments, report="1", stdout=subprocess.PIPE):
-        """What nginx prints for the configuration of the running one."""
+    def run_nginx(self, *arguments, report="1", stdout=subprocess.PIPE, command=()):
+        """What nginx prints for the configuration of the running one. `command` starts it."""
         # What ci/run.sh knows as NGINX is a list of sockets for nginx.
         env = {
             name: value
@@ -317,7 +317,7 @@ class Report(unittest.TestCase):
             env["AUTOCOMPRESS_REPORT"] = report
         work = self.nginx.work
         return subprocess.run(
-            [NGINX_BIN, *arguments, "-p", work, "-c", self.config, "-e", "stderr"],
+            [*command, NGINX_BIN, *arguments, "-p", work, "-c", self.config, "-e", "stderr"],
             env=env,
             stdout=stdout,
             stderr=subprocess.PIPE,
@@ -576,6 +576,43 @@ class Report(unittest.TestCase):
                         response.headers.get("content-encoding"), coding if word else "zstd"
                     )
 
+    def test_dictionary_and_sidecar(self):
+        """The bypass of a sidecar for a dictionary needs a block that can send dcz: only
+        there does the header change the answer."""
+        frame = b"\x28\xb5\x2f\xfd\x20\x02\x11\x00\x00hi"
+        dictionary = PAGE[:20_000] + b"the dictionary"
+        self.root = web_root(
+            {"page.html": PAGE, "page.html.zst": frame, "a.dict": dictionary}, self.addCleanup
+        )
+        alias = f"alias {self.root}/;"
+        self.start(
+            f"""
+            server_name tested;
+            zstd_dcz_assume_secure_transport on;
+            zstd_dcz_dict_file {self.root}/a.dict;
+            zstd_static on;
+            zstd_static_dict_bypass on;
+            location /zstd/ {{ {alias} zstd on; }}
+            location /br/ {{ {alias} brotli on; }}
+            location /gzip/ {{ {alias} gzip on; }}
+            location /off/ {{ {alias} }}
+            """
+        )
+        found = {r["location"]: r for r in self.report()}
+        headers = {"Accept-Encoding": "zstd, dcz", "Available-Dictionary": named(dictionary)}
+        for location, coding in (
+            ("/zstd/", "dcz"),
+            ("/br/", "zstd"),
+            ("/gzip/", "zstd"),
+            ("/off/", "zstd"),
+        ):
+            with self.subTest(location):
+                record = found[location]
+                self.assertEqual(record["static"], static(zstd="on", bypass=True))
+                self.assertEqual("dictionary" in record["depends_on_request"], coding == "dcz")
+                response = fetch(self.nginx.port, f"{location}page.html", headers)
+                self.assertEqual(response.headers.get("content-encoding"), coding)
+
     def test_no_configured_values(self):
         """Not what a request is tested against, no dictionary, and no list of types."""
         self.dictionaries()
@@ -593,9 +630,7 @@ class Report(unittest.TestCase):
     @unittest.skipUnless(Path(NGINX_BIN).name == "angie", "only Angie has combined locations")
     def test_combined_locations(self):
         """One record for each name, with the same settings."""
-        self.start(
-            f"server_name tested; location =/one /two {{ autocompress on; alias {self.root}/page.html; }}"
-        )
+        self.start("server_name tested; location =/one /two { autocompress on; }")
         found = self.report()
         self.assertEqual(
             [(r["match"], r["location"]) for r in found],
@@ -639,6 +674,17 @@ class Report(unittest.TestCase):
                 ("", "location", "regex", 'a"b|$'),
                 ("", "location", "named", "@name"),
             ],
+        )
+
+    def test_names_that_begin_with_a_dollar(self):
+        """A regular expression, and a variable where nginx has such locations: there, a
+        request that sets it gets this location."""
+        self.start("location ~ $arg_v { } location $arg_v { return 204; }")
+        status = fetch(self.nginx.port, "/page.html?v=1").status
+        self.assertIn(status, (200, 204))
+        self.assertEqual(
+            [(r["match"], r["location"]) for r in self.report()[1:]],
+            [("regex", "$arg_v"), ("variable" if status == 204 else "prefix", "$arg_v")],
         )
 
     def test_only_when_asked(self):
@@ -689,6 +735,19 @@ class Report(unittest.TestCase):
         self.start("autocompress on;")
         with open("/dev/full", "w") as full:
             result = self.run_nginx("-t", stdout=full)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("autocompress: cannot write the report", result.stderr)
+
+    def test_closed_stdout(self):
+        """No file of this configuration gets the free descriptor."""
+        self.start("autocompress on;")
+        text, changed = re.subn(
+            r"(?m)^(\s*)error_log [^;]*;", r"\1error_log stderr;", self.config.read_text()
+        )
+        self.assertEqual(changed, 1)
+        self.config.write_text(text)
+        self.assertEqual(self.run_nginx("-t").returncode, 0)
+        result = self.run_nginx("-t", command=("sh", "-c", 'exec "$@" >&-', "sh"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("autocompress: cannot write the report", result.stderr)
 

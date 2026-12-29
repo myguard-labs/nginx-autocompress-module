@@ -222,6 +222,10 @@ When upgrading from fixed selection, remove the old `autocompress_types`,
 `nginx -t`. See the [configuration reference](docs/README.md#configuration)
 for contexts, defaults and coexistence rules.
 
+- `AUTOCOMPRESS_REPORT=1 nginx -t` prints what holds in each server and
+  location as one JSON object per line. The output has server and location
+  names as written, which can hold secrets. See the
+  [configuration report](docs/README.md#configuration-report).
 - Already encoded upstream responses pass through. The filter also avoids
   transforming `Cache-Control: no-transform` responses and responses carrying
   supported integrity digest headers.

@@ -144,6 +144,11 @@ in the Git history up to a04f6602 are those of that repository.
        with tools/log-to-sqlite.py to load them. It shows codings, bytes,
        savings, bypasses and load steps for each virtual host.
 
+    *) Feature: "AUTOCOMPRESS_REPORT=1 nginx -t" prints, for each server and
+       location, the settings that hold there, the codings that this module
+       can give a response and what a request can change, as one JSON object
+       per line.
+
     *) Feature: on Angie, a 207 (Multi-Status) response is compressed by this
        module, as other responses are. One with "no-transform" or a checksum
        header is no longer compressed.
