@@ -37,7 +37,11 @@ build_filter() (
         zstd) commits="$ZSTD_COMMIT" ;;
         brotli) commits="$BROTLI_COMMIT $BROTLI_LIB_COMMIT" ;;
         cache-turbo|cache-turbo-misordered)
-            commits="$CACHE_TURBO_COMMIT"; so=ngx_http_cache_turbo_module.so ;;
+            commits="$CACHE_TURBO_COMMIT"; so=ngx_http_cache_turbo_module.so
+            # This script rewrites the misordered source, so it is an input of that build.
+            [ "$name" = cache-turbo ] ||
+                commits="$commits $(sha256sum <"$ROOT/ci/tools/build-filter.sh")"
+            ;;
         incompatible|incompatible-order)
             fixture="$ROOT/ci/fixtures/incompatible-zstd${name#incompatible}"
             commits="$(sha256sum "$fixture"/*)"
@@ -85,7 +89,9 @@ build_filter() (
             # shellcheck disable=SC2016 # the variable is for nginx configure
             sed -i 's|^\( *\)\. auto/module$|\1ngx_module_order="$ngx_module_name ngx_http_autocompress_filter_module"\n&|' \
                 "$build/src/config"
-            grep -q ngx_http_autocompress_filter_module "$build/src/config" ||
+            # shellcheck disable=SC2016 # the same literal line
+            grep -qF 'ngx_module_order="$ngx_module_name ngx_http_autocompress_filter_module"' \
+                "$build/src/config" ||
                 { echo "error: Cache Turbo config has no auto/module line" >&2; exit 1; }
         fi
     else

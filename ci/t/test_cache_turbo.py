@@ -167,6 +167,10 @@ class CacheTurbo(unittest.TestCase):
                         self.coded(hit, coding)
                         self.assertEqual(hit.headers.get("x-cache"), "HIT")
                         self.assertEqual(hit.headers.get("etag"), miss.headers.get("etag"))
+                        # Whatever coding filled the entry, it holds the identity body.
+                        plain = fetch(nginx.port, path, self.coded_request("identity"))
+                        self.coded(plain, "identity")
+                        self.assertEqual(plain.headers.get("x-cache"), "HIT")
                         self.assertEqual(self.requests[f"/page/first-{coding}"], 1)
 
                 self.variants(nginx.port, "/pages/first-gzip")
