@@ -64,6 +64,10 @@ Changes with nginx-autocompress-module
        plain with "memory" in $autocompress_reason if its compressor cannot
        fit. Idle compressors take a quarter of the budget at most.
 
+    *) Bugfix: the memory that is counted for a Brotli compressor at level 10
+       in a window above 512 KiB, which "brotli_window" allows, was up to 17%
+       too low.
+
     *) Change: a 304 response has the "Vary" that its 200 has, and the weak
        "ETag" if the client gets that 200 compressed. This is so for "gzip on"
        too. A 304 of an upstream is passed on as it is. With "add_header" and

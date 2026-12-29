@@ -614,7 +614,8 @@ with supplied hashes only when a trusted process has already verified them. Trus
 clients undecodable responses.
 With `zstd_static_dict_bypass` enabled, a request that is eligible for `dcz` or `dcb` skips Brotli and zstd
 sidecars; `gzip_static` can still serve a gzip sidecar under the gzip selection rules described above. If
-adaptive coding switches disable both, dictionary bypass does not apply. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
+adaptive coding switches disable both, dictionary bypass does not apply. The type and length of the
+file do not count for this: a file too short for the dictionary coding skips the sidecars too. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
 configuration, request admission, reload and TLS cases.
 
 ##### Brotli with a shared dictionary (`dcb`)
@@ -651,7 +652,9 @@ two blocks counts twice. A dictionary that does not fit gives no `dcb` (nginx wa
 configuration time); it still serves `dcz`.
 
 `$autocompress_coding` shows `dcb`. `$zstd_dcz_dict_hit` reports `dcz` only and stays empty for a
-`dcb` response. `$brotli_ratio` does not count the 36 bytes that start a `dcb` body.
+`dcb` response. It goes by the request alone, not by the type or length of the response: without
+`autocompress on`, a client that prefers `dcb` can get `dcz` for a page that only zstd's rules admit,
+and the variable stays empty. `$autocompress_coding` tells what was sent. `$brotli_ratio` does not count the 36 bytes that start a `dcb` body.
 
 ### Build and platform limits
 
