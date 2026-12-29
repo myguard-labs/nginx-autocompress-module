@@ -233,8 +233,8 @@ half full nothing changes. From half full a new response gets at least step 1, o
 tenth, and step 5 from 90%, within the codings the client likes best. When it is full, a client that accepts an
 unencoded body gets one, with `cpu-budget` as the reason. A client that refuses it, with `identity;q=0` or
 `*;q=0`, gets the step 5 coding. A response that already started keeps its coding and level. The account holds
-at most two seconds of the budget, so plain responses stop at most one second after the last charge, and all
-extra steps are gone after one and a half seconds.
+at most two seconds of the budget, so plain responses stop about one second after the last charge at the latest,
+and all extra steps are gone after about one and a half seconds.
 
 This is a soft limit. In T seconds a server can spend the budget times T + 1 second, plus what responses in
 progress still need and what clients that refuse an unencoded body cost. Each encoder call of a server with a

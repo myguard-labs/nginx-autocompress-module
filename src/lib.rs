@@ -724,13 +724,13 @@ unsafe extern "C" fn merge_srv_conf(
     child: *mut c_void,
 ) -> *mut c_char {
     // SAFETY: nginx passes two of this module, from create_srv_conf(). As for the locations,
-    // see merge(), Angie can pass the same one twice.
+    // see merge(), Angie can pass the same one twice, so the reference to the parent ends
+    // before there is one to the child.
     unsafe {
-        if !ptr::eq(parent, child) {
-            let (parent, child) = (&*parent.cast::<SrvConf>(), &mut *child.cast::<SrvConf>());
-            if !child.written {
-                child.budget = parent.budget.clone();
-            }
+        let budget = (&*parent.cast::<SrvConf>()).budget.clone();
+        let child = &mut *child.cast::<SrvConf>();
+        if !child.written {
+            child.budget = budget;
         }
     }
     ptr::null_mut()

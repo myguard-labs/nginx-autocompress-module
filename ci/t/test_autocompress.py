@@ -686,6 +686,28 @@ class CpuBudget(Case):
         self.assertEqual(self.seen("/real/large.html", method="HEAD")[1], "plain")
         self.assertEqual(int(self.response.headers["content-length"]), len(self.LARGE))
 
+    def test_the_real_cost_and_the_real_clock(self):
+        # In both builds: the first has no directive of the tests at all. 1% has room for 10 ms.
+        for directive in ("", "autocompress_test step=0;"):
+            with self.subTest(directive=directive):
+                self.start(
+                    f"location /a/ {{ ROOT autocompress on; {directive} }}",
+                    "autocompress_cpu_budget 1%;",
+                )
+                # HEAD compresses nothing, so it shows the budget and does not use it.
+                self.assertEqual(self.seen("/a/large.html", GZIP, method="HEAD")[1:], ("-", "-"))
+                for _ in range(500):
+                    if self.seen("/a/large.html", GZIP)[1] == "plain":
+                        break
+                else:
+                    self.fail("the compressors did not fill the budget")
+                # Only time empties it. Then a response is compressed again.
+                wait_for(
+                    lambda: self.seen("/a/large.html", GZIP, method="HEAD")[1] == "-",
+                    "the budget to recover",
+                )
+                self.assertEqual(self.get("/a/page.html"), "gzip")
+
     def test_the_lightest_plan_counts(self):
         # As in Memory: beside the held response there is only room for gzip at step 5.
         self.start(
