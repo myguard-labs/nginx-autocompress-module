@@ -431,3 +431,17 @@ fn what_is_not_possible_gets_the_nearest() {
         assert_eq!(possible(level, window), expected);
     }
 }
+
+/// Fails if the text of a value, which the debug log shows, names another origin.
+#[test]
+fn a_value_prints_its_origin() {
+    let default = Set::default(6);
+    let here = default.inside(Some(7));
+    for (value, expected) in [
+        (default, "6 default"),
+        (here, "7 here"),
+        (here.inside(None), "7 above"),
+    ] {
+        assert_eq!(value.to_string(), expected);
+    }
+}

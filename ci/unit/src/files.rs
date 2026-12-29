@@ -14,6 +14,7 @@ use std::time::Duration;
 use rustix::fs::{CWD, FileType, Mode, mknodat};
 use rustix::process::geteuid;
 
+use crate::codec::Wrapper;
 use crate::codec::dictionary::Dictionary;
 use crate::dictionaries::{Dictionaries, Loader, open_strictly};
 use crate::{noise, text};
@@ -528,4 +529,42 @@ fn a_damaged_dictionary_is_an_error() {
     let good = loader.plain(&path).unwrap();
     assert_eq!(loader.prepare(&path, &good, 3), Ok(()));
     assert!(good.size() > text().len() + 100_000);
+}
+
+/// Fails if a plain dictionary is taken for dcz, or a dcz one for plain zstd.
+#[test]
+fn a_dictionary_says_what_goes_around_the_body() {
+    let plain = Dictionary::plain(b"Hello World".to_vec());
+    let dcz = Dictionary::dcz(b"Hello World".to_vec(), [0; 32]);
+    assert_eq!((plain.wrapper(), plain.hash()), (Wrapper::None, None));
+    assert_eq!(
+        (dcz.wrapper(), dcz.hash()),
+        (Wrapper::Dcz, Some(&[0; 32][..]))
+    );
+}
+
+/// Fails if the user that starts nginx may not own what a strict path goes through, or if
+/// anybody else may.
+#[test]
+fn a_strict_path_may_belong_to_the_user_who_starts_nginx() {
+    let dir = Directory::new("owner");
+    let path = dir.file("f", b"Hello World");
+    let user = if geteuid().is_root() {
+        for owned in [&dir.0, &path] {
+            chown(owned, Some(STRANGER), None).unwrap();
+        }
+        STRANGER
+    } else {
+        geteuid().as_raw()
+    };
+    let open = |user| {
+        let base = File::open(&dir.0).expect("no directory");
+        open_strictly(base, Path::new("/f"), user).map(drop)
+    };
+    assert_eq!(open(user), Ok(()));
+    let error = open(user + 1).unwrap_err();
+    assert!(
+        error.contains(&format!("belongs to user {user}")),
+        "{error}"
+    );
 }
