@@ -577,6 +577,8 @@ class CpuBudget(Case):
             """,
             f"""
             autocompress_cpu_budget 10%;
+            # So that a held response is not closed on a slow host.
+            send_timeout 1h;
             server {{ listen 127.0.0.1:{self.other}; {log} {locations} }}
             server {{
                 listen 127.0.0.1:{self.off}; {log} {locations}
@@ -656,20 +658,15 @@ class CpuBudget(Case):
         self.assertEqual(self.seen("/load/page.html"), ("4", "cheaper", "-"))
 
     def test_a_response_in_progress_keeps_its_coding(self):
-        before = self.on(self.off, "/0/large.html")
-        sock = connect(
-            self.nginx.port,
-            "/a/large.html",
-            {**self.CLIENT, "X-Id": "held"},
-            receive_buffer=4096,
-        )
-        self.addCleanup(sock.close)
-        wait_for(lambda: "compressor created" in self.nginx.log_text(), "the compressor")
+        before = self.on(self.off, "/0/noise.html")
+        # Does not fit in the sockets, so it is still open until it is read.
+        sock = self.hold("/a/noise.html", {**self.CLIENT, "X-Id": "held"})
         self.fill()
         self.assertEqual(self.seen("/a/page.html")[1], "plain")
+        self.assertNotIn("id=held", self.log.read_text(), "the response has ended already")
         response = Response(read_all(sock))
         self.assertEqual(response.headers["content-encoding"], before["coding"])
-        self.assertTrue(unpack(response.body, before["coding"]) == self.LARGE, "another body")
+        self.assertTrue(unpack(response.body, before["coding"]) == Memory.LARGE, "another body")
         wait_for(lambda: "id=held" in self.log.read_text(), "the log line")
         line = re.search(r"^id=held (.*)", self.log.read_text(), re.MULTILINE)[1]
         facts = dict(re.findall(r"(\w+)=(\S+)", line))
