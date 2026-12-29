@@ -593,9 +593,7 @@ class Report(unittest.TestCase):
     @unittest.skipUnless(Path(NGINX_BIN).name == "angie", "only Angie has combined locations")
     def test_combined_locations(self):
         """One record for each name, with the same settings."""
-        self.start(
-            f"server_name tested; location =/one /two {{ autocompress on; alias {self.root}/page.html; }}"
-        )
+        self.start("server_name tested; location =/one /two { autocompress on; }")
         found = self.report()
         self.assertEqual(
             [(r["match"], r["location"]) for r in found],

@@ -386,7 +386,9 @@ fn static_word(value: Option<ngx_uint_t>) -> &'static str {
 pub unsafe fn settle(cf: *mut ngx_conf_t, list: *const Entry) {
     // SAFETY: see above.
     unsafe {
-        let ours = &*&raw const STATIC_MODULE;
+        let ours = (&raw const STATIC_MODULE)
+            .as_ref()
+            .expect("a static has an address");
         let recognized = legacy::recognized_filters(cf);
         let cache_turbo = module(cf, "ngx_http_cache_turbo_module").is_some();
         let modules = FILTERS.map(|(_, name, _)| module(cf, name));

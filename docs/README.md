@@ -576,6 +576,44 @@ To try it without a server, load `dashboard/sample.jsonl` and set the time range
 | `b.example` | 8 | 3 | 80200 | 11260 | 86.0% | 1 | 2 | step 2: 2, step 5: 1 |
 | `c.example` | 1 | 0 | unavailable | unavailable | unavailable | 0 | 0 | none |
 
+#### Configuration report
+
+`AUTOCOMPRESS_REPORT=1 nginx -t` prints what holds in each server, location, `if` and `limit_except` block,
+after inheritance and after all modules have merged their settings. It writes one JSON object on each line of
+stdout, in the order of the configuration; the usual messages of `nginx -t` stay on stderr. Use `-t`: with
+`-T`, nginx also writes the configuration to stdout. An empty value or `0` means no report, and a start or a
+reload never prints one. A configuration that nginx refuses gets no report. A module whose `init_module` runs
+after this one can still fail the test after the report was printed, so read the exit status too. If the report
+cannot be written, the test fails.
+
+The report does not have the values of `autocompress_bypass` or `zstd_bypass`, the names of bypass headers,
+dictionary paths or hashes, or type lists. It does have server names, location names and configuration file
+paths as written. A location name can hold a token or another secret; check the output before you share it.
+
+| Field | Meaning |
+| --- | --- |
+| `report` | Format version, `1`. |
+| `server` | The server name, `""` if it has none. |
+| `at` | File and line of the `server` block, as `file:line`. |
+| `location` | The location name, `null` for the server itself and an `if` directly in it. |
+| `match` | `prefix`, `exact`, `no-regex` (`^~`), `regex`, `named`, `variable` (`location $name`) or `null`. |
+| `block` | `server`, `location`, `if` or `limit_except`. |
+| `mode` | `off`, `gzip` (only gzip is on), `legacy` (the old Brotli or zstd settings) or `automatic`. |
+| `switches` | For `autocompress`, `gzip`, `brotli` and `zstd`: `["on" or "off", origin]`, where the origin is `here`, `above` or `default`. `null` if another module has the directive. |
+| `codings` | What a response can have here, `dcz` first, then in order of preference. |
+| `codings_from` | Origin of `autocompress_codings` in automatic mode, else `null`. |
+| `excluded` | For each coding that is not in `codings`, one reason: `gzip-off`, `brotli-off`, `zstd-off`, `not-built`, `other-module`, `not-listed`, `no-dictionary` or `not-enabled`. |
+| `static` | `gzip`, `br` and `zstd` say `off`, `on` or `always`; `dictionary_bypass` is `true` or `false`. |
+| `filters` | For `gzip`, `brotli` and `zstd`: `suppressed` (on, but `autocompress on` takes over), `replaced` (gzip is on and this module does it), `active` (the standalone filter runs), `off`, `unrecognized` or `absent`. |
+| `depends_on_request` | What a request or the state of the worker can change here, see below. |
+
+The words in `depends_on_request` are `status`, `type`, `length`, `headers` (headers of the response),
+`accept-encoding`, `bypass`, `breach-guard`, `gzip-conditions` (`gzip_http_version`, `gzip_proxied` and
+`gzip_disable`), `cache-turbo`, `memory` (the encoder budget), `load`, `dictionary` (the client's
+`Available-Dictionary`) and `block` (whether nginx takes this `if` or `limit_except` block at all). The list
+names what can change the response; it does not say which value a given request gets. Use the log variables
+for that.
+
 #### Cache Turbo
 
 Automatic mode discovers Cache Turbo's internal request variables when both integrated modules are
