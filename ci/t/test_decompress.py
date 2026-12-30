@@ -61,7 +61,7 @@ def brotli_pieces(pieces, window):
         *[pointer] * 5,
     )
     parts = []
-    room = ctypes.create_string_buffer(1 << 17)
+    room = ctypes.create_string_buffer(1 << 16)
     for piece, operation in [*((piece, flush) for piece in pieces), (b"", finish)]:
         data = ctypes.create_string_buffer(piece, len(piece))
         unread, left = ctypes.c_size_t(len(piece)), ctypes.c_size_t(len(room))
@@ -398,21 +398,18 @@ CUT_OFF = "the body is cut off"
 DAMAGED = "the body is damaged"
 TRAILING = "there is data after the body"
 WINDOW = "the body needs too large a window"
-# A little more than the output buffers of a response hold.
-FULL = LONG[:135000]
 BROKEN = {
     "br-cut": (PACKED["br"][:-1], CUT_OFF),
     "br-cut-early": (PACKED["br"][:1], CUT_OFF),
     "br-cut-long": (LONG_PACKED["br"][:-1], CUT_OFF),
     "br-damaged": (bytes.fromhex("110000"), DAMAGED),
-    "br-damaged-late": (brotli_pieces([FULL], 22)[0] + BAD_BLOCK, DAMAGED),
+    "br-damaged-late": (brotli_pieces([LONG[:50000]], 22)[0] + BAD_BLOCK, DAMAGED),
     "br-trailing": (PACKED["br"] + b"x", TRAILING),
     "br-window": (b"".join(brotli_pieces([PAGE], 24)), WINDOW),
     "zstd-cut": (PACKED["zstd"][:-1], CUT_OFF),
     "zstd-cut-early": (PACKED["zstd"][:1], CUT_OFF),
     "zstd-cut-long": (LONG_PACKED["zstd"][:-1], CUT_OFF),
     "zstd-damaged": (BAD_FRAME, DAMAGED),
-    "zstd-damaged-late": (zstd(FULL) + BAD_FRAME, DAMAGED),
     "zstd-damaged-long": (LONG_PACKED["zstd"] + BAD_FRAME, DAMAGED),
     "zstd-trailing": (PACKED["zstd"] + b"x" * 20, TRAILING),
     "zstd-window": (WIDE_FRAME, WINDOW),
@@ -1340,36 +1337,19 @@ class Memory(Case):
 
 
 class LateEnd(Case):
-    """The body ends while the client has not taken what is before that. nginx then calls the
-    filters again, without anything new, when the client has read some."""
+    """The end of the body is out while the client has not taken all of it yet. nginx calls the
+    filters again, without anything new, when the client has read some, and that must not end
+    the body a second time."""
 
     # Far less than the output buffers hold.
     LISTEN = "sndbuf=4k"
-    ROUTES = {"long": long, "broken": broken}
-
-    def connect(self, path):
-        return connect(self.nginx.port, path, receive_buffer=4096)
+    ROUTES = {"long": long}
 
     def test_whole(self):
         for coding in PACK:
             with self.subTest(coding=coding):
-                raw = read_all(self.connect(f"/long/{coding}"))
-                self.expect_plain(Response(raw), LONG)
-
-    def test_damaged(self):
-        """The error comes once, and what the client gets does not look whole."""
-        for coding in PACK:
-            with self.subTest(coding=coding):
-                start = len(self.nginx.module_log())
-                sock = self.connect(f"/broken/{coding}-damaged-late")
-                # Until then the client reads nothing, so there is something left to send.
-                wait_for(lambda: self.nginx.module_log(start), "the error")
-                response = Response(read_all(sock))
-                with self.assertRaisesRegex(AssertionError, "cut short"):
-                    _ = response.body
-                self.assertEqual(
-                    self.nginx.module_log(start), [f"cannot unpack the response: {DAMAGED}"]
-                )
+                sock = connect(self.nginx.port, f"/long/{coding}", receive_buffer=4096)
+                self.expect_plain(Response(read_all(sock)), LONG)
 
 
 class PoolMemory(Case):
@@ -1389,15 +1369,16 @@ class PoolMemory(Case):
             super().setUpClass()
 
     def test_one_piece_is_refused(self):
-        """Each piece in turn. The client never gets a part of the body that looks whole, and
-        the next response has the memory for its decoder again."""
+        """Each piece in turn. The client never gets a part of the body that looks whole, not
+        even if the filters are called again after the error, and the next response has the
+        memory for its decoder again."""
         worker = self.nginx.worker()
         for coding in PACK:
             refused = []
             for number in range(1, 500):
-                self.faults.refuse(number)
+                self.faults.refuse(number, again=True)
                 raw = read_all(connect(self.nginx.port, f"/packed/{coding}"))
-                name = self.faults.refused()
+                name, repeated = self.faults.refused(), self.faults.repeated()
                 self.faults.refuse(0)
                 if not name:
                     self.expect_plain(Response(raw))
@@ -1407,6 +1388,8 @@ class PoolMemory(Case):
                     if raw:
                         with self.assertRaisesRegex(AssertionError, "cut short"):
                             _ = Response(raw).body
+                    # Without a context, the first piece, there is no body at all.
+                    self.assertEqual(repeated, (int(number > 1), 0))
                     self.expect_plain(self.get(f"/packed/{coding}"))
             self.assertEqual(name, "", "the last request had all of its memory")
             # The context, the input, and the output buffers with their links.

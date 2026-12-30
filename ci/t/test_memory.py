@@ -111,7 +111,7 @@ class PoolFaults:
         *("palloc", "pnalloc", "pcalloc", "pmemalign", "pool_cleanup_add", "create_temp_buf"),
         *("alloc_chain_link", "list_push", "array_push", "chain_add_copy"),
     )
-    SHARED = struct.Struct("II32s")
+    SHARED = struct.Struct("II32sIII")
 
     def __init__(self, add_cleanup):
         work = Path(tempfile.mkdtemp(prefix="autocompress-faults-"))
@@ -138,13 +138,19 @@ class PoolFaults:
         add_cleanup(self.shared.close)
         self.environment = {"LD_PRELOAD": str(library), "POOL_FAULTS": str(shared)}
 
-    def refuse(self, number):
-        """Counts from here on, and refuses this call; 0 is none."""
-        self.SHARED.pack_into(self.shared, 0, number, 0, b"")
+    def refuse(self, number, again=False):
+        """Counts from here on, and refuses this call; 0 is none. With `again` the body filters
+        are called once more after an error."""
+        self.SHARED.pack_into(self.shared, 0, number, 0, b"", again, 0, 0)
 
     def refused(self):
         """The function that was refused, or "" if there were not so many calls."""
         return self.SHARED.unpack_from(self.shared)[2].rstrip(b"\0").decode()
+
+    def repeated(self):
+        """How often the body filters were called again, and how many of those calls did not
+        fail."""
+        return self.SHARED.unpack_from(self.shared)[4:]
 
 
 class Server(unittest.TestCase):
