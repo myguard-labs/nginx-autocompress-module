@@ -4,6 +4,9 @@
 #
 #   ci/tools/build-filter.sh zstd|brotli|cache-turbo|cache-turbo-misordered|incompatible|incompatible-order|redirected-gzip...
 #
+#   ci/tools/build-filter.sh replaced-value
+#
+# replaced-value is a filter of our own in ci/fixtures, for the tests of autocompress_upstream_hint.
 # cache-turbo-misordered is a negative control: Cache Turbo placed below AutoCompress.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
@@ -55,6 +58,11 @@ build_filter() (
             fixture="$ROOT/ci/fixtures/redirected-gzip"
             commits="$(sha256sum "$fixture"/*)"
             so="ngx_http_redirected_gzip_module.so"
+            ;;
+        replaced-value)
+            fixture="$ROOT/ci/fixtures/replaced-value"
+            commits="$(sha256sum "$fixture"/*)"
+            so="ngx_http_replaced_value_filter_module.so"
             ;;
         *) echo "error: no filter $name" >&2; exit 2 ;;
     esac

@@ -317,6 +317,7 @@ DIRECTIVE_CASES = [
             ("autocompress_prefer", "balanced"),
             ("autocompress_memory", "1m"),
             ("autocompress_cpu_budget", "10%"),
+            ("autocompress_upstream_hint", "on"),
             ("autocompress_bypass", "$arg_a"),
             ("brotli_static", "on"),
             ("zstd_static", "on"),

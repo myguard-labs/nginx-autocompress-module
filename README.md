@@ -121,6 +121,12 @@ http {
   the compressors of one server use in each worker. It is off by default and
   soft: as the budget fills, new responses get cheaper codings and then a plain
   body. See [the details](docs/README.md#a-cpu-budget-for-each-server).
+- `autocompress_upstream_hint on;` in a location lets its upstream send
+  `X-Autocompress-Hint: low-latency` (cheapest level, flushed at once) or
+  `bypass` (plain response). The client never sees the header. Use it only for
+  an upstream that you trust; `Cache-Control: no-transform` remains the way to
+  forbid compression altogether. See
+  [the details and the cache rules](docs/README.md#hints-from-a-trusted-upstream).
 
 A child's `gzip off;` disables inherited adaptive compression for every coding.
 `brotli off;` and `zstd off;` exclude their respective codings. An explicit
@@ -280,12 +286,12 @@ log_format compression
 
 The byte counters show how much each encoded response shrank or grew.
 For a plain response, `$autocompress_reason` can distinguish a client
-preference (`client`), a configured bypass (`bypass`), the BREACH guard
-(`guard`), a CPU budget (`cpu-budget`) and an exhausted encoder budget
-(`memory`). A lighter choice under memory pressure can report step 5 even on a
-quiet worker. `$autocompress_cpu_budget` is `cheaper` when the server's CPU
-budget asked for a cheaper choice than the load did, and `plain` when it left
-the body unencoded.
+preference (`client`), a configured bypass (`bypass`), a hint from the upstream
+(`upstream-hint`), the BREACH guard (`guard`), a CPU budget (`cpu-budget`) and
+an exhausted encoder budget (`memory`). A lighter choice under memory pressure
+can report step 5 even on a quiet worker. `$autocompress_cpu_budget` is
+`cheaper` when the server's CPU budget asked for a cheaper choice than the load
+did, and `plain` when it left the body unencoded.
 [Performance measurements](docs/README.md#what-the-measurements-show)
 and [dashboard](docs/README.md#dashboard).
 

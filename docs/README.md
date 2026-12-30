@@ -402,6 +402,7 @@ http {
 | `autocompress_codings` | `http`, `server` or `location`. Selects dynamic codings in adaptive mode. An unset child inherits its parent's selection. |
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
+| `autocompress_upstream_hint` | `http`, `server` or `location`. `on` or `off`, default `off`. The upstream of the location may ask for low latency or for a plain response, see below. |
 | `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
 | `autocompress_cpu_budget` | `http` or `server`. A [CPU budget](#a-cpu-budget-for-each-server) for each server: `1%` to `100%` of a CPU per worker, or `off`, the default. |
 | `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
@@ -492,6 +493,51 @@ On nginx builds that provide `gzip_hash` and `postpone_gzipping`, existing
 configurations can still use those directives. They have no effect on the
 module's gzip compression or buffering.
 
+#### Hints from a trusted upstream
+
+`autocompress_upstream_hint on;` says that the upstream of this location is trusted to set one response
+header, `X-Autocompress-Hint`, with one of two values, in any letter case:
+
+| Value | Effect |
+| --- | --- |
+| `low-latency` | The cheapest level of the coding that the client likes best, and a flush of the compressor whenever nginx has passed on all the data that it has. |
+| `bypass` | The response stays plain, with the reason `upstream-hint`. If the client refuses the plain body (`identity;q=0`), the hint counts for nothing. |
+
+```nginx
+location /api/ {
+    autocompress_upstream_hint on;
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+With the option on, every header of that name is taken out of the response, also where it does not
+count, for example with `autocompress off`. With the option off, the header is not read and passes
+unchanged. The hint counts only if
+
+- `autocompress on` holds for the location,
+- exactly one such header would be sent, with one of the two values, and
+- nginx copied it from the upstream of this request (proxy, FastCGI, uwsgi, SCGI or gRPC). A header
+  from `add_header`, a static file or another module does not count, nor does one whose name or value
+  another module has replaced or cut off. `proxy_hide_header` and its kin take the header away before
+  this module sees it, and then there is no hint.
+
+A hint cannot turn compression on. The status, `no-transform`, digest, length, type and q-value rules,
+`autocompress_bypass`, the BREACH guard and the Cache Turbo policy are applied first and keep their own
+reasons. A response that must never be compressed should send `Cache-Control: no-transform`, which does
+not depend on this option. A `HEAD` and a 304 of nginx are treated as the `GET` would be. A 304 of the
+upstream passes as it is. The header is also taken out of a 103 that nginx passes on with `early_hints`,
+where it is no hint for the response that follows. Trailers are left alone. The hint of a subrequest,
+such as an SSI include, says nothing for the page.
+
+nginx's own caches (`proxy_cache` and its kin) store the header as the upstream sent it, so a hit answers
+as the miss did, and the client never sees the header. A cache key zone that two locations with different
+upstreams share also shares that trust.
+
+With buffering on, nginx passes the data on when a proxy buffer is full or the upstream ends. An upstream
+that sends less than that at a time and wants it delivered at once also has to send
+`X-Accel-Buffering: no`, or the location needs `proxy_buffering off`. A `low-latency` response is logged
+with the last load step in `$autocompress_step`, and the dashboard counts it as such.
+
 #### Logs and the BREACH guard
 
 The module provides `$autocompress_coding`, `$autocompress_level`, `$autocompress_ratio`,
@@ -499,8 +545,8 @@ The module provides `$autocompress_coding`, `$autocompress_level`, `$autocompres
 `$autocompress_step` and `$autocompress_cpu_budget`. The last is `cheaper` when the server's CPU budget asked
 for a higher step than the load did, `plain` when it left the body unencoded, and unavailable otherwise. Log
 coding, level and step together. A plain response can have a `reason` such as `client`, `bypass`, `guard`,
-`cpu-budget` or `memory`. A bodyless `HEAD` can advertise compression headers without reporting encoder facts.
-Legacy variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and
+`upstream-hint`, `cpu-budget` or `memory`. A bodyless `HEAD` can advertise compression headers without
+reporting encoder facts. Legacy variables include `$gzip_ratio`, `$brotli_ratio`, `$zstd_ratio`, `$zstd_bytes_in` and
 `$zstd_bytes_out`; dictionary variables include `$zstd_dcz_dicts_hashed` and `$zstd_dcz_dict_hit`.
 
 For example, define this format in `http` and select it with `access_log`:
@@ -654,6 +700,15 @@ Cache Turbo can veto compression for a bypass, an uncaptured response, a cookie-
 entry without eligibility evidence. The normal header and BREACH guards still apply. The compression
 log reason is `cache-policy` when the cache policy prevents an otherwise eligible coding. Locations
 with no Cache Turbo configuration follow the standard standalone rules.
+
+Cache Turbo stores the response before this module sees it, so it keeps a header
+`X-Autocompress-Hint` too. On a hit there is no upstream, so the hint does not count: the header is taken
+out and the configured policy applies, while the miss followed the hint. To keep responses with a hint
+out of the cache, add
+
+```nginx
+cache_turbo_no_store $upstream_http_x_autocompress_hint;
+```
 
 Startup and each successful reload log one notice if the Cache Turbo
 compression policy is detected and at least one effective automatic
@@ -845,7 +900,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables |
 | Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance, `src/legacy/descriptor.rs` for standalone Zstd directive metadata |
 | Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
-| Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
+| Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/hint.rs` for the upstream hint, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/budget.rs` for the CPU budget of a server, `src/cache.rs` for encoder ownership and accounting |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
 | Configuration report | `src/report.rs` for the records of `AUTOCOMPRESS_REPORT=1 nginx -t`, `src/report/json.rs` for JSON strings |

@@ -585,6 +585,7 @@ fn depends_on_request(entry: &Entry, conf: &LocConf, settled: &Settled) -> Vec<&
         ("cache-turbo", automatic && settled.cache_turbo),
         ("memory", automatic || has(Coding::Zstd) || has(Coding::Br)),
         ("load", automatic),
+        ("upstream-hint", automatic && conf.reads_hint()),
         ("cpu-budget", automatic && entry.cpu_budget),
         ("dictionary", entry.codings.dcz),
         // Whether nginx takes this block at all.
