@@ -133,7 +133,7 @@ def side(results, name):
                 raise Refused(f"a {name} run is not on the held-out documents")
             for policy, rows in cell["policies"].items():
                 joined["policies"].setdefault(policy, []).extend(rows)
-                joined["size"][policy] = cell["size"][policy]
+                joined["size"].setdefault(policy, []).append(cell["size"][policy])
     return first, cells
 
 
@@ -257,13 +257,21 @@ def of_class(name, current, candidate, inputs):
             try:
                 before = current[key]["policies"][policy]
                 after = candidate[key]["policies"][policy]
-                sizes = candidate[key]["size"][policy] / current[key]["size"][policy]
+                measured = current[key]["size"][policy], candidate[key]["size"][policy]
             except KeyError:
                 unsure.append(f"{load} {policy}: not measured")
                 continue
             if why := ineligible(load, before, after, inputs["runner"], inputs["rate"]):
                 unsure.append(f"{load} {policy}: {why}")
                 continue
+            # Each run sends the sequence once. Runs of one side that do not send the same
+            # bytes leave no one size to compare: neither the last nor a mean stands for them.
+            if any(len(set(sizes)) != 1 for sizes in measured):
+                why = "the runs of one side differ in bytes of the sequence"
+                unsure.append(f"{load} {policy}: {why}")
+                sizes = 1.0
+            else:
+                sizes = measured[1][0] / measured[0][0]
             found = of_cell(load, policy, before, after, sizes)
             for all_, one in zip((losses, unsure, gains), found, strict=True):
                 all_ += one
