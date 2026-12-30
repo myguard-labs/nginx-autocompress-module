@@ -137,9 +137,11 @@ ci/tools/release-check.sh <head commit of the branch>    # exit 0: that run is t
 While such a pull request is open, the weekly run opens no other and does not touch its
 branch; it adds a comment with what it found. Close it to get a new one.
 
-The versions and checksums of what CI downloads are in `.github/versions.env`. Two
-kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches, and
-`ci/linter/install-linters.sh` has the version and checksum of actionlint and gitleaks.
+The versions and checksums of what CI downloads are in `.github/versions.env`. Three
+kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches,
+`ci/linter/install-linters.sh` has the version and checksum of actionlint and gitleaks, and
+`ci/t/http3-requirements.txt` pins the HTTP/3 test client from PyPI, with its dependencies, by
+version and hash; it is moved by hand.
 
 ## Compressors
 

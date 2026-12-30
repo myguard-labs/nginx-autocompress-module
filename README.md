@@ -9,6 +9,7 @@
 [![Build and test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
 [![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
 [![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
+[![Compression benchmark](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/compare.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/compare.yml)
 
 Every web server has the same small argument with itself, thousands of times
 an hour. Squeeze this page hard and save bandwidth, or squeeze it lightly and
@@ -368,6 +369,9 @@ the page unencoded.
 [What the measurements show](docs/README.md#what-the-measurements-show) has
 the numbers and their limits, and there is a
 [dashboard](docs/README.md#dashboard).
+
+The compression benchmark measures output sizes, speed and CPU cost each month
+on GitHub's runners. Only the sizes are exact there.
 
 ## Project links
 
