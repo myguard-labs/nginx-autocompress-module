@@ -986,9 +986,12 @@ class UpstreamHint(Case):
 
     def test_early_hints(self):
         up = f"proxy_pass http://127.0.0.1:{self.upstream.port}/hints/;"
-        http = (
-            f"autocompress on; early_hints 1; location / {{ autocompress_upstream_hint on; {up} }}"
-        )
+        http = f"""
+            autocompress on;
+            early_hints 1;
+            location / {{ autocompress_upstream_hint on; {up} }}
+            location /off/ {{ {up} }}
+        """
         # Angie names the nginx that it is made from too.
         if int(re.search(rb"nginx version: nginx/1\.(\d+)\.", VERSION)[1]) < 29:
             self.skipTest("this server has no early_hints")
@@ -1003,6 +1006,11 @@ class UpstreamHint(Case):
         coding = page.headers.get("content-encoding")
         self.assertIsNotNone(coding)
         self.assertTrue(unpack(page.body, coding) == PAGE, "another body")
+        # Without the directive a 103 keeps the header.
+        response = fetch(nginx.port, "/off/", self.CLIENT)
+        early = response.raw.partition(b"\r\n\r\n")[0]
+        self.assertTrue(early.startswith(b"HTTP/1.1 103 "), early[:100])
+        self.assertIn(self.NAME.lower().encode() + b": bypass", early.lower())
 
     def test_the_report_names_the_hint(self):
         config = self.nginx.work / "nginx.conf"
