@@ -496,9 +496,13 @@ class Http2(unittest.TestCase):
         client.grant(failing, window)
         before_the_end(client, failing)
         client.sock.settimeout(SOON)
-        late.end.release()
+        # The whole body of /held is there already.
+        if path != "/held":
+            late.end.release()
         with self.assertRaises(Reset) as caught:
             client.finish(failing)
+        # Left over, it would end the body of a later test too soon.
+        self.assertFalse(late.end.acquire(blocking=False))
         self.assertEqual(
             (caught.exception.stream, caught.exception.code), (failing, INTERNAL_ERROR)
         )

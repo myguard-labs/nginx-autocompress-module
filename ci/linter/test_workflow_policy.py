@@ -475,6 +475,7 @@ class Deep(Case):
             # The same text, but each job has its own name. Case does not count.
             {"upload": "github.job == 'take'", "download": "github.job == 'take'"},
             {"upload": "GitHub['Job'] == 'take'", "download": "GitHub['Job'] == 'take'"},
+            {"upload": "toJSON(matrix) == 'x'", "download": "toJSON(matrix) == 'x'"},
         ):
             with self.subTest(steps=steps):
                 self.findings(
