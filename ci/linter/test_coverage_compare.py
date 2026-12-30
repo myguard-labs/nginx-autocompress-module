@@ -405,6 +405,19 @@ class Blocks(Tree):
             {(6, "lost coverage", "src/run.rs:3"), (7, "lost coverage", "src/run.rs:4")},
         )
 
+    def test_raw_strings_hold_no_brackets(self):
+        # Rust ends one at a quote with as many "#" as it began with, and "\\" escapes nothing.
+        before = "fn run() {\n    one();\n}\n"
+        whole = {"1": 1, "2": 1, "3": 1}
+        lines = {"1": 1, "2": 1, "3": 1, "4": 1}
+        for raw in ('r#"quote " }"#', 'br##"a "# } "##', 'cr#" " { "#', r'(r"\", "}")', 'r#"a"#'):
+            with self.subTest(raw=raw):
+                text = before.replace("    one", f"    let _ = {raw};\n    one")
+                self.assertEqual(self.rust(before, whole, text, lines), set())
+                found = self.rust(before, whole, text, lines, {"4": 0})
+                self.assertEqual(found, {(4, "lost coverage", "src/run.rs:3")})
+                self.assertEqual(self.undecided, [])
+
     def test_end_of_a_function_whose_last_lines_moved_out(self):
         before = "fn run() {\n    one();\n    two();\n}\n"
         text = "fn run() {\n    one();\n}\n\nfn rest() {\n    two();\n}\n"
