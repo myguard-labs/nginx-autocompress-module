@@ -53,7 +53,7 @@ use crate::filter::{OldVariable, answer, dictionary_hit, old_variable};
 use crate::offer::{List, Location, Rules, Store, WINDOW};
 use crate::{
     BLOCKS, Codings, DUPLICATE, Handler, MIN_BUFFER_SIZE, UNSET_LIST, arguments, current_conf,
-    directive, ngx_http_gzip_filter_module, refuse, setting,
+    directive, ngx_http_gzip_filter_module, refuse, setting, stores_like,
 };
 use values::{
     Buffers, Set, Tuning, ZSTD_BLOCKS, ZSTD_BUFFER, ZSTD_LEVEL, ZSTD_LEVELS, ZSTD_WINDOWS,
@@ -1373,7 +1373,7 @@ unsafe fn slot<T>(
 
 impl EnableSlot {
     /// # Safety
-    /// `module` must be a live copy of the named gzip, Brotli or Zstd filter module.
+    /// `module` must be a live copy of the named Brotli or Zstd filter module.
     unsafe fn find(module: &ngx_module_t, name: &str) -> Option<Self> {
         // SAFETY: see above. The matching descriptors store a flag at the given offset.
         unsafe {
@@ -1706,7 +1706,11 @@ unsafe fn take_names(cf: *mut ngx_conf_t) -> Option<()> {
             );
             return None;
         }
-        (*main).gzip_filter = EnableSlot::find(&*gzip, "gzip");
+        // Another module can have its handler in the entry: from its own preconfiguration, if
+        // that ran first, or from the configuration before a reload.
+        (*main).gzip_filter = slot(&*gzip, "gzip", |command| {
+            stores_like(cf, command, ngx_conf_set_flag_slot)
+        });
         if (*main).gzip_filter.is_none() {
             (*main).unsupported_filter = Some(GZIP_FILTER);
         }

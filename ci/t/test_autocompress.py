@@ -32,7 +32,7 @@ from harness import (
     wait_for,
     web_root,
 )
-from test_coexist import config_test
+from test_coexist import config_test, load_order
 from test_header import DEGRADATION, VERSION
 
 PAGE = b"".join(b"<p>line %d</p>\n" % n for n in range(400))
@@ -41,6 +41,10 @@ NOISE = random.Random(1).randbytes(100_000)
 # A client without gzip: nginx's function with its other rules always says no to this header.
 DEFLATE = {"Accept-Encoding": "deflate"}
 README = Path(__file__).resolve().parents[2] / "README.md"
+# Built by ci/tools/build-filter.sh replaced-value.
+REPLACED_VALUE_SO = str(
+    README.with_name(".build") / "replaced-value/ngx_http_replaced_value_filter_module.so"
+)
 VARIABLES = (
     "coding",
     "level",
@@ -782,9 +786,12 @@ class UpstreamHint(Case):
         "twice": [(NAME, "bypass"), (NAME, "bypass")],
         "both": [(NAME, "low-latency"), (NAME, "bypass")],
         "no-transform": [("Cache-Control", "no-transform"), (NAME, "bypass")],
+        "old-name": [(NAME + "-Old", "bypass")],
     }
     MALFORMED = ("other", "longer", "empty", "twice", "both")
     LONG = PAGE * 4
+    # A command of SSI that leaves nothing in the page: its filter passes an empty buffer on.
+    SET = b'<!--# set var="a" value="b" -->'
 
     def say(self, request):
         headers = [
@@ -807,7 +814,10 @@ class UpstreamHint(Case):
     def wait(self, request):
         """Sends a part of the body, and the end only when the client has seen some of it."""
         request.start(headers={"Transfer-Encoding": "chunked", **dict(self.SAYS["low"])})
-        request.chunk(self.LONG)
+        pieces = [self.LONG, self.SET] if request.argument == "set" else [self.LONG]
+        # In one write, so nginx passes the end of the page and the command on together, in
+        # two buffers.
+        request.wfile.write(b"".join(b"%x\r\n%b\r\n" % (len(p), p) for p in pieces))
         self.waited.append(self.seen.wait(10))
         request.chunk(b"")
 
@@ -855,6 +865,14 @@ class UpstreamHint(Case):
                 proxy_buffers 8 4k;
                 {up}/wait/;
             }}
+            location /ssi/ {{
+                {on}
+                ssi on;
+                gzip_http_version 1.0;
+                proxy_buffer_size 4k;
+                proxy_buffers 8 4k;
+                {up}/wait/;
+            }}
             """,
             outer=f"proxy_cache_path {cache}/cache keys_zone=pages:1m;",
         )
@@ -887,7 +905,26 @@ class UpstreamHint(Case):
         self.assertEqual(self.ask("/on/low"), cheapest)
 
     def test_low_latency_sends_what_it_has(self):
-        with connect(self.nginx.port, "/wait/", GZIP, version="1.0") as sock:
+        up = f"proxy_pass http://127.0.0.1:{self.upstream.port}/wait/;"
+        small = "proxy_buffer_size 4k; proxy_buffers 8 4k;"
+        http = f"""
+            autocompress on;
+            gzip_http_version 1.0;
+            location /wait/ {{ autocompress_upstream_hint on; {small} {up} }}
+            location /ssi/ {{ ssi on; autocompress_upstream_hint on; {small} {up} }}
+        """
+        release = Nginx(http, self.root, self.addCleanup)
+        for build, nginx in (("test-directive", self.nginx), ("release", release)):
+            # With buffering on, nginx keeps the end of the page in a buffer that is not full.
+            # The chunk after it, with the command, lets it go.
+            for path, enough in (("/wait/", 4096), ("/ssi/set", len(self.LONG))):
+                with self.subTest(build, path=path):
+                    self.seen.clear()
+                    self.waited.clear()
+                    self.sends_what_it_has(nginx, path, enough)
+
+    def sends_what_it_has(self, nginx, path, enough):
+        with connect(nginx.port, path, GZIP, version="1.0") as sock:
             head = b""
             while b"\r\n\r\n" not in head:
                 part = sock.recv(1)
@@ -895,7 +932,7 @@ class UpstreamHint(Case):
                 head += part
             self.assertNotIn(self.NAME.lower().encode(), head.lower())
             stream, plain = decoder("gzip"), b""
-            while len(plain) < 4096:
+            while len(plain) < enough:
                 part = sock.recv(65536)
                 self.assertTrue(part, "nothing before the end of the upstream")
                 plain += stream.decompress(part)
@@ -928,6 +965,52 @@ class UpstreamHint(Case):
         for path in ("/static/page.html", "/added/none", "/added/low", "/on/accel"):
             with self.subTest(path):
                 self.assertEqual(self.ask(path), ordinary)
+
+    def test_a_value_of_another_module(self):
+        """The upstream has sent the header, but another module has changed its value or name."""
+        up = f"proxy_pass http://127.0.0.1:{self.upstream.port}/say/;"
+        on = "autocompress_upstream_hint on;"
+        with load_order(REPLACED_VALUE_SO, MODULE_SO):
+            self.start(
+                f"""
+                autocompress on;
+                autocompress_test step=0;
+                location /on/ {{ {on} {up} }}
+                location /bypass/ {{ {on} replaced_value {self.NAME} bypass; {up} }}
+                location /low/ {{ {on} replaced_value {self.NAME} low-latency; {up} }}
+                location /off/ {{ replaced_value {self.NAME} bypass; {up} }}
+                location /short/ {{ {on} shortened_value {self.NAME} bypass; {up} }}
+                location /removed/ {{ {on} removed_value {self.NAME} low-latency; {up} }}
+                location /short-off/ {{ shortened_value {self.NAME} bypass; {up} }}
+                location /name/ {{ {on} shortened_name {self.NAME}-Old {self.NAME}; {up} }}
+                location /name-off/ {{ shortened_name {self.NAME}-Old {self.NAME}; {up} }}
+                """
+            )
+        ordinary = self.ask("/on/none")
+        self.assertEqual(ordinary["reason"], "-")
+        # With the filter loaded, the upstream's own value still counts.
+        self.assertEqual(self.ask("/on/bypass")["reason"], "upstream-hint")
+        self.assertNotEqual(self.ask("/on/low"), ordinary)
+        # The filter does replace the value.
+        self.assertEqual(self.ask("/off/low", hidden=False), ordinary)
+        self.assertEqual(self.response.headers[self.NAME.lower()], "bypass")
+        # Also if the new value reads the same as the upstream's.
+        for path in ("/bypass/low", "/bypass/other", "/bypass/bypass", "/low/bypass", "/low/low"):
+            with self.subTest(path):
+                self.assertEqual(self.ask(path), ordinary)
+        # A header that another module has taken out is no second one, and no hint itself.
+        self.assertEqual(self.ask("/removed/both")["reason"], "upstream-hint")
+        self.assertEqual(self.ask("/removed/low"), ordinary)
+        # A hint that is only the beginning of what the upstream has sent does not count.
+        for key in ("longer", "other"):
+            with self.subTest(shortened=key):
+                self.ask(f"/short-off/{key}", hidden=False)
+                self.assertEqual(self.response.headers[self.NAME.lower()], "bypass")
+                self.assertEqual(self.ask(f"/short/{key}"), ordinary)
+        # Nor does another header of the upstream whose name was cut off to that of the hint.
+        self.ask("/name-off/old-name", hidden=False)
+        self.assertEqual(self.response.headers[self.NAME.lower()], "bypass")
+        self.assertEqual(self.ask("/name/old-name"), ordinary)
 
     def test_malformed_and_doubled(self):
         ordinary = self.ask("/on/none")
@@ -986,9 +1069,12 @@ class UpstreamHint(Case):
 
     def test_early_hints(self):
         up = f"proxy_pass http://127.0.0.1:{self.upstream.port}/hints/;"
-        http = (
-            f"autocompress on; early_hints 1; location / {{ autocompress_upstream_hint on; {up} }}"
-        )
+        http = f"""
+            autocompress on;
+            early_hints 1;
+            location / {{ autocompress_upstream_hint on; {up} }}
+            location /off/ {{ {up} }}
+        """
         # Angie names the nginx that it is made from too.
         if int(re.search(rb"nginx version: nginx/1\.(\d+)\.", VERSION)[1]) < 29:
             self.skipTest("this server has no early_hints")
@@ -1003,6 +1089,11 @@ class UpstreamHint(Case):
         coding = page.headers.get("content-encoding")
         self.assertIsNotNone(coding)
         self.assertTrue(unpack(page.body, coding) == PAGE, "another body")
+        # Without the directive a 103 keeps the header.
+        response = fetch(nginx.port, "/off/", self.CLIENT)
+        early = response.raw.partition(b"\r\n\r\n")[0]
+        self.assertTrue(early.startswith(b"HTTP/1.1 103 "), early[:100])
+        self.assertIn(self.NAME.lower().encode() + b": bypass", early.lower())
 
     def test_the_report_names_the_hint(self):
         config = self.nginx.work / "nginx.conf"

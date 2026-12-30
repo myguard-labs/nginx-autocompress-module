@@ -797,6 +797,63 @@ unsafe extern "C" fn init_main_conf(cf: *mut ngx_conf_t, main: *mut c_void) -> *
 type Handler =
     unsafe extern "C" fn(*mut ngx_conf_t, *mut ngx_command_t, *mut c_void) -> *mut c_char;
 
+/// Whether an entry of the gzip module's table stores what nginx's handler `set` does.
+///
+/// Another module can put a handler of its own in the entry, which does something else first
+/// and then calls nginx's with the same entry. pagespeed does that for "gzip" and
+/// "gzip_types". The handler then no longer tells the type of the value, so all else must:
+///
+/// - the arguments and what the handler gets as `post` are those of nginx's directive;
+/// - no other directive of the module has its value in the same place;
+/// - a new configuration has there what this type of value starts with: -1 for a flag, and
+///   no list for the types.
+///
+/// This is for these two types only, any other handler must be nginx's own. It cannot see
+/// what the other handler does: one that stores something else than the entry says is taken
+/// for a good one. Nor can it tell an empty list from another field that is zero at first.
+///
+/// # Safety
+/// `cf` must be live and `command` an entry of the gzip module.
+unsafe fn stores_like(cf: *mut ngx_conf_t, command: &ngx_command_t, set: Handler) -> bool {
+    let Some(handler) = command.set else {
+        return false;
+    };
+    if ptr::fn_addr_eq(handler, set) {
+        return true;
+    }
+    let (arguments, post, unset) = if ptr::fn_addr_eq(set, ngx_conf_set_flag_slot as Handler) {
+        (NGX_CONF_FLAG, ptr::null_mut(), NGX_CONF_UNSET)
+    } else if ptr::fn_addr_eq(set, ngx_http_types_slot as Handler) {
+        let types = &raw mut ngx_http_html_default_types;
+        (NGX_CONF_1MORE, types.cast::<c_void>(), 0)
+    } else {
+        return false;
+    };
+    // The low half has the arguments, the other one the places where the directive can be.
+    if command.type_ as u16 != arguments as u16 || command.post != post {
+        return false;
+    }
+    // SAFETY: see above. The gzip module makes its configuration from the pool only, here
+    // the one that nginx frees when it has read its files. The place of the value is in it.
+    unsafe {
+        let gzip = &raw const ngx_http_gzip_filter_module;
+        let module = &*gzip;
+        let shared = legacy::commands(module).any(|other| {
+            !ptr::eq(other, command)
+                && other.conf == command.conf
+                && other.offset.abs_diff(command.offset) < size_of::<ngx_flag_t>()
+        });
+        let context: *const ngx_http_module_t = module.ctx.cast();
+        let Some(create) = (*context).create_loc_conf.filter(|_| !shared) else {
+            return false;
+        };
+        let mut scratch = cf.read();
+        scratch.pool = scratch.temp_pool;
+        let new = create(&mut scratch);
+        !new.is_null() && new.byte_add(command.offset).cast::<ngx_flag_t>().read() == unset
+    }
+}
+
 /// Reads a setting from a configuration of the gzip module. Its directive table
 /// is public and tells where nginx's handler `set` stores the value. If that has
 /// no such directive, logs an error and returns `None`.
@@ -816,7 +873,7 @@ unsafe fn setting<T>(
         if let Some(command) = legacy::commands(&*module).find(|command| {
             command.name.as_bytes() == name.as_bytes()
                 && command.conf == NGX_HTTP_LOC_CONF_OFFSET
-                && command.set.is_some_and(|f| ptr::fn_addr_eq(f, set))
+                && stores_like(cf, command, set)
         }) {
             return Some(gzip.byte_add(command.offset).cast::<T>().read());
         }

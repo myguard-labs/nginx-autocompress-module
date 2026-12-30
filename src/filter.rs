@@ -212,23 +212,6 @@ const REASONS: [&str; Reason::Memory as usize] = [
     "memory",
 ];
 
-/// Every response comes through here, so these are only the tests for a location where the
-/// module is off and leaves all headers alone.
-unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
-    // SAFETY: r is live, see the module comment. Nothing here can panic.
-    unsafe {
-        let hint = if (*loc_conf(r)).reads_hint() {
-            take_hint(r)
-        } else {
-            Hint::None
-        };
-        if !enabled(r) {
-            return next_header(r).unwrap_or(ERROR);
-        }
-        filter_header(r, hint)
-    }
-}
-
 /// Takes the header with a hint out of the response, however often and from wherever it is
 /// there, and returns the hint if it counts. It does for the upstream of this location, which
 /// the directive says is trusted: nginx copies each header line of an upstream, or of its
@@ -268,6 +251,23 @@ unsafe extern "C" fn early_hints_filter(r: *mut ngx_http_request_t) -> ngx_int_t
             take_hint(r);
         }
         NEXT_EARLY.map_or(ERROR, |next| next(r))
+    }
+}
+
+/// Every response comes through here, so these are only the tests for a location where the
+/// module is off and leaves all headers alone.
+unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
+    // SAFETY: r is live, see the module comment. Nothing here can panic.
+    unsafe {
+        let hint = if (*loc_conf(r)).reads_hint() {
+            take_hint(r)
+        } else {
+            Hint::None
+        };
+        if !enabled(r) {
+            return next_header(r).unwrap_or(ERROR);
+        }
+        filter_header(r, hint)
     }
 }
 
@@ -2142,7 +2142,11 @@ impl Ctx {
                 let b = pop((*r).pool, &mut self.input);
                 if (*b).last_buf() != 0 {
                     self.op = Op::End;
-                } else if (*b).flush() != 0 {
+                } else if (*b).flush() != 0
+                    // Nothing else is here now, and the end does not follow at once. The
+                    // buffer can be empty: that of a filter such as SSI after some data.
+                    || (self.early && self.input.is_null() && autocompress_upstream_ended(r) == 0)
+                {
                     if self.compressor.is_none() && unread(&*b) == 0 {
                         // Nothing is compressed yet: only the header must go out.
                         // A body that comes in pieces keeps its level.
@@ -2150,13 +2154,6 @@ impl Ctx {
                         self.queue(r, flush_buf(r)?)?;
                         continue;
                     }
-                    self.op = Op::Flush;
-                } else if self.early
-                    && self.input.is_null()
-                    && unread(&*b) != 0
-                    && autocompress_upstream_ended(r) == 0
-                {
-                    // Nothing else is here now, and the end does not follow at once.
                     self.op = Op::Flush;
                 }
                 if unread(&*b) != 0 {

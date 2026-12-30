@@ -42,6 +42,11 @@ A pull request starts `.github/workflows/ci.yml`, which calls these:
 - Security Scanners: Semgrep, flawfinder and cppcheck over the source; cargo-deny
   over the dependencies.
 
+For pull requests that change only Markdown files or `CHANGES`, lint and
+security scans run on GitHub-hosted runners. The self-hosted coverage and
+mainline jobs skip those changes. Mixed changes and manual runs keep their
+usual checks.
+
 CI Deep (`ci-deep.yml`) runs monthly and on demand. It starts full Build&Test on
 mainline, including Clippy, the oldest supported Rust, memory tests, optional-codec
 body tests, extra builds and cache-turbo. CI Deep also builds and runs the full

@@ -374,6 +374,44 @@ fn a_damaged_body_is_an_error_where_it_is_for_the_reference() {
     );
 }
 
+/// Fails if a step asks for more room while it has some left. src/decompress.rs relies on that,
+/// whatever the body is: a step that does nothing and wants to be called again would keep a
+/// worker of nginx busy for ever. `unpack_with()` looks at each step.
+#[test]
+fn only_a_full_buffer_asks_for_more_room() {
+    // Longer than the window. The words are in Brotli's dictionary, and one of those can go past
+    // the end of the window, which the rest of a body cannot.
+    let words = b"The international government information about their different development. ";
+    let plain: Vec<u8> = text(3000)
+        .chunks(60)
+        .flat_map(|line| [line, words])
+        .flatten()
+        .copied()
+        .collect();
+    let mut errors = 0;
+    for &format in FORMATS {
+        for level in [5, 11] {
+            let mut packed = pack(format, level, 10, &plain);
+            for room in [1, 100] {
+                let (got, end) = unpack(format, packed.chunks(1), room);
+                assert!(got == plain, "{format:?}, level {level}, room {room}");
+                assert_eq!(end, Ok(()), "{format:?}, level {level}, room {room}");
+            }
+            for place in 0..packed.len() {
+                for flip in [1, 255] {
+                    packed[place] ^= flip;
+                    for (piece, room) in [(1, 100), (packed.len(), 100), (packed.len(), 3)] {
+                        let (_, end) = unpack(format, packed.chunks(piece), room);
+                        errors += usize::from(end.is_err());
+                    }
+                    packed[place] ^= flip;
+                }
+            }
+        }
+    }
+    assert!(errors > 1000, "{errors} errors");
+}
+
 /// One call of the library itself for a whole body. None if that refuses it.
 fn reference(format: Format, packed: &[u8]) -> Option<Vec<u8>> {
     // No flip makes more of these small bodies.
