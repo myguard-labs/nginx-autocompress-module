@@ -592,13 +592,11 @@ case_ 2 "a failing git diff --cached is exit 2, not clean" \
     env LINT_MODE=staged "PATH=$names/bin:$PATH" ci/linter/lint-sh.sh
 
 # The checks that bump-pr.sh wants to be required are the jobs that ci.yml runs. A
-# renamed job would leave its old name required, and no pull request could merge. Any
-# other job is a helper: it passes only if a required job needs it, runs whatever its
-# result, and fails when that is not success.
+# renamed job would leave its old name required, and no pull request could merge.
 # required_ <tree>
 required_() {
     WORKFLOW_POLICY_ROOT="$1" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
-import json, re, sys
+import json, sys
 
 sys.path.insert(0, "ci/linter")
 import workflow_policy as policy
@@ -607,50 +605,15 @@ with open("ci/tools/required-checks.json") as f:
     rules = json.load(f)["rules"]
 wanted = {c["context"] for r in rules for c in r["parameters"]["required_status_checks"]}
 
-
-def gates(required, key, helper):
-    """The required job fails unless the helper job "key" succeeded."""
-    needs = required.get("needs", [])
-    if key not in ([needs] if isinstance(needs, str) else needs):
-        return False
-    if required.get("if") != "${{ always() && !inputs.docs_only }}":
-        return False
-    if "continue-on-error" in required or "continue-on-error" in helper:
-        return False
-    for step in required.get("steps", []):
-        test = re.fullmatch(r'test "\$(\w+)" = success', str(step.get("run", "")).strip())
-        if not test or "continue-on-error" in step:
-            continue
-        if step.get("env", {}).get(test[1]) != "${{ needs.%s.result }}" % key:
-            continue
-        # A condition on the step has to be the one on which the helper runs.
-        if "if" not in step:
-            return True
-        flag = re.fullmatch(r"env\.(\w+) == 'true'", step["if"])
-        if flag and "if" in helper and required.get("env", {}).get(flag[1]) == helper["if"]:
-            return True
-    return False
-
-
 ran = set()
 for _, call in policy.jobs(policy.load(policy.WORKFLOWS / "ci.yml")):
     member = policy.load(policy.WORKFLOWS / call["uses"].rpartition("/")[2])
-    named = [
-        (
-            key,
-            job,
-            {
-                f"{call['name']} / "
-                + job["name"].replace("${{ matrix.nginx }}", str(leg.get("nginx", "")))
-                for leg in policy._legs(job)
-            },
-        )
-        for key, job in policy.jobs(member)
-    ]
-    required = [job for _, job, names in named if names <= wanted]
-    for key, job, names in named:
-        if names <= wanted or not any(gates(other, key, job) for other in required):
-            ran |= names
+    ran |= {
+        f"{call['name']} / "
+        + job["name"].replace("${{ matrix.nginx }}", str(leg.get("nginx", "")))
+        for _, job in policy.jobs(member)
+        for leg in policy._legs(job)
+    }
 for name in sorted(ran ^ wanted):
     print("only", "in ci.yml:" if name in ran else "in required-checks.json:", name)
 sys.exit(ran != wanted)
@@ -692,22 +655,6 @@ jobs:
     runs-on: ubuntu-latest
     steps: [{run: 'true'}]
 "
-helper="only in ci.yml: Build&Test / Coverage"
-gate_ "$helper" "a helper that is not needed" build-test.yml "needs: [coverage]" "needs: []"
-gate_ "$helper" "a required job that a failed helper skips" build-test.yml \
-    'if: ${{ always() && !inputs.docs_only }}' 'if: ${{ !cancelled() && !inputs.docs_only }}'
-gate_ "$helper" "a required job that does not test the result" build-test.yml \
-    'run: test "$RESULT" = success' 'run: echo "$RESULT"'
-gate_ "$helper" "a required job that tests another result" build-test.yml \
-    'RESULT: ${{ needs.coverage.result }}' 'RESULT: success'
-gate_ "$helper" "a result that is tested on another condition" build-test.yml \
-    'COMPARE: ${{ inputs.quick &&' 'COMPARE: ${{ !inputs.quick &&'
-gate_ "$helper" "a result that may be ignored" build-test.yml \
-    'run: test "$RESULT" = success' 'run: test "$RESULT" = success
-        continue-on-error: true'
-gate_ "$helper" "a helper that may fail" build-test.yml \
-    'name: Coverage (${{ matrix.side }})' 'name: Coverage (${{ matrix.side }})
-    continue-on-error: true'
 
 # bump-pr.sh, in a repository of its own with a stub for GitHub, which makes the commit
 # from what it is sent and refuses auto-merge as GitHub does. That GitHub waits for a
@@ -870,7 +817,28 @@ deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a workflow that is no longe
 deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete without a job" \
     "sed -i 's/coverage, ci]/coverage]/' .github/workflows/ci-deep.yml"
 deep_ 1 "job complete of ci-deep.yml does not need compatibility" "the release gate omits compatibility" \
-    "sed -i '/coverage, ci]/s/build-test, compatibility/build-test/' .github/workflows/ci-deep.yml"
+    "sed -i '/^  complete:$/,\$s/build-test, compatibility/build-test/' .github/workflows/ci-deep.yml"
+deep_ 1 "stage coverage is not run on angie" "a server without coverage" \
+    "sed -i 's/nginx: \[mainline, stable, oldest, angie\]/nginx: [mainline, stable, oldest]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job ci of ci-deep.yml does not need coverage-base" "a run of CI beside a coverage job" \
+    "sed -i 's/coverage-base, coverage]\$/coverage]/' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-base without needing coverage-base" "a comparison before the base report" \
+    "sed -i 's/needs: \[coverage-server, coverage-base\]/needs: [coverage-server]/' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-server-* without needing coverage-server" "a union before the server reports" \
+    "sed -i 's/needs: \[coverage-server, coverage-base\]/needs: [coverage-base]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job coverage-base of ci-deep.yml does not have the condition" "a base that a run of one part leaves out" \
+    "sed -i \"/^    name: Base coverage\$/,/runs-on/s/ || inputs.part == 'coverage'//\" .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-base, which no job uploads" "a base report under another name" \
+    "sed -i '/^    name: Base coverage$/,/^    name: Coverage report$/s/^          name: coverage-base$/          name: coverage-other/' .github/workflows/ci-deep.yml"
+deep_ 1 "job coverage-base of ci-deep.yml can leave out coverage-base" "a download without the condition of the upload" \
+    "sed -i '/^    name: Coverage report$/,/^          name: coverage-base$/{/^        if: /d}' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-serve[r]-mainline, which no job uploads" "a name that is written as a pattern" \
+    "sed -i 's/pattern: coverage-server-\*/name: coverage-serve[r]-mainline/' .github/workflows/ci-deep.yml"
+deep_ 1 "job ci of ci-deep.yml does not need coverage-server" "a single need without a list" \
+    "sed -i '/^  ci:$/,/^    if: /{s/needs: .*/needs: coverage-base/;/^ *comparison/d}' .github/workflows/ci-deep.yml"
+case_ 9 "ci-deep: a single need without a list is not reported" \
+    says_ "job ci of ci-deep.yml does not need coverage-base" \
+    env "WORKFLOW_POLICY_ROOT=$badroot/deep" python3 ci/linter/workflow_policy.py deep
 deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
     "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
 
@@ -937,6 +905,39 @@ for profile in quick full; do
 done
 case_ 2 "test profiles: unknown selection fails" says_ "TEST_PROFILE must be full or quick" \
     env "PATH=$profiles/bin:$PATH" TEST_PROFILE=typo "$profiles/ci/run.sh" test
+
+# check-symbols.sh with a stub for nm, which has the names of a module: the three tables for
+# nginx, zlib-ng, both compressors, and those in STUB_NAMES.
+symbols="$badroot/symbols"
+mkdir "$symbols"
+: > "$symbols/module.so"
+cat > "$symbols/nm" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    "-D --defined-only "*) names="ngx_modules ngx_module_names ngx_module_order" ;;
+    "-D --undefined-only "*) names=malloc ;;
+    "--defined-only "*)
+        names="zng_deflateInit2 ZSTD_compressStream2 BrotliEncoderCompressStream $STUB_NAMES" ;;
+    *) echo "stub: unexpected call" >&2; exit 1 ;;
+esac
+printf '0000000000001000 t %s\n' $names
+STUB
+chmod +x "$symbols/nm"
+# symbols_ <exit> <output text> <description> <names>
+symbols_() {
+    case_ "$1" "check-symbols: $3" says_ "$2" env -u RUSTFLAGS CFLAGS= "PATH=$symbols:$PATH" \
+        "STUB_NAMES=$4" ci/tools/check-symbols.sh "$symbols/module.so"
+}
+symbols_ 0 "symbol check: ok" "decoders that the optimiser put into their caller" \
+    "LL_defaultDTable kCmdLut"
+symbols_ 0 "symbol check: ok" "tables that the optimiser gave a suffix" \
+    "LL_defaultDTable.lto_priv.0 kCmdLut.llvm.123"
+symbols_ 1 "zstd, by its table LL_defaultDTable" "a module without the decoder of zstd" \
+    "kCmdLut ZSTD_freeDCtx"
+symbols_ 1 "Brotli, by its table kCmdLut" "a module without the decoder of Brotli" \
+    "LL_defaultDTable BrotliDecoderDestroyInstance"
+symbols_ 1 "ZSTDv07_decompressContinue" "a decoder for an old format" \
+    "LL_defaultDTable kCmdLut ZSTDv07_decompressContinue"
 
 # dispatch-run.sh with a stub for GitHub. It logs its arguments.
 run="$badroot/run"

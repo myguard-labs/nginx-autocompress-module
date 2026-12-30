@@ -15,6 +15,7 @@ Without a name every check runs; lint-workflows.sh does that. Exit: 0 clean, 1 f
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import pathlib
 import re
@@ -46,10 +47,12 @@ class PolicyError(Exception):
 
 # The one approved runner selector. With the repo variable POOL set, jobs run on the
 # self-hosted runners, else on GitHub's. The value of POOL cannot be checked here.
-# Fork trust is GitHub's approval policy for all external contributors, which does not
-# gate pull_request_target: that runs the base repo's secrets against the fork's code,
-# on the pool too, so the ban in check_runners() is the only guard.
-APPROVED_SELECTOR = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+# A pull request from a fork gets a hosted runner, as long as it leaves the workflows
+# alone: GitHub runs its copy of them. So the approval setting for fork pull requests
+# must be "all external contributors". That setting does not gate pull_request_target,
+# which runs the fork's code with the secrets of this repository, so the ban in
+# check_runners() is the only guard there.
+APPROVED_SELECTOR = "${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '[\"ubuntu-latest\"]') }}"
 
 HOSTED = re.compile(r"ubuntu-(?:latest|[0-9]+\.[0-9]+)")
 
@@ -378,7 +381,7 @@ def check_cadence() -> int:
 # deep
 
 # Stages whose result depends on the server, so each must run on every one.
-PER_SERVER = {"build", "test", "valgrind", "asan"}
+PER_SERVER = {"build", "test", "valgrind", "asan", "coverage"}
 # Only a command at the start of a line: text in an echo does not run a stage.
 RUN_STAGES_RE = re.compile(r"(?m)^[ \t]*(?:\./)?ci/run\.sh((?:[ \t]+[\w$-]+)*)")
 DISPATCH_RE = re.compile(r"ci/tools/dispatch-run\.sh[ \t]+([\w.-]+\.ya?ml)")
@@ -404,27 +407,106 @@ def _legs(node: dict) -> list[dict]:
     return legs
 
 
+def _expand(value, leg: dict) -> str:
+    """The text with the matrix values of one run of a job."""
+    return re.sub(
+        r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}",
+        lambda m: str(leg.get(m.group(1), "")),
+        str(value),
+    )
+
+
 def _runs(node: dict):
     """(server, run text) of every step of every run of a job, comments removed."""
     for leg in _legs(node):
-
-        def expand(value, leg=leg):
-            return re.sub(
-                r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}",
-                lambda m: str(leg.get(m.group(1), "")),
-                str(value),
-            )
-
         for step in node.get("steps") or []:
             if not isinstance(step, dict) or not isinstance(step.get("run"), str):
                 continue
             # The step's environment wins over that of its job.
             env = {**(node.get("env") or {}), **(step.get("env") or {})}
-            env = {k: expand(v) for k, v in env.items()}
-            run = re.sub(r"(?m)(^|[ \t])#.*", "", expand(step["run"]))
+            env = {k: _expand(v, leg) for k, v in env.items()}
+            run = re.sub(r"(?m)(^|[ \t])#.*", "", _expand(step["run"], leg))
             for key, value in env.items():
                 run = re.sub(rf"\$(?:{key}\b|\{{{key}\}})", lambda _, v=value: v, run)
             yield env.get("NGINX", "mainline"), run
+
+
+def _needs(node: dict) -> list[str]:
+    """The jobs that a job waits for. A single one may be written without a list."""
+    needs = node.get("needs") or []
+    return [needs] if isinstance(needs, str) else needs
+
+
+def _artifacts(node: dict, action: str):
+    """(name, pattern, condition) of every upload or download step of every run of a job."""
+    for leg in _legs(node):
+        for step in node.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            if not str(step.get("uses", "")).startswith(f"actions/{action}-artifact@"):
+                continue
+            inputs = step.get("with") or {}
+            name, pattern = (_expand(inputs.get(key) or "", leg) for key in ("name", "pattern"))
+            yield name, pattern, step.get("if")
+
+
+# Values that differ between jobs: a condition that reads one can have the same text in
+# two jobs and still not be the same condition.
+JOB_VALUE_RE = re.compile(r"\b(?:env|job|matrix|needs|runner|steps|strategy)\s*[.\[]")
+
+
+def _same(one, other) -> bool:
+    """Whether two conditions, of jobs or of steps, surely give the same result."""
+    return one == other and not JOB_VALUE_RE.search(str(one))
+
+
+def _handover(deep: dict[str, dict]) -> list[str]:
+    """A job that takes an artifact waits for the jobs that make it, and they make it then.
+
+    A step that fails is not looked at: then the run is red with or without the artifact.
+    """
+    # The conditions of the steps that upload each artifact of each job.
+    made: dict[str, dict[str, set]] = {}
+    for job, node in deep.items():
+        made[job] = {}
+        for name, _, condition in _artifacts(node, "upload"):
+            made[job].setdefault(name, set()).add(condition)
+    errors: list[str] = []
+    for job, node in deep.items():
+        for name, pattern, condition in dict.fromkeys(_artifacts(node, "download")):
+            # The action takes a name as it is, and reads a pattern only without a name.
+            wanted = name or pattern
+            if not wanted:
+                errors.append(f"job {job} of ci-deep.yml downloads every artifact: name it")
+                continue
+            makers = {
+                maker: [
+                    n for n in names if (n == name if name else fnmatch.fnmatchcase(n, pattern))
+                ]
+                for maker, names in made.items()
+            }
+            if not any(makers.values()):
+                errors.append(f"job {job} of ci-deep.yml downloads {wanted}, which no job uploads")
+            for maker, found in makers.items():
+                if not found:
+                    continue
+                if maker not in _needs(node):
+                    errors.append(
+                        f"job {job} of ci-deep.yml downloads {wanted} without needing {maker}"
+                    )
+                elif not _same(deep[maker].get("if"), node.get("if")):
+                    errors.append(
+                        f"job {maker} of ci-deep.yml does not have the condition of job {job}, "
+                        f"which downloads {wanted}"
+                    )
+                errors += [
+                    f"job {maker} of ci-deep.yml can leave out {artifact}, "
+                    f"which job {job} downloads"
+                    for artifact in found
+                    # An upload without a condition is there for every download.
+                    if not any(c is None or _same(c, condition) for c in made[maker][artifact])
+                ]
+    return errors
 
 
 def _load_deep(path: pathlib.Path) -> dict:
@@ -488,11 +570,17 @@ def check_deep() -> int:
         errors.append("ci.yml is not started by CI Deep")
 
     # The job that says a run was complete must wait for every other job.
-    needs = (deep.get("complete") or {}).get("needs") or []
+    needs = _needs(deep.get("complete") or {})
     for job in sorted(set(deep) - {"complete"} - set(needs)):
         errors.append(f"job complete of ci-deep.yml does not need {job}")
     if "complete" not in deep:
         errors.append("ci-deep.yml has no job complete")
+
+    # CI runs last and alone, so it waits for every other job.
+    needs = _needs(deep.get("ci") or {})
+    for job in sorted(set(deep) - {"complete", "ci"} - set(needs)):
+        errors.append(f"job ci of ci-deep.yml does not need {job}")
+    errors += _handover(deep)
 
     return report(
         "ci-deep",

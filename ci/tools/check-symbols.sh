@@ -55,9 +55,12 @@ native="$(scan -x 'zng_deflateInit2' <<<"$all")"
 compat="$(scan -E '^(deflate|inflate)(Init2?_?|End|Reset)?$' <<<"$all")"
 [ -z "$compat" ] || fail "zlib-compatible names linked in (zlib-ng-compat?)" "$compat"
 
-for decoder in ZSTD_decompressStream BrotliDecoderDecompressStream; do
-    match="$(scan -x "$decoder" <<<"$all")"
-    [ -n "$match" ] || fail "missing decoder" "$decoder"
+# Not by their functions: each has one caller, and clang's link-time optimisation can put them
+# into that one, so that no ZSTD_decompressStream is left. Code that reads a table at run time
+# needs the table, so its name stays. The optimiser can add a suffix to it.
+for decoder in zstd:LL_defaultDTable Brotli:kCmdLut; do
+    match="$(scan -E "^${decoder#*:}(\.|\$)" <<<"$all")"
+    [ -n "$match" ] || fail "missing decoder" "${decoder%:*}, by its table ${decoder#*:}"
 done
 old="$(scan -E '^(ZSTDv0|HUFv0|FSEv0|ZBUFFv0|ZSTD_.*[Ll]egacy)' <<<"$all")"
 [ -z "$old" ] || fail "decoders for old formats of libzstd are linked in" "$old"

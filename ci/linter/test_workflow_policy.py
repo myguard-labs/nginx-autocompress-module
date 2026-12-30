@@ -42,7 +42,7 @@ def badge(name, target=None):
 
 
 SELF_HOSTED = "[self-hosted, builder02]"
-POOL = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+POOL = "${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '[\"ubuntu-latest\"]') }}"
 SCHEDULE = "{schedule: [{cron: '0 4 * * 1'}]}"
 MEMBER = workflow("{workflow_call: {}}")
 
@@ -96,6 +96,14 @@ class Runners(Case):
         jobs = job() + job("b", "ubuntu-24.04") + job("c", POOL) + call("d", "m.yml")
         files = {"ci.yml": workflow("{pull_request: }", jobs)}
         self.clean("runners", files, "every runs-on is hosted or the vars.POOL selector")
+
+    def test_pool_without_the_fork_condition(self):
+        runner = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+        self.findings(
+            "runners",
+            {"x.yml": workflow("{pull_request: }", job("evil", runner))},
+            "x.yml:evil has runs-on",
+        )
 
     def test_every_spelling_of_on_reaches_the_pool(self):
         for on in (
@@ -461,7 +469,9 @@ class Deep(Case):
             "build.yml": workflow(
                 "{workflow_call: , workflow_dispatch: }", job(run="ci/run.sh build")
             ),
-            "ci-deep.yml": workflow(SCHEDULE, start("ci") + start("build") + needs),
+            "ci-deep.yml": workflow(
+                SCHEDULE, start("ci") + "    needs: [build]\n" + start("build") + needs
+            ),
         }
         for name, (old, new) in change.items():
             name = {"run": "ci/run.sh", "env": "ci/tools/env.sh"}.get(name, f"{name}.yml")
@@ -502,6 +512,136 @@ class Deep(Case):
                 )
             ),
             "starts gone.yml, which cannot be started",
+            "job ci of ci-deep.yml does not need gone",
+        )
+
+    def handover(
+        self, needs="[build, make]", uploads="part-${{ matrix.n }}", takes=None, gate="", **steps
+    ):
+        """CI Deep with a job that uploads an artifact per matrix leg, and one that takes them.
+
+        steps has the conditions of the two steps, by the names upload and download.
+        """
+        takes = takes or "pattern: part-*"
+        given = {name: f"        if: {value}\n" for name, value in steps.items()}
+        extra = (
+            "  make:\n    runs-on: ubuntu-latest\n    if: always()\n"
+            "    strategy:\n      matrix:\n        n: [a, b]\n"
+            "    steps:\n      - uses: actions/upload-artifact@v1\n"
+            f"{given.get('upload', '')}        with:\n          name: {uploads}\n"
+            f"  take:\n    runs-on: ubuntu-latest\n    if: always(){gate}\n    needs: {needs}\n"
+            "    steps:\n      - uses: actions/download-artifact@v1\n"
+            f"{given.get('download', '')}        with:\n          {takes}\n"
+        )
+        tree = self.tree()
+        deep = tree["ci-deep.yml"].replace("needs: [build]", "needs: [build, make, take]")
+        deep = deep.replace("needs: [ci, build]", "needs: [ci, build, make, take]")
+        tree["ci-deep.yml"] = deep + extra
+        return tree
+
+    def test_artifact_handover(self):
+        self.clean("deep", self.handover(), "CI Deep has 1 stages")
+        self.clean("deep", self.handover(takes="name: part-b"), "CI Deep has 1 stages")
+
+    def test_artifact_taken_without_need(self):
+        self.findings(
+            "deep",
+            self.handover(needs="[build]"),
+            "job take of ci-deep.yml downloads part-* without needing make",
+        )
+
+    def test_artifact_maker_with_another_condition(self):
+        self.findings(
+            "deep",
+            self.handover(gate=" && false"),
+            "job make of ci-deep.yml does not have the condition of job take",
+        )
+        # The same text, but each job has its own list of needs.
+        tree = self.handover()
+        deep = tree["ci-deep.yml"]
+        self.assertEqual(deep.count("    if: always()\n"), 2)
+        tree["ci-deep.yml"] = deep.replace("if: always()", "if: needs.build.result != 'success'")
+        self.findings(
+            "deep", tree, "job make of ci-deep.yml does not have the condition of job take"
+        )
+
+    def test_artifact_step_that_can_be_skipped(self):
+        for steps in (
+            {"upload": "github.ref_name != 'x'"},
+            {"upload": "github.ref_name != 'x'", "download": "always()"},
+            # The same text, but each job has its own matrix.
+            {"upload": "matrix.n == 'a'", "download": "matrix.n == 'a'"},
+        ):
+            with self.subTest(steps=steps):
+                self.findings(
+                    "deep",
+                    self.handover(**steps),
+                    "job make of ci-deep.yml can leave out part-a, which job take downloads",
+                    "job make of ci-deep.yml can leave out part-b, which job take downloads",
+                )
+
+    def test_artifact_steps_that_run_together(self):
+        for steps in (
+            {"download": "github.ref_name != 'x'"},
+            {"upload": "github.ref_name != 'x'", "download": "github.ref_name != 'x'"},
+        ):
+            with self.subTest(steps=steps):
+                self.clean("deep", self.handover(**steps), "CI Deep has 1 stages")
+
+    def test_artifact_name_is_not_a_pattern(self):
+        self.findings(
+            "deep",
+            self.handover(uploads="reporta", takes="name: report[a]"),
+            "job take of ci-deep.yml downloads report[a], which no job uploads",
+        )
+        for takes in ("name: report[a]", "pattern: report*"):
+            with self.subTest(takes=takes):
+                self.clean(
+                    "deep", self.handover(uploads="report[a]", takes=takes), "CI Deep has 1 stages"
+                )
+
+    def test_single_need_without_a_list(self):
+        self.clean(
+            "deep", self.tree(ci_deep=("needs: [build]", "needs: build")), "CI Deep has 1 stages"
+        )
+        self.findings(
+            "deep",
+            self.tree(ci_deep=("needs: [ci, build]", "needs: build")),
+            "job complete of ci-deep.yml does not need ci",
+        )
+
+    def test_artifact_nobody_uploads(self):
+        self.findings(
+            "deep",
+            self.handover(takes="name: part-c"),
+            "job take of ci-deep.yml downloads part-c, which no job uploads",
+        )
+
+    def test_artifact_without_a_name(self):
+        self.findings(
+            "deep",
+            self.handover(takes="path: out"),
+            "job take of ci-deep.yml downloads every artifact: name it",
+        )
+
+    def test_ci_not_last(self):
+        self.findings(
+            "deep",
+            self.tree(ci_deep=("needs: [build]", "needs: []")),
+            "job ci of ci-deep.yml does not need build",
+        )
+
+    def test_coverage_on_every_server(self):
+        tree = self.tree(
+            run=("stage_build", "stage_coverage() {\n    true\n}\nstage_build"),
+            env=("NGINX_RELEASE=1 ;;", "NGINX_RELEASE=1 ;;\n    stable) NGINX_RELEASE=2 ;;"),
+            build=("ci/run.sh build", "ci/run.sh build coverage"),
+        )
+        self.findings(
+            "deep",
+            tree,
+            "stage build is not run on stable in CI Deep",
+            "stage coverage is not run on stable in CI Deep",
         )
 
     def test_stage_not_run(self):
@@ -550,7 +690,8 @@ class Deep(Case):
             self.tree(ci_deep=("  complete:\n    needs: [ci, build]", "  complete-not:")),
             "does not need ci",
             "does not need build",
-            "does not need complete-not",
+            "job complete of ci-deep.yml does not need complete-not",
+            "job ci of ci-deep.yml does not need complete-not",
             "ci-deep.yml has no job complete",
         )
 
@@ -784,19 +925,13 @@ class DocsOnly(unittest.TestCase):
         self.assertEqual(result.stdout, "")
 
 
-class CoverageGate(unittest.TestCase):
-    """The coverage verdict is in a required job that a failed prerequisite cannot skip."""
+class BuildGate(unittest.TestCase):
+    """What a pull request may skip, and that CI Deep compares the coverage."""
 
     def setUp(self):
         self.workflows = SCRIPT.parents[2] / ".github/workflows"
         self.build = yaml.safe_load((self.workflows / "build-test.yml").read_text())
         self.jobs = self.build["jobs"]
-        self.steps = self.jobs["test"]["steps"]
-
-    def step(self, text):
-        found = [step for step in self.steps if text in step.get("run", "")]
-        self.assertEqual(len(found), 1, text)
-        return found[0]
 
     def test_only_a_positive_pr_classification_skips_the_build(self):
         lint = yaml.safe_load((self.workflows / "lint.yml").read_text())
@@ -830,61 +965,45 @@ class CoverageGate(unittest.TestCase):
         for name in ("quick", "docs_only"):
             self.assertEqual(inputs[name], {"type": "boolean", "default": False})
 
-    def test_mainline_runs_and_fails_without_the_coverage(self):
-        mainline = self.jobs["test"]
-        self.assertEqual(mainline["name"], "Build and test (mainline)")
-        self.assertEqual(mainline["needs"], ["coverage"])
-        self.assertEqual(mainline["if"], "${{ always() && !inputs.docs_only }}")
-        cancelled = self.steps[0]
-        self.assertEqual(cancelled["if"], "needs.coverage.result == 'cancelled'")
-        self.assertEqual(cancelled["run"], "exit 1")
-        collected = self.step('test "$RESULT" = success')
-        self.assertEqual(collected["env"]["RESULT"], "${{ needs.coverage.result }}")
-        compare = self.step("coverage_compare.py compare")
-        self.assertEqual(compare["shell"], "bash")  # pipefail, for the tee
-        for step in (collected, compare):
-            self.assertEqual(step["if"], "env.COMPARE == 'true'")
-            self.assertNotIn("continue-on-error", step)
-
-    def test_compare_reads_the_base_that_was_measured(self):
-        steps = self.jobs["coverage"]["steps"]
-        (record,) = [step for step in steps if "base-commit.txt" in step.get("run", "")]
-        self.assertEqual(record["if"], "matrix.side == 'base'")
-        (upload,) = [step for step in steps if "upload-artifact" in step.get("uses", "")]
-        self.assertIn("target/coverage/mainline/*.txt", upload["with"]["path"])
-        compare = self.step("coverage_compare.py compare")
-        self.assertIn('--base-sha "$(cat target/compare/base/base-commit.txt)"', compare["run"])
-
-    def test_compare_and_collection_have_the_same_condition(self):
-        condition = self.jobs["coverage"]["if"]
-        self.assertEqual(self.jobs["test"]["env"]["COMPARE"], condition)
-        self.assertIn(
-            "inputs.quick && !inputs.docs_only && (github.event_name == 'pull_request'", condition
-        )
-        self.assertEqual(self.jobs["coverage"]["strategy"]["matrix"], {"side": ["base", "head"]})
-
-    def test_quick_gate_collects_and_compares_only_the_unit_profiles(self):
-        steps = self.jobs["coverage"]["steps"]
-        (collect,) = [step for step in steps if "run_coverage" in step.get("run", "")]
-        self.assertIn("coverage_requests() { :; }\nrun_coverage", collect["run"])
-        compare = self.step("coverage_compare.py compare")
-        self.assertIn("compare --suite unit ", compare["run"])
-
     def test_required_name(self):
-        self.assertEqual(list(self.jobs), ["coverage", "test"])
+        self.assertEqual(list(self.jobs), ["test"])
         self.assertEqual(self.jobs["test"]["name"], "Build and test (mainline)")
 
     def test_ci_deep_compares_every_mainline_profile(self):
         root = SCRIPT.parents[2]
         flow = yaml.safe_load((root / ".github/workflows/ci-deep.yml").read_text())
+        branch = "github.ref_name != github.event.repository.default_branch"
+        base_steps = flow["jobs"]["coverage-base"]["steps"]
+        self.assertEqual(base_steps[0]["with"]["fetch-depth"], 0)
+        for step in base_steps:
+            self.assertEqual(step["if"], branch)
+            self.assertNotIn("continue-on-error", step)
+        (collect,) = [s for s in base_steps if "coverage" in s.get("run", "") and "name" in s]
+        self.assertEqual(collect["shell"], "bash")
+        self.assertIn('base="$(python3 -B ci/tools/coverage_compare.py base)"', collect["run"])
+        self.assertIn('git worktree add --force --detach "$tree" "$base"', collect["run"])
+        self.assertIn('NGINX=mainline "$tree/ci/run.sh" coverage', collect["run"])
+        self.assertIn('cp -r "$tree/target/coverage/mainline" target/coverage-base', collect["run"])
+
         steps = flow["jobs"]["coverage"]["steps"]
         self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
         (compare,) = [s for s in steps if "coverage_compare.py compare" in s.get("run", "")]
-        self.assertEqual(compare["if"], "github.ref_name != github.event.repository.default_branch")
+        self.assertEqual(compare["if"], branch)
         self.assertEqual(compare["shell"], "bash")
         self.assertNotIn("continue-on-error", compare)
         self.assertNotIn("--suite", compare["run"])
-        self.assertIn("NGINX=mainline", compare["run"])
+        self.assertIn('base="$(python3 -B ci/tools/coverage_compare.py base)"', compare["run"])
+        self.assertIn('--base target/coverage-base --base-sha "$base"', compare["run"])
+        self.assertIn('--head target/coverage/mainline --head-sha "$head"', compare["run"])
+        (taken,) = [
+            s
+            for s in steps
+            if s.get("with", {}).get("name") == "coverage-base"
+            and "download-artifact" in s.get("uses", "")
+        ]
+        self.assertEqual(taken["if"], branch)
+        self.assertEqual(taken["with"]["path"], "target/coverage-base")
+        self.assertLess(steps.index(taken), steps.index(compare))
 
 
 if __name__ == "__main__":

@@ -1,17 +1,24 @@
 """Over HTTP/2: whole and flushed responses, resets, several streams and small windows.
 For gzip, and for the coding that CODING names."""
 
+import ctypes
+import os
 import random
 import re
+import signal
 import socket
 import struct
 import subprocess
 import threading
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from codings import CODING, TUNED, decoder, unpack
+import harness
+from codings import CODING, TUNED, Buffer, decoder, function, unpack
 from harness import Flushes, Nginx, Upstream, wait_for, web_root
 from test_cdn_check import brotli, zstd
+from test_memory import PoolFaults
 
 # Frame types and flags, RFC 9113 section 6.
 DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6, 7, 8
@@ -30,12 +37,29 @@ NOISE = random.Random(3).randbytes(1 << 20)
 # Each is its own page, and much more than the buffers of its location hold.
 STREAMS = {f"/few/{n}.html": random.Random(10 + n).randbytes(60_000) for n in range(6)}
 
+
+def flushed_zstd(data):
+    """In zstd, with a flush before the end: a block of its own ends the body."""
+    room = ctypes.create_string_buffer(len(data) + 1024)
+    source = ctypes.create_string_buffer(data, len(data))
+    output = Buffer(ctypes.addressof(room), len(room), 0)
+    input_ = Buffer(ctypes.addressof(source), len(data), 0)
+    context = ctypes.c_void_p(function("zstd", "ZSTD_createCCtx", ctypes.c_void_p)())
+    types = [ctypes.c_void_p, *[ctypes.POINTER(Buffer)] * 2, ctypes.c_int]
+    compress = function("zstd", "ZSTD_compressStream2", ctypes.c_size_t, *types)
+    for step in (1, 2):  # ZSTD_e_flush, ZSTD_e_end
+        assert compress(context, output, input_, step) == 0
+    function("zstd", "ZSTD_freeCCtx", ctypes.c_size_t, ctypes.c_void_p)(context)
+    return room.raw[: output.pos]
+
+
 # In a coding that this client does not take. Without its last byte it is cut off.
-OTHER, pack = ("zstd", zstd) if CODING == "br" else ("br", brotli)
+OTHER, pack, pack_short = ("zstd", zstd, flushed_zstd) if CODING == "br" else ("br", brotli, brotli)
 PLAIN = NOISE.hex().encode()
 PACKED = pack(PLAIN)
-# One read of nginx, and nothing in it that a decoder could hold back but its end.
-SHORT = pack(NOISE[:1000].hex().encode())
+# One read of nginx. Without its last byte, a decoder still gives nearly all of it: Brotli does so
+# within a block, zstd only at the end of one, so the body in zstd is flushed.
+SHORT = pack_short(NOISE[:1000].hex().encode())
 # Not the start of anything in that coding, and more than one buffer of nginx.
 NONSENSE = b"\xff" * 20_000
 
@@ -43,8 +67,8 @@ flushes = Flushes(NOISE, PATIENCE)
 
 
 def other(request):
-    """/other/whole or /other/cut"""
-    body = PACKED if request.argument == "whole" else PACKED[:-1]
+    """/other/whole, /other/cut or /other/short, which is cut off too"""
+    body = {"whole": PACKED, "cut": PACKED[:-1], "short": SHORT[:-1]}[request.argument]
     request.reply(body, {"Content-Encoding": OTHER})
 
 
@@ -55,17 +79,19 @@ class Late:
 
     def __init__(self):
         self.end = threading.Semaphore(0)
+        self.sent = threading.Semaphore(0)
 
     def __call__(self, request):
         request.start(headers={"Transfer-Encoding": "chunked", "Content-Encoding": OTHER})
         request.chunk(self.BODIES[request.argument])
         if self.end.acquire(timeout=PATIENCE):
             request.chunk(b"")
+            self.sent.release()
         else:
             request.close_connection = True
 
 
-late = Late()
+late, pair = Late(), Late()
 
 
 def literal(index, value):
@@ -193,7 +219,8 @@ def setUpModule():
     for path, body in STREAMS.items():
         (root / path[1:]).write_bytes(body)
     upstream = Upstream(
-        {"flushes": flushes, "other": other, "late": late}, unittest.addModuleCleanup
+        {"flushes": flushes, "other": other, "late": late, "pair": pair},
+        unittest.addModuleCleanup,
     )
     rate_log = root / "rate.log"
     ratio = "$gzip_ratio" if CODING == "gzip" else "$autocompress_ratio"
@@ -217,6 +244,17 @@ def setUpModule():
             autocompress_decompress on;
             proxy_buffering off;
             proxy_pass http://127.0.0.1:{upstream.port};
+        }}
+        location /pair/ {{
+            autocompress_decompress on;
+            proxy_buffering off;
+            proxy_pass http://127.0.0.1:{upstream.port};
+        }}
+        # Hardly more goes out than the client allows.
+        location = /held {{
+            gzip_buffers 4 1k;
+            autocompress_decompress on;
+            proxy_pass http://127.0.0.1:{upstream.port}/other/cut;
         }}
         location = /with_a_part.html {{ alias {root}/small.html; add_after_body /late/cut; }}
         location /late/nonsense {{
@@ -398,14 +436,64 @@ class Http2(unittest.TestCase):
         self.assertTrue(client.body(beside) == STREAMS["/few/3.html"])
         self.assertTrue(client.body(after) == STREAMS["/few/4.html"])
 
-    def reset_beside_an_idle_stream(self, path, before_the_end):
+    def test_the_reset_of_the_only_stream(self):
+        """The connection takes the next request after it."""
+        client = self.connect()
+        cut = client.request("/other/cut")
+        with self.assertRaises(Reset) as caught:
+            client.finish(cut)
+        self.assertEqual((caught.exception.stream, caught.exception.code), (cut, INTERNAL_ERROR))
+        after = client.request("/few/4.html")
+        client.finish(after)
+        self.assertTrue(client.body(after) == STREAMS["/few/4.html"])
+
+    def test_two_resets_at_once(self):
+        """Two responses fail in the same round of nginx's event loop, next to a stream that
+        waits for its window. The client sends nothing, and gets both resets."""
+        client = self.connect(window=100)
+        beside = client.request("/few/5.html")
+        _, first = client.next_data()
+        failing = {client.request("/pair/cut") for _ in range(2)}
+        for stream in failing:
+            client.grant(stream, WINDOW)
+        while not all(client.streams[stream]["body"] for stream in failing):
+            client.next_data()
+        worker = nginx.worker()
+
+        def stopped():
+            stat = Path(f"/proc/{worker}/stat").read_text()
+            return stat.rpartition(")")[2].split()[0] == "T"
+
+        # The ends of both are there when nginx goes on.
+        os.kill(worker, signal.SIGSTOP)
+        try:
+            wait_for(stopped, "the worker to stop", PATIENCE)
+            pair.end.release(2)
+            for _ in failing:
+                self.assertTrue(pair.sent.acquire(timeout=PATIENCE))
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        client.sock.settimeout(SOON)
+        resets = set()
+        for _ in range(2):
+            with self.assertRaises(Reset) as caught:
+                client.finish(*failing)
+            resets.add((caught.exception.stream, caught.exception.code))
+        self.assertEqual(resets, {(stream, INTERNAL_ERROR) for stream in failing})
+        self.assertEqual(client.streams[beside]["body"], first)
+        client.sock.settimeout(PATIENCE)
+        client.grant(beside, len(first))
+        client.finish(beside)
+        self.assertTrue(client.body(beside) == STREAMS["/few/5.html"])
+
+    def reset_beside_an_idle_stream(self, path, before_the_end, window=WINDOW):
         """That response fails while a stream next to it waits for its window, and the client
         sends nothing. Its reset comes all the same, and the other stream goes on."""
         client = self.connect(window=100)
         beside = client.request("/few/5.html")
         _, first = client.next_data()
         failing = client.request(path)
-        client.grant(failing, WINDOW)
+        client.grant(failing, window)
         before_the_end(client, failing)
         client.sock.settimeout(SOON)
         late.end.release()
@@ -430,6 +518,18 @@ class Http2(unittest.TestCase):
 
         self.reset_beside_an_idle_stream("/late/cut", read_all)
 
+    def test_the_reset_does_not_wait_when_the_client_lets_nginx_go_on(self):
+        """nginx sends as much as the client allows, and the failure comes while it handles a
+        frame that allows more."""
+
+        def fill_the_window(client, failing):
+            stream, data = client.next_data()
+            self.assertEqual((stream, len(data)), (failing, 100))
+            # No more than the socket takes, or nginx goes on after it has handled the frame.
+            client.grant(failing, 8000)
+
+        self.reset_beside_an_idle_stream("/held", fill_the_window, window=0)
+
     def test_the_reset_does_not_wait_when_a_part_of_the_page_fails(self):
         """The page itself is compressed, and is whole. The response that nginx adds is not."""
         self.reset_beside_an_idle_stream(
@@ -448,6 +548,55 @@ class Http2(unittest.TestCase):
             )
 
         self.reset_beside_an_idle_stream("/late/nonsense", failed)
+
+
+class PoolMemory(unittest.TestCase):
+    """nginx has no memory for one of the pieces that a response takes from its pools."""
+
+    def test_a_reset_without_memory(self):
+        """Each piece in turn, for a response that is cut off. The last one is for the reset
+        itself, which comes without it too. The connection goes on."""
+        faults = PoolFaults(self.addCleanup)
+        root = web_root({"small.html": b"small page " * 100}, self.addCleanup)
+        with (
+            mock.patch.dict(os.environ, faults.environment),
+            mock.patch.object(harness, "MODULE_SO", faults.module),
+        ):
+            server = Nginx(
+                f"""
+                http2 on;
+                {TUNED}
+                gzip_min_length 0;
+                location /other/ {{
+                    autocompress_decompress on;
+                    proxy_pass http://127.0.0.1:{upstream.port};
+                }}
+                """,
+                root,
+                self.addCleanup,
+            )
+        client = H2(server.port)
+        self.addCleanup(client.close)
+        refused = []
+        for number in range(1, 500):
+            faults.refuse(number)
+            cut = client.request("/other/short")
+            with self.assertRaises(Reset) as caught:
+                client.finish(cut)
+            name = faults.refused()
+            faults.refuse(0)
+            with self.subTest(number=number, function=name):
+                self.assertEqual(
+                    (caught.exception.stream, caught.exception.code), (cut, INTERNAL_ERROR)
+                )
+                after = client.request("/small.html")
+                client.finish(after)
+                self.assertTrue(client.body(after) == b"small page " * 100)
+            if not name:
+                break
+            refused.append(name)
+        self.assertEqual(name, "", "the last request had all of its memory")
+        self.assertEqual(refused[-1], "pool_cleanup_add")
 
 
 if __name__ == "__main__":

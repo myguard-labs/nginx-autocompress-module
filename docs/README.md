@@ -826,8 +826,9 @@ they began cannot grow past the limit together.
 
 The headers are out before the body is read, so a bad body can only be cut off. The error log says
 `cannot unpack the response` and the reason, and the client never gets the end of the body: no last chunk in
-HTTP/1.1, a stream reset in HTTP/2. nginx by itself would keep that reset back until something else is sent on
-the connection; the module makes it go out at once.
+HTTP/1.1, a stream reset in HTTP/2 and HTTP/3. Over HTTP/2, nginx by itself would keep that reset back until
+something else is sent on the connection; the module makes it go out as soon as nginx has ended the request.
+If nginx reads the rest of the response for its cache, it ends the request only after that.
 
 #### pagespeed
 
@@ -1081,7 +1082,7 @@ establishes a particular behavior.
 | Brotli with a shared dictionary (`dcb`): output, limits, sharing and lifetime, and negotiation on a server | `ci/unit/tests/dcb.rs`, `test_dictionaries.py` |
 | Dictionary rollout recipes: versions, retirement and a cache over HTTPS | `test_dictionary_rollout.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
-| Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
+| Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, the reset of a failed response, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
@@ -1288,9 +1289,9 @@ python3 ci/t/compare_selector.py --hosts HOST1.json HOST2.json
 
 | Where | What runs |
 | --- | --- |
-| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Lint and security scans run on every PR. Changes confined to Markdown files and `CHANGES` skip coverage and the nginx mainline build and quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
+| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Lint and security scans run on every PR. Changes confined to Markdown files and `CHANGES` skip the nginx mainline build and quick request suite. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
-| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe, HTTP/3 on all four servers and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
+| Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe, HTTP/3 on all four servers and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base, and fails when it loses coverage or leaves new code unrun. |
 | Monthly on the 20th and on demand | `compare.yml` measures the comparison matrix and keeps the result as an artifact. It is not a required check. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
 | Before release | `release-check.sh` requires a successful CI Deep run and a successful `Complete run` job for the exact release commit. The workflow requires a full run and at least an hour of fuzzing per target for a manually dispatched run to qualify. |

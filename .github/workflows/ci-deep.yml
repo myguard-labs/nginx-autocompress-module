@@ -10,8 +10,9 @@ name: CI Deep
 #
 # The order keeps at most four self-hosted runners busy, of the six that are shared:
 # First mainline Build&Test, Valgrind and the fuzzer. Up to two compatibility
-# servers run next. Then ASan and the comparison can run, followed by coverage and
-# then HTTP/3. CI runs last and alone.
+# servers run next. Then ASan and the comparison can run. Coverage follows ASan: up to
+# two servers, and the base commit beside them. One job then combines and compares the
+# reports, and HTTP/3 follows. CI runs last and alone.
 # Lint, CodeQL and the security scan use GitHub's runners.
 
 run-name: "CI Deep (${{ inputs.part || 'all' }})"
@@ -103,7 +104,7 @@ jobs:
     name: Build and test (${{ matrix.nginx }})
     needs: [build-test]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'build-test') }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -191,7 +192,7 @@ jobs:
     name: Comparison with the zlib-ng patch
     needs: [compatibility, security]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'comparison') }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -200,28 +201,103 @@ jobs:
       - run: ./ci/tools/install-tools.sh packages stable
       - run: ./ci/run.sh comparison
 
+  # Each server's coverage and that of the base commit take most of an hour or less, so
+  # they are jobs of their own. The job coverage combines the reports and compares them.
+  coverage-server:
+    name: Server coverage (${{ matrix.nginx }})
+    needs: [build-test, security, comparison, asan]
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'coverage') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        nginx: [mainline, stable, oldest, angie]
+    env:
+      NGINX: ${{ matrix.nginx }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./ci/tools/install-tools.sh packages stable nightly
+      - name: Collect coverage
+        shell: bash
+        run: |
+          source ci/tools/env.sh
+          rustup component add llvm-tools --toolchain "$RUST_NIGHTLY"
+          ./ci/run.sh coverage
+      # The path keeps the directory of the server, which the job coverage needs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-server-${{ matrix.nginx }}
+          path: target/coverage/**/*.json
+          if-no-files-found: error
+          retention-days: 90
+
+  # All mainline profiles of the base commit, with the pinned versions of the head; the
+  # default branch has no base. The steps have the condition, not the job: a skipped job
+  # would fail the job complete.
+  coverage-base:
+    name: Base coverage
+    needs: [build-test, security, comparison, asan]
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'coverage') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.ref_name != github.event.repository.default_branch
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: ./ci/tools/install-tools.sh packages stable nightly
+        if: github.ref_name != github.event.repository.default_branch
+      - name: Collect the mainline coverage of the base
+        if: github.ref_name != github.event.repository.default_branch
+        shell: bash
+        run: |
+          source ci/tools/env.sh
+          rustup component add llvm-tools --toolchain "$RUST_NIGHTLY"
+          head="$(git rev-parse HEAD)"
+          base="$(python3 -B ci/tools/coverage_compare.py base)"
+          tree="$RUNNER_TEMP/coverage-base"
+          git worktree add --force --detach "$tree" "$base"
+          trap 'git worktree remove --force "$tree"' EXIT
+          git show "$head:.github/versions.env" >"$tree/.github/versions.env"
+          NGINX=mainline "$tree/ci/run.sh" coverage
+          rm -rf target/coverage-base
+          mkdir -p target
+          cp -r "$tree/target/coverage/mainline" target/coverage-base
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_name != github.event.repository.default_branch
+        with:
+          name: coverage-base
+          path: target/coverage-base/*.json
+          if-no-files-found: error
+          retention-days: 90
+
   coverage:
     name: Coverage report
-    needs: [build-test, security, comparison]
+    needs: [coverage-server, coverage-base]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'coverage') }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: ./ci/tools/install-tools.sh packages stable nightly
-      - name: Collect coverage and combine compatible source maps
-        shell: bash
-        run: |
-          source ci/tools/env.sh
-          rustup component add llvm-tools --toolchain "$RUST_NIGHTLY"
-          for server in mainline stable oldest angie; do
-            export NGINX="$server"
-            ./ci/run.sh coverage
-          done
-          python3 ci/tools/coverage.py union target/coverage
+      - run: ./ci/tools/install-tools.sh packages stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-server-*
+          path: target/coverage
+          merge-multiple: true
+      # The union refuses a missing profile of any server.
+      - name: Combine compatible source maps
+        run: python3 ci/tools/coverage.py union target/coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
@@ -230,21 +306,20 @@ jobs:
           retention-days: 90
       - name: The README's build with clang
         run: ./ci/run.sh clang
-      # All mainline profiles against the base; the default branch has none. Pull
-      # request CI compares only those of the unit tests.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.ref_name != github.event.repository.default_branch
+        with:
+          name: coverage-base
+          path: target/coverage-base
+      # The comparison refuses a report that is missing or of another commit.
       - name: Compare the mainline coverage with the base
         if: github.ref_name != github.event.repository.default_branch
         shell: bash
         run: |
           head="$(git rev-parse HEAD)"
           base="$(python3 -B ci/tools/coverage_compare.py base)"
-          tree="$RUNNER_TEMP/coverage-base"
-          git worktree add --force --detach "$tree" "$base"
-          trap 'git worktree remove --force "$tree"' EXIT
-          git show "$head:.github/versions.env" >"$tree/.github/versions.env"
-          NGINX=mainline "$tree/ci/run.sh" coverage
           python3 -B ci/tools/coverage_compare.py compare \
-              --base "$tree/target/coverage/mainline" --base-sha "$base" \
+              --base target/coverage-base --base-sha "$base" \
               --head target/coverage/mainline --head-sha "$head" \
               --output target/coverage-comparison.json 2>&1 |
               tee target/coverage-comparison.txt
@@ -264,7 +339,7 @@ jobs:
     name: HTTP/3 (${{ matrix.nginx }})
     needs: [coverage]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'http3') }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -288,7 +363,8 @@ jobs:
 
   ci:
     name: CI
-    needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz, comparison, http3, coverage]
+    needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz,
+            comparison, http3, coverage-server, coverage-base, coverage]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -305,7 +381,8 @@ jobs:
 
   complete:
     name: Complete run
-    needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz, comparison, http3, coverage, ci]
+    needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz,
+            comparison, http3, coverage-server, coverage-base, coverage, ci]
     if: >-
       ${{ !cancelled() && (github.event_name == 'schedule'
       || (inputs.part == 'all' && inputs.fuzz_seconds >= 3600)) }}
