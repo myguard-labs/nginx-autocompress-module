@@ -422,11 +422,16 @@ class Lifecycle(Server):
     def test_client_leaves_a_response_for_the_cache(self):
         """nginx reads such a response to its end for the cache. The compressor and its memory
         come back when nothing more can go to the client, not only then."""
-        read, over = threading.Event(), threading.Event()
+        read, over, asked = threading.Event(), threading.Event(), threading.Event()
         self.addCleanup(over.set)
         self.addCleanup(read.set)
 
         def slow(request):
+            if asked.is_set():
+                # Not for the cache: what is there can only come from the first response.
+                request.reply(b"asked again", {"Cache-Control": "no-store"})
+                return
+            asked.set()
             request.start_chunked()
             # Brotli can take 1 MiB before it gives the first output.
             request.chunk(NOISE[: 1 << 21])
@@ -449,6 +454,7 @@ class Lifecycle(Server):
             with self.subTest(coding=coding):
                 read.clear()
                 over.clear()
+                asked.clear()
                 start = len(self.nginx.module_log())
                 accept = {"Accept-Encoding": coding}
                 path = f"/{coding}/up/slow"
@@ -464,8 +470,10 @@ class Lifecycle(Server):
 
                 def hit(path=path, coding=coding):
                     response = fetch(self.nginx.port, path, {"Accept-Encoding": coding})
-                    whole = unpack(response.body, coding) == NOISE
-                    return whole and response.headers["x-cache"] == "HIT"
+                    if response.headers["x-cache"] != "HIT":
+                        return False
+                    self.assertTrue(unpack(response.body, coding) == NOISE)
+                    return True
 
                 wait_for(hit, "the whole response in the cache", 30)
         self.assertEqual(self.nginx.worker(), worker)
