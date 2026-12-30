@@ -498,6 +498,36 @@ class MeasureCosts(unittest.TestCase):
         cpu = max(os.sched_getaffinity(0)) + 1
         self.assertIn(f"--cpu {cpu}: not a CPU", self.refused("--cpu", str(cpu)))
 
+    def test_local_changes(self):
+        """The commit alone would not say what was measured."""
+        checkout = measure_costs["checkout"]
+        # Not those of a git hook that runs this test, nor the settings of the user.
+        clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        clean |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, clean, clear=True),
+        ):
+            root = Path(directory)
+
+            def git(*arguments):
+                command = ["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com"]
+                return subprocess.run(
+                    [*command, *arguments], check=True, capture_output=True, text=True
+                ).stdout.strip()
+
+            git("init", "--quiet")
+            (root / "tracked").write_text("1", encoding="ascii")
+            git("add", "tracked")
+            git("commit", "--quiet", "--message", "first")
+            commit = git("rev-parse", "HEAD")
+            (root / "untracked").write_text("1", encoding="ascii")
+            self.assertEqual(checkout(root), commit)
+            (root / "tracked").write_text("2", encoding="ascii")
+            self.assertEqual(checkout(root), f"{commit}, with local changes")
+            git("add", "tracked")
+            self.assertEqual(checkout(root), f"{commit}, with local changes")
+
     def test_failure_of_a_process(self):
         """For example of preexec_fn: an error message and no traceback."""
         argv = ["measure-costs.py", "--out", "unused"]
