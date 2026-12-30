@@ -20,7 +20,10 @@ Changes with nginx-autocompress-module
     *) Feature: the "autocompress_upstream_hint" directive: a trusted upstream
        can ask with the header "X-Autocompress-Hint" for low latency or for a
        plain response. With the directive on, the header is taken out of the
-       response; the README has the rules.
+       response. It does not count if another module has replaced or cut off
+       its value or its name. The flush for low latency also comes if a filter
+       such as SSI passes on an empty buffer after the data. The README has
+       the rules.
 
     *) Feature: this module also takes the place of ngx_http_brotli_filter_module
        and ngx_http_zstd_filter_module. Their directives and variables work as
@@ -165,6 +168,9 @@ in the Git history up to a04f6602 are those of that repository.
     *) Bugfix: with Angie's ACME client, "gzip_types *" at http level could
        leave an HTTP challenge without an answer, so that no certificate was
        issued.
+
+    *) Bugfix: nginx did not start with this module and pagespeed: directive
+       "gzip" is missing in this nginx or works differently.
 
     *) CI: a pull request builds and tests on nginx mainline, stable, the oldest
        supported version and Angie. Valgrind, ASan and fuzzing moved to the monthly

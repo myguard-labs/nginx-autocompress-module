@@ -613,7 +613,7 @@ def gates(required, key, helper):
     needs = required.get("needs", [])
     if key not in ([needs] if isinstance(needs, str) else needs):
         return False
-    if required.get("if") not in ("always()", "${{ always() }}"):
+    if required.get("if") != "${{ always() && !inputs.docs_only }}":
         return False
     if "continue-on-error" in required or "continue-on-error" in helper:
         return False
@@ -695,7 +695,7 @@ jobs:
 helper="only in ci.yml: Build&Test / Coverage"
 gate_ "$helper" "a helper that is not needed" build-test.yml "needs: [coverage]" "needs: []"
 gate_ "$helper" "a required job that a failed helper skips" build-test.yml \
-    'if: ${{ always() }}' 'if: ${{ !cancelled() }}'
+    'if: ${{ always() && !inputs.docs_only }}' 'if: ${{ !cancelled() && !inputs.docs_only }}'
 gate_ "$helper" "a required job that does not test the result" build-test.yml \
     'run: test "$RESULT" = success' 'run: echo "$RESULT"'
 gate_ "$helper" "a required job that tests another result" build-test.yml \
