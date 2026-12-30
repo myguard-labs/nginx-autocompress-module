@@ -25,9 +25,12 @@ permissions:
 jobs:
   build-test:
     name: Build&Test
+    needs: lint
+    if: ${{ !cancelled() }}
     uses: $/.github/workflows/build-test.yml
     with:
       quick: true
+      docs_only: ${{ needs.lint.outputs.docs_only == 'true' }}
   security-scanners:
     name: Security Scanners
     uses: $/.github/workflows/security-scanners.yml
