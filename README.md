@@ -117,6 +117,10 @@ http {
   The default is 64 MiB. If an encoder would exceed the budget, the worker
   can choose a lighter option or send the body plain. Other worker allocations
   are separate.
+- `autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that
+  the compressors of one server use in each worker. It is off by default and
+  soft: as the budget fills, new responses get cheaper codings and then a plain
+  body. See [the details](docs/README.md#a-cpu-budget-for-each-server).
 
 A child's `gzip off;` disables inherited adaptive compression for every coding.
 `brotli off;` and `zstd off;` exclude their respective codings. An explicit
@@ -277,8 +281,11 @@ log_format compression
 The byte counters show how much each encoded response shrank or grew.
 For a plain response, `$autocompress_reason` can distinguish a client
 preference (`client`), a configured bypass (`bypass`), the BREACH guard
-(`guard`) and an exhausted encoder budget (`memory`). A lighter choice under
-memory pressure can report step 5 even on a quiet worker.
+(`guard`), a CPU budget (`cpu-budget`) and an exhausted encoder budget
+(`memory`). A lighter choice under memory pressure can report step 5 even on a
+quiet worker. `$autocompress_cpu_budget` is `cheaper` when the server's CPU
+budget asked for a cheaper choice than the load did, and `plain` when it left
+the body unencoded.
 [Performance measurements](docs/README.md#what-the-measurements-show)
 and [dashboard](docs/README.md#dashboard).
 
