@@ -416,17 +416,23 @@ class Deep(Case):
             "job ci of ci-deep.yml does not need gone",
         )
 
-    def handover(self, needs="[build, make]", uploads="part-${{ matrix.n }}", takes=None, gate=""):
-        """CI Deep with a job that uploads an artifact per matrix leg, and one that takes them."""
+    def handover(
+        self, needs="[build, make]", uploads="part-${{ matrix.n }}", takes=None, gate="", **steps
+    ):
+        """CI Deep with a job that uploads an artifact per matrix leg, and one that takes them.
+
+        steps has the conditions of the two steps, by the names upload and download.
+        """
         takes = takes or "pattern: part-*"
+        given = {name: f"        if: {value}\n" for name, value in steps.items()}
         extra = (
             "  make:\n    runs-on: ubuntu-latest\n    if: always()\n"
             "    strategy:\n      matrix:\n        n: [a, b]\n"
             "    steps:\n      - uses: actions/upload-artifact@v1\n"
-            f"        with:\n          name: {uploads}\n"
+            f"{given.get('upload', '')}        with:\n          name: {uploads}\n"
             f"  take:\n    runs-on: ubuntu-latest\n    if: always(){gate}\n    needs: {needs}\n"
             "    steps:\n      - uses: actions/download-artifact@v1\n"
-            f"        with:\n          {takes}\n"
+            f"{given.get('download', '')}        with:\n          {takes}\n"
         )
         tree = self.tree()
         deep = tree["ci-deep.yml"].replace("needs: [build]", "needs: [build, make, take]")
@@ -450,6 +456,51 @@ class Deep(Case):
             "deep",
             self.handover(gate=" && false"),
             "job make of ci-deep.yml does not have the condition of job take",
+        )
+
+    def test_artifact_step_that_can_be_skipped(self):
+        for steps in (
+            {"upload": "github.ref_name != 'x'"},
+            {"upload": "github.ref_name != 'x'", "download": "always()"},
+            # The same text, but each job has its own matrix.
+            {"upload": "matrix.n == 'a'", "download": "matrix.n == 'a'"},
+        ):
+            with self.subTest(steps=steps):
+                self.findings(
+                    "deep",
+                    self.handover(**steps),
+                    "job make of ci-deep.yml can leave out part-a, which job take downloads",
+                    "job make of ci-deep.yml can leave out part-b, which job take downloads",
+                )
+
+    def test_artifact_steps_that_run_together(self):
+        for steps in (
+            {"download": "github.ref_name != 'x'"},
+            {"upload": "github.ref_name != 'x'", "download": "github.ref_name != 'x'"},
+        ):
+            with self.subTest(steps=steps):
+                self.clean("deep", self.handover(**steps), "CI Deep has 1 stages")
+
+    def test_artifact_name_is_not_a_pattern(self):
+        self.findings(
+            "deep",
+            self.handover(uploads="reporta", takes="name: report[a]"),
+            "job take of ci-deep.yml downloads report[a], which no job uploads",
+        )
+        for takes in ("name: report[a]", "pattern: report*"):
+            with self.subTest(takes=takes):
+                self.clean(
+                    "deep", self.handover(uploads="report[a]", takes=takes), "CI Deep has 1 stages"
+                )
+
+    def test_single_need_without_a_list(self):
+        self.clean(
+            "deep", self.tree(ci_deep=("needs: [build]", "needs: build")), "CI Deep has 1 stages"
+        )
+        self.findings(
+            "deep",
+            self.tree(ci_deep=("needs: [ci, build]", "needs: build")),
+            "job complete of ci-deep.yml does not need ci",
         )
 
     def test_artifact_nobody_uploads(self):

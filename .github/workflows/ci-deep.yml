@@ -364,7 +364,7 @@ jobs:
   ci:
     name: CI
     needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz,
-      comparison, http3, coverage-server, coverage-base, coverage]
+            comparison, http3, coverage-server, coverage-base, coverage]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -382,7 +382,7 @@ jobs:
   complete:
     name: Complete run
     needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz,
-      comparison, http3, coverage-server, coverage-base, coverage, ci]
+            comparison, http3, coverage-server, coverage-base, coverage, ci]
     if: >-
       ${{ !cancelled() && (github.event_name == 'schedule'
       || (inputs.part == 'all' && inputs.fuzz_seconds >= 3600)) }}

@@ -375,8 +375,14 @@ def _runs(node: dict):
             yield env.get("NGINX", "mainline"), run
 
 
+def _needs(node: dict) -> list[str]:
+    """The jobs that a job waits for. A single one may be written without a list."""
+    needs = node.get("needs") or []
+    return [needs] if isinstance(needs, str) else needs
+
+
 def _artifacts(node: dict, action: str):
-    """The artifact name, or pattern, of every upload or download step of a job."""
+    """(name, pattern, condition) of every upload or download step of every run of a job."""
     for leg in _legs(node):
         for step in node.get("steps") or []:
             if not isinstance(step, dict):
@@ -384,29 +390,47 @@ def _artifacts(node: dict, action: str):
             if not str(step.get("uses", "")).startswith(f"actions/{action}-artifact@"):
                 continue
             inputs = step.get("with") or {}
-            yield _expand(inputs.get("name") or inputs.get("pattern") or "", leg)
+            name, pattern = (_expand(inputs.get(key) or "", leg) for key in ("name", "pattern"))
+            yield name, pattern, step.get("if")
+
+
+# Values that differ between jobs: a condition that reads one can have the same text in
+# two jobs and still not be the same condition.
+JOB_VALUE_RE = re.compile(r"\b(?:env|job|matrix|runner|steps|strategy)\s*[.\[]")
 
 
 def _handover(deep: dict[str, dict]) -> list[str]:
-    """A job that takes an artifact waits for the jobs that make it, and they run when it does."""
-    made = {job: set(_artifacts(node, "upload")) for job, node in deep.items()}
+    """A job that takes an artifact waits for the jobs that make it, and they make it then."""
+    # The conditions of the steps that upload each artifact of each job.
+    made: dict[str, dict[str, set]] = {}
+    for job, node in deep.items():
+        made[job] = {}
+        for name, _, condition in _artifacts(node, "upload"):
+            made[job].setdefault(name, set()).add(condition)
     errors: list[str] = []
     for job, node in deep.items():
-        needs = node.get("needs") or []
-        needs = [needs] if isinstance(needs, str) else needs
-        for wanted in sorted(set(_artifacts(node, "download"))):
+        for name, pattern, condition in dict.fromkeys(_artifacts(node, "download")):
+            # The action takes a name as it is, and reads a pattern only without a name.
+            wanted = name or pattern
             if not wanted:
                 errors.append(f"job {job} of ci-deep.yml downloads every artifact: name it")
                 continue
-            makers = [
-                maker
+            makers = {
+                maker: [
+                    n for n in names if (n == name if name else fnmatch.fnmatchcase(n, pattern))
+                ]
                 for maker, names in made.items()
-                if any(fnmatch.fnmatchcase(name, wanted) for name in names)
-            ]
-            if not makers:
+            }
+            if not any(makers.values()):
                 errors.append(f"job {job} of ci-deep.yml downloads {wanted}, which no job uploads")
-            for maker in makers:
-                if maker not in needs:
+            # An upload step runs with the download if it has no condition, or the same one.
+            enough = {None}
+            if not JOB_VALUE_RE.search(str(condition)):
+                enough.add(condition)
+            for maker, found in makers.items():
+                if not found:
+                    continue
+                if maker not in _needs(node):
                     errors.append(
                         f"job {job} of ci-deep.yml downloads {wanted} without needing {maker}"
                     )
@@ -415,6 +439,12 @@ def _handover(deep: dict[str, dict]) -> list[str]:
                         f"job {maker} of ci-deep.yml does not have the condition of job {job}, "
                         f"which downloads {wanted}"
                     )
+                errors += [
+                    f"job {maker} of ci-deep.yml can leave out {artifact}, "
+                    f"which job {job} downloads"
+                    for artifact in found
+                    if not made[maker][artifact] & enough
+                ]
     return errors
 
 
@@ -479,14 +509,14 @@ def check_deep() -> int:
         errors.append("ci.yml is not started by CI Deep")
 
     # The job that says a run was complete must wait for every other job.
-    needs = (deep.get("complete") or {}).get("needs") or []
+    needs = _needs(deep.get("complete") or {})
     for job in sorted(set(deep) - {"complete"} - set(needs)):
         errors.append(f"job complete of ci-deep.yml does not need {job}")
     if "complete" not in deep:
         errors.append("ci-deep.yml has no job complete")
 
     # CI runs last and alone, so it waits for every other job.
-    needs = (deep.get("ci") or {}).get("needs") or []
+    needs = _needs(deep.get("ci") or {})
     for job in sorted(set(deep) - {"complete", "ci"} - set(needs)):
         errors.append(f"job ci of ci-deep.yml does not need {job}")
     errors += _handover(deep)

@@ -830,6 +830,15 @@ deep_ 1 "job coverage-base of ci-deep.yml does not have the condition" "a base t
     "sed -i \"/^    name: Base coverage\$/,/runs-on/s/ || inputs.part == 'coverage'//\" .github/workflows/ci-deep.yml"
 deep_ 1 "downloads coverage-base, which no job uploads" "a base report under another name" \
     "sed -i '/^    name: Base coverage$/,/^    name: Coverage report$/s/^          name: coverage-base$/          name: coverage-other/' .github/workflows/ci-deep.yml"
+deep_ 1 "job coverage-base of ci-deep.yml can leave out coverage-base" "a download without the condition of the upload" \
+    "sed -i '/^    name: Coverage report$/,/^          name: coverage-base$/{/^        if: /d}' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-serve[r]-mainline, which no job uploads" "a name that is written as a pattern" \
+    "sed -i 's/pattern: coverage-server-\*/name: coverage-serve[r]-mainline/' .github/workflows/ci-deep.yml"
+deep_ 1 "job ci of ci-deep.yml does not need coverage-server" "a single need without a list" \
+    "sed -i '/^  ci:$/,/^    if: /{s/needs: .*/needs: coverage-base/;/^ *comparison/d}' .github/workflows/ci-deep.yml"
+case_ 9 "ci-deep: a single need without a list is not reported" \
+    says_ "job ci of ci-deep.yml does not need coverage-base" \
+    env "WORKFLOW_POLICY_ROOT=$badroot/deep" python3 ci/linter/workflow_policy.py deep
 deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
     "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
 
