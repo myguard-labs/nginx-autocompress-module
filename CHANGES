@@ -63,6 +63,10 @@ Changes with nginx-autocompress-module
        stale or missing. It does not touch files that it did not write. The
        README has the details.
 
+    *) Feature: "tools/offline-replay.py" says which codings and levels a
+       change of the settings would pick for anonymous counts of requests,
+       and what that costs in CPU time and bytes, without a server.
+
     *) Feature: the "autocompress_cpu_budget" directive gives each server a
        soft limit on the CPU time of its compressors, per worker, off by
        default. With "autocompress on", new responses of a server that uses

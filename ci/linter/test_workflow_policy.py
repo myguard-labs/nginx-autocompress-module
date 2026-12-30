@@ -7,6 +7,7 @@ Every case is a tree of its own in a temporary directory, never in
 
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -56,8 +57,8 @@ class Case(unittest.TestCase):
                 flow = "/" not in name and name.endswith((".yml", ".yaml"))
                 path = workflows / name if flow else pathlib.Path(root, name)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                if name == "README.md" and not text.startswith("# "):
-                    text = f"## Project checks\n\n{text}"
+                if name == "README.md" and not re.match(r" {0,3}#\s", text):
+                    text = f"# Example\n\n{text}"
                 path.write_text(text, encoding="utf-8")
             done = subprocess.run(
                 [sys.executable, str(SCRIPT), *command.split()],
@@ -166,7 +167,7 @@ class Docs(Case):
         files = {"ci.yml": self.CI, "README.md": badge("ci.yml")}
         self.clean("docs", files, "a visible check for each of the 1 with its own runs")
 
-    def test_project_checks_can_link_to_workflow_definitions(self):
+    def test_top_can_link_to_workflow_definitions(self):
         files = {
             "ci.yml": self.CI,
             "nightly.yml": workflow(SCHEDULE),
@@ -175,7 +176,7 @@ class Docs(Case):
         }
         self.clean("docs", files, "a visible check for each of the 2")
 
-    def test_project_checks_accepts_comparisons_in_prose(self):
+    def test_top_accepts_comparisons_in_prose(self):
         link = "[Nightly](.github/workflows/nightly.yml)"
         for prose in (
             f"Expected duration < 10 minutes.\nCheck again if it takes > 20 minutes.\n{link}\n",
@@ -191,9 +192,9 @@ class Docs(Case):
                 }
                 self.clean("docs", files, "a visible check for each of the 2")
 
-    def test_project_checks_accepts_plain_alternate_spellings(self):
+    def test_top_accepts_plain_alternate_spellings(self):
         for readme in (
-            "# Example\n\n   ##\tProject checks ###\n\n[Nightly](.github/workflows/nightly.yml)\n",
+            "   #\tExample ###\n\n[Nightly](.github/workflows/nightly.yml)\n",
             "- Check [Nightly](./.github/workflows/nightly.yml).\n",
             "Scheduled | [Nightly](.github/workflows/nightly.yml)\n",
             "Example `[Other](.github/workflows/gone.yml)`\n"
@@ -290,6 +291,23 @@ class Docs(Case):
             "README.md": badge("ci.yml"),
         }
         self.clean("docs", files, "3 workflow(s), a visible check for each of the 1")
+
+    def test_the_version_bump_needs_no_badge(self):
+        files = {
+            "ci.yml": self.CI,
+            "bump.yml": workflow(SCHEDULE),
+            "README.md": badge("ci.yml"),
+        }
+        self.clean("docs", files, "2 workflow(s), a visible check for each of the 1")
+
+    def test_badges_below_the_next_heading_do_not_count(self):
+        for heading in ("## Project checks", "### Checks", "# Second title"):
+            with self.subTest(heading=heading):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "README.md": f"Intro.\n\n{heading}\n\n{badge('ci.yml')}"},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
 
     def test_badge_of_a_called_workflow(self):
         self.findings(

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the unpatched, checksum-pinned test nginx, or Angie with NGINX=angie, under .build/.
 #
-#   ci/tools/build-nginx.sh [plain|valgrind|asan]...    default: plain
+#   ci/tools/build-nginx.sh [plain|quic|valgrind|asan]...    default: plain
+# quic is plain with HTTP/3, for ci/t/test_http3.py.
 set -euo pipefail
 # shellcheck source=ci/tools/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
@@ -43,6 +44,7 @@ build() {
 for kind in "${@:-plain}"; do
     case "$kind" in
         plain) build "$NGINX_DIR" ;;
+        quic) build "$NGINX_DIR-quic" "" --with-http_v3_module ;;
         valgrind) build "$NGINX_DIR-valgrind" -DNGX_DEBUG_PALLOC=1 ;;
         # clang, because the module's sanitizer comes from LLVM too. The nginx
         # program provides it to both.

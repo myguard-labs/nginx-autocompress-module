@@ -182,17 +182,20 @@ def check_runners() -> int:
 # docs
 
 
-# Code examples and comments are outside the Project checks prose.
+# Code examples and comments are not prose.
 NON_PROSE = re.compile(
     r"(?ms)^ {0,3}(([`~])\2{2,}).*?(?:^ {0,3}\1\2*[ \t]*$|\Z)"
     r"|(?<!`)(`+)(?!`).+?(?<!`)\3(?!`)"
     r"|<!--.*?(?:-->|\Z)"
     r"|^(?: {4}| {0,3}\t)[^\n]*"
 )
-CHECK_SECTION = re.compile(
-    r"(?ms)^ {0,3}##[ \t]+Project checks(?:[ \t]+#+)?[ \t]*\n"
-    r"(.*?)(?=^ {0,3}#{1,2}(?:[ \t]|$)|\Z)"
+# From the title to the next heading.
+README_TOP = re.compile(
+    r"(?ms)^ {0,3}#[ \t]+[^\n]*\n"
+    r"(.*?)(?=^ {0,3}#{1,6}(?:[ \t]|$)|\Z)"
 )
+# These keep versions current and test nothing, so the README does not list them.
+MAINTENANCE = {"bump.yml"}
 FILENAME = r"[\w.-]+\.ya?ml"
 ACTIONS = re.escape("https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows")
 BADGE_LINE = re.compile(
@@ -204,9 +207,9 @@ DEFINITION = re.compile(rf"(?:\./)?\.github/workflows/({FILENAME})")
 
 
 def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
-    """Read the badge lines and simple inline links used in Project checks."""
+    """Read the badge lines and simple inline links at the top of the README."""
     masked = NON_PROSE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
-    if not (section := CHECK_SECTION.search(masked)):
+    if not (section := README_TOP.search(masked)):
         return set(), []
     badges = BADGE_LINE.findall(section[1])
     prose = BADGE_LINE.sub("", section[1])
@@ -234,10 +237,11 @@ def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
 
 
 def check_docs() -> int:
-    """Check that the README exposes the CI status and every standalone workflow.
+    """Check that the README exposes the CI status and every standalone check.
 
-    Standard Markdown badge lines or README-relative workflow links count in Project
-    checks. Workflows with only `workflow_call` have no standalone status.
+    Standard Markdown badge lines or README-relative workflow links count between the
+    title and the next heading. Workflows with only `workflow_call` have no standalone
+    status, and MAINTENANCE ones check nothing.
     """
     errors: list[str] = []
     readme = ROOT / "README.md"
@@ -254,7 +258,11 @@ def check_docs() -> int:
     paths = workflows()
     names = {p.name for p in paths}
     triggers = {p.name: events(load(p)) for p in paths}
-    own_runs = [n for n, t in triggers.items() if t not in ({"workflow_call"}, {"workflow_run"})]
+    own_runs = [
+        name
+        for name, trigger in triggers.items()
+        if trigger not in ({"workflow_call"}, {"workflow_run"}) and name not in MAINTENANCE
+    ]
     for name, trigger in triggers.items():
         if trigger == {"workflow_call"} and name in badges:
             errors.append(
@@ -263,10 +271,13 @@ def check_docs() -> int:
             )
     for name in own_runs:
         if name == "ci.yml" and name not in badges:
-            errors.append(f"{name} has runs of its own but no visible CI badge in README.md")
+            errors.append(
+                f"{name} has runs of its own but no visible CI badge at the top of README.md"
+            )
         elif name not in links and name not in badges:
             errors.append(
-                f"{name} has runs of its own but no visible check link or badge in README.md"
+                f"{name} has runs of its own but no visible check link or badge "
+                "at the top of README.md"
             )
     for ref in sorted((links | badges | destinations) - names):
         errors.append(
@@ -318,7 +329,7 @@ PER_SERVER = {"build", "test", "valgrind", "asan"}
 RUN_STAGES_RE = re.compile(r"(?m)^[ \t]*(?:\./)?ci/run\.sh((?:[ \t]+[\w$-]+)*)")
 DISPATCH_RE = re.compile(r"ci/tools/dispatch-run\.sh[ \t]+([\w.-]+\.ya?ml)")
 # Not tests: CI Deep has no run of these to start.
-NOT_TESTS = {"ci-deep.yml", "bump.yml"}
+NOT_TESTS = {"ci-deep.yml"} | MAINTENANCE
 
 
 def _legs(node: dict) -> list[dict]:

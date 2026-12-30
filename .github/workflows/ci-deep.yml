@@ -10,8 +10,8 @@ name: CI Deep
 #
 # The order keeps at most four self-hosted runners busy, of the six that are shared:
 # First mainline Build&Test, Valgrind and the fuzzer. Up to two compatibility
-# servers run next. Then ASan and the comparison can run, followed by coverage.
-# CI runs last and alone.
+# servers run next. Then ASan and the comparison can run, followed by coverage and
+# then HTTP/3. CI runs last and alone.
 # Lint, CodeQL and the security scan use GitHub's runners.
 
 run-name: "CI Deep (${{ inputs.part || 'all' }})"
@@ -36,6 +36,7 @@ on:
           - fuzz
           - comparison
           - coverage
+          - http3
           - ci
       fuzz_seconds:
         description: How long to fuzz
@@ -256,9 +257,37 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
+  # A server with HTTP/3 and a client from PyPI, neither of which any other part has. On
+  # every server: each has ngx_http_v3_module. The latency file has numbers, no verdict.
+  http3:
+    name: HTTP/3 (${{ matrix.nginx }})
+    needs: [coverage]
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'http3') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        nginx: [mainline, stable, oldest, angie]
+    env:
+      NGINX: ${{ matrix.nginx }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./ci/tools/install-tools.sh packages stable
+      - run: ./ci/run.sh http3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: http3-latency-${{ matrix.nginx }}
+          path: target/http3-latency.json
+          if-no-files-found: error
+          retention-days: 90
+
   ci:
     name: CI
-    needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz, comparison, coverage]
+    needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz, comparison, http3, coverage]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -275,7 +304,7 @@ jobs:
 
   complete:
     name: Complete run
-    needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz, comparison, coverage, ci]
+    needs: [lint, codeql, build-test, compatibility, security, valgrind, asan, fuzz, comparison, http3, coverage, ci]
     if: >-
       ${{ !cancelled() && (github.event_name == 'schedule'
       || (inputs.part == 'all' && inputs.fuzz_seconds >= 3600)) }}

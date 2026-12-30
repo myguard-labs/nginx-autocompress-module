@@ -138,9 +138,11 @@ ci/tools/release-check.sh <head commit of the branch>    # exit 0: that run is t
 While such a pull request is open, the weekly run opens no other and does not touch its
 branch; it adds a comment with what it found. Close it to get a new one.
 
-The versions and checksums of what CI downloads are in `.github/versions.env`. Two
-kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches, and
-`ci/linter/install-linters.sh` has the version and checksum of actionlint and gitleaks.
+The versions and checksums of what CI downloads are in `.github/versions.env`. Three
+kinds are elsewhere: `ci/tools/build-filter.sh` names the commits that it fetches,
+`ci/linter/install-linters.sh` has the version and checksum of actionlint and gitleaks, and
+`ci/t/http3-requirements.txt` pins the HTTP/3 test client from PyPI, with its dependencies, by
+version and hash; it is moved by hand.
 
 ## Compressors
 
@@ -218,8 +220,9 @@ ci/linter/              the linters, see its README
   measurement put it there, with its date and CPU, and run `ci/tools/cost-table.py`. A
   unit test fails if the two differ.
 - A new workflow with tests must be started by `ci-deep.yml`, and be called by
-  `ci.yml` if a pull request is to run it. Keep the CI status badge in the README
-  and list each workflow with runs of its own under Project checks. Use simple
+  `ci.yml` if a pull request is to run it. Keep the CI status badge at the top of
+  the README, between the title and the next heading, and list each workflow with
+  runs of its own there, except `bump.yml`, which tests nothing. Use simple
   Markdown links with plain-text labels and README-relative `.github/workflows/`
   paths in prose or top-level lists. Indent wrapped lines with two spaces.
   Keep task lists, nested lists, tables and complex links in other sections.
