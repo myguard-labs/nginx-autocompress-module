@@ -4,6 +4,7 @@ the upstream sent one of them, as nginx's gunzip does for gzip.
 The upstream is a server of Python, so that it can also send what is damaged or cut off.
 """
 
+import contextlib
 import ctypes
 import gzip
 import hashlib
@@ -23,7 +24,9 @@ from unittest import mock
 import harness
 from codings import Zstd, function, unpack
 from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
+from test_autocompress import REPLACED_VALUE_SO
 from test_cdn_check import brotli, zstd
+from test_coexist import load_order
 from test_dictionaries import DICTIONARY, HAS, MAGIC, VARY, vary_of
 from test_memory import GZIP, PoolFaults
 
@@ -357,6 +360,40 @@ class Choice(Case):
                         headers.pop(name, None)
                 self.assertEqual(head.headers, get.headers)
                 self.assertEqual(head.wire, b"")
+
+
+class TakenOut(Case):
+    """Another module has taken out the header that names the coding, as one does that unpacks
+    the body itself."""
+
+    ROUTES = {"packed": packed, "taken": packed}
+    MORE = """
+    location /taken/ {
+        removed_value Content-Encoding br;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with load_order(REPLACED_VALUE_SO, harness.MODULE_SO):
+            super().setUpClass()
+
+    def test_a_coding_that_no_client_sees(self):
+        """Then the response is not in that coding any more, and goes on as it is."""
+        for accept in (None, "gzip", "br"):
+            with self.subTest(accept=accept):
+                response = self.get("/taken/br", accept)
+                self.assertEqual(response.status, 200)
+                self.assertNotIn("content-encoding", response.headers)
+                self.assertEqual(response.body, PACKED["br"])
+                self.assertEqual(response.headers["content-length"], str(BR_LENGTH))
+                self.assertEqual(response.headers["etag"], ETAG)
+                self.assertNotIn("vary", response.headers)
+        # The same server unpacks a body of which the header is still there.
+        for path in ("/taken/zstd", "/packed/br"):
+            with self.subTest(path=path):
+                self.expect_plain(self.get(path, "gzip"))
 
 
 def long(request):
@@ -951,6 +988,15 @@ def kept_fixed(request):
     request.reply(PACKED["br"], headers_of("br", Cache_Control="no-transform, max-age=600"))
 
 
+def kept_plain(request):
+    """/<place>/<name>: a page for the cache that is not packed. /<place>/empty has the header for
+    a coding all the same, with nothing in it."""
+    headers = headers_of("", Cache_Control="max-age=600", Last_Modified=CHANGED)
+    if request.argument != "empty":
+        del headers["Content-Encoding"]
+    request.reply(PAGE, headers)
+
+
 def hinted(request):
     """/hinted/<coding>/<anything>: as kept, and the upstream asks for a plain response."""
     coding = request.argument.partition("/")[0]
@@ -981,6 +1027,7 @@ class Cached(Case):
         "fixed": kept_fixed,
         "hinted": hinted,
         "packed": packed,
+        **dict.fromkeys(("plain", "plain-off"), kept_plain),
     }
     MORE = f"""
     location /only/ {{ {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
@@ -1010,6 +1057,13 @@ class Cached(Case):
         gzip_min_length 1m;
         zstd_bypass $http_x_plain;
         zstd_bypass_vary X-Plain;
+        {CACHE}
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    location /plain/ {{ autocompress on; {CACHE} proxy_pass http://127.0.0.1:%(port)d; }}
+    location /plain-off/ {{
+        autocompress_decompress off;
+        autocompress on;
         {CACHE}
         proxy_pass http://127.0.0.1:%(port)d;
     }}
@@ -1125,6 +1179,17 @@ class Cached(Case):
                 self.expect_like_its_200(path, coding, ETAG)
                 # Without the hint the same client gets gzip.
                 self.expect_packed(self.get(f"/again/{coding}/a", "gzip"), "gzip")
+
+    def test_the_304_of_a_page_without_a_coding(self):
+        """There is nothing to unpack, so only the compressor decides about its headers. A header
+        without a value names no coding."""
+        for place, name in itertools.product(("plain", "plain-off"), ("none", "empty")):
+            for accept in (None, "gzip", "br", "zstd"):
+                with self.subTest(place=place, name=name, accept=accept):
+                    path = f"/{place}/{name}"
+                    page = self.get(path, accept)
+                    self.assertEqual(unpack(page.body, accept), PAGE)
+                    self.expect_like_its_200(path, accept, f"W/{ETAG}" if accept else ETAG)
 
     def test_the_304_of_a_page_that_is_not_packed_again(self):
         """The bypass is for the compressor: the page is unpacked all the same."""
@@ -1277,6 +1342,7 @@ class Memory(Case):
         "kept": kept,
         "around": around,
         "growing": Growing.answer,
+        "mirrored": lambda request: request.reply(PAGE),
     }
     MORE = """
     location /growing/ {
@@ -1292,6 +1358,7 @@ class Memory(Case):
     }
     location /kept/ { proxy_cache pages; proxy_pass http://127.0.0.1:%(port)d; }
     location /around/ { ssi on; proxy_pass http://127.0.0.1:%(port)d; }
+    location ~ ^/mirrored/(.*) { mirror /packed/$1; proxy_pass http://127.0.0.1:%(port)d; }
     # Another cache in front of that one.
     location ~ ^/front(/around/.*) {
         proxy_cache pages;
@@ -1393,6 +1460,28 @@ class Memory(Case):
                     page = self.get(f"/front/around/packed/{coding}")
                     self.expect_plain(page, b"start " + PAGE + b" end")
                     self.assertEqual(page.headers["x-cache"], state)
+
+    def test_a_part_that_nobody_gets(self):
+        """`mirror` sends the request to a second place, and nginx drops the answer of that. So
+        there is nothing to unpack, and no error if there is no memory for it."""
+        with connect(self.nginx.port, "/steps/br") as sock:
+            read_until(sock, HEADERS_END)
+            for coding in PACK:
+                with self.subTest(coding=coding):
+                    self.expect_packed(self.get(f"/packed/{coding}"), coding)
+                    start = len(self.nginx.module_log())
+                    client = http.client.HTTPConnection("127.0.0.1", self.nginx.port, timeout=30)
+                    with contextlib.closing(client):
+                        # nginx begins with the next request on a connection when the copy of
+                        # the last one has its answer.
+                        for _ in range(2):
+                            client.request("GET", f"/mirrored/{coding}")
+                            response = client.getresponse()
+                            self.assertEqual((response.status, response.read()), (200, PAGE))
+                    self.assertEqual(self.nginx.module_log(start), [])
+            for _ in range(len(PIECES) + 1):
+                steps.go_on()
+            read_all(sock)
 
     def test_the_memory_after_an_error(self):
         """nginx reads on for its cache after the client is lost, so the request stays. What
@@ -1540,9 +1629,16 @@ class PoolMemory(Case):
     """nginx has no memory for one of the pieces that a response takes from its pools."""
 
     # So that the next response shows whether the one before it still counts.
-    OUTER = "autocompress_memory 16m;"
-    ROUTES = {"packed": packed, "again": packed}
-    MORE = "location /again/ { autocompress on; proxy_pass http://127.0.0.1:%(port)d; }"
+    OUTER = "autocompress_memory 16m; proxy_cache_path cache keys_zone=pages:1m;"
+    ROUTES = {"packed": packed, "again": packed, "kept": kept}
+    MORE = """
+    location /again/ { autocompress on; proxy_pass http://127.0.0.1:%(port)d; }
+    location /kept/ {
+        autocompress on;
+        proxy_cache pages;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -1605,6 +1701,36 @@ class PoolMemory(Case):
                     self.assertIn("other responses take 0 bytes", self.nginx.module_log(start))
             self.assertEqual(name, "", "the last request had all of its memory")
             self.assertGreater(number, 10)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_one_piece_is_refused_for_a_304(self):
+        """To give a 304 the headers of its 200, the module tries out which headers nginx would
+        add to that. Without the memory for it there is no answer, rather than one with which a
+        cache would keep the page under the wrong headers."""
+        worker = self.nginx.worker()
+        condition = [("If-None-Match", ETAG)]
+
+        def expect_304(same):
+            self.assertEqual((same.status, same.wire), (304, b""))
+            self.assertEqual(same.headers["etag"], f"W/{ETAG}")
+            self.assertEqual(same.headers["vary"], "Accept-Encoding")
+
+        for coding in PACK:
+            path = f"/kept/{coding}/a"
+            self.expect_packed(self.get(path, "gzip"), "gzip")
+            for number in range(1, 100):
+                self.faults.refuse(number)
+                raw = read_all(connect(self.nginx.port, path, [*GZIP.items(), *condition]))
+                name = self.faults.refused()
+                self.faults.refuse(0)
+                if not name:
+                    expect_304(Response(raw))
+                    break
+                with self.subTest(coding=coding, number=number, function=name):
+                    self.assertEqual(raw, b"")
+                    expect_304(self.get(path, "gzip", headers=condition))
+            self.assertEqual(name, "", "the last request had all of its memory")
+            self.assertGreater(number, 1)
         self.assertEqual(self.nginx.worker(), worker)
 
 
