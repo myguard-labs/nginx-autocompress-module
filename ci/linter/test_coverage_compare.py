@@ -413,6 +413,18 @@ class Blocks(Tree):
                 "g(|| {\n    z();\n});\nf(|| {\n    x('{', \"}\"); // }\n    /* } */ y();\n});\n",
                 {4: 7},
             ),
+            (
+                "comment in a comment",
+                "fn f() {\n    x();\n}\n",
+                "fn f() {\n    /* { /* ( */ { */\n    x();\n}\n",
+                {3: 4},
+            ),
+            (
+                "end that is not known",
+                "fn f() {\n    x();\n}\n",
+                "fn f() {\n    m!(\n    x();\n}\n",
+                {3: 4},
+            ),
             ("no known block", "#if A\n}\n#endif\n", "x\n#if A\n}\n#endif\n", {2: 3}),
         ):
             with self.subTest(name=name):
