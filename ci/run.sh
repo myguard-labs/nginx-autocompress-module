@@ -309,15 +309,15 @@ stage_comparison() {
     NGINX_BIN="$servers/patched/objs/nginx" python3 ci/t/test_comparison_patch.py
 }
 
-# The README's build with clang, and the request tests that see the compressor most.
-# In a subshell, because of the exports.
+# The README's build with clang, and the request tests that see the compressor most, and the
+# decoders: link-time optimisation moves their code too. In a subshell, because of the exports.
 stage_clang() (
     ./ci/tools/build-nginx.sh
     export CC=clang CFLAGS=-flto RUSTFLAGS=-Clinker-plugin-lto CARGO_TARGET_DIR="$ROOT/target/clang"
     MODULE_SO="$CARGO_TARGET_DIR/$TARGET/release/${MODULE_SO##*/}"
     build_module "$MODULE_SO" cargo build --locked --release --target "$TARGET"
     ./ci/tools/check-symbols.sh "$MODULE_SO"
-    for name in body header config; do
+    for name in body header config decompress; do
         python3 "ci/t/test_$name.py"
     done
 )
