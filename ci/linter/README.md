@@ -21,7 +21,7 @@ LINT_ONLY="sh python" ci/linter/run-all.sh
 | `sh` | shell scripts | shellcheck from warning | Lint |
 | `yaml` | `*.yml` | yamllint, actionlint, zizmor (pedantic) | Lint |
 | `spelling` | all text | codespell; the module's old name, allowed only as `old-name-allow.txt` says | Lint |
-| `workflows` | workflows, README, `ci/run.sh`, `ci/tools/env.sh` | `workflow_policy.py`: only GitHub's runners or the `POOL` variable, no `pull_request_target`; only `ci.yml` starts on a pull request; CI Deep has every stage, every job of `ci.yml` and every server; a called workflow gets no secret; a badge for every workflow with runs of its own and none for one without, no link to a missing one | Lint |
+| `workflows` | workflows, README, `ci/run.sh`, `ci/tools/env.sh` | `workflow_policy.py`: only GitHub's runners or the `POOL` variable, no `pull_request_target`; only `ci.yml` starts on a pull request; CI Deep has every stage, every job of `ci.yml` and every server; a called workflow gets no secret; a badge at the top of the README for every workflow with runs of its own, except `bump.yml`, and none for one without, no link to a missing one | Lint |
 | `docs` | `docs/README.md` | `lint-docs.sh`: the page names every source file, directive, stage, workflow, request test and script of `ci/tools/`, and no path that is not there | Lint |
 | `gitleaks` | what is staged | gitleaks, pinned in `install-linters.sh` | Lint |
 
