@@ -10,7 +10,8 @@ from unittest import mock
 
 import harness
 from codings import unpack
-from harness import Nginx, fetch, web_root
+from harness import Nginx, Upstream, fetch, web_root
+from test_cdn_check import brotli, zstd
 from test_coexist import BROTLI_SO, config_test, load_order
 from test_legacy import error
 
@@ -107,6 +108,46 @@ class CoverageFixture(unittest.TestCase):
             None if has_one else '"autocompress_decompress" needs a build with br or zstd',
         )
         self.assertIsNone(error("server { autocompress_decompress off; }"))
+
+    def test_unpacks_what_is_built_in(self):
+        """A client that does not accept br or zstd gets the plain body if this build has the
+        decoder. A body in the other coding goes on as it came."""
+        body = b"coverage fixture\n" * 4096
+        packed = {"br": brotli(body), "zstd": zstd(body)}
+        built = packed.keys() & set(os.environ["COVERAGE_CODECS"].split(","))
+
+        def reply(request):
+            coding = request.argument
+            request.reply(packed[coding], {"Content-Encoding": coding, "ETag": '"v1"'})
+
+        upstream = Upstream({"packed": reply}, self.addCleanup)
+        # Without any decoder nginx refuses the directive.
+        unpacks = "autocompress_decompress on;" if built else ""
+        for test_directive in ("", "autocompress_test step=0;"):
+            server = Nginx(
+                f"location / {{ {unpacks} proxy_pass http://127.0.0.1:{upstream.port}; }}",
+                "/nonexistent",
+                self.addCleanup,
+                outer=test_directive,
+            )
+            for coding, accept in product(packed, (None, "gzip", "br", "zstd")):
+                with self.subTest(test_directive=test_directive, coding=coding, accept=accept):
+                    headers = {"Accept-Encoding": accept} if accept else {}
+                    response = fetch(server.port, f"/packed/{coding}", headers)
+                    self.assertEqual(response.status, 200)
+                    plain = coding in built and accept != coding
+                    expected = body if plain else packed[coding]
+                    self.assertEqual(response.body, expected)
+                    names = ("content-encoding", "content-length", "etag", "vary")
+                    self.assertEqual(
+                        [response.headers.get(name) for name in names],
+                        [
+                            None if plain else coding,
+                            None if plain else str(len(expected)),
+                            'W/"v1"' if plain else '"v1"',
+                            "Accept-Encoding" if coding in built else None,
+                        ],
+                    )
 
     def test_report_names_the_unavailable_encoders(self):
         unavailable = {"br", "zstd"} - set(os.environ["COVERAGE_CODECS"].split(","))
