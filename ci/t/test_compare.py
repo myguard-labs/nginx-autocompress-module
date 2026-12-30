@@ -232,6 +232,28 @@ class Recommendations(unittest.TestCase):
         self.assertEqual(self.found(rows(size=990), rows(size=990)), [])
         self.assertEqual(self.found(rows(size=900, cpu=120), rows(size=900, cpu=120)), [])
 
+    def test_a_load_without_the_agreed_baseline(self):
+        """The quiet server alone cannot say what a policy costs under every load."""
+        for size, cpu, sure, unsure in (
+            (
+                900,
+                100,
+                "smaller output at comparable CPU time",
+                "smaller output; CPU time not established",
+            ),
+            (1000, 90, "less CPU time at comparable output", None),
+        ):
+            for codings, claim in ((("gzip", "zstd"), sure), (("gzip",), unsure)):
+                # In either order: what one load lacks counts for all of them.
+                for turn in (1, -1):
+                    with self.subTest(size=size, codings=codings, turn=turn):
+                        quiet = cell(rows(100, size=size, cpu=cpu), rows(100), load=QUIET)
+                        full = cell(rows(size=size, cpu=cpu), codings=codings)
+                        found = result(*(quiet, full)[::turn])["recommendations"]
+                        self.assertEqual(
+                            [item["claim"] for item in found], [claim] if claim else []
+                        )
+
     def test_a_stronger_held_out_claim_confirms_the_size(self):
         noisy = rows((700, 800, 1000, 1200, 1300), size=900)
         for explore, holdout, expected in (
