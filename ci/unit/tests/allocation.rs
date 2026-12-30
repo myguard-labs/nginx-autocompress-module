@@ -26,7 +26,7 @@ mod dictionaries;
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::panic::catch_unwind;
 use std::sync::Arc;
 
@@ -1028,7 +1028,10 @@ fn no_memory_for_the_list_of_passing_parts_refuses_the_response() {
 #[test]
 fn no_memory_to_prepare_a_dictionary_is_an_error() {
     let path = std::env::temp_dir().join(format!("autocompress-alloc-{}", std::process::id()));
-    std::fs::write(&path, text(10_000)).unwrap();
+    // Only a new file: a link that another user put there is not written through.
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(&text(10_000)).unwrap();
+    drop(file);
     let mut loader = dictionaries::Loader::default();
     let mut list = dictionaries::Dictionaries::default();
     list.add(&mut loader, &path, None).unwrap();
