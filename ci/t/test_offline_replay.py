@@ -241,6 +241,7 @@ class Replay(unittest.TestCase):
         configs = config(gzip={"autocompress_codings": "gzip"})
         found = self.measurement()
         done = self.measured_from(json.dumps(found), configs)
+        self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn("left out", done.stdout)
         found["cells"][0]["workload"] = "xml-new"
         found["cells"][1]["workload"] = "json-gzip"
@@ -249,6 +250,20 @@ class Replay(unittest.TestCase):
         self.assertIn("are left out: xml-new\n", done.stdout)
         # A workload of the table for another MIME class is not one of them.
         self.assertNotIn("json-gzip", done.stdout)
+
+    def test_the_coding_specific_workloads_count_as_json(self):
+        configs = config(gzip={"autocompress_codings": "gzip"})
+        for name in ("json-gzip", "json-br-gzip", "json-zstd-gzip", "json-dcz"):
+            with self.subTest(name):
+                found = self.measurement()
+                found["cells"][1]["workload"] = name
+                path = self.root / "result.json"
+                path.write_text(json.dumps(found))
+                done = self.cli(configs, buckets(bucket("json")), "--measured", path, "--json")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                measured = json.loads(done.stdout)["measured"]["gzip"]
+                cells = [cell["workload"] for cell in measured.get("cells", [])]
+                self.assertEqual(cells, [name], measured)
 
     def measured_from(self, text, configs, *more):
         path = self.root / "result.json"
