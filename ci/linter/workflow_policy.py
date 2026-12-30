@@ -187,8 +187,9 @@ NON_PROSE = re.compile(
     r"|<!--.*?(?:-->|\Z)"
     r"|^(?: {4}| {0,3}\t)[^\n]*"
 )
-# A block of settings at the very start of the file, not prose and not a heading.
-FRONT_MATTER = re.compile(r"\A---[ \t]*\n(?![ \t]*\n)(?s:.*?)^(?:---|\.\.\.)[ \t]*$", re.M)
+# The start of the file, when it can be a block of settings.
+FRONT_MATTER = re.compile(r"\A---[ \t]*\n(?![ \t]*\n)((?s:.*?))^(?:---|\.\.\.)[ \t]*$", re.M)
+INDENTED = re.compile(r" {4}| {0,3}\t")
 ATX_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
 UNDERLINE = re.compile(r" {0,3}(=+|-+)[ \t]*$")
 THEMATIC_BREAK = re.compile(r" {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
@@ -224,18 +225,27 @@ def headings(text: str):
             start, container = None, False
         elif NOT_PARAGRAPH.match(bare):
             start, container = None, True
-        elif start is None and not container:
+        elif start is None and not container and not INDENTED.match(bare):
             start = offset
         offset = end
 
 
-def top_section(text: str) -> str | None:
-    """Return the text from the title to the next heading, or None without a title."""
+def top_section(text: str) -> slice:
+    """Return where the text from the title to the next heading is; empty without a title."""
     found = headings(text)
-    for _, body, level in found:
-        if level == 1:
-            return text[body : next(found, (len(text),))[0]]
-    return None
+    for start, body, level in found:
+        # A heading without text shows nothing, so it is not the title.
+        if level == 1 and text[start:body].strip("# \t\r\n"):
+            return slice(body, next(found, (len(text),))[0])
+    return slice(0)
+
+
+def is_settings(text: str) -> bool:
+    """Tell a block of YAML settings from ordinary text between two rules."""
+    try:
+        return isinstance(yaml.compose(text, Loader=yaml.SafeLoader), yaml.MappingNode)
+    except yaml.YAMLError:
+        return False
 
 
 def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
@@ -244,9 +254,13 @@ def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
     def blank(match: re.Match[str]) -> str:
         return re.sub(r"[^\n]", " ", match[0])
 
-    masked = NON_PROSE.sub(blank, FRONT_MATTER.sub(blank, text))
-    if (section := top_section(masked)) is None:
-        return set(), []
+    def blank_blocks(match: re.Match[str]) -> str:
+        # Inline code and indented lines can be part of a heading.
+        return blank(match) if match[1] or match[0].startswith("<!--") else match[0]
+
+    if (front := FRONT_MATTER.match(text)) and is_settings(front[1]):
+        text = blank(front) + text[front.end() :]
+    section = NON_PROSE.sub(blank, text)[top_section(NON_PROSE.sub(blank_blocks, text))]
     badges = BADGE_LINE.findall(section)
     prose = BADGE_LINE.sub("", section)
     if re.search(r"(?m)^ {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+>", prose):

@@ -313,6 +313,14 @@ class Docs(Case):
             f"# Title\n\n{ci}---\n",
             # A heading of the second level is no title.
             f"Checks\n---\n\n{ci}",
+            # Inline code is text, and a heading ends the paragraph that code began in.
+            f"# Title\n\n`Checks`\n---\n\n{ci}",
+            f"# Title\n\n`Checks\n---\nof` the code\n\n{ci}",
+            # An indented line goes on with the paragraph above it.
+            f"# Title\n\nChecks\n    of the code\n---\n\n{ci}",
+            # An empty heading is no title, but it does end the top.
+            f"#\n\n{ci}",
+            f"# Title\n\n#\n\n{ci}",
         ):
             with self.subTest(readme=readme):
                 self.findings(
@@ -326,6 +334,24 @@ class Docs(Case):
         for readme in (
             f"Title\n===\n\n{ci}",
             f"A title of\ntwo lines\n=\n{ci}\nChecks\n---\n",
+            f"`title`\n===\n\n{ci}",
+        ):
+            with self.subTest(readme=readme):
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_an_empty_heading_is_no_title(self):
+        ci = badge("ci.yml")
+        for empty in ("#", "# ", "# #", "# <!-- note -->"):
+            readme = f"{empty}\n\n# `title`\n\n{ci}"
+            with self.subTest(readme=readme):
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_text_between_two_rules_is_no_front_matter(self):
+        ci = badge("ci.yml")
+        for readme in (
+            f"---\nWelcome.\n\n# Title\n\n{ci}\n---\n",
+            f"---\n# Title\n\n{ci}\n---\n",
+            f"---\nNote: this is no YAML: at all\n\n# Title\n\n{ci}\n---\n",
         ):
             with self.subTest(readme=readme):
                 self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
@@ -339,6 +365,7 @@ class Docs(Case):
             "- item\n---\n",
             "- item\ncontinued\n---\n",
             "```\ncode\n```\n---\n",
+            "    code\n---\n",
         ):
             readmes = (
                 f"# Title\n\n{before}\n{ci}",
