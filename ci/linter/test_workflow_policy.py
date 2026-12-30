@@ -335,6 +335,8 @@ class Docs(Case):
             f"Title\n===\n\n{ci}",
             f"A title of\ntwo lines\n=\n{ci}\nChecks\n---\n",
             f"`title`\n===\n\n{ci}",
+            # The last mark closes the heading, the one before it is the title.
+            f"# # #\n\n{ci}",
         ):
             with self.subTest(readme=readme):
                 self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
@@ -379,6 +381,11 @@ class Docs(Case):
                     self.clean(
                         "docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check"
                     )
+
+    def test_deeply_nested_front_matter(self):
+        nested = "[" * 2000 + "]" * 2000
+        readme = f"---\na: {nested}\n# note\n---\n\n# Title\n\n{badge('ci.yml')}"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
 
     def test_badge_of_a_called_workflow(self):
         self.findings(

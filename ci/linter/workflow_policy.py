@@ -190,6 +190,7 @@ NON_PROSE = re.compile(
 # The start of the file, when it can be a block of settings.
 FRONT_MATTER = re.compile(r"\A---[ \t]*\n(?![ \t]*\n)((?s:.*?))^(?:---|\.\.\.)[ \t]*$", re.M)
 INDENTED = re.compile(r" {4}| {0,3}\t")
+EMPTY_TITLE = re.compile(r"[ \t]*#(?:[ \t]+#*)?[ \t]*\n?")
 ATX_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
 UNDERLINE = re.compile(r" {0,3}(=+|-+)[ \t]*$")
 THEMATIC_BREAK = re.compile(r" {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
@@ -208,7 +209,10 @@ DEFINITION = re.compile(rf"(?:\./)?\.github/workflows/({FILENAME})")
 
 
 def headings(text: str):
-    """Yield start, end and level of each heading, marked with "#" or underlined."""
+    """Yield start, end and level of each heading, marked with "#" or underlined.
+
+    Link definitions count as text: project_checks() refuses a top that has one.
+    """
     offset = 0
     start = None  # of the paragraph that an underline would turn into a heading
     container = False
@@ -235,7 +239,7 @@ def top_section(text: str) -> slice:
     found = headings(text)
     for start, body, level in found:
         # A heading without text shows nothing, so it is not the title.
-        if level == 1 and text[start:body].strip("# \t\r\n"):
+        if level == 1 and not EMPTY_TITLE.fullmatch(text, start, body):
             return slice(body, next(found, (len(text),))[0])
     return slice(0)
 
@@ -243,9 +247,11 @@ def top_section(text: str) -> slice:
 def is_settings(text: str) -> bool:
     """Tell a block of YAML settings from ordinary text between two rules."""
     try:
-        return isinstance(yaml.compose(text, Loader=yaml.SafeLoader), yaml.MappingNode)
+        events = list(yaml.parse(text, Loader=yaml.SafeLoader))
     except yaml.YAMLError:
         return False
+    # The first two are the start of the stream and of the document.
+    return len(events) > 2 and isinstance(events[2], yaml.MappingStartEvent)
 
 
 def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
