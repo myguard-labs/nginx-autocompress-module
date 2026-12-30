@@ -938,6 +938,39 @@ done
 case_ 2 "test profiles: unknown selection fails" says_ "TEST_PROFILE must be full or quick" \
     env "PATH=$profiles/bin:$PATH" TEST_PROFILE=typo "$profiles/ci/run.sh" test
 
+# check-symbols.sh with a stub for nm, which has the names of a module: the three tables for
+# nginx, zlib-ng, both compressors, and those in STUB_NAMES.
+symbols="$badroot/symbols"
+mkdir "$symbols"
+: > "$symbols/module.so"
+cat > "$symbols/nm" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    "-D --defined-only "*) names="ngx_modules ngx_module_names ngx_module_order" ;;
+    "-D --undefined-only "*) names=malloc ;;
+    "--defined-only "*)
+        names="zng_deflateInit2 ZSTD_compressStream2 BrotliEncoderCompressStream $STUB_NAMES" ;;
+    *) echo "stub: unexpected call" >&2; exit 1 ;;
+esac
+printf '0000000000001000 t %s\n' $names
+STUB
+chmod +x "$symbols/nm"
+# symbols_ <exit> <output text> <description> <names>
+symbols_() {
+    case_ "$1" "check-symbols: $3" says_ "$2" env -u RUSTFLAGS CFLAGS= "PATH=$symbols:$PATH" \
+        "STUB_NAMES=$4" ci/tools/check-symbols.sh "$symbols/module.so"
+}
+symbols_ 0 "symbol check: ok" "decoders that the optimiser put into their caller" \
+    "LL_defaultDTable kCmdLut"
+symbols_ 0 "symbol check: ok" "tables that the optimiser gave a suffix" \
+    "LL_defaultDTable.lto_priv.0 kCmdLut.llvm.123"
+symbols_ 1 "zstd, by its table LL_defaultDTable" "a module without the decoder of zstd" \
+    "kCmdLut ZSTD_freeDCtx"
+symbols_ 1 "Brotli, by its table kCmdLut" "a module without the decoder of Brotli" \
+    "LL_defaultDTable BrotliDecoderDestroyInstance"
+symbols_ 1 "ZSTDv07_decompressContinue" "a decoder for an old format" \
+    "LL_defaultDTable kCmdLut ZSTDv07_decompressContinue"
+
 # dispatch-run.sh with a stub for GitHub. It logs its arguments.
 run="$badroot/run"
 mkdir "$run"
