@@ -55,6 +55,11 @@ C_BODY = re.compile(r"\)\s*\{")
 FILLER = re.compile(r"[\W_]*(else[\W_]*)?")
 BRACKETS = {")": "(", "]": "[", "}": "{"}
 NOT_CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.DOTALL)
+# Block comments nest in Rust, not in C. Four levels are enough.
+NESTED = r"/\*(?:(?!/\*|\*/).)*\*/"
+for _ in range(3):
+    NESTED = rf"/\*(?:(?!/\*|\*/).|{NESTED})*\*/"
+RUST_NOT_CODE = re.compile(rf"//[^\n]*|{NESTED}|{NOT_CODE.pattern}", re.DOTALL)
 
 
 class Incomparable(ValueError):
@@ -193,8 +198,9 @@ def filler(line):
 class Blocks:
     """The bracketed blocks of one file, each named by (line, column) of its opening bracket."""
 
-    def __init__(self, text):
-        blank = NOT_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
+    def __init__(self, path, text):
+        not_code = RUST_NOT_CODE if path.endswith(".rs") else NOT_CODE
+        blank = not_code.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
         # By line: the innermost block around it, the one that its first bracket closes, and
         # those that it leaves open. By block: the line that closes it.
         self.around, self.closes, self.opens, self.end = {}, {}, {}, {}
@@ -204,9 +210,9 @@ class Blocks:
             for column, char in enumerate(line):
                 if char in BRACKETS and stack and stack[-1][2] == BRACKETS[char]:
                     block = stack.pop()[:2]
+                    self.end[block] = number
                     if leading:
                         self.closes.setdefault(number, block)
-                        self.end[block] = number
                 elif not char.isspace():
                     if leading:
                         self.around[number] = stack[-1][:2] if stack else None
@@ -292,8 +298,8 @@ def follow_blocks(matches, base, head):
     """
     old = {path: split(text) for path, text in base.items()}
     new = {path: split(text) for path, text in head.items()}
-    before = {path: Blocks(text) for path, text in base.items()}
-    after = {path: Blocks(text) for path, text in head.items()}
+    before = {path: Blocks(path, text) for path, text in base.items()}
+    after = {path: Blocks(path, text) for path, text in head.items()}
     kept, shared = {}, {}
     for source, target in matches.items():
         line = old[source[0]][source[1] - 1]
@@ -328,8 +334,9 @@ def follow_blocks(matches, base, head):
         pairs = zip(opened, other, strict=False)
         if any(partner(path, block) == (to_path, to) for block, to in pairs):
             return True
-        if number in before[path].closes:
-            return False
+        if old[path][number - 1].strip()[0] in BRACKETS:
+            # Only where the brackets do not balance is its text all there is to go by.
+            return not (number in before[path].closes and to_number in after[to_path].closes)
         if old[path][number - 1].strip() == "{":
             # The statement that this bracket belongs to is on the line before it.
             line = (path, previous(old[path], number))
@@ -347,9 +354,10 @@ def follow_blocks(matches, base, head):
             source, target = (path, number), matches.get((path, number))
             block = before[path].closes.get(number)
             same = partner(path, block) if block else None
-            if same:
-                target = (same[0], after[same[0]].end.get(same[1], 0))
-                if not target[1] or new[target[0]][target[1] - 1] != line:
+            end = after[same[0]].end.get(same[1]) if same else None
+            if end:
+                target = (same[0], end)
+                if new[target[0]][end - 1] != line:
                     continue
             elif not target or not follows(source, target):
                 continue
