@@ -278,8 +278,20 @@ The worker can keep up to 16 resettable idle encoders, with idle memory capped a
 New reservations can evict idle entries. A return counter periodically frees an unused entry. A reused encoder
 must match the codec, wrapper, level and window. Each active response has exclusive use of its encoder.
 
+When the client of a compressed or unpacked response has gone, or has taken nothing for `send_timeout`, the
+module gives back the memory of its compressor or decompressor, and the share of `autocompress_memory`,
+within about a second. That is so also while nginx goes on reading the upstream for `proxy_cache` or
+`proxy_store`, and the stored copy stays complete. There are two cases where the module cannot know that the
+client has left, because nginx itself does not know and keeps its own buffers and the upstream connection:
+
+- Over HTTP/1, with `proxy_store` or with `proxy_ignore_client_abort on`, nginx does not watch the client
+  connection. A client that closes without a sound is noticed only when the next send to it fails.
+- A request that waits for one of its subrequests does not watch the client. It notices at its next output.
+
 The body filter feeds at most 64 KiB of input per encoder call. After 16 KiB of combined input and output progress in an event-loop turn, slice timing starts. After about 1 ms of timed work the filter can
-yield through the connection's write event. A codec call already underway runs to completion. The
+yield through the connection's write event. While nginx's event pipe still reads a buffered upstream, the
+response goes on with an event of the module's own, because the pipe does not call the filters again for data
+that has been in its temporary file. A codec call already underway runs to completion. The
 `gzip_no_buffer` path suppresses the pause on a live upstream event pipe. In an earlier test with 16 MiB
 bodies, the largest observed wait for a small request went from 148 ms to 10 ms for the default gzip case.
 The observed wait depends on the workload and test setup.
@@ -1107,6 +1119,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
 | Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/hint.rs` for the upstream hint, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/budget.rs` for the CPU budget of a server, `src/cache.rs` for encoder ownership and accounting |
+| Clients that leave | `src/watch.rs` for the event that looks at the client and gives memory back |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
 | Configuration report | `src/report.rs` for the records of `AUTOCOMPRESS_REPORT=1 nginx -t`, `src/report/json.rs` for JSON strings |
 | Decoders | `src/decode/mod.rs` for the streaming contract and the limits, `src/decode/brotli.rs` and `src/decode/zstd.rs` for each format. `src/decompress.rs` has the filters of `autocompress_decompress`, and `src/no_decompress.rs` is for a build without a decoder. |
