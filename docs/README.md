@@ -777,8 +777,9 @@ they began cannot grow past the limit together.
 
 The headers are out before the body is read, so a bad body can only be cut off. The error log says
 `cannot unpack the response` and the reason, and the client never gets the end of the body: no last chunk in
-HTTP/1.1, a stream reset in HTTP/2. nginx by itself would keep that reset back until something else is sent on
-the connection; the module makes it go out at once.
+HTTP/1.1, a stream reset in HTTP/2 and HTTP/3. Over HTTP/2, nginx by itself would keep that reset back until
+something else is sent on the connection; the module makes it go out as soon as nginx has ended the request.
+If nginx reads the rest of the response for its cache, it ends the request only after that.
 
 #### pagespeed
 
@@ -859,7 +860,7 @@ establishes a particular behavior.
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
-| Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
+| Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, the reset of a failed response, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |

@@ -1,6 +1,6 @@
 """Compression over HTTP/3: a QUIC connection, NDJSON records that the client decodes one
-by one before the upstream sends the next, streams side by side, a cancelled one, and the
-latency of the records next to HTTP/2.
+by one before the upstream sends the next, streams side by side, a cancelled one, responses
+that fail, and the latency of the records next to HTTP/2.
 
 Needs nginx with --with-http_v3_module and the client of http3-requirements.txt:
 ci/run.sh http3 makes both.
@@ -18,15 +18,19 @@ from pathlib import Path
 from unittest import mock
 
 import harness
+from aioquic.h3.connection import ErrorCode
 from codings import decoder, unpack
 from h3client import H3, HOST, NoQuic, TlsH2
 from harness import Nginx, Upstream, free_port, wait_for, web_root
+from test_http2 import Late, Reset
 
 # Long enough for a loaded host.
 PATIENCE = 60
 # How long a withheld record is waited for. Nothing is sent meanwhile, so more time would
 # not change the outcome.
 WITHHELD = 3
+# For what must not wait for another stream. Less than the idle timeout of the connection.
+SOON = 30
 CODINGS = ("gzip", "br", "zstd", None)
 RECORDS = 6
 ROUNDS = 5
@@ -127,12 +131,13 @@ def certificate(root):
 
 
 def setUpModule():
-    global cert, records, upstream, server, tcp_only, access_log, tcp_log
+    global cert, records, late, upstream, server, tcp_only, access_log, tcp_log
     root = web_root({"page.html": PAGE}, unittest.addModuleCleanup)
     # Not in the document root: the server must not give out its key.
     cert, key = certificate(web_root({}, unittest.addModuleCleanup))
     records = Records()
-    upstream = Upstream({"records": records}, unittest.addModuleCleanup)
+    late = Late()
+    upstream = Upstream({"records": records, "late": late}, unittest.addModuleCleanup)
     access_log, tcp_log = root / "access.log", root / "tcp.log"
     proxy = f"proxy_pass http://127.0.0.1:{upstream.port};"
 
@@ -152,11 +157,23 @@ def setUpModule():
             location /records/ {{ {proxy} proxy_buffering off; }}
             # For the control: nginx keeps the records until its buffer is full.
             location /held/ {{ rewrite ^/held/(.*) /records/$1 break; {proxy} }}
+            # What cannot be unpacked.
+            location /late/ {{ autocompress_decompress on; {proxy} proxy_buffering off; }}
+            location = /with_a_part.html {{ alias {root}/page.html; add_after_body /late/cut; }}
+            location /late/nonsense {{
+                autocompress_decompress on;
+                proxy_cache kept;
+                proxy_cache_valid 1m;
+                {proxy}
+            }}
             """,
             root,
             unittest.addModuleCleanup,
             listen="ssl",
-            outer='log_format protocol "$server_protocol $uri $sent_http_content_encoding";',
+            outer=f"""
+            log_format protocol "$server_protocol $uri $sent_http_content_encoding";
+            proxy_cache_path {log}.kept keys_zone=kept:1m;
+            """,
             **options,
         )
 
@@ -271,6 +288,66 @@ class Http3(unittest.TestCase):
             self.assertFalse(readers[stream].response["timed_out"], name(coding))
         # The ordinary page, the four streams and the cancelled one.
         require_h3(client.alpn, [line[0] for line in log_lines(access_log, len(live) + 2)])
+
+    def reset_beside_an_idle_stream(self, path, before_the_end):
+        """That response fails while the upstream of a stream next to it is silent, and so is
+        the client. Its reset comes all the same, and the other stream goes on to its end.
+
+        nginx must not end the stream instead: the client would take the part for the whole.
+        """
+        client = self.connect()
+        key = records.open("beside")
+        beside = client.request(f"/records/{key}", "gzip")
+        reader = Reader(records, key, "gzip")
+        while not reader.times:
+            _, data, arrived = client.next_data()
+            reader.feed(data, arrived)
+        failing = client.request(path, "gzip")
+        before_the_end(client, failing)
+        client.settle()
+        late.end.release()
+        with self.assertRaises(Reset) as caught:
+            client.finish_in_silence(failing, SOON)
+        self.assertEqual(
+            (caught.exception.stream, caught.exception.code),
+            (failing, ErrorCode.H3_INTERNAL_ERROR),
+        )
+        self.assertEqual((len(reader.times), client.streams[beside]["done"]), (1, False))
+        for _ in range(RECORDS):
+            reader.release()
+        client.finish(beside)
+        reader.whole(client.streams[beside]["body"], "gzip")
+        self.assertFalse(reader.response["timed_out"])
+        require_h3(client.alpn, [line[0] for line in log_lines(access_log, 2)])
+
+    def test_the_reset_does_not_wait_for_another_stream(self):
+        """All that nginx has of the response is out when the end shows that it is cut off."""
+
+        def read_all(client, failing):
+            stream, data, _ = client.next_data()
+            self.assertEqual(stream, failing)
+            self.assertTrue(data)
+
+        self.reset_beside_an_idle_stream("/late/cut", read_all)
+
+    def test_the_reset_does_not_wait_when_a_part_of_the_page_fails(self):
+        """The page itself is compressed, and is whole. The response that nginx adds is not."""
+        self.reset_beside_an_idle_stream(
+            "/with_a_part.html", lambda client, _failing: client.next_data()
+        )
+
+    def test_the_reset_does_not_wait_when_nginx_reads_on_for_its_cache(self):
+        """The response fails long before nginx ends the request."""
+        start = len(server.module_log())
+
+        def failed(_client, _failing):
+            wait_for(
+                lambda: any("cannot unpack" in line for line in server.module_log(start)),
+                "the failure",
+                PATIENCE,
+            )
+
+        self.reset_beside_an_idle_stream("/late/nonsense", failed)
 
     def test_control_withheld_flush_is_seen(self):
         """Without the flush the first record does not arrive, though the upstream sent it.
