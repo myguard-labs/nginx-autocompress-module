@@ -102,7 +102,7 @@ jobs:
     name: Build and test (${{ matrix.nginx }})
     needs: [build-test]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'build-test') }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -190,7 +190,7 @@ jobs:
     name: Comparison with the zlib-ng patch
     needs: [compatibility, security]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'comparison') }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -203,7 +203,7 @@ jobs:
     name: Coverage report
     needs: [build-test, security, comparison]
     if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'coverage') }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -41,7 +41,7 @@ def badge(name, target=None):
 
 
 SELF_HOSTED = "[self-hosted, builder02]"
-POOL = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+POOL = "${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '[\"ubuntu-latest\"]') }}"
 SCHEDULE = "{schedule: [{cron: '0 4 * * 1'}]}"
 MEMBER = workflow("{workflow_call: {}}")
 
@@ -95,6 +95,14 @@ class Runners(Case):
         jobs = job() + job("b", "ubuntu-24.04") + job("c", POOL) + call("d", "m.yml")
         files = {"ci.yml": workflow("{pull_request: }", jobs)}
         self.clean("runners", files, "every runs-on is hosted or the vars.POOL selector")
+
+    def test_pool_without_the_fork_condition(self):
+        runner = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+        self.findings(
+            "runners",
+            {"x.yml": workflow("{pull_request: }", job("evil", runner))},
+            "x.yml:evil has runs-on",
+        )
 
     def test_every_spelling_of_on_reaches_the_pool(self):
         for on in (
