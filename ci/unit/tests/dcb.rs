@@ -336,6 +336,35 @@ fn every_body_needs_its_own_dictionary() {
     assert!(undcb(&packed, &old) == Ok((old.clone(), true)));
 }
 
+/// Fails if `drop_dictionary()` leaves a compressor its dictionary, which it would then keep in
+/// memory while it waits for another body.
+#[cfg(feature = "zstd")]
+#[test]
+fn a_waiting_compressor_has_no_dictionary() {
+    let old = noise(10_000);
+    let shared = codec::dictionary::Dictionary::dcz(old.clone(), Sha256::digest(&old).into());
+    assert!(shared.prepare_brotli(usize::MAX).unwrap().is_some());
+    for (codec, wrapper) in [
+        (Codec::ZstdDictionary, Wrapper::Dcz),
+        (Codec::BrotliDictionary, Wrapper::Dcb),
+    ] {
+        let kind = Kind {
+            codec,
+            wrapper,
+            level: 5,
+            window: 16,
+        };
+        let mut encoder = Encoder::new(kind).expect("no memory");
+        encoder.set_dictionary(&shared).expect("no dictionary");
+        let mut out = [0; 1000];
+        let step = encoder.step(&old[..100], &mut out, Op::Flush).unwrap();
+        assert!(step.done && step.read == 100, "{codec:?}: {step:?}");
+        encoder.drop_dictionary();
+        let step = encoder.step(&old[100..200], &mut out, Op::Flush);
+        assert!(step.is_err(), "{codec:?}: the dictionary is still there");
+    }
+}
+
 /// br without a dictionary is what brotlic makes, to the byte.
 #[test]
 fn plain_brotli_is_not_changed() {

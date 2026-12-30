@@ -1866,6 +1866,7 @@ unsafe extern "C" fn filter_body(
 /// # Safety
 /// `r` is live, and `body_filter()` is not on the stack for its main request: the caller is a
 /// filter before it, after the call of the next one.
+#[cfg(any(feature = "brotli", feature = "zstd"))]
 pub(crate) unsafe fn give_up(r: *mut ngx_http_request_t) {
     // SAFETY: see above, so there is no other reference to the Ctx, which attach() has set if
     // there is one. All that release() frees is out of the context then, and with `failed`

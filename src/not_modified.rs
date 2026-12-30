@@ -355,6 +355,7 @@ pub unsafe fn with_page<T>(r: *mut ngx_http_request_t, test: impl FnOnce() -> T)
 
 /// From here on with_page() shows the page of this 304 without its coding and its length. That
 /// is how the filters after the one that unpacks see the 200.
+#[cfg(any(feature = "brotli", feature = "zstd"))]
 pub unsafe fn unpacked(r: *mut ngx_http_request_t) {
     // SAFETY: r is live. The snapshot, if there is one, lives in header_filter() for this call.
     unsafe {
