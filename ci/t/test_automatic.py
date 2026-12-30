@@ -556,6 +556,8 @@ class Load(Case):
                 self.assertEqual(len(changes), 1, changes)
                 self.assertGreater(load, 94, "two steps without a full load")
                 return
+            # Less than a full load brings one step at most.
+            self.assertIn(steps, (["0", "0"], ["0", "1"]), changes)
             seen.append((steps, changes))
         self.fail(f"the load of the worker was never full: {seen}")
 
