@@ -386,6 +386,8 @@ class EveryStep(Answers):
 LOW, HIGH = 0.5, 0.8
 FALL = 5.0
 WAIT = 5.0
+# A full load that ended not longer ago than this is still above HIGH when smoothed.
+OVER = 0.7
 
 
 class Load(Case):
@@ -543,6 +545,8 @@ class Load(Case):
 
     def test_a_sudden_full_load_takes_two_steps_at_once(self):
         """A load that comes at once and in full skips a step, also on a fast or a busy host.
+        A response just after it gets no further step, although the smoothed load is still
+        high: the worker is not busy any more.
 
         A worker that slept for more than a twentieth of the time was not under a full load,
         and one step is right then. A host that reclaims memory or writes much to its disk can
@@ -550,7 +554,7 @@ class Load(Case):
         run is told apart and measured again with a new server."""
         seen = []
         for _ in range(5):
-            steps, changes = self.sudden_load()
+            (*steps, later), changes, gap = self.sudden_load()
             shares = re.findall(r"running (\d+)%, waiting (\d+)%", "".join(changes[:1]))
             load = sum(map(int, shares[0] if shares else ()))
             # Each part is rounded, and two steps need more than 95% together. So more than 96
@@ -559,15 +563,20 @@ class Load(Case):
                 self.assertEqual(steps, ["0", "2"], changes)
                 self.assertEqual(len(changes), 1, changes)
                 self.assertGreater(load, 94, "two steps without a full load")
-                return
+                if gap < OVER:
+                    self.assertEqual(later, steps[-1], "a step after the load was over")
+                    return
+                seen.append((steps, gap))
+                continue
             # Less than a full load brings one step at most.
             self.assertIn(steps, (["0", "0"], ["0", "1"]), changes)
             seen.append((steps, changes))
-        self.fail(f"the load of the worker was never full: {seen}")
+        self.fail(f"the load was never full, or the next look was late each time: {seen}")
 
     def sudden_load(self):
-        """The steps of a response before and one after the load, and the lines that the
-        module logged about changes.
+        """The steps of a response before the load, one at its end and one soon after it, the
+        lines that the module logged about changes, and the most seconds that can be between
+        the looks of the last two.
 
         One response keeps the worker busy without a pause, for as long as the client wants:
         nginx reads a file that never ends, and the zeros in it become few bytes to send. No
@@ -615,11 +624,17 @@ class Load(Case):
         # It is there before the endless response ends, so the worker has no rest between them.
         after = connect(nginx.port, "/small.html", self.BROWSER)
         self.addCleanup(after.close)
+        ended = time.monotonic()
         busy.close()
         response = Response(read_all(after))
         self.assertTrue(unpack(response.body, response.headers["content-encoding"]) == BODIES[6000])
         wait_for(lambda: len(small_steps()) == 2, "the log line of the second response")
-        return small_steps(), [line for line in nginx.module_log() if "load step" in line]
+        # Longer than the time between two looks, so the next response looks again.
+        time.sleep(0.35)
+        fetch(nginx.port, "/small.html", self.BROWSER)
+        ended = time.monotonic() - ended
+        wait_for(lambda: len(small_steps()) == 3, "the log line of the third response")
+        return small_steps(), [line for line in nginx.module_log() if "load step" in line], ended
 
     def test_the_steps_follow_the_load_and_come_back(self):
         """A response keeps the choice that it began with, also if the load changes before its
