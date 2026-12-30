@@ -57,6 +57,7 @@ CHECKED = {
             *("Rules", "Accept", "Offer", "Memory", "Deflate", "Directives", "Variables"),
             "CacheVariants",
         ],
+        ["CpuBudget"],
     ],
     "automatic": [["Http2", "SetAndForgetInFull"], ["EveryStep"]],
     "legacy": [["Blocks", "Variables", "OldModules"], ["DropIn", "Together"]],
@@ -102,6 +103,7 @@ NATIVE_ONLY = {
     "test_zstd_descriptor_compatibility",
     # Successful nginx -t also leaves its configuration pool allocated. The
     # startup notices and incompatible-filter live startup and reload still run here.
+    "test_the_report_says_where_it_holds",
     "test_config_test_does_not_log_suppression",
     "test_incompatible_filter_config_test_when_disabled",
     # The report is the output of a successful nginx -t.

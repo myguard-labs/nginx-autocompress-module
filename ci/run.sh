@@ -293,7 +293,7 @@ stage_clang() (
     ./ci/tools/build-nginx.sh
     export CC=clang CFLAGS=-flto RUSTFLAGS=-Clinker-plugin-lto CARGO_TARGET_DIR="$ROOT/target/clang"
     MODULE_SO="$CARGO_TARGET_DIR/$TARGET/release/${MODULE_SO##*/}"
-    cargo build --locked --release --target "$TARGET"
+    build_module "$MODULE_SO" cargo build --locked --release --target "$TARGET"
     ./ci/tools/check-symbols.sh "$MODULE_SO"
     for name in body header config; do
         python3 "ci/t/test_$name.py"

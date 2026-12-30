@@ -39,12 +39,16 @@ use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
 
 use crate::accept::{LOWEST, Weights, weights};
+use crate::budget::Budget;
 use crate::cache::{self, Compressor, Share};
 use crate::choose::{Choice, Coding, STEPS};
 use crate::codec::{Codec, CodecError, Kind, Op, PROLOGUE, Step, Wrapper};
 use crate::legacy::Settings;
 use crate::offer::Offer;
-use crate::{BUFFERS, LocConf, Mode, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module};
+use crate::worker::autocompress_cpu_time;
+use crate::{
+    BUFFERS, LocConf, Mode, SrvConf, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module,
+};
 use crate::{not_modified, types, worker};
 
 const OK: ngx_int_t = NGX_OK as ngx_int_t;
@@ -175,6 +179,7 @@ enum Reason {
     Bypass,
     Guard,
     CachePolicy,
+    CpuBudget,
     Memory,
 }
 
@@ -188,6 +193,7 @@ const REASONS: [&str; Reason::Memory as usize] = [
     "bypass",
     "guard",
     "cache-policy",
+    "cpu-budget",
     "memory",
 ];
 
@@ -280,16 +286,28 @@ unsafe fn choose(
         // From here on the answer depends on the client, so nginx sends Vary, even if this
         // client gets the plain body.
         let length = u64::try_from((*r).headers_out.content_length_n).ok();
+        let mut charge = None;
+        let mut plain = false;
         let (choice, levels, dictionary) = match conf.mode {
             Mode::On => {
                 autocompress_vary(r);
                 bypass_vary(r, conf)?;
                 conf.dictionaries.vary(r).ok_or(Failed)?;
                 let client = client_of(r, conf);
-                let step = match conf.forced().step {
+                let mut step = match conf.forced().step {
                     Some(step) => step.into(),
                     None => worker::step(ngx_current_msec, (*(*r).connection).log),
                 };
+                if let Some(budget) = cpu_budget(r) {
+                    let pressure = budget.pressure(budget_clock(conf), STEPS);
+                    // The coding stays one that the client likes best, see `Table::set()`.
+                    charge = Some(Charge {
+                        budget: NonNull::from(budget),
+                        cheaper: pressure.step > step,
+                    });
+                    step = step.max(pressure.step);
+                    plain = pressure.full && client.identity != 0;
+                }
                 let table = conf.table();
                 let dcz = dcz(r, conf, &client);
                 let choice = match dcz {
@@ -332,6 +350,9 @@ unsafe fn choose(
         if conf.mode == Mode::On && cache_turbo_veto(r, admission) {
             return Ok(Err(Reason::CachePolicy));
         }
+        if plain {
+            return Ok(Err(Reason::CpuBudget));
+        }
         let mut plan = Plan::new(r, conf, choice, levels, dictionary);
         // The last test, because it takes the memory. The answer to HEAD needs none.
         if conf.mode == Mode::On && (*r).method != NGX_HTTP_HEAD {
@@ -351,8 +372,59 @@ unsafe fn choose(
                 plan.share = share;
             }
         }
+        // Not before: the lightest plan is a new one.
+        plan.charge = charge;
         Ok(Ok(plan))
     }
+}
+
+/// The budget that a response counts for, with `autocompress_cpu_budget`.
+#[derive(Clone, Copy)]
+struct Charge {
+    /// That of the server, which lives as long as the configuration of the request.
+    budget: NonNull<Budget>,
+    /// The budget asked for a higher step than the load.
+    cheaper: bool,
+}
+
+impl Charge {
+    /// Counts what the compressor took since `began`, by the clock of this thread. `first` is
+    /// for the first time of a response.
+    ///
+    /// # Safety
+    /// `r` must be the live request of this response.
+    unsafe fn spent(self, r: *mut ngx_http_request_t, began: u64, first: bool) {
+        // SAFETY: see above and `budget`. No reference to it is ever mutable.
+        let (conf, budget) = unsafe { (&*loc_conf(r), self.budget.as_ref()) };
+        let nanoseconds = match conf.forced().cpu {
+            Some(microseconds) if first => u64::from(microseconds) * 1000,
+            Some(_) => 0,
+            None => autocompress_cpu_time().saturating_sub(began),
+        };
+        budget.spent(budget_clock(conf), nanoseconds);
+    }
+}
+
+/// The time for a budget, in milliseconds.
+fn budget_clock(conf: &LocConf) -> usize {
+    match conf.forced().clock {
+        Some(clock) => clock as usize,
+        // SAFETY: nginx's event loop sets it, on this thread.
+        None => unsafe { ngx_current_msec },
+    }
+}
+
+/// The CPU budget of the server of this request, if it has one.
+///
+/// # Safety
+/// `r` must be live, and the result not outlive it.
+unsafe fn cpu_budget<'a>(r: *mut ngx_http_request_t) -> Option<&'a Budget> {
+    // SAFETY: see above. Every server has a SrvConf, from create_srv_conf().
+    let conf = unsafe {
+        let index = ngx_http_autocompress_filter_module.ctx_index;
+        &*(*(*r).srv_conf.add(index)).cast::<SrvConf>()
+    };
+    conf.budget.is_set().then_some(&conf.budget)
 }
 
 /// Whether the location may evaluate a bypass for a locally generated 304.
@@ -669,6 +741,8 @@ struct Plan {
     share: Share,
     /// The most memory an idle compressor may bring into this response.
     reuse_limit: usize,
+    /// With a CPU budget only.
+    charge: Option<Charge>,
 }
 
 /// Which level a body gets if its length is known only later, with its first bytes. After
@@ -677,7 +751,7 @@ struct Plan {
 enum Levels {
     /// `gzip on`: this one, if the body has at most `SMALL_BODY` bytes.
     Small(i8),
-    /// `autocompress on`: the one of the table for that length, at this step of the load. A
+    /// `autocompress on`: the one of the table for that length, at this step. A
     /// response keeps the step at which it began. As for `Set`, only if the memory is enough.
     Chosen(usize),
     /// `zstd on` or `brotli on`: this one, if the memory that the response counts for is
@@ -732,6 +806,7 @@ impl Plan {
             length: None,
             share: Share::default(),
             reuse_limit: usize::MAX,
+            charge: None,
         };
         let length = usize::try_from(length).ok();
         if let Some(length) = length.filter(|_| codec != Codec::Gzip) {
@@ -1212,11 +1287,12 @@ enum Variable {
     BytesIn,
     BytesOut,
     Reason,
+    CpuBudget,
     Accept,
 }
 
 /// The variables; nginx hands their place in this list to `variable()`.
-const VARIABLES: [(ngx_str_t, Variable); 8] = [
+const VARIABLES: [(ngx_str_t, Variable); 9] = [
     (ngx_string!("autocompress_coding"), Variable::Coding),
     (ngx_string!("autocompress_level"), Variable::Level),
     (ngx_string!("autocompress_step"), Variable::Step),
@@ -1225,6 +1301,7 @@ const VARIABLES: [(ngx_str_t, Variable); 8] = [
     (ngx_string!("autocompress_bytes_out"), Variable::BytesOut),
     (ngx_string!("autocompress_reason"), Variable::Reason),
     (ngx_string!("autocompress_accept"), Variable::Accept),
+    (ngx_string!("autocompress_cpu_budget"), Variable::CpuBudget),
 ];
 
 /// Defines the variables. None if there is no memory.
@@ -1268,6 +1345,14 @@ unsafe extern "C" fn variable(
             Variable::Reason => {
                 let place = (*context(r)).addr().wrapping_sub(1);
                 answer(r, v, REASONS.get(place))
+            }
+            Variable::CpuBudget => {
+                let plain = (*context(r)).addr() == Reason::CpuBudget as usize;
+                let word = match facts {
+                    Some(facts) => facts.cheaper.then_some("cheaper"),
+                    None => plain.then_some("plain"),
+                };
+                answer(r, v, word)
             }
             Variable::Accept => {
                 let accept = Accept(client_weights((*r).headers_in.accept_encoding));
@@ -1465,8 +1550,11 @@ struct Facts {
     dcz: bool,
     /// The level of the compressor, once there is one.
     level: Option<i32>,
-    /// The step of the load at which it was chosen, with `autocompress on`.
+    /// The step at which it was chosen, with `autocompress on`: that of the load, or the one
+    /// that the CPU budget asks for if it is higher.
     step: Option<usize>,
+    /// The CPU budget of the server asked for that step.
+    cheaper: bool,
     /// The size of the whole body before and after compression, once it is done.
     sizes: (u64, u64),
 }
@@ -1504,6 +1592,8 @@ struct Ctx {
     dictionary: Option<Offer>,
     /// The time in the compressor counts for the load controller.
     timed: bool,
+    /// It counts for the CPU budget of the server too.
+    charge: Option<Charge>,
     /// The length of the body, if it is certain before the compressor is taken.
     length: Option<u64>,
     /// The memory that the response counts for, and the most that all of them can.
@@ -1723,6 +1813,7 @@ impl Ctx {
                 levels: plan.levels,
                 dictionary: plan.dictionary,
                 timed: step.is_some_and(|step| step != 0),
+                charge: plan.charge,
                 length: plan.length,
                 share: plan.share,
                 budget: (*conf).memory,
@@ -1749,11 +1840,13 @@ impl Ctx {
                 total: (0, 0),
                 facts: &raw mut (*shared).facts,
             };
+            let cheaper = plan.charge.is_some_and(|charge| charge.cheaper);
             let facts = Facts {
                 coding: plan.coding,
                 dcz: plan.kind.wrapper == Wrapper::Dcz,
                 level: None,
                 step,
+                cheaper,
                 sizes: (0, 0),
             };
             shared.write(Shared { ctx, facts });
@@ -2103,6 +2196,8 @@ impl Ctx {
             // before the body. Out of the context during the call, so that a panic
             // drops it.
             let first = self.compressor.is_none();
+            // Taking a compressor costs time as well.
+            let began = self.charge.map(|_| autocompress_cpu_time());
             let mut compressor = match self.compressor.take() {
                 Some(compressor) => compressor,
                 None => self.acquire()?,
@@ -2112,6 +2207,9 @@ impl Ctx {
             let result = self.slice.time(|| encoder.step(input, room, self.op));
             if let Some(clock) = clock {
                 worker::spent(clock.elapsed());
+            }
+            if let (Some(charge), Some(began)) = (self.charge, began) {
+                charge.spent(r, began, first);
             }
             if first {
                 // libzstd has taken its memory now.

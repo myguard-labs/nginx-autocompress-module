@@ -51,6 +51,13 @@ Changes with nginx-autocompress-module
        stale or missing. It does not touch files that it did not write. The
        README has the details.
 
+    *) Feature: the "autocompress_cpu_budget" directive gives each server a
+       soft limit on the CPU time of its compressors, per worker, off by
+       default. With "autocompress on", new responses of a server that uses
+       much of it get cheaper codings and levels, and then a plain body with
+       "cpu-budget" in $autocompress_reason. $autocompress_cpu_budget says
+       which of the two.
+
     *) Feature: the "autocompress_memory" directive limits the memory of all
        compressors of a worker, 64m by default. With "autocompress on",
        above three quarters of the budget the module looks for a lighter
