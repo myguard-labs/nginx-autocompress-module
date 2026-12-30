@@ -231,6 +231,25 @@ class Replay(unittest.TestCase):
         for name, (types, _, _) in compare_matrix.ADAPTIVE.items():
             self.assertEqual(set(replay.WORKLOADS.get(name, ())), set(types), name)
 
+    def test_every_workload_of_the_matrix_counts(self):
+        stands_for = {"png": "image", "txt": "text"}
+        for name, (types, _, _) in compare_matrix.WORKLOADS.items():
+            expected = {stands_for.get(kind, kind) for kind in types}
+            self.assertEqual(set(replay.WORKLOADS.get(name, ())), expected, name)
+
+    def test_a_workload_that_is_left_out_is_named(self):
+        configs = config(gzip={"autocompress_codings": "gzip"})
+        found = self.measurement()
+        done = self.measured_from(json.dumps(found), configs)
+        self.assertNotIn("left out", done.stdout)
+        found["cells"][0]["workload"] = "xml-new"
+        found["cells"][1]["workload"] = "json-gzip"
+        done = self.measured_from(json.dumps(found), configs)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("are left out: xml-new\n", done.stdout)
+        # A workload of the table for another MIME class is not one of them.
+        self.assertNotIn("json-gzip", done.stdout)
+
     def measured_from(self, text, configs, *more):
         path = self.root / "result.json"
         path.write_text(text)

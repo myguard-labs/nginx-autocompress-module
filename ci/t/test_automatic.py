@@ -523,6 +523,10 @@ class Load(Case):
         step, after = back
         # The change was between `last` and `after`.
         self.assertGreaterEqual(after, limit, "a step back before the load can have fallen")
+        # A change is one step, and the next one WAIT seconds later at the earliest. After a
+        # longer gap between the two looks, more than one step can be right.
+        if after - last < WAIT:
+            self.assertEqual(step, 4, "the first step back skips steps")
         if last < limit:
             return False
         # A second step back must wait WAIT seconds. So each look that is answered within

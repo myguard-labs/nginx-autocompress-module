@@ -274,6 +274,28 @@ class Verdict(unittest.TestCase):
         )
         self.assertEqual(found["classes"]["json"]["verdict"], WIN, found)
 
+    def test_runs_that_differ_in_size_give_no_verdict(self):
+        # Whichever run comes last, its size must not stand for the other one.
+        for side in ("current", "candidate"):
+            for sizes in ((1000, GAIN), (GAIN, 1000)):
+                with self.subTest(side=side, sizes=sizes):
+                    runs = {
+                        "current": [result(rounds=5)],
+                        "candidate": [result("candidate", size=GAIN, rounds=5)],
+                    }
+                    module = "current" if side == "current" else "candidate"
+                    runs[side] = [
+                        result(module, size=sizes[0], rounds=3),
+                        result(module, size=sizes[1], rounds=2),
+                    ]
+                    other = "candidate" if side == "current" else "current"
+                    runs[other] = [result(other, size=GAIN if other == "candidate" else 1000)]
+                    found = compare_selector.judge(
+                        runs["current"], runs["candidate"], check=lambda: None
+                    )["classes"]["json"]
+                    self.assertEqual(found["verdict"], NONE, found)
+                    self.assertIn("differ in bytes of the sequence", found["reasons"][0])
+
 
 class Refusals(unittest.TestCase):
     def refused(self, words, current, candidate):
