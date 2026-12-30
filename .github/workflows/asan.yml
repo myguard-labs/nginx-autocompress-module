@@ -18,7 +18,7 @@ permissions:
 jobs:
   asan:
     name: Request tests (${{ matrix.nginx }})
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false

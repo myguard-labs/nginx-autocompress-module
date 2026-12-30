@@ -42,7 +42,7 @@ def badge(name, target=None):
 
 
 SELF_HOSTED = "[self-hosted, builder02]"
-POOL = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+POOL = "${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '[\"ubuntu-latest\"]') }}"
 SCHEDULE = "{schedule: [{cron: '0 4 * * 1'}]}"
 MEMBER = workflow("{workflow_call: {}}")
 
@@ -96,6 +96,14 @@ class Runners(Case):
         jobs = job() + job("b", "ubuntu-24.04") + job("c", POOL) + call("d", "m.yml")
         files = {"ci.yml": workflow("{pull_request: }", jobs)}
         self.clean("runners", files, "every runs-on is hosted or the vars.POOL selector")
+
+    def test_pool_without_the_fork_condition(self):
+        runner = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+        self.findings(
+            "runners",
+            {"x.yml": workflow("{pull_request: }", job("evil", runner))},
+            "x.yml:evil has runs-on",
+        )
 
     def test_every_spelling_of_on_reaches_the_pool(self):
         for on in (
@@ -685,19 +693,13 @@ class DocsOnly(unittest.TestCase):
         self.assertEqual(result.stdout, "")
 
 
-class CoverageGate(unittest.TestCase):
-    """The coverage verdict is in a required job that a failed prerequisite cannot skip."""
+class BuildGate(unittest.TestCase):
+    """What a pull request may skip, and that CI Deep compares the coverage."""
 
     def setUp(self):
         self.workflows = SCRIPT.parents[2] / ".github/workflows"
         self.build = yaml.safe_load((self.workflows / "build-test.yml").read_text())
         self.jobs = self.build["jobs"]
-        self.steps = self.jobs["test"]["steps"]
-
-    def step(self, text):
-        found = [step for step in self.steps if text in step.get("run", "")]
-        self.assertEqual(len(found), 1, text)
-        return found[0]
 
     def test_only_a_positive_pr_classification_skips_the_build(self):
         lint = yaml.safe_load((self.workflows / "lint.yml").read_text())
@@ -731,48 +733,8 @@ class CoverageGate(unittest.TestCase):
         for name in ("quick", "docs_only"):
             self.assertEqual(inputs[name], {"type": "boolean", "default": False})
 
-    def test_mainline_runs_and_fails_without_the_coverage(self):
-        mainline = self.jobs["test"]
-        self.assertEqual(mainline["name"], "Build and test (mainline)")
-        self.assertEqual(mainline["needs"], ["coverage"])
-        self.assertEqual(mainline["if"], "${{ always() && !inputs.docs_only }}")
-        cancelled = self.steps[0]
-        self.assertEqual(cancelled["if"], "needs.coverage.result == 'cancelled'")
-        self.assertEqual(cancelled["run"], "exit 1")
-        collected = self.step('test "$RESULT" = success')
-        self.assertEqual(collected["env"]["RESULT"], "${{ needs.coverage.result }}")
-        compare = self.step("coverage_compare.py compare")
-        self.assertEqual(compare["shell"], "bash")  # pipefail, for the tee
-        for step in (collected, compare):
-            self.assertEqual(step["if"], "env.COMPARE == 'true'")
-            self.assertNotIn("continue-on-error", step)
-
-    def test_compare_reads_the_base_that_was_measured(self):
-        steps = self.jobs["coverage"]["steps"]
-        (record,) = [step for step in steps if "base-commit.txt" in step.get("run", "")]
-        self.assertEqual(record["if"], "matrix.side == 'base'")
-        (upload,) = [step for step in steps if "upload-artifact" in step.get("uses", "")]
-        self.assertIn("target/coverage/mainline/*.txt", upload["with"]["path"])
-        compare = self.step("coverage_compare.py compare")
-        self.assertIn('--base-sha "$(cat target/compare/base/base-commit.txt)"', compare["run"])
-
-    def test_compare_and_collection_have_the_same_condition(self):
-        condition = self.jobs["coverage"]["if"]
-        self.assertEqual(self.jobs["test"]["env"]["COMPARE"], condition)
-        self.assertIn(
-            "inputs.quick && !inputs.docs_only && (github.event_name == 'pull_request'", condition
-        )
-        self.assertEqual(self.jobs["coverage"]["strategy"]["matrix"], {"side": ["base", "head"]})
-
-    def test_quick_gate_collects_and_compares_only_the_unit_profiles(self):
-        steps = self.jobs["coverage"]["steps"]
-        (collect,) = [step for step in steps if "run_coverage" in step.get("run", "")]
-        self.assertIn("coverage_requests() { :; }\nrun_coverage", collect["run"])
-        compare = self.step("coverage_compare.py compare")
-        self.assertIn("compare --suite unit ", compare["run"])
-
     def test_required_name(self):
-        self.assertEqual(list(self.jobs), ["coverage", "test"])
+        self.assertEqual(list(self.jobs), ["test"])
         self.assertEqual(self.jobs["test"]["name"], "Build and test (mainline)")
 
     def test_ci_deep_compares_every_mainline_profile(self):
