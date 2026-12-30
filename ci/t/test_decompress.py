@@ -1359,6 +1359,16 @@ class Growing:
         return Response(self.raw)
 
 
+# The codings that `mirror` has asked the upstream for.
+COPIES = []
+
+
+def copied(request):
+    """/copied/<coding>: as /packed/<coding>, and it is noted that the upstream was asked."""
+    COPIES.append(request.argument)
+    packed(request)
+
+
 class Memory(Case):
     """A response counts for autocompress_memory while its decoder is there."""
 
@@ -1373,6 +1383,7 @@ class Memory(Case):
         "around": around,
         "growing": Growing.answer,
         "mirrored": lambda request: request.reply(PAGE),
+        "copied": copied,
     }
     MORE = """
     location /growing/ {
@@ -1388,7 +1399,6 @@ class Memory(Case):
     }
     location /kept/ { proxy_cache pages; proxy_pass http://127.0.0.1:%(port)d; }
     location /around/ { ssi on; proxy_pass http://127.0.0.1:%(port)d; }
-    location ~ ^/mirrored/(.*) { mirror /packed/$1; proxy_pass http://127.0.0.1:%(port)d; }
     # Another cache in front of that one.
     location ~ ^/front(/around/.*) {
         proxy_cache pages;
@@ -1397,7 +1407,12 @@ class Memory(Case):
         add_header X-Cache $upstream_cache_status;
         proxy_pass http://127.0.0.1:$server_port$1;
     }
-    """
+    """ + "".join(
+        # One for each coding: `mirror` takes no variables.
+        f"location = /mirrored/{coding} {{ mirror /copied/{coding}; "
+        "proxy_pass http://127.0.0.1:%(port)d; }\n"
+        for coding in PACK
+    )
     WARNING = "is used up"
 
     def test_a_response_too_many(self):
@@ -1500,6 +1515,7 @@ class Memory(Case):
                 with self.subTest(coding=coding):
                     self.expect_packed(self.get(f"/packed/{coding}"), coding)
                     start = len(self.nginx.module_log())
+                    COPIES.clear()
                     client = http.client.HTTPConnection("127.0.0.1", self.nginx.port, timeout=30)
                     with contextlib.closing(client):
                         # nginx begins with the next request on a connection when the copy of
@@ -1508,6 +1524,8 @@ class Memory(Case):
                             client.request("GET", f"/mirrored/{coding}")
                             response = client.getresponse()
                             self.assertEqual((response.status, response.read()), (200, PAGE))
+                    # The copy had a packed response: without one there is nothing to check.
+                    self.assertIn(coding, COPIES)
                     self.assertEqual(self.nginx.module_log(start), [])
             for _ in range(len(PIECES) + 1):
                 steps.go_on()
