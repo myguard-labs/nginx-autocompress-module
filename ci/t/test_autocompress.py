@@ -786,6 +786,7 @@ class UpstreamHint(Case):
         "twice": [(NAME, "bypass"), (NAME, "bypass")],
         "both": [(NAME, "low-latency"), (NAME, "bypass")],
         "no-transform": [("Cache-Control", "no-transform"), (NAME, "bypass")],
+        "old-name": [(NAME + "-Old", "bypass")],
     }
     MALFORMED = ("other", "longer", "empty", "twice", "both")
     LONG = PAGE * 4
@@ -966,7 +967,7 @@ class UpstreamHint(Case):
                 self.assertEqual(self.ask(path), ordinary)
 
     def test_a_value_of_another_module(self):
-        """The upstream has sent the header, but another module has replaced its value."""
+        """The upstream has sent the header, but another module has changed its value or name."""
         up = f"proxy_pass http://127.0.0.1:{self.upstream.port}/say/;"
         on = "autocompress_upstream_hint on;"
         with load_order(REPLACED_VALUE_SO, MODULE_SO):
@@ -981,6 +982,8 @@ class UpstreamHint(Case):
                 location /short/ {{ {on} shortened_value {self.NAME} bypass; {up} }}
                 location /removed/ {{ {on} removed_value {self.NAME} low-latency; {up} }}
                 location /short-off/ {{ shortened_value {self.NAME} bypass; {up} }}
+                location /name/ {{ {on} shortened_name {self.NAME}-Old {self.NAME}; {up} }}
+                location /name-off/ {{ shortened_name {self.NAME}-Old {self.NAME}; {up} }}
                 """
             )
         ordinary = self.ask("/on/none")
@@ -1004,6 +1007,10 @@ class UpstreamHint(Case):
                 self.ask(f"/short-off/{key}", hidden=False)
                 self.assertEqual(self.response.headers[self.NAME.lower()], "bypass")
                 self.assertEqual(self.ask(f"/short/{key}"), ordinary)
+        # Nor does another header of the upstream whose name was cut off to that of the hint.
+        self.ask("/name-off/old-name", hidden=False)
+        self.assertEqual(self.response.headers[self.NAME.lower()], "bypass")
+        self.assertEqual(self.ask("/name/old-name"), ordinary)
 
     def test_malformed_and_doubled(self):
         ordinary = self.ask("/on/none")

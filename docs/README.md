@@ -517,8 +517,9 @@ unchanged. The hint counts only if
 - `autocompress on` holds for the location,
 - exactly one such header would be sent, with one of the two values, and
 - nginx copied it from the upstream of this request (proxy, FastCGI, uwsgi, SCGI or gRPC). A header
-  from `add_header`, a static file or another module does not count. `proxy_hide_header` and its kin
-  take the header away before this module sees it, and then there is no hint.
+  from `add_header`, a static file or another module does not count, nor does one whose name or value
+  another module has replaced or cut off. `proxy_hide_header` and its kin take the header away before
+  this module sees it, and then there is no hint.
 
 A hint cannot turn compression on. The status, `no-transform`, digest, length, type and q-value rules,
 `autocompress_bypass`, the BREACH guard and the Cache Turbo policy are applied first and keep their own

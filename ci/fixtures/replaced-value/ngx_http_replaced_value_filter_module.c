@@ -4,19 +4,21 @@
  *     replaced_value X-Name value;
  *     shortened_value X-Name value;
  *     removed_value X-Name value;
+ *     shortened_name X-Name-Old X-Name;
  *
  * The first puts in another value. The second only cuts off what follows that value in a
  * header that begins with it, so what is left is still in the memory of the upstream's
  * header. The third takes out the headers with that value, in nginx's way: with hash 0.
+ * The fourth cuts off the end of the name in the same way as the second does with a value.
  *
- * It changes the header line in place, so the line keeps the name that came from the
- * upstream. As an HTTP_AUX_FILTER it sees the headers before AutoCompress does.
+ * It changes the header line in place, so what it leaves alone is still what came from
+ * the upstream. As an HTTP_AUX_FILTER it sees the headers before AutoCompress does.
  */
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
 
-enum { REPLACE, SHORTEN, REMOVE };
+enum { REPLACE, SHORTEN, REMOVE, SHORTEN_NAME };
 
 typedef struct {
     ngx_keyval_t header;
@@ -32,6 +34,8 @@ static void replaced_value_change(ngx_table_elt_t *header, const replaced_value_
 
     if (conf->change == REPLACE) {
         header->value = *value;
+    } else if (conf->change == SHORTEN_NAME) {
+        header->key.len = ngx_min(header->key.len, value->len);
     } else if (header->value.len >= value->len
                && ngx_strncmp(header->value.data, value->data, value->len) == 0) {
         if (conf->change == SHORTEN) {
@@ -87,6 +91,8 @@ static ngx_command_t replaced_value_commands[] = {
       replaced_value_set, NGX_HTTP_LOC_CONF_OFFSET, SHORTEN, NULL },
     { ngx_string("removed_value"), NGX_HTTP_LOC_CONF|NGX_CONF_TAKE2,
       replaced_value_set, NGX_HTTP_LOC_CONF_OFFSET, REMOVE, NULL },
+    { ngx_string("shortened_name"), NGX_HTTP_LOC_CONF|NGX_CONF_TAKE2,
+      replaced_value_set, NGX_HTTP_LOC_CONF_OFFSET, SHORTEN_NAME, NULL },
     ngx_null_command
 };
 
