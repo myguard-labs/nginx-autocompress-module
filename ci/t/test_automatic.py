@@ -622,9 +622,9 @@ class Load(Case):
         while time.monotonic() < end:
             self.assertTrue(busy.recv(1 << 18))
         # It is there before the endless response ends, so the worker has no rest between them.
+        ended = time.monotonic()
         after = connect(nginx.port, "/small.html", self.BROWSER)
         self.addCleanup(after.close)
-        ended = time.monotonic()
         busy.close()
         response = Response(read_all(after))
         self.assertTrue(unpack(response.body, response.headers["content-encoding"]) == BODIES[6000])
