@@ -2,6 +2,8 @@
 
 import json
 import os
+import random
+import re
 import unittest
 from itertools import product
 from unittest import mock
@@ -56,6 +58,34 @@ class CoverageFixture(unittest.TestCase):
                     self.assertEqual(response.status, 200)
                     self.assertEqual(response.headers.get("content-encoding"), expected)
                     self.assertEqual(unpack(response.body, expected), body)
+
+    def test_a_long_body_pauses_only_while_something_is_left(self):
+        """Level 9 on 64 KiB of hex digits takes far longer than the time slice, which starts
+        to run after 16 KiB, so every slice is over after two steps of the compressor, however
+        fast the host is. A buffer of 512 KiB has work left then, and the response lets the
+        other connections have their turn. A buffer of 64 KiB is used up by each step, so
+        nothing is left to compress, and the response goes on with the next one at once."""
+        body = random.Random(1).randbytes(1 << 20).hex().encode()
+        root = web_root({"large.html": body}, self.addCleanup)
+        for test_directive, size in product(("", "autocompress_test step=0;"), ("512k", "64k")):
+            # One output buffer takes the whole response, so that no step ends for want of room.
+            server = Nginx(
+                f"gzip on; gzip_comp_level 9; gzip_buffers 4 4m; output_buffers 1 {size}; "
+                f"{test_directive}",
+                root,
+                self.addCleanup,
+            )
+            with self.subTest(test_directive=bool(test_directive), buffers=size):
+                start = len(server.module_log())
+                response = fetch(server.port, "/large.html", {"Accept-Encoding": "gzip"})
+                self.assertEqual(response.headers.get("content-encoding"), "gzip")
+                self.assertEqual(unpack(response.body, "gzip"), body)
+                log = "\n".join(server.module_log(start))
+                pauses = re.findall(r"pause after \d+ bytes", log)
+                if size == "512k":
+                    self.assertGreaterEqual(len(pauses), len(body) // (512 << 10))
+                else:
+                    self.assertEqual(pauses, [], "a pause with nothing left to compress")
 
     def test_switches_for_unavailable_encoders(self):
         unavailable = {"br", "zstd"} - set(os.environ["COVERAGE_CODECS"].split(","))
