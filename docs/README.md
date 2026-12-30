@@ -1031,9 +1031,11 @@ To introduce a new version:
    the cache that were made with it stay correct for that client, so nothing has to be purged.
 
 To roll back, point the `Link` header or the pages at the old version again, and reload. Leave both
-lines in place: clients that already fetched the new one can still use it. If the new version must
-not be used at all, remove its line, reload, and empty the cache or change `proxy_cache_key`,
-because the cache would otherwise go on serving the copies it has.
+lines in place: clients that already fetched the new one can still use it. The cache in front keeps
+offering the new version until its copies with the new `Link` header or the new pages expire; to end
+that at once, empty the cache or change `proxy_cache_key`. If the new version must not be used at
+all, remove its line, reload, and empty the cache or change `proxy_cache_key`, because the cache
+would otherwise go on serving the copies it has.
 
 ### Build and platform limits
 

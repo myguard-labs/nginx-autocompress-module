@@ -303,11 +303,15 @@ class Versions(Case):
         def line(number):
             return f"zstd_dcz_dict_file {written['directory']}/{stem}-v{number}{suffix};"
 
+        def link(number):
+            return f'</dictionaries/api-v{number}.dict>; rel="compression-dictionary"'
+
         def without_the_new(text):
-            """The recipe as it is before version 2."""
+            """The recipe as it is before version 2, which nothing offers then either."""
             [written["directory"]] = set(re.findall(r"zstd_dcz_dict_file (\S+)/", text))
-            written["as written"] = text
-            written["before"] = replaced(text, line(2), "")
+            written["published"] = text
+            written["added"] = replaced(text, link(2), link(1)) if kind.recipe == JSON else text
+            written["before"] = replaced(written["added"], line(2), "")
             return written["before"]
 
         rollout = Rollout(kind.recipe, self.addCleanup, origin=without_the_new)
@@ -321,17 +325,24 @@ class Versions(Case):
         new = Client(kind.new, "dcz", gets="dcz")
         without = Client(kind.new, "dcz")
 
-        def check(client, url, status):
+        def check(client, url, status, offered=2):
             response = rollout.fetch(f"{kind.url}?{url}", client.headers)
             self.assertEqual(response.headers["x-cache-status"], status)
             self.decoded(response, client, kind.page)
+            if kind.recipe == JSON:
+                self.assertEqual(response.headers["link"], link(offered))
 
-        check(old, "before", "MISS")
-        check(without, "before", "MISS")
-        apply(written["before"], written["as written"])
+        check(old, "before", "MISS", offered=1)
+        check(without, "before", "MISS", offered=1)
+        apply(written["before"], written["added"])
+        # Every server can use the new one before any response offers it.
+        check(new, "added", "MISS", offered=1)
+        if kind.recipe == JSON:
+            apply(written["added"], written["published"])
         check(old, "during", "MISS")
         check(new, "during", "MISS")
-        check(old, "before", "HIT")
+        # The cache goes on offering the old one until its copy expires.
+        check(old, "before", "HIT", offered=1)
         apply(line(1), "")
         # What the cache has stays right for the client that it was made for.
         check(old, "during", "HIT")
