@@ -16,7 +16,7 @@
 use core::cell::Cell;
 use core::cmp::Reverse;
 use core::ffi::c_void;
-use core::mem::{replace, size_of};
+use core::mem::{offset_of, replace, size_of};
 use core::ptr::{self, NonNull};
 use core::{fmt, iter, slice};
 use std::io::Write;
@@ -27,13 +27,13 @@ use nginx_sys::{
     NGX_AGAIN, NGX_DECLINED, NGX_ERROR, NGX_HTTP_FORBIDDEN, NGX_HTTP_GZIP_BUFFERED, NGX_HTTP_HEAD,
     NGX_HTTP_NOT_FOUND, NGX_HTTP_OK, NGX_HTTP_VAR_NOCACHEABLE, NGX_LOG_ALERT, NGX_LOG_DEBUG,
     NGX_LOG_EMERG, NGX_LOG_WARN, NGX_OK, ngx_alloc_chain_link, ngx_array_t, ngx_buf_t, ngx_bufs_t,
-    ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_conf_t, ngx_create_temp_buf,
-    ngx_current_msec, ngx_hash_t, ngx_http_add_variable, ngx_http_output_body_filter_pt,
-    ngx_http_output_header_filter_pt, ngx_http_request_t, ngx_http_test_content_type,
-    ngx_http_test_predicates, ngx_http_top_body_filter, ngx_http_top_header_filter,
-    ngx_http_variable_value_t, ngx_http_weak_etag, ngx_int_t, ngx_list_push, ngx_log_t, ngx_msec_t,
-    ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add, ngx_pool_t, ngx_str_t, ngx_table_elt_t,
-    ngx_uint_t,
+    ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_conf_t, ngx_connection_t,
+    ngx_create_temp_buf, ngx_current_msec, ngx_event_t, ngx_hash_t, ngx_http_add_variable,
+    ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt, ngx_http_request_t,
+    ngx_http_test_content_type, ngx_http_test_predicates, ngx_http_top_body_filter,
+    ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_http_weak_etag, ngx_int_t,
+    ngx_list_push, ngx_log_t, ngx_msec_t, ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add,
+    ngx_pool_t, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
@@ -50,7 +50,7 @@ use crate::worker::autocompress_cpu_time;
 use crate::{
     BUFFERS, LocConf, Mode, SrvConf, UNSET_LIST, WINDOW, ngx_http_autocompress_filter_module,
 };
-use crate::{not_modified, types, worker};
+use crate::{not_modified, types, watch, worker};
 
 pub(crate) const OK: ngx_int_t = NGX_OK as ngx_int_t;
 pub(crate) const ERROR: ngx_int_t = NGX_ERROR as ngx_int_t;
@@ -106,8 +106,14 @@ unsafe extern "C" {
     fn autocompress_mark_compressed(r: *mut ngx_http_request_t);
     fn autocompress_rewritten(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn autocompress_pause(r: *mut ngx_http_request_t, no_buffer: ngx_uint_t) -> ngx_uint_t;
-    fn autocompress_posted(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_pause(
+        r: *mut ngx_http_request_t,
+        no_buffer: ngx_uint_t,
+        own: *mut ngx_event_t,
+    ) -> *mut ngx_event_t;
+    fn autocompress_posted(event: *const ngx_event_t) -> ngx_uint_t;
+    fn autocompress_expired(event: *mut ngx_event_t) -> ngx_uint_t;
+    fn autocompress_resume(c: *mut ngx_connection_t);
     fn autocompress_send_reset(r: *mut ngx_http_request_t);
     fn autocompress_from_upstream(
         r: *mut ngx_http_request_t,
@@ -1623,6 +1629,8 @@ struct Shared {
     /// The variables read this while the next filters run, so it is outside of `Ctx` and
     /// used through raw pointers only.
     facts: Facts,
+    /// The timer, and what a pause posts. nginx has pointers to it, so it is outside too.
+    event: ngx_event_t,
 }
 
 /// What there is to know about a compressed response.
@@ -1713,8 +1721,9 @@ struct Ctx {
     buf_size: usize,
     /// All output buffers are busy.
     nomem: bool,
-    /// The time slice was over with work left, and nginx's event loop goes on first.
-    paused: bool,
+    /// The time slice was over with work left, and nginx's event loop goes on first. This is
+    /// the event that the response goes on with, or null.
+    paused: *mut ngx_event_t,
     slice: Slice,
     /// The response was cut off, and the compressor may be in any state: it must not
     /// run again. nginx sends nothing more after an error either, whoever calls this
@@ -1725,6 +1734,7 @@ struct Ctx {
     total: (u64, u64),
     /// The ones in `Shared`.
     facts: *mut Facts,
+    event: *mut ngx_event_t,
 }
 
 /// How much the compressor of a response has done since nginx's event loop came by.
@@ -1786,6 +1796,28 @@ unsafe extern "C" fn cleanup(data: *mut c_void) {
     _ = catch_unwind(AssertUnwindSafe(|| ctx.release()));
 }
 
+/// Runs from nginx's event loop: once a second for a look at the client, and after a pause.
+unsafe extern "C" fn on_event(event: *mut ngx_event_t) {
+    // SAFETY: event is the one in the Shared written by attach(), and points to its connection.
+    // release() has taken it back if the request is gone or needs it no more. No filter is on
+    // the stack, so there is no other reference to the Ctx; the one here ends before
+    // autocompress_resume(), which calls the filters. Nothing outside catch_unwind() can panic.
+    unsafe {
+        let c: *mut ngx_connection_t = (*event).data.cast();
+        if autocompress_expired(event) == 0 {
+            autocompress_resume(c);
+        } else if watch::client_gone(c) {
+            let shared = event.byte_sub(offset_of!(Shared, event)).cast::<Shared>();
+            let ctx = &mut (*shared).ctx;
+            // For nginx the response has not ended: it is still marked as buffered.
+            ctx.failed = true;
+            _ = catch_unwind(AssertUnwindSafe(|| ctx.release()));
+        } else {
+            watch::watch(event);
+        }
+    }
+}
+
 /// Every body call of every response comes through here, so this is only the test for
 /// one that is not compressed, or no longer.
 unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_chain_t) -> ngx_int_t {
@@ -1824,9 +1856,17 @@ unsafe extern "C" fn filter_body(
             if replace(&mut ctx.failed, true) {
                 return Ok(ERROR);
             }
-            let result = ctx.filter(r, input);
+            // The compressor can take much before it gives output, and only that would fail.
+            let result = if watch::client_gone((*r).connection) {
+                Err(Failed)
+            } else {
+                ctx.filter(r, input)
+            };
             if result.is_ok() {
                 ctx.failed = false;
+                if !ctx.done {
+                    watch::watch(ctx.event);
+                }
             } else {
                 // The request can go on for long: nginx reads the rest for its cache.
                 ctx.release();
@@ -1946,11 +1986,12 @@ impl Ctx {
                 bufs: 0,
                 buf_size: first,
                 nomem: false,
-                paused: false,
+                paused: ptr::null_mut(),
                 slice: Slice::default(),
                 failed: false,
                 total: (0, 0),
                 facts: &raw mut (*shared).facts,
+                event: &raw mut (*shared).event,
             };
             let cheaper = plan.charge.is_some_and(|charge| charge.cheaper);
             let facts = Facts {
@@ -1961,7 +2002,9 @@ impl Ctx {
                 cheaper,
                 sizes: (0, 0),
             };
-            shared.write(Shared { ctx, facts });
+            (&raw mut (*shared).ctx).write(ctx);
+            (&raw mut (*shared).facts).write(facts);
+            watch::start(&raw mut (*shared).event, r, Some(on_event));
             (*entry).handler = Some(cleanup);
             *context(r) = (*entry).data;
         }
@@ -2007,6 +2050,8 @@ impl Ctx {
     /// counted for. Not inlined, like `acquire()`.
     #[inline(never)]
     fn release(&mut self) {
+        // SAFETY: attach() has set the event, and the request is live.
+        unsafe { watch::stop(self.event) };
         self.share.set(0);
         if let Some(compressor) = self.compressor.take() {
             // done is set when the compressor reports the end, and only then.
@@ -2051,13 +2096,13 @@ impl Ctx {
             }
 
             let now = ngx_current_msec;
-            if self.paused || self.slice.began != now {
+            if !self.paused.is_null() || self.slice.began != now {
                 // Not every call comes from the event loop: nginx's event pipe can make
                 // several without going back to it.
-                if self.paused && autocompress_posted(r) != 0 {
+                if !self.paused.is_null() && autocompress_posted(self.paused) != 0 {
                     return Ok(AGAIN);
                 }
-                self.paused = false;
+                self.paused = ptr::null_mut();
                 self.slice = Slice {
                     began: now,
                     ..Slice::default()
@@ -2088,8 +2133,9 @@ impl Ctx {
                     }
                 }
                 if self.slice.over && self.has_work() {
-                    if autocompress_pause(r, (self.no_buffer || self.early).into()) != 0 {
-                        self.paused = true;
+                    let at_once = self.no_buffer || self.early;
+                    self.paused = autocompress_pause(r, at_once.into(), self.event);
+                    if !self.paused.is_null() {
                         log_line!(
                             NGX_LOG_DEBUG,
                             self.log,

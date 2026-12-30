@@ -38,6 +38,7 @@ mod offer;
 mod report;
 mod static_files;
 mod types;
+mod watch;
 mod worker;
 
 use core::ffi::{c_char, c_void};

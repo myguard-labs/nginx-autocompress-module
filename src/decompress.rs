@@ -20,7 +20,7 @@
 
 use core::cell::Cell;
 use core::ffi::{CStr, c_void};
-use core::mem::{replace, size_of};
+use core::mem::{offset_of, replace, size_of};
 use core::ptr::{self, NonNull};
 use core::slice;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -29,9 +29,10 @@ use nginx_sys::{
     NGX_HTTP_HEAD, NGX_HTTP_MODULE, NGX_HTTP_NO_CONTENT, NGX_HTTP_NOT_MODIFIED,
     NGX_HTTP_PARTIAL_CONTENT, NGX_LOG_ERR, NGX_OK, ngx_alloc_chain_link, ngx_buf_t,
     ngx_chain_add_copy, ngx_chain_t, ngx_chain_update_chains, ngx_conf_t, ngx_create_temp_buf,
-    ngx_http_module_t, ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt,
-    ngx_http_request_t, ngx_http_top_body_filter, ngx_http_top_header_filter, ngx_http_weak_etag,
-    ngx_int_t, ngx_log_t, ngx_module_t, ngx_pcalloc, ngx_pool_cleanup_add, ngx_uint_t,
+    ngx_event_t, ngx_http_module_t, ngx_http_output_body_filter_pt,
+    ngx_http_output_header_filter_pt, ngx_http_request_t, ngx_http_top_body_filter,
+    ngx_http_top_header_filter, ngx_http_weak_etag, ngx_int_t, ngx_log_t, ngx_module_t,
+    ngx_pcalloc, ngx_pool_cleanup_add, ngx_uint_t,
 };
 
 use crate::cache::{self, Share};
@@ -40,13 +41,14 @@ use crate::filter::{
     AGAIN, Admission, ERROR, Failed, OK, allocated, client_weights, contained, fixed, flush_buf,
     give_up, has_response_header, loc_conf, log_line, pop, unread, warn_of_memory,
 };
-use crate::{MainConf, main_conf, not_modified};
+use crate::{MainConf, main_conf, not_modified, watch};
 
 unsafe extern "C" {
     fn autocompress_header_only(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_vary(r: *mut ngx_http_request_t);
     fn autocompress_mark_decompressed(r: *mut ngx_http_request_t);
     fn autocompress_hold_unpacked(r: *mut ngx_http_request_t, holds: ngx_uint_t);
+    fn autocompress_expired(event: *mut ngx_event_t) -> ngx_uint_t;
 }
 
 /// Whether this build can unpack anything.
@@ -336,10 +338,21 @@ struct Ctx {
     done: bool,
     /// The response was cut off. As in `filter.rs`.
     failed: bool,
+    /// The one in `Place`.
+    event: *mut ngx_event_t,
+}
+
+/// What the request's context for this module points to. Lives in the request pool.
+#[repr(C)]
+struct Place {
+    /// First, so that a pointer to it is one to the whole.
+    ctx: Ctx,
+    /// The timer. nginx has pointers to it, so it is outside of the `Ctx`.
+    event: ngx_event_t,
 }
 
 const _: () = assert!(
-    align_of::<Ctx>() <= align_of::<usize>(),
+    align_of::<Place>() <= align_of::<usize>(),
     "nginx's pools align to a word only, this module needs more"
 );
 
@@ -355,10 +368,25 @@ unsafe fn context(r: *mut ngx_http_request_t) -> *mut *mut Ctx {
 
 /// Runs when nginx destroys the request pool.
 unsafe extern "C" fn cleanup(data: *mut c_void) {
-    // SAFETY: data is the Ctx written by attach(), and its memory is still there. The
+    // SAFETY: data is the Place written by attach(), and its memory is still there. The
     // reference is exclusive, as in filter.rs.
-    let ctx = unsafe { &mut *data.cast::<Ctx>() };
+    let ctx = unsafe { &mut (*data.cast::<Place>()).ctx };
     _ = catch_unwind(AssertUnwindSafe(|| ctx.release()));
+}
+
+/// Runs from nginx's event loop, once a second, for a look at the client.
+unsafe extern "C" fn on_event(event: *mut ngx_event_t) {
+    // SAFETY: as for the one in filter.rs. Only the timer calls this.
+    unsafe {
+        if autocompress_expired(event) != 0 && watch::client_gone((*event).data.cast()) {
+            let place = event.byte_sub(offset_of!(Place, event)).cast::<Place>();
+            let ctx = &mut (*place).ctx;
+            ctx.failed = true;
+            _ = catch_unwind(AssertUnwindSafe(|| ctx.release()));
+        } else {
+            watch::watch(event);
+        }
+    }
 }
 
 /// Every body call of every response comes through here, so this is only the test for one
@@ -381,6 +409,9 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
             let result = ctx.filter(r, input);
             if result.is_ok() {
                 ctx.failed = false;
+                if !ctx.done {
+                    watch::watch(ctx.event);
+                }
             } else {
                 ctx.release();
                 // The end is out only if the filters after this one took it.
@@ -403,11 +434,12 @@ impl Ctx {
         format: Format,
         share: Share,
     ) -> Result<(), Failed> {
-        // SAFETY: r is live. The cleanup data has room for a Ctx, at nginx's word alignment,
+        // SAFETY: r is live. The cleanup data has room for a Place, at nginx's word alignment,
         // which is enough: see the assertion above.
         unsafe {
-            let entry = allocated(ngx_pool_cleanup_add((*r).pool, size_of::<Self>()))?.as_ptr();
-            let ctx: *mut Self = (*entry).data.cast();
+            let entry = allocated(ngx_pool_cleanup_add((*r).pool, size_of::<Place>()))?.as_ptr();
+            let place: *mut Place = (*entry).data.cast();
+            let ctx: *mut Self = place.cast();
             ctx.write(Self {
                 format,
                 decoder: None,
@@ -426,7 +458,9 @@ impl Ctx {
                 nomem: false,
                 done: false,
                 failed: false,
+                event: &raw mut (*place).event,
             });
+            watch::start(&raw mut (*place).event, r, Some(on_event));
             (*entry).handler = Some(cleanup);
             *context(r) = ctx;
         }
@@ -435,6 +469,8 @@ impl Ctx {
 
     /// Frees the decoder, which no longer counts then.
     fn release(&mut self) {
+        // SAFETY: attach() has set the event, and the request is live.
+        unsafe { watch::stop(self.event) };
         self.decoder = None;
         self.share.set(0);
     }

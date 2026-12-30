@@ -462,6 +462,67 @@ void autocompress_file_body(ngx_http_request_t *r, ngx_open_file_info_t *of, ngx
     b->file->directio = of->is_directio;
 }
 
+/* The event of a response that has a compressor or a decoder: a timer, and a posted event. */
+void autocompress_event(ngx_event_t *ev, ngx_connection_t *c, ngx_event_handler_pt handler) {
+    ngx_memzero(ev, sizeof(ngx_event_t));
+    /* nginx's debug log takes the number of the connection from there. */
+    ev->data = c;
+    ev->log = c->log;
+    ev->handler = handler;
+    /* A worker that shuts down does not wait for the timer. */
+    ev->cancelable = 1;
+}
+
+/*
+ * Looks at the client again in a second. nginx does not tell a filter that the client has gone:
+ * it stops calling the filters then. It still reads the response of an upstream to its end if
+ * that is for the cache, or for proxy_store, and that can take as long as the upstream likes.
+ */
+void autocompress_watch(ngx_event_t *ev) {
+    if (!ev->timer_set) {
+        ngx_add_timer(ev, 1000);
+    }
+}
+
+/* Forgets the timer, and what was posted. */
+void autocompress_unwatch(ngx_event_t *ev) {
+    if (ev->timer_set) {
+        ngx_del_timer(ev);
+    }
+    if (ev->posted) {
+        ngx_delete_posted_event(ev);
+    }
+}
+
+/* Whether the handler runs for the timer, not for the posted event. */
+ngx_uint_t autocompress_expired(ngx_event_t *ev) {
+    ngx_uint_t expired = ev->timedout;
+    ev->timedout = 0;
+    return expired;
+}
+
+/* Whether nothing more can go to the client. A client of HTTP/3 that wants no more of a response
+ * shows only in the write event, and one that takes nothing for send_timeout only in timedout. */
+ngx_uint_t autocompress_client_gone(const ngx_connection_t *c) {
+    return c->error || c->timedout || c->write->error;
+}
+
+/* Whether the response came from an upstream, so that its parts can be far apart. */
+ngx_uint_t autocompress_has_upstream(const ngx_http_request_t *r) { return r->upstream != NULL; }
+
+/* The pipe that reads the response of a buffered upstream, until it has passed on all of it. */
+static ngx_event_pipe_t *running_pipe(const ngx_http_request_t *r) {
+    ngx_http_upstream_t *u = r->upstream;
+    /* Without buffering there is a pipe too, but not its output filter. nginx clears "cleanup"
+     * when it is done with the upstream. */
+    if (u == NULL || u->pipe == NULL || u->pipe->output_filter == NULL || u->cleanup == NULL
+        || u->pipe->downstream_done || u->pipe->downstream_error)
+    {
+        return NULL;
+    }
+    return u->pipe;
+}
+
 /*
  * Lets the other connections of the worker go first. The response goes on in the next round
  * of the event loop, with the write event of its connection, which nginx's own write filter
@@ -470,27 +531,54 @@ void autocompress_file_body(ngx_http_request_t *r, ngx_open_file_info_t *of, ngx
  * to a slow client would keep its compressor until the client has read enough. If limit_rate
  * holds the response back, there is a timer for the event already.
  *
- * Returns 0 if the response must go on now. nginx's event pipe calls the filters on such an
- * event only if there is more to pass on, or if the filters hold enough. If the upstream
- * waits, the rest would wait with it, and "gzip_no_buffer" says that it must not.
+ * nginx's event pipe calls the filters on such an event only if there is more to pass on, or
+ * if the filters hold enough of its memory. What has been in a temporary file, as all of a
+ * response for the cache, does not count. If the upstream waits, the rest would wait with it.
+ * So while there is a pipe the response goes on with an event of its own: see
+ * autocompress_resume(). "gzip_no_buffer" says that nothing must wait.
+ *
+ * Returns the event that the response goes on with, or NULL if it must go on now.
  */
-ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer) {
+ngx_event_t *autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer, ngx_event_t *own) {
     ngx_connection_t *c = r->connection;
     ngx_http_request_t *active = c->data;
     ngx_event_pipe_t *p = active->upstream ? active->upstream->pipe : NULL;
+    ngx_event_t *next = c->write;
     if (no_buffer && p && !p->downstream_done) {
-        return 0;
+        return NULL;
+    }
+    if (running_pipe(active)) {
+        next = own;
+        ngx_post_event(own, &ngx_posted_next_events);
     }
     if (!c->write->delayed) {
         ngx_post_event(c->write, &ngx_posted_next_events);
     }
     /* A flush before the rest has cleared it. */
     c->buffered |= NGX_HTTP_GZIP_BUFFERED;
-    return 1;
+    return next;
 }
 
 /* Whether that event is still to come. */
-ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->write->posted; }
+ngx_uint_t autocompress_posted(const ngx_event_t *ev) { return ev->posted; }
+
+/*
+ * Calls the filters for the rest of a response that paused, as its pipe does when they hold
+ * enough. After an error the filters fail again, and so the pipe learns of it with the next part
+ * of the response; what it saves for the cache does not go through them.
+ */
+void autocompress_resume(ngx_connection_t *c) {
+    ngx_http_request_t *r = c->data;
+    ngx_event_pipe_t *p = running_pipe(r);
+    if (p) {
+        (void)p->output_filter(p->output_ctx, NULL);
+        /* A filter such as SSI can have started another request. */
+        ngx_http_run_posted_requests(c);
+    } else {
+        /* The upstream has ended since, and nginx sends the rest itself. */
+        ngx_post_event(c->write, &ngx_posted_events);
+    }
+}
 
 #if (NGX_HTTP_V2)
 /*
