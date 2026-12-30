@@ -39,11 +39,19 @@ class CoverageFixture(unittest.TestCase):
         body = b"coverage fixture\n" * 4096
         root = web_root({"page.html": body}, self.addCleanup)
         built = "br" in os.environ["COVERAGE_CODECS"].split(",")
-        for modules in ((BROTLI_SO, harness.MODULE_SO), (harness.MODULE_SO, BROTLI_SO)):
+        ours = harness.MODULE_SO
+        # The harness finds the build with autocompress_test by the last module.
+        for modules, test_directive in (
+            ((BROTLI_SO, ours), ""),
+            ((ours, BROTLI_SO), ""),
+            ((BROTLI_SO, ours), "autocompress_test step=0;"),
+        ):
             with load_order(*modules):
-                server = Nginx("autocompress on;", root, self.addCleanup, outer="brotli on;")
+                server = Nginx(
+                    f"autocompress on; {test_directive}", root, self.addCleanup, outer="brotli on;"
+                )
             for coding, expected in (("br", "br" if built else None), ("gzip", "gzip")):
-                with self.subTest(modules[0], coding=coding):
+                with self.subTest(modules[0], test_directive=test_directive, coding=coding):
                     response = fetch(server.port, "/page.html", {"Accept-Encoding": coding})
                     self.assertEqual(response.status, 200)
                     self.assertEqual(response.headers.get("content-encoding"), expected)

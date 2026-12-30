@@ -535,6 +535,22 @@ class CompressionOwnership(Case):
                             autocompress=adaptive or coding == "gzip",
                         )
 
+    def test_filters_stay_off_at_every_load(self):
+        """Fails if a filter compresses at the lowest or the highest step of the load."""
+        for step in (0, 5):
+            # The build with autocompress_test must be the last module.
+            with load_order(*self.orders[0]):
+                nginx = Nginx(
+                    f"autocompress on; autocompress_test step={step};",
+                    self.root,
+                    self.addCleanup,
+                    outer=self.ENABLE,
+                )
+            for coding in self.DECODERS:
+                with self.subTest(step=step, coding=coding):
+                    self.compressed_by(nginx, "/page.html", coding, coding, autocompress=True)
+            self.assert_suppression_notices(nginx, self.FILTERS)
+
     def test_suppression_in_special_locations(self):
         def plain(request):
             request.reply(LINES)

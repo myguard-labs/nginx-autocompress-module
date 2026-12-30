@@ -85,6 +85,13 @@ static char *turn_on(ngx_conf_t *cf, ngx_command_t *cmd, void *conf) {
     return NGX_CONF_OK;
 }
 
+static void *(*create_gzip_conf)(ngx_conf_t *cf);
+
+/* Only what goes in the temporary pool fails, so nginx itself still gets its configurations. */
+static void *no_temporary_memory(ngx_conf_t *cf) {
+    return cf->pool == cf->temp_pool ? NULL : create_gzip_conf(cf);
+}
+
 static char *change_entry(ngx_conf_t *cf, ngx_command_t *cmd, void *conf) {
     static ngx_str_t gone = ngx_string("gone");
     static ngx_uint_t other_post;
@@ -108,6 +115,10 @@ static char *change_entry(ngx_conf_t *cf, ngx_command_t *cmd, void *conf) {
         entry->set = in_front;
     } else if (ngx_strcmp(change, "no-handler") == 0) {
         entry->set = NULL;
+    } else if (ngx_strcmp(change, "no-memory") == 0) {
+        ngx_http_module_t *gzip = ngx_http_gzip_filter_module.ctx;
+        create_gzip_conf = gzip->create_loc_conf;
+        gzip->create_loc_conf = no_temporary_memory;
     } else if (ngx_strcmp(change, "shared-offset") == 0) {
         /* A field with the same value when nothing is configured, but not of this type. */
         entry->offset = find(&ngx_http_gzip_filter_module,

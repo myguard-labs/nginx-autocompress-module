@@ -170,6 +170,11 @@ class Different(unittest.TestCase):
         for name in ("gzip", "gzip_types"):
             self.refused(name, "shared-offset")
 
+    def test_no_memory_to_compare_with(self):
+        """Fails if this module reads a new configuration that nginx could not make. That goes
+        for the whole gzip module, so the message has the directive that is read first."""
+        self.refused("gzip", "no-memory")
+
     def test_offset_of_another_value(self):
         """Fails if the place of a flag can be one that does not hold a flag at first."""
         self.refused("gzip", "other-offset")
