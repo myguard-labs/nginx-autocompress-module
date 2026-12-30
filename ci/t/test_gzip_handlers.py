@@ -156,6 +156,15 @@ class Different(unittest.TestCase):
         for name in ("gzip", "gzip_types"):
             self.refused(name, "post")
 
+    def test_handler_of_another_type(self):
+        """Fails if a foreign handler is accepted for a type of value that is not checked."""
+        self.refused("gzip_comp_level", "handler")
+
+    def test_no_handler(self):
+        """Fails if a directive that cannot store a value counts as one that does."""
+        for name in ("gzip", "gzip_types"):
+            self.refused(name, "no-handler")
+
     def test_offset_of_another_directive(self):
         """Fails if two directives can have their value in the same place."""
         for name in ("gzip", "gzip_types"):

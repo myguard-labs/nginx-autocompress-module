@@ -663,8 +663,9 @@ nginx's for `gzip`, `gzip_types`, `gzip_http_version`, `gzip_vary` and `gzip_pro
 where nginx keeps them, and this module reads them there.
 
 - With `pagespeed on` and no gzip directive, pagespeed turns gzip on itself. An explicit gzip directive makes
-  it take that back, and then your directives alone count. Either way this module compresses, not nginx's
-  gzip filter.
+  it take that back. Either way this module compresses, not nginx's gzip filter.
+- Put `pagespeed on` after the gzip directives. When it came before them, `gzip_http_version 1.0` with
+  `gzip_proxied any` had no effect for HTTP/1.0 clients behind a proxy. That is so without this module too.
 - pagespeed compresses some of its optimized CSS and JavaScript itself, also with `gzip off`. This module
   passes those responses on as they are.
 

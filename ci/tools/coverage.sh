@@ -46,6 +46,7 @@ coverage_requests() (
         ./ci/tools/build-filter.sh zstd brotli incompatible incompatible-order redirected-gzip
         request_tests
     else
+        ./ci/tools/build-filter.sh brotli
         COVERAGE_CODECS="$encodings" python3 ci/t/test_coverage.py
     fi
     for mode in release test-directive; do

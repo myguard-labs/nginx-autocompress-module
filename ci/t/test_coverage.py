@@ -6,9 +6,10 @@ import unittest
 from itertools import product
 from unittest import mock
 
+import harness
 from codings import unpack
 from harness import Nginx, fetch, web_root
-from test_coexist import config_test
+from test_coexist import BROTLI_SO, config_test, load_order
 from test_legacy import error
 
 
@@ -28,6 +29,21 @@ class CoverageFixture(unittest.TestCase):
                     test_directive=bool(test_directive), codings=codings, coding=coding
                 ):
                     expected = coding if coding in enabled else None
+                    response = fetch(server.port, "/page.html", {"Accept-Encoding": coding})
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers.get("content-encoding"), expected)
+                    self.assertEqual(unpack(response.body, expected), body)
+
+    def test_brotli_filter_is_turned_off(self):
+        """Fails if the brotli filter keeps nginx from starting, or still compresses."""
+        body = b"coverage fixture\n" * 4096
+        root = web_root({"page.html": body}, self.addCleanup)
+        built = "br" in os.environ["COVERAGE_CODECS"].split(",")
+        for modules in ((BROTLI_SO, harness.MODULE_SO), (harness.MODULE_SO, BROTLI_SO)):
+            with load_order(*modules):
+                server = Nginx("autocompress on;", root, self.addCleanup, outer="brotli on;")
+            for coding, expected in (("br", "br" if built else None), ("gzip", "gzip")):
+                with self.subTest(modules[0], coding=coding):
                     response = fetch(server.port, "/page.html", {"Accept-Encoding": coding})
                     self.assertEqual(response.status, 200)
                     self.assertEqual(response.headers.get("content-encoding"), expected)

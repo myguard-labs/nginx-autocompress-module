@@ -697,7 +697,8 @@ unsafe fn stores_like(cf: *mut ngx_conf_t, command: &ngx_command_t, set: Handler
     // SAFETY: see above. The gzip module makes its configuration from the pool only, here
     // the one that nginx frees when it has read its files. The place of the value is in it.
     unsafe {
-        let module = &*&raw const ngx_http_gzip_filter_module;
+        let gzip = &raw const ngx_http_gzip_filter_module;
+        let module = &*gzip;
         let shared = legacy::commands(module).any(|other| {
             !ptr::eq(other, command)
                 && other.conf == command.conf

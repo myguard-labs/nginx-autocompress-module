@@ -104,6 +104,10 @@ static char *change_entry(ngx_conf_t *cf, ngx_command_t *cmd, void *conf) {
         entry->type = NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1;
     } else if (ngx_strcmp(change, "post") == 0) {
         entry->post = &other_post;
+    } else if (ngx_strcmp(change, "handler") == 0) {
+        entry->set = in_front;
+    } else if (ngx_strcmp(change, "no-handler") == 0) {
+        entry->set = NULL;
     } else if (ngx_strcmp(change, "shared-offset") == 0) {
         /* A field with the same value when nothing is configured, but not of this type. */
         entry->offset = find(&ngx_http_gzip_filter_module,
