@@ -192,6 +192,8 @@ http {{
         path.write_text(self._config(*config))
         self.process = subprocess.Popen(
             [NGINX_BIN, "-p", self.work, "-c", path, "-e", self.log],
+            # In CI NGINX names the server to test. nginx reads it as a list of sockets to take over.
+            env={name: value for name, value in os.environ.items() if name != "NGINX"},
             stderr=subprocess.DEVNULL,
             # A group of its own, so that the workers can be killed with the master.
             # A Ctrl-C does not reach it then: atexit stops it.

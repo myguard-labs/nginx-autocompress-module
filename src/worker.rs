@@ -24,7 +24,7 @@ use crate::load::{Controller, EVERY, Limits, Meter, SCHEDSTAT, Sample, Shares};
 
 // src/request.c
 unsafe extern "C" {
-    safe fn autocompress_cpu_time() -> u64;
+    pub safe fn autocompress_cpu_time() -> u64;
 }
 
 struct Worker {

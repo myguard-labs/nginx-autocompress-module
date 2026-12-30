@@ -115,6 +115,17 @@ http {
 - `autocompress_memory` sets the encoder budget of each worker, in `http`. The
   default is 64 MiB. When an encoder does not fit, the worker picks a lighter
   one or sends the page plain. Other memory the worker uses is not counted.
+- `autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that
+  the compressors of one server may use in each worker. It is off by default,
+  and soft: as the budget fills up, new responses get cheaper encodings and
+  then none at all. See
+  [the details](docs/README.md#a-cpu-budget-for-each-server).
+- `autocompress_upstream_hint on;` in a location lets its upstream send
+  `X-Autocompress-Hint: low-latency` (cheapest level, flushed at once) or
+  `bypass` (plain response). The client never sees the header. Use it only for
+  an upstream you trust. To forbid compression altogether, the upstream should
+  still send `Cache-Control: no-transform`. See
+  [the details and the cache rules](docs/README.md#hints-from-a-trusted-upstream).
 
 A `gzip off;` in a child block turns off inherited adaptive compression for
 *every* encoding, not just gzip. Historical reasons; there are always
@@ -334,9 +345,13 @@ log_format compression
 
 The two byte counters show what went in and what came out. When a page went
 out plain, `$autocompress_reason` can say why: the client preferred it
-(`client`), your bypass matched (`bypass`), the BREACH guard stepped in
-(`guard`) or the encoder budget was full (`memory`). A full budget can also
-show up as step 5 on a worker that is otherwise half asleep.
+(`client`), your bypass matched (`bypass`), the upstream asked for it
+(`upstream-hint`), the BREACH guard stepped in (`guard`), the server had spent
+its CPU budget (`cpu-budget`) or the encoder budget was full (`memory`). A
+nearly full encoder budget can also show up as step 5 on a worker that is
+otherwise half asleep. `$autocompress_cpu_budget` is `cheaper` when the CPU
+budget asked for a cheaper choice than the load did, and `plain` when it left
+the page unencoded.
 
 [What the measurements show](docs/README.md#what-the-measurements-show) has
 the numbers and their limits, and there is a

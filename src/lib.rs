@@ -9,6 +9,7 @@
 //! it chooses by itself, for each response: src/choose.rs says how.
 
 mod accept;
+mod budget;
 mod cache;
 mod choose;
 mod codec;
@@ -18,6 +19,7 @@ mod dcz;
 mod dictionaries;
 mod filter;
 mod forced;
+mod hint;
 mod legacy;
 mod load;
 mod not_modified;
@@ -40,18 +42,19 @@ use nginx_sys::{
     NGX_CONF_1MORE, NGX_CONF_BITMASK_SET, NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_CONF_UNSET, NGX_ERROR,
     NGX_HTTP_GZIP_PROXIED_ANY, NGX_HTTP_GZIP_PROXIED_OFF, NGX_HTTP_LIF_CONF, NGX_HTTP_LOC_CONF,
     NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_MODULE,
-    NGX_HTTP_SRV_CONF, NGX_LOG_EMERG, NGX_LOG_NOTICE, NGX_OK, ngx_array_t, ngx_bufs_t,
-    ngx_command_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot, ngx_conf_set_num_slot,
-    ngx_conf_set_size_slot, ngx_conf_t, ngx_current_msec, ngx_cycle_t, ngx_flag_t, ngx_hash_key_t,
-    ngx_hash_t, ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t,
-    ngx_http_core_module, ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module,
-    ngx_http_module_t, ngx_http_set_predicate_slot, ngx_http_types_slot, ngx_http_variable_t,
-    ngx_int_t, ngx_module_t, ngx_palloc, ngx_parse_size, ngx_pcalloc, ngx_pool_t, ngx_str_t,
-    ngx_test_config, ngx_uint_t,
+    NGX_HTTP_SRV_CONF, NGX_HTTP_SRV_CONF_OFFSET, NGX_LOG_EMERG, NGX_LOG_NOTICE, NGX_OK,
+    ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot,
+    ngx_conf_set_num_slot, ngx_conf_set_size_slot, ngx_conf_t, ngx_current_msec, ngx_cycle_t,
+    ngx_flag_t, ngx_hash_key_t, ngx_hash_t, ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t,
+    ngx_http_core_main_conf_t, ngx_http_core_module, ngx_http_html_default_types,
+    ngx_http_merge_types, ngx_http_module, ngx_http_module_t, ngx_http_set_predicate_slot,
+    ngx_http_types_slot, ngx_http_variable_t, ngx_int_t, ngx_module_t, ngx_palloc, ngx_parse_size,
+    ngx_pcalloc, ngx_pool_t, ngx_str_t, ngx_test_config, ngx_uint_t,
 };
 use ngx::core::NGX_CONF_ERROR;
 use ngx::{ngx_conf_log_error, ngx_log_error, ngx_string};
 
+use budget::Budget;
 use choose::{Coding, Prefer, Table};
 use forced::Forced;
 use legacy::Settings;
@@ -157,6 +160,7 @@ struct Directives {
     /// `NGX_CONF_UNSET`, 0 or 1, as in the other flag.
     autocompress: ngx_flag_t,
     breach_guard: ngx_flag_t,
+    upstream_hint: ngx_flag_t,
     codings: Option<Codings>,
     prefer: Option<Prefer>,
     forced: Forced,
@@ -184,6 +188,14 @@ struct MainConf {
     /// Whether the user wants src/report.rs, and what it has so far, last one first.
     reporting: bool,
     report: *const report::Entry,
+}
+
+/// What all locations of a server share. Zeroed memory is a server without a directive.
+struct SrvConf {
+    /// `autocompress_cpu_budget` is in this very block.
+    written: bool,
+    /// What each worker counts in the copy that it got from the master.
+    budget: Budget,
 }
 
 /// The table for the choices of all locations with the same settings, and the next one.
@@ -258,6 +270,11 @@ impl LocConf {
         self.own.autocompress == 1 && self.own.bypass != UNSET_LIST && !self.own.bypass.is_null()
     }
 
+    /// Whether the location takes the header with a hint out of its responses, see src/hint.rs.
+    fn reads_hint(&self) -> bool {
+        self.own.upstream_hint == 1
+    }
+
     /// What the tests fix.
     fn forced(&self) -> Forced {
         if cfg!(feature = "test-directive") {
@@ -289,9 +306,9 @@ const fn directive(
 }
 
 const DIRECTIVES: usize = if cfg!(feature = "test-directive") {
-    7
+    9
 } else {
-    6
+    8
 };
 
 static mut COMMANDS: [ngx_command_t; DIRECTIVES + 1] = [
@@ -328,11 +345,27 @@ static mut COMMANDS: [ngx_command_t; DIRECTIVES + 1] = [
             0,
         )
     },
+    // Not in a location: all of them share the budget of their server.
+    ngx_command_t {
+        conf: NGX_HTTP_SRV_CONF_OFFSET,
+        ..directive(
+            ngx_string!("autocompress_cpu_budget"),
+            NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_CONF_TAKE1,
+            set_cpu_budget,
+            0,
+        )
+    },
     directive(
         ngx_string!("autocompress_bypass"),
         BLOCKS | NGX_CONF_1MORE,
         ngx_http_set_predicate_slot,
         offset_of!(LocConf, own.bypass),
+    ),
+    directive(
+        ngx_string!("autocompress_upstream_hint"),
+        BLOCKS | NGX_CONF_FLAG,
+        ngx_conf_set_flag_slot,
+        offset_of!(LocConf, own.upstream_hint),
     ),
     #[cfg(feature = "test-directive")]
     directive(
@@ -582,13 +615,52 @@ unsafe extern "C" fn set_memory(
     ptr::null_mut()
 }
 
+/// `autocompress_cpu_budget <percent>% | off`.
+unsafe extern "C" fn set_cpu_budget(
+    cf: *mut ngx_conf_t,
+    _: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: as in set_autocompress(), but with the SrvConf.
+    unsafe {
+        let conf = &mut *conf.cast::<SrvConf>();
+        if conf.written {
+            return DUPLICATE;
+        }
+        conf.written = true;
+        let value = &arguments(cf)[0];
+        if value.as_bytes().eq_ignore_ascii_case(b"off") {
+            return ptr::null_mut();
+        }
+        let percent = core::str::from_utf8(value.as_bytes())
+            .ok()
+            .and_then(|text| text.strip_suffix('%'))
+            // parse() would take a plus sign.
+            .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|text| text.parse().ok());
+        match percent.and_then(Budget::new) {
+            Some(budget) => conf.budget = budget,
+            None => {
+                return refuse(
+                    cf,
+                    format_args!(
+                        "invalid value \"{value}\" in \"autocompress_cpu_budget\", it must be \
+                         \"off\" or 1% to 100% of a CPU, without a fraction"
+                    ),
+                );
+            }
+        }
+    }
+    ptr::null_mut()
+}
+
 static CTX: ngx_http_module_t = ngx_http_module_t {
     preconfiguration: Some(preconfiguration),
     postconfiguration: Some(postconfiguration),
     create_main_conf: Some(create_main_conf),
     init_main_conf: Some(init_main_conf),
-    create_srv_conf: None,
-    merge_srv_conf: None,
+    create_srv_conf: Some(create_srv_conf),
+    merge_srv_conf: Some(merge_srv_conf),
     create_loc_conf: Some(create_loc_conf),
     merge_loc_conf: Some(merge_loc_conf),
 };
@@ -599,6 +671,31 @@ unsafe extern "C" fn create_main_conf(cf: *mut ngx_conf_t) -> *mut c_void {
     unsafe { ngx_pcalloc((*cf).pool, size_of::<MainConf>()) }
 }
 
+unsafe extern "C" fn create_srv_conf(cf: *mut ngx_conf_t) -> *mut c_void {
+    // SAFETY: nginx passes a live configuration with a valid pool. Zeroed memory is a valid
+    // SrvConf.
+    unsafe { ngx_pcalloc((*cf).pool, size_of::<SrvConf>()) }
+}
+
+/// Gives a server that says nothing a budget of its own, as large as the http block says.
+unsafe extern "C" fn merge_srv_conf(
+    _: *mut ngx_conf_t,
+    parent: *mut c_void,
+    child: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: nginx passes two of this module, from create_srv_conf(). As for the locations,
+    // see merge(), Angie can pass the same one twice, so the reference to the parent ends
+    // before there is one to the child.
+    unsafe {
+        let budget = (&*parent.cast::<SrvConf>()).budget.clone();
+        let child = &mut *child.cast::<SrvConf>();
+        if !child.written {
+            child.budget = budget;
+        }
+    }
+    ptr::null_mut()
+}
+
 unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
     // SAFETY: nginx passes a live configuration with a valid pool. Zeroed memory
     // is a valid LocConf: integers, enums with a 0, null pointers and empty hashes.
@@ -607,6 +704,7 @@ unsafe extern "C" fn create_loc_conf(cf: *mut ngx_conf_t) -> *mut c_void {
         if let Some(conf) = conf.as_mut() {
             conf.own.autocompress = NGX_CONF_UNSET;
             conf.own.breach_guard = NGX_CONF_UNSET;
+            conf.own.upstream_hint = NGX_CONF_UNSET;
             conf.own.codings = None;
             conf.own.bypass = UNSET_LIST;
             conf.own.prefer = None;
@@ -658,6 +756,63 @@ unsafe extern "C" fn init_main_conf(cf: *mut ngx_conf_t, main: *mut c_void) -> *
 type Handler =
     unsafe extern "C" fn(*mut ngx_conf_t, *mut ngx_command_t, *mut c_void) -> *mut c_char;
 
+/// Whether an entry of the gzip module's table stores what nginx's handler `set` does.
+///
+/// Another module can put a handler of its own in the entry, which does something else first
+/// and then calls nginx's with the same entry. pagespeed does that for "gzip" and
+/// "gzip_types". The handler then no longer tells the type of the value, so all else must:
+///
+/// - the arguments and what the handler gets as `post` are those of nginx's directive;
+/// - no other directive of the module has its value in the same place;
+/// - a new configuration has there what this type of value starts with: -1 for a flag, and
+///   no list for the types.
+///
+/// This is for these two types only, any other handler must be nginx's own. It cannot see
+/// what the other handler does: one that stores something else than the entry says is taken
+/// for a good one. Nor can it tell an empty list from another field that is zero at first.
+///
+/// # Safety
+/// `cf` must be live and `command` an entry of the gzip module.
+unsafe fn stores_like(cf: *mut ngx_conf_t, command: &ngx_command_t, set: Handler) -> bool {
+    let Some(handler) = command.set else {
+        return false;
+    };
+    if ptr::fn_addr_eq(handler, set) {
+        return true;
+    }
+    let (arguments, post, unset) = if ptr::fn_addr_eq(set, ngx_conf_set_flag_slot as Handler) {
+        (NGX_CONF_FLAG, ptr::null_mut(), NGX_CONF_UNSET)
+    } else if ptr::fn_addr_eq(set, ngx_http_types_slot as Handler) {
+        let types = &raw mut ngx_http_html_default_types;
+        (NGX_CONF_1MORE, types.cast::<c_void>(), 0)
+    } else {
+        return false;
+    };
+    // The low half has the arguments, the other one the places where the directive can be.
+    if command.type_ as u16 != arguments as u16 || command.post != post {
+        return false;
+    }
+    // SAFETY: see above. The gzip module makes its configuration from the pool only, here
+    // the one that nginx frees when it has read its files. The place of the value is in it.
+    unsafe {
+        let gzip = &raw const ngx_http_gzip_filter_module;
+        let module = &*gzip;
+        let shared = legacy::commands(module).any(|other| {
+            !ptr::eq(other, command)
+                && other.conf == command.conf
+                && other.offset.abs_diff(command.offset) < size_of::<ngx_flag_t>()
+        });
+        let context: *const ngx_http_module_t = module.ctx.cast();
+        let Some(create) = (*context).create_loc_conf.filter(|_| !shared) else {
+            return false;
+        };
+        let mut scratch = cf.read();
+        scratch.pool = scratch.temp_pool;
+        let new = create(&mut scratch);
+        !new.is_null() && new.byte_add(command.offset).cast::<ngx_flag_t>().read() == unset
+    }
+}
+
 /// Reads a setting from a configuration of the gzip module. Its directive table
 /// is public and tells where nginx's handler `set` stores the value. If that has
 /// no such directive, logs an error and returns `None`.
@@ -677,7 +832,7 @@ unsafe fn setting<T>(
         if let Some(command) = legacy::commands(&*module).find(|command| {
             command.name.as_bytes() == name.as_bytes()
                 && command.conf == NGX_HTTP_LOC_CONF_OFFSET
-                && command.set.is_some_and(|f| ptr::fn_addr_eq(f, set))
+                && stores_like(cf, command, set)
         }) {
             return Some(gzip.byte_add(command.offset).cast::<T>().read());
         }
@@ -697,6 +852,7 @@ impl Directives {
         for (own, parent) in [
             (&mut self.autocompress, parent.autocompress),
             (&mut self.breach_guard, parent.breach_guard),
+            (&mut self.upstream_hint, parent.upstream_hint),
         ] {
             if *own == NGX_CONF_UNSET {
                 *own = parent;
