@@ -6,6 +6,7 @@ import re
 import socket
 import struct
 import subprocess
+import threading
 import unittest
 
 from codings import CODING, TUNED, decoder, unpack
@@ -22,6 +23,8 @@ WINDOW = 65535  # the protocol's default
 
 # Long enough for a loaded host under Valgrind.
 PATIENCE = 120
+# For what must not wait for another stream.
+SOON = 30
 
 NOISE = random.Random(3).randbytes(1 << 20)
 # Each is its own page, and much more than the buffers of its location hold.
@@ -31,6 +34,10 @@ STREAMS = {f"/few/{n}.html": random.Random(10 + n).randbytes(60_000) for n in ra
 OTHER, pack = ("zstd", zstd) if CODING == "br" else ("br", brotli)
 PLAIN = NOISE.hex().encode()
 PACKED = pack(PLAIN)
+# One read of nginx, and nothing in it that a decoder could hold back but its end.
+SHORT = pack(NOISE[:1000].hex().encode())
+# Not the start of anything in that coding, and more than one buffer of nginx.
+NONSENSE = b"\xff" * 20_000
 
 flushes = Flushes(NOISE, PATIENCE)
 
@@ -39,6 +46,26 @@ def other(request):
     """/other/whole or /other/cut"""
     body = PACKED if request.argument == "whole" else PACKED[:-1]
     request.reply(body, {"Content-Encoding": OTHER})
+
+
+class Late:
+    """Sends the body that the path names, but its end only after end.release()."""
+
+    BODIES = {"cut": SHORT[:-1], "nonsense": NONSENSE}
+
+    def __init__(self):
+        self.end = threading.Semaphore(0)
+
+    def __call__(self, request):
+        request.start(headers={"Transfer-Encoding": "chunked", "Content-Encoding": OTHER})
+        request.chunk(self.BODIES[request.argument])
+        if self.end.acquire(timeout=PATIENCE):
+            request.chunk(b"")
+        else:
+            request.close_connection = True
+
+
+late = Late()
 
 
 def literal(index, value):
@@ -165,7 +192,9 @@ def setUpModule():
     (root / "few").mkdir()
     for path, body in STREAMS.items():
         (root / path[1:]).write_bytes(body)
-    upstream = Upstream({"flushes": flushes, "other": other}, unittest.addModuleCleanup)
+    upstream = Upstream(
+        {"flushes": flushes, "other": other, "late": late}, unittest.addModuleCleanup
+    )
     rate_log = root / "rate.log"
     ratio = "$gzip_ratio" if CODING == "gzip" else "$autocompress_ratio"
     nginx = Nginx(
@@ -184,6 +213,20 @@ def setUpModule():
             autocompress_decompress on;
             proxy_pass http://127.0.0.1:{upstream.port};
         }}
+        location /late/ {{
+            autocompress_decompress on;
+            proxy_buffering off;
+            proxy_pass http://127.0.0.1:{upstream.port};
+        }}
+        location = /with_a_part.html {{ alias {root}/small.html; add_after_body /late/cut; }}
+        location /late/nonsense {{
+            autocompress_decompress on;
+            proxy_cache kept;
+            proxy_cache_valid 1m;
+            proxy_pass http://127.0.0.1:{upstream.port};
+        }}
+        # Much longer than SOON: a reset that waits for this comes too late.
+        send_timeout 10m;
         """,
         root,
         unittest.addModuleCleanup,
@@ -192,6 +235,7 @@ def setUpModule():
         outer=f"""
         map "{ratio} $bytes_sent" $rate {{ "~^ [1-9]" 100m; default 200m; }}
         log_format rate "$rate";
+        proxy_cache_path {root}/kept keys_zone=kept:1m;
         """,
     )
 
@@ -353,6 +397,57 @@ class Http2(unittest.TestCase):
         client.finish(beside, after)
         self.assertTrue(client.body(beside) == STREAMS["/few/3.html"])
         self.assertTrue(client.body(after) == STREAMS["/few/4.html"])
+
+    def reset_beside_an_idle_stream(self, path, before_the_end):
+        """That response fails while a stream next to it waits for its window, and the client
+        sends nothing. Its reset comes all the same, and the other stream goes on."""
+        client = self.connect(window=100)
+        beside = client.request("/few/5.html")
+        _, first = client.next_data()
+        failing = client.request(path)
+        client.grant(failing, WINDOW)
+        before_the_end(client, failing)
+        client.sock.settimeout(SOON)
+        late.end.release()
+        with self.assertRaises(Reset) as caught:
+            client.finish(failing)
+        self.assertEqual(
+            (caught.exception.stream, caught.exception.code), (failing, INTERNAL_ERROR)
+        )
+        self.assertEqual(client.streams[beside]["body"], first)
+        client.sock.settimeout(PATIENCE)
+        client.grant(beside, len(first))
+        client.finish(beside)
+        self.assertTrue(client.body(beside) == STREAMS["/few/5.html"])
+
+    def test_the_reset_does_not_wait_for_another_stream(self):
+        """All that nginx has of the response is out when the end shows that it is cut off."""
+
+        def read_all(client, failing):
+            stream, data = client.next_data()
+            self.assertEqual(stream, failing)
+            self.assertTrue(data)
+
+        self.reset_beside_an_idle_stream("/late/cut", read_all)
+
+    def test_the_reset_does_not_wait_when_a_part_of_the_page_fails(self):
+        """The page itself is compressed, and is whole. The response that nginx adds is not."""
+        self.reset_beside_an_idle_stream(
+            "/with_a_part.html", lambda client, _failing: client.next_data()
+        )
+
+    def test_the_reset_does_not_wait_when_nginx_reads_on_for_its_cache(self):
+        """The response fails long before nginx ends the request."""
+        start = len(nginx.module_log())
+
+        def failed(_client, _failing):
+            wait_for(
+                lambda: any("cannot unpack" in line for line in nginx.module_log(start)),
+                "the failure",
+                PATIENCE,
+            )
+
+        self.reset_beside_an_idle_stream("/late/nonsense", failed)
 
 
 if __name__ == "__main__":

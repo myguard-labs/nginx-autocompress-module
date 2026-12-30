@@ -108,6 +108,7 @@ unsafe extern "C" {
     fn autocompress_upstream_ended(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_pause(r: *mut ngx_http_request_t, no_buffer: ngx_uint_t) -> ngx_uint_t;
     fn autocompress_posted(r: *mut ngx_http_request_t) -> ngx_uint_t;
+    fn autocompress_send_reset(r: *mut ngx_http_request_t);
     fn autocompress_from_upstream(
         r: *mut ngx_http_request_t,
         header: *const ngx_table_elt_t,
@@ -160,16 +161,20 @@ pub(crate) unsafe fn contained(
     place: &str,
     filter: impl FnOnce() -> Result<ngx_int_t, Failed>,
 ) -> ngx_int_t {
-    if let Ok(result) = catch_unwind(AssertUnwindSafe(filter)) {
-        return result.unwrap_or(ERROR);
+    let result = catch_unwind(AssertUnwindSafe(filter));
+    if let Ok(Ok(rc)) = result {
+        return rc;
     }
     // SAFETY: r is live, see the module comment.
     unsafe {
-        log_line!(
-            NGX_LOG_ALERT,
-            (*(*r).connection).log,
-            "autocompress: panic in the {place}, request ended"
-        );
+        if result.is_err() {
+            log_line!(
+                NGX_LOG_ALERT,
+                (*(*r).connection).log,
+                "autocompress: panic in the {place}, request ended"
+            );
+        }
+        autocompress_send_reset(r);
     }
     ERROR
 }
@@ -1815,9 +1820,9 @@ unsafe extern "C" fn filter_body(
     unsafe {
         contained(r, "body filter", || {
             let ctx = &mut (*shared).ctx;
-            // Stays set after an error or a panic.
+            // Stays set after an error or a panic. The first of them has seen to the reset.
             if replace(&mut ctx.failed, true) {
-                return Err(Failed);
+                return Ok(ERROR);
             }
             let result = ctx.filter(r, input);
             if result.is_ok() {

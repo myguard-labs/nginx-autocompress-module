@@ -492,6 +492,45 @@ ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer) {
 /* Whether that event is still to come. */
 ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->write->posted; }
 
+#if (NGX_HTTP_V2)
+/*
+ * Runs when nginx frees the request of a stream, right after it has queued the reset. The stream
+ * still counts in "processing". If it is the last one, or nginx is in one of its handlers for the
+ * whole connection ("blocked"), nginx sends the queue itself.
+ *
+ * Otherwise the write event of the connection sends it, in this round of the event loop. nginx
+ * deletes that event when it closes the connection, and changes its handler before that if the
+ * connection must not send any more. The handler finds out if the socket is full.
+ */
+static void send_queue(void *data) {
+    const ngx_http_v2_connection_t *h2c = data;
+    if (h2c->processing > 1 && !h2c->blocked) {
+        ngx_post_event(h2c->connection->write, &ngx_posted_events);
+    }
+}
+#endif
+
+/*
+ * This module has given up the response. Over HTTP/2, nginx then puts a reset of the stream in the
+ * queue of the connection, but sends nothing while other streams are open: until one of them sends,
+ * or the client does, the client waits for the rest of the response. So the queue is sent as soon
+ * as the reset is in it. That can be long after this call, because nginx may read the rest of the
+ * response for its cache first. HTTP/1 has no such queue, and QUIC sends its own.
+ */
+void autocompress_send_reset(ngx_http_request_t *r) {
+#if (NGX_HTTP_V2)
+    if (r->stream != NULL) {
+        ngx_pool_cleanup_t *entry = ngx_pool_cleanup_add(r->pool, 0);
+        if (entry != NULL) {
+            entry->handler = send_queue;
+            entry->data = r->stream->connection;
+        }
+    }
+#else
+    (void)r;
+#endif
+}
+
 /* Whether both are the same piece of memory, not only the same text. */
 static ngx_uint_t same_memory(const ngx_str_t *a, const ngx_str_t *b) {
     return a->data == b->data && a->len == b->len;

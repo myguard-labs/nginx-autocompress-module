@@ -374,9 +374,9 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
         }
         contained(r, "body filter that unpacks", || {
             let ctx = &mut *ctx;
-            // Stays set after an error or a panic.
+            // Stays set after an error or a panic. The first of them has seen to the reset.
             if replace(&mut ctx.failed, true) {
-                return Err(Failed);
+                return Ok(ERROR);
             }
             let result = ctx.filter(r, input);
             if result.is_ok() {

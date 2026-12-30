@@ -777,7 +777,8 @@ they began cannot grow past the limit together.
 
 The headers are out before the body is read, so a bad body can only be cut off. The error log says
 `cannot unpack the response` and the reason, and the client never gets the end of the body: no last chunk in
-HTTP/1.1, a stream reset in HTTP/2.
+HTTP/1.1, a stream reset in HTTP/2. nginx by itself would keep that reset back until something else is sent on
+the connection; the module makes it go out at once.
 
 #### pagespeed
 
