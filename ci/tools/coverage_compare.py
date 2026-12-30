@@ -13,6 +13,7 @@ A line or branch outcome that a profile ran on the base must still run in that p
 on the head. Code that the base did not measure must run in at least one profile: a
 profile builds or tests only a part of the module. Lines are followed through edits and
 moves by their text; what cannot be followed counts as new, which is the stricter rule.
+A line without text of its own, such as "}", is followed only along with its block.
 Code that no profile compiles is not measured, and so not judged. The unit tests compile
 only a part of the module: with --suite unit, a changed file that no profile measures on
 either side is named and left to the comparison of all profiles.
@@ -50,6 +51,9 @@ C_BRANCH = re.compile(rf"{NUMBER}:([^:]+):.+:([0-9]+)")
 # A function with a body, so something to run; a declaration ends in ";" first.
 RUST_BODY = re.compile(r"\bfn\s+\w+[^;{]*\{")
 C_BODY = re.compile(r"\)\s*\{")
+# Brackets and signs, and "else": nothing that tells one block from another.
+FILLER = re.compile(r"[\W_]*(else[\W_]*)?")
+BRACKETS = {")": "(", "]": "[", "}": "{"}
 NOT_CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.DOTALL)
 
 
@@ -182,6 +186,37 @@ def ignored(line):
     return not line or line.startswith("//")
 
 
+def filler(line):
+    return not ignored(line) and bool(FILLER.fullmatch(line))
+
+
+class Blocks:
+    """The bracketed blocks of one file, each named by (line, column) of its opening bracket."""
+
+    def __init__(self, text):
+        blank = NOT_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
+        # By line: the innermost block around it, the one that its first bracket closes, and
+        # those that it leaves open. By block: the line that closes it.
+        self.around, self.closes, self.opens, self.end = {}, {}, {}, {}
+        stack = []
+        for number, line in enumerate(split(blank), 1):
+            leading = True
+            for column, char in enumerate(line):
+                if char in BRACKETS and stack and stack[-1][2] == BRACKETS[char]:
+                    block = stack.pop()[:2]
+                    if leading:
+                        self.closes.setdefault(number, block)
+                        self.end[block] = number
+                elif not char.isspace():
+                    if leading:
+                        self.around[number] = stack[-1][:2] if stack else None
+                    leading = False
+                    if char in BRACKETS.values():
+                        stack.append((number, column, char))
+            self.around.setdefault(number, stack[-1][:2] if stack else None)
+            self.opens[number] = [block[:2] for block in stack if block[0] == number]
+
+
 def line_map(base, head):
     """{(path, line) on the base: (path, line) on the head}; lines count from 1."""
     old = {path: split(text) for path, text in base.items()}
@@ -245,7 +280,83 @@ def line_map(base, head):
         for before, after in pairs:
             matches[before] = after
             taken.add(after)
-    return matches
+    return follow_blocks(matches, base, head)
+
+
+def follow_blocks(matches, base, head):
+    """The same map, but with each line without text of its own where its block went.
+
+    Alone, such a line matches the end of any other block. Two blocks are the same one when
+    the lines that open them are matched or, if both of those were edited, when a line
+    directly inside the one is matched with a line directly inside the other.
+    """
+    old = {path: split(text) for path, text in base.items()}
+    new = {path: split(text) for path, text in head.items()}
+    before = {path: Blocks(text) for path, text in base.items()}
+    after = {path: Blocks(text) for path, text in head.items()}
+    kept, shared = {}, {}
+    for source, target in matches.items():
+        line = old[source[0]][source[1] - 1]
+        if filler(line):
+            continue
+        kept[source] = target
+        outer, inner = before[source[0]].around[source[1]], after[target[0]].around[target[1]]
+        if outer and inner and not ignored(line):
+            shared.setdefault((source[0], outer), Counter())[target[0], inner] += 1
+    taken = set(kept.values())
+
+    def partner(path, block):
+        """(path, block) on the head, or None."""
+        opening = kept.get((path, block[0]))
+        if opening:
+            return opening[0], (opening[1], block[1])
+        for (to_path, other), _ in shared.get((path, block), Counter()).most_common():
+            if (to_path, other[0]) not in taken:
+                return to_path, other
+        return None
+
+    def previous(lines, number):
+        number -= 1
+        while number and ignored(lines[number - 1]):
+            number -= 1
+        return number
+
+    def follows(source, target):
+        """Whether a line that closes no known block is still at the same place."""
+        (path, number), (to_path, to_number) = source, target
+        opened, other = before[path].opens[number], after[to_path].opens[to_number]
+        pairs = zip(opened, other, strict=False)
+        if any(partner(path, block) == (to_path, to) for block, to in pairs):
+            return True
+        if number in before[path].closes:
+            return False
+        if old[path][number - 1].strip() == "{":
+            # The statement that this bracket belongs to is on the line before it.
+            line = (path, previous(old[path], number))
+            return kept.get(line) == (to_path, previous(new[to_path], to_number))
+        outer, inner = before[path].around[number], after[to_path].around[to_number]
+        if outer and inner:
+            return partner(path, outer) == (to_path, inner)
+        return outer == inner
+
+    # Downwards, so that the line that opens a block is known before the one that closes it.
+    for path in sorted(old):
+        for number, line in enumerate(old[path], 1):
+            if not filler(line):
+                continue
+            source, target = (path, number), matches.get((path, number))
+            block = before[path].closes.get(number)
+            same = partner(path, block) if block else None
+            if same:
+                target = (same[0], after[same[0]].end.get(same[1], 0))
+                if not target[1] or new[target[0]][target[1] - 1] != line:
+                    continue
+            elif not target or not follows(source, target):
+                continue
+            if target not in taken:
+                kept[source] = target
+                taken.add(target)
+    return kept
 
 
 def locations(report):
