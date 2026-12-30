@@ -423,7 +423,13 @@ struct Schedstat(PathBuf);
 impl Schedstat {
     fn new(test: &str, text: &str) -> Self {
         let name = format!("autocompress-{test}-{}", std::process::id());
-        let file = Self(std::env::temp_dir().join(name));
+        let path = std::env::temp_dir().join(name);
+        // An earlier run with the same process ID may have left the file. Then only a new
+        // file: a link that another user put there, and that cannot be removed, is not
+        // written through.
+        let _ = std::fs::remove_file(&path);
+        std::fs::File::create_new(&path).unwrap();
+        let file = Self(path);
         file.write(text);
         file
     }
@@ -437,6 +443,19 @@ impl Drop for Schedstat {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Fails if the file in place of schedstat is written through a link that lies at its name.
+#[test]
+fn a_link_in_place_of_schedstat_is_not_written_through() {
+    let id = std::process::id();
+    let target = Schedstat::new("link-target", "untouched");
+    let link = std::env::temp_dir().join(format!("autocompress-link-{id}"));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&target.0, &link).unwrap();
+    let file = Schedstat::new("link", "1 2 3");
+    assert_eq!(std::fs::read_to_string(&target.0).unwrap(), "untouched");
+    assert_eq!(std::fs::read_to_string(&file.0).unwrap(), "1 2 3");
 }
 
 thread_local! {
