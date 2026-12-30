@@ -301,6 +301,55 @@ class Docs(Case):
                     "ci.yml has runs of its own but no visible CI badge at the top of README.md",
                 )
 
+    # "./README.md" is written as it is: no title is put in front of it.
+    def test_badges_below_an_underlined_heading_do_not_count(self):
+        ci = badge("ci.yml")
+        for readme in (
+            f"# Title\n\nIntro.\n\nChecks\n---\n\n{ci}",
+            f"# Title\n\nChecks\n===\n\n{ci}",
+            f"# Title\n\n  Two lines of\nheading\n  -  \n{ci}",
+            f"Title\n===\n\nChecks\n---\n\n{ci}",
+            # The badge line is itself the text of the heading.
+            f"# Title\n\n{ci}---\n",
+            # A heading of the second level is no title.
+            f"Checks\n---\n\n{ci}",
+        ):
+            with self.subTest(readme=readme):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "./README.md": readme},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
+
+    def test_underlined_title_has_a_top(self):
+        ci = badge("ci.yml")
+        for readme in (
+            f"Title\n===\n\n{ci}",
+            f"A title of\ntwo lines\n=\n{ci}\nChecks\n---\n",
+        ):
+            with self.subTest(readme=readme):
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_rules_and_front_matter_are_no_headings(self):
+        ci = badge("ci.yml")
+        for before in (
+            "Intro.\n\n---\n",
+            "Intro.\n\n- - -\n",
+            "***\n---\n",
+            "- item\n---\n",
+            "- item\ncontinued\n---\n",
+            "```\ncode\n```\n---\n",
+        ):
+            readmes = (
+                f"# Title\n\n{before}\n{ci}",
+                f"---\ntitle: x\n# note\n---\n\n# Title\n\n{ci}",
+            )
+            for readme in readmes:
+                with self.subTest(readme=readme):
+                    self.clean(
+                        "docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check"
+                    )
+
     def test_badge_of_a_called_workflow(self):
         self.findings(
             "docs",

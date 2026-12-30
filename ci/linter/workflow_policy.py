@@ -187,11 +187,13 @@ NON_PROSE = re.compile(
     r"|<!--.*?(?:-->|\Z)"
     r"|^(?: {4}| {0,3}\t)[^\n]*"
 )
-# From the title to the next heading.
-README_TOP = re.compile(
-    r"(?ms)^ {0,3}#[ \t]+[^\n]*\n"
-    r"(.*?)(?=^ {0,3}#{1,6}(?:[ \t]|$)|\Z)"
-)
+# A block of settings at the very start of the file, not prose and not a heading.
+FRONT_MATTER = re.compile(r"\A---[ \t]*\n(?![ \t]*\n)(?s:.*?)^(?:---|\.\.\.)[ \t]*$", re.M)
+ATX_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
+UNDERLINE = re.compile(r" {0,3}(=+|-+)[ \t]*$")
+THEMATIC_BREAK = re.compile(r" {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+# Lists, quotes, tables and HTML: an underline below one of these makes no heading.
+NOT_PARAGRAPH = re.compile(r" {0,3}(?:[>|<]|(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$))")
 # These keep versions current and test nothing, so the README does not list them.
 MAINTENANCE = {"bump.yml"}
 FILENAME = r"[\w.-]+\.ya?ml"
@@ -204,13 +206,49 @@ SIMPLE_LINK = re.compile(r"(?<![\\!])\[([^\[\]\\<>\n]+)\]\(([^()\s<>]+)\)")
 DEFINITION = re.compile(rf"(?:\./)?\.github/workflows/({FILENAME})")
 
 
+def headings(text: str):
+    """Yield start, end and level of each heading, marked with "#" or underlined."""
+    offset = 0
+    start = None  # of the paragraph that an underline would turn into a heading
+    container = False
+    for line in text.splitlines(keepends=True):
+        end = offset + len(line)
+        bare = line.rstrip("\r\n")
+        if atx := ATX_HEADING.match(bare):
+            yield offset, end, len(atx[1])
+            start, container = None, False
+        elif start is not None and (under := UNDERLINE.match(bare)):
+            yield start, end, 1 if under[1][0] == "=" else 2
+            start = None
+        elif not bare.strip() or THEMATIC_BREAK.match(bare):
+            start, container = None, False
+        elif NOT_PARAGRAPH.match(bare):
+            start, container = None, True
+        elif start is None and not container:
+            start = offset
+        offset = end
+
+
+def top_section(text: str) -> str | None:
+    """Return the text from the title to the next heading, or None without a title."""
+    found = headings(text)
+    for _, body, level in found:
+        if level == 1:
+            return text[body : next(found, (len(text),))[0]]
+    return None
+
+
 def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
     """Read the badge lines and simple inline links at the top of the README."""
-    masked = NON_PROSE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
-    if not (section := README_TOP.search(masked)):
+
+    def blank(match: re.Match[str]) -> str:
+        return re.sub(r"[^\n]", " ", match[0])
+
+    masked = NON_PROSE.sub(blank, FRONT_MATTER.sub(blank, text))
+    if (section := top_section(masked)) is None:
         return set(), []
-    badges = BADGE_LINE.findall(section[1])
-    prose = BADGE_LINE.sub("", section[1])
+    badges = BADGE_LINE.findall(section)
+    prose = BADGE_LINE.sub("", section)
     if re.search(r"(?m)^ {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+>", prose):
         return set(), []
 
