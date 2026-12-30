@@ -298,6 +298,131 @@ class Coverage(Tree):
                 (self.root / name).unlink()
 
 
+class Blocks(Tree):
+    """A line without text of its own, such as "}", is compared with the end of its own block."""
+
+    IF = "fn run(a: bool) {\n    if a {\n        one();\n    }\n    two();\n}\n"
+    IF_LINES = {"1": 4, "2": 4, "3": 1, "4": 3, "5": 4, "6": 4}
+    # The "if" is now inside a loop, whose end looks as that of the "if" did.
+    LOOP = (
+        "fn run(a: bool) {\n    for b in [a, !a] {\n        if b {\n            one();\n"
+        "        }\n    }\n    two();\n}\n"
+    )
+
+    def rust(self, before, lines, text, head_lines, weaken=None):
+        """Compare two versions of a file; weaken: lines without a hit in one profile."""
+        self.base = self.commit({"src/run.rs": before})
+        head = self.commit({"src/run.rs": text})
+
+        def files(lines):
+            return FILES | {"src/run.rs": {"lines": lines, "branches": {}}}
+
+        def change(report):
+            if weaken and (report["suite"], report["profile"]) == ("unit", "zstd/debug"):
+                report["files"]["src/run.rs"]["lines"].update(weaken)
+                report["counts"] = coverage.counts(report["files"])
+
+        status, out, result = self.run_compare(
+            head,
+            self.reports(self.base, files(lines)),
+            self.reports(head, files(head_lines), change),
+        )
+        self.assertIsNone(result["error"], out)
+        self.assertEqual(status, 1 if result["findings"] else 0, out)
+        return {(item["line"], item["reason"], item["base"]) for item in result["findings"]}
+
+    def test_end_of_another_block_is_no_lost_coverage(self):
+        lines = {"1": 4, "2": 4, "3": 8, "4": 4, "5": 4, "7": 4, "8": 4}
+        self.assertEqual(self.rust(self.IF, self.IF_LINES, self.LOOP, lines), set())
+
+    def test_end_of_a_new_block_must_still_be_covered(self):
+        lines = {"1": 4, "2": 4, "3": 8, "4": 4, "5": 4, "6": 0, "7": 4, "8": 4}
+        found = self.rust(self.IF, self.IF_LINES, self.LOOP, lines)
+        self.assertEqual(found, {(6, "new and not covered", None)})
+
+    def test_lost_end_of_the_same_block(self):
+        lost = {(4, "lost coverage", "src/run.rs:4")}
+        for text in (
+            self.IF,
+            # Edited: the line that opens the block, or the one inside it.
+            self.IF.replace("if a", "if !a"),
+            self.IF.replace("one", "three"),
+        ):
+            with self.subTest(text=text):
+                found = self.rust(self.IF, self.IF_LINES, text, self.IF_LINES, {"4": 0})
+                self.assertEqual(found, lost)
+                gone = {key: count for key, count in self.IF_LINES.items() if key != "4"}
+                found = self.rust(self.IF, self.IF_LINES, text, gone)
+                self.assertEqual(found, {(4, "no longer measured", "src/run.rs:4")})
+
+    def test_block_that_lost_its_test(self):
+        # Another block with the same end comes before it.
+        text = self.IF.replace("    if a {", "    if !a {\n        zero();\n    }\n    if a {")
+        lines = {"1": 4, "2": 4, "3": 3, "4": 1, "5": 4, "6": 1, "7": 3, "8": 4, "9": 4}
+        self.assertEqual(self.rust(self.IF, self.IF_LINES, text, lines), set())
+        found = self.rust(self.IF, self.IF_LINES, text, lines, {"6": 0, "7": 0})
+        self.assertEqual(
+            found,
+            {(6, "lost coverage", "src/run.rs:3"), (7, "lost coverage", "src/run.rs:4")},
+        )
+
+    def test_end_of_a_function_whose_last_lines_moved_out(self):
+        before = "fn run() {\n    one();\n    two();\n}\n"
+        text = "fn run() {\n    one();\n}\n\nfn rest() {\n    two();\n}\n"
+        lines = {"1": 1, "2": 1, "3": 1, "5": 1, "6": 1, "7": 1}
+        whole = {"1": 1, "2": 1, "3": 1, "4": 1}
+        self.assertEqual(self.rust(before, whole, text, lines), set())
+        found = self.rust(before, whole, text, lines, {"3": 0})
+        self.assertEqual(found, {(3, "lost coverage", "src/run.rs:4")})
+
+    def test_lines_that_follow_their_block(self):
+        for name, before, after, expected in (
+            (
+                "else",
+                "if a {\n    x();\n} else {\n    y();\n}\n",
+                "if b {\n    z();\n} else {\n    w();\n}\nif a {\n    x();\n} else {\n    y();\n}\n",
+                {3: 8, 5: 10},
+            ),
+            (
+                "else of another block",
+                "if a {\n    x();\n} else {\n    y();\n}\n",
+                "if b {\n    z();\n} else {\n    w();\n}\n",
+                {3: None, 5: None},
+            ),
+            (
+                "bracket on its own line",
+                "int f(void)\n{\n    x();\n}\n",
+                "int g(void)\n{\n    y();\n}\n\nint f(void)\n{\n    x();\n}\n",
+                {2: 7, 4: 9},
+            ),
+            (
+                "bracket on its own line, other function",
+                "int f(void)\n{\n    x();\n}\n",
+                "int g(void)\n{\n    y();\n}\n",
+                {2: None, 4: None},
+            ),
+            (
+                "last arm",
+                "match a {\n    A => x(),\n    _ => {}\n}\n",
+                "match b {\n    B => y(),\n    _ => {}\n}\n",
+                {3: None, 4: None},
+            ),
+            (
+                "brackets that are no code",
+                "f(|| {\n    x('{', \"}\"); // }\n    /* } */ y();\n});\n",
+                "g(|| {\n    z();\n});\nf(|| {\n    x('{', \"}\"); // }\n    /* } */ y();\n});\n",
+                {4: 7},
+            ),
+            ("no known block", "#if A\n}\n#endif\n", "x\n#if A\n}\n#endif\n", {2: 3}),
+        ):
+            with self.subTest(name=name):
+                found = coverage_compare.line_map({"src/a.rs": before}, {"src/a.rs": after})
+                self.assertEqual(
+                    {line: found.get(("src/a.rs", line), (None, None))[1] for line in expected},
+                    expected,
+                )
+
+
 class UnitSuite(Tree):
     """--suite unit: the four profiles of the unit tests, which measure no C here."""
 
