@@ -61,7 +61,9 @@ NOT_CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])
 NESTED = r"/\*(?:(?!/\*|\*/).)*\*/"
 for _ in range(3):
     NESTED = rf"/\*(?:(?!/\*|\*/).|{NESTED})*\*/"
-RUST_NOT_CODE = re.compile(rf"//[^\n]*|{NESTED}|{NOT_CODE.pattern}", re.DOTALL)
+# A raw string ends at a quote with as many "#" as it began with, and has no escapes.
+RAW = r'\b[bc]?r(?P<signs>#*)".*?"(?P=signs)'
+RUST_NOT_CODE = re.compile(rf"//[^\n]*|{NESTED}|{RAW}|{NOT_CODE.pattern}", re.DOTALL)
 
 
 class Incomparable(ValueError):
