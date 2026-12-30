@@ -43,7 +43,7 @@ coverage_requests() (
         python3 ci/t/test_header.py Accepted.test_types
         python3 ci/t/test_automatic.py SetAndForget.test_head_range_and_condition
     elif [ "$codecs" = default ]; then
-        ./ci/tools/build-filter.sh zstd brotli incompatible incompatible-order
+        ./ci/tools/build-filter.sh zstd brotli incompatible incompatible-order redirected-gzip
         request_tests
     else
         COVERAGE_CODECS="$encodings" python3 ci/t/test_coverage.py

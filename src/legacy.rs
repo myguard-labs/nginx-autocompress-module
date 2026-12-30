@@ -1704,7 +1704,8 @@ unsafe fn take_names(cf: *mut ngx_conf_t) -> Option<()> {
             );
             return None;
         }
-        // After a reload the entry can still have the handler that another module put there.
+        // Another module can have its handler in the entry: from its own preconfiguration, if
+        // that ran first, or from the configuration before a reload.
         (*main).gzip_filter = slot(&*gzip, "gzip", |command| {
             stores_like(cf, command, ngx_conf_set_flag_slot)
         });

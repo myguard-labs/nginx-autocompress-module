@@ -60,6 +60,7 @@ CHECKED = {
     ],
     "automatic": [["Http2", "SetAndForgetInFull"], ["EveryStep"]],
     "legacy": [["Blocks", "Variables", "OldModules"], ["DropIn", "Together"]],
+    "gzip_handlers": [["Redirected"]],
     "static": [
         ["Choice", "LikeGzipStatic", "ZstdFiles", "Together", "StaticValidators", "ProbeLifetime"],
     ],
@@ -85,6 +86,7 @@ UNCHECKED = {
     "autocompress": {"Refused"},
     "automatic": {"Load", "LoadWithTestModule", "SetAndForget"},
     "legacy": {"Directives", "Contract", "Place", "Notices", "SameAsBefore"},
+    "gzip_handlers": {"Different"},
     "static": {"Refused"},
 }
 # The most that one group needs, with room to spare.

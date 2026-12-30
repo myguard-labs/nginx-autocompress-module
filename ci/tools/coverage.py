@@ -47,6 +47,7 @@ BUILD_INPUTS = (
 TRACKED_FIXTURES = (
     ":(glob)ci/fixtures/incompatible-zstd/**",
     ":(glob)ci/fixtures/incompatible-zstd-order/**",
+    ":(glob)ci/fixtures/redirected-gzip/**",
     ":(glob)ci/t/nginx-conf/*.conf",
     ":(glob)ci/t/test_*.py",
     ":(glob)ci/unit/src/*.rs",

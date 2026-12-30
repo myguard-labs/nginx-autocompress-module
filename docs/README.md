@@ -656,6 +656,26 @@ Configuration contract for a recipe that uses both modules:
 another. CI Deep runs it on nginx mainline, stable and oldest, and on Angie, in the versions of
 `.github/versions.env`. The quick checks of a pull request leave it out.
 
+#### pagespeed
+
+This module and pagespeed can be loaded in either order. pagespeed puts handlers of its own in front of
+nginx's for `gzip`, `gzip_types`, `gzip_http_version`, `gzip_vary` and `gzip_proxied`. The values still go
+where nginx keeps them, and this module reads them there.
+
+- With `pagespeed on` and no gzip directive, pagespeed turns gzip on itself. An explicit gzip directive makes
+  it take that back, and then your directives alone count. Either way this module compresses, not nginx's
+  gzip filter.
+- pagespeed compresses some of its optimized CSS and JavaScript itself, also with `gzip off`. This module
+  passes those responses on as they are.
+
+At startup this module checks that an entry with a foreign handler still looks like nginx's directive: its
+name, level, arguments and extra data, and the place and first value of its setting. Otherwise nginx refuses
+to start. The check cannot see what the foreign handler does: one that stores something other than its entry
+says is not detected.
+
+`test_gzip_handlers.py` tests this with a small stand-in for pagespeed. pagespeed itself is not in the tests;
+it was checked once by hand, with the module of nginx 1.31.11 from deb.myguard.nl on Debian trixie.
+
 #### Dictionaries
 
 `zstd_dcz_dict_file` configures a dictionary for eligible clients that offer `dcz` and identify it. The
@@ -707,6 +727,7 @@ establishes a particular behavior.
 | Content coding, headers, HTTP status, and conditional and bodyless responses | `test_autocompress.py`, `test_header.py`, `test_protocol.py` |
 | Automatic choices across types, sizes, clients and protocols. Forced steps and a real load-and-recovery scenario | `test_automatic.py` |
 | Configuration parsing and coexistence with stock gzip | `test_config.py`, `test_coexist.py` |
+| Another module's handlers in front of nginx's gzip directives, and directives that really differ | `test_gzip_handlers.py` |
 | Cache Turbo policy, compression filter order, and startup and reload notices | `test_cache_turbo.py` |
 | Packaged configuration recipes and virtual host routing | `test_readme.py` |
 | Legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |

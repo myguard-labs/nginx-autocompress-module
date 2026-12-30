@@ -150,6 +150,9 @@ in the Git history up to a04f6602 are those of that repository.
        leave an HTTP challenge without an answer, so that no certificate was
        issued.
 
+    *) Bugfix: nginx did not start with this module and pagespeed: directive
+       "gzip" is missing in this nginx or works differently.
+
     *) CI: a pull request builds and tests on nginx mainline, stable, the oldest
        supported version and Angie. Valgrind, ASan and fuzzing moved to the monthly
        CI Deep, which now has every test. A release needs a green one on its commit.
