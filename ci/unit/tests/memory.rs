@@ -9,7 +9,7 @@
 #![cfg(test)]
 
 #[path = "../../../src/codec/mod.rs"]
-#[expect(dead_code, reason = "nothing is compressed here")]
+#[expect(dead_code, reason = "only a part of the compressors is used here")]
 mod codec;
 
 use codec::gzip::NEW_SIZE;
