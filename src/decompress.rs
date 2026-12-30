@@ -326,7 +326,8 @@ struct Ctx {
     free: *mut ngx_chain_t,
     /// Output buffers allocated so far.
     bufs: usize,
-    /// All output buffers are busy.
+    /// All output buffers are busy. Only then does `filter()` leave input, or output in the
+    /// decoder, for a later call.
     nomem: bool,
     /// The end of the body is out; whatever follows passes through.
     done: bool,
@@ -365,7 +366,7 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
     // Nothing outside contained() can panic.
     unsafe {
         let ctx = *context(r);
-        if ctx.is_null() || ((*ctx).done && !(*ctx).failed) {
+        if ctx.is_null() || (*ctx).done {
             return next_body(r, input).unwrap_or(ERROR);
         }
         contained(r, "body filter that unpacks", || {
@@ -379,10 +380,12 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
                 ctx.failed = false;
             } else {
                 ctx.release();
+                // The end is out only if the filters after this one took it.
+                ctx.done = false;
             }
             // While this is set nginx comes back for the rest, and does not end a subrequest
             // of which the client has not taken all yet.
-            autocompress_hold_unpacked(r, (!ctx.failed && ctx.has_work()).into());
+            autocompress_hold_unpacked(r, (!ctx.failed && ctx.nomem).into());
             result
         })
     }
@@ -428,16 +431,6 @@ impl Ctx {
     fn release(&mut self) {
         self.decoder = None;
         self.share.set(0);
-    }
-
-    /// Whether there is input, or output that still waits in the decoder.
-    fn has_work(&self) -> bool {
-        !self.done
-            && (self.again
-                || self.op != Op::Run
-                || self.in_buf.is_some()
-                || !self.input.is_null()
-                || !self.out.is_null())
     }
 
     unsafe fn filter(
@@ -594,11 +587,9 @@ impl Ctx {
                 self.share.set(decoder.size());
             }
             self.decoder = Some(decoder);
+            // With OutputFull the decoder has filled the room. That was not empty, so this cannot
+            // go on for ever. ci/unit/tests/decode.rs checks it for both formats.
             self.again = step.state == State::OutputFull;
-            // It would do the same for ever.
-            if self.again && step.read == 0 && step.written == 0 {
-                return Err(self.fail(Error::Damaged));
-            }
 
             (*b).last = (*b).last.add(step.written);
             if let Some(from) = self.in_buf.map(NonNull::as_ptr) {

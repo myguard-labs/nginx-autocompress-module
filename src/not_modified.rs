@@ -286,9 +286,10 @@ impl Page {
         // SAFETY: r is live, and so are its headers.
         unsafe {
             let encoding = (*r).headers_out.content_encoding;
+            let encoding_hash = encoding.as_ref().map_or(0, |header| header.hash);
             Self {
                 encoding,
-                encoding_hash: encoding.as_ref().map_or(0, |header| header.hash),
+                encoding_hash,
                 length: (*r).headers_out.content_length_n,
                 content_type: (*r).headers_out.content_type,
                 type_len: (*r).headers_out.content_type_len,

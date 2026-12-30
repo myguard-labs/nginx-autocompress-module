@@ -7,17 +7,22 @@ The upstream is a server of Python, so that it can also send what is damaged or 
 import ctypes
 import gzip
 import http.client
+import os
 import random
 import re
 import socket
+import struct
 import threading
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
+import harness
 from codings import function, unpack
 from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
 from test_cdn_check import brotli, zstd
+from test_memory import PoolFaults
 
 # Text that packs well, and far more than one output buffer of 4 KiB holds.
 PAGE = b"".join(b"<p>line %d of the page</p>\n" % number for number in range(4000))
@@ -131,7 +136,7 @@ class Case(unittest.TestCase):
     """A server with `ROUTES` of an upstream behind it, one for each class."""
 
     ROUTES = {}
-    MORE = OUTER = PROXY = ""
+    MORE = OUTER = PROXY = LISTEN = ""
 
     @classmethod
     def setUpClass(cls):
@@ -140,7 +145,11 @@ class Case(unittest.TestCase):
         handler.do_HEAD = handler.do_GET
         values = {"port": cls.upstream.port, "proxy": cls.PROXY}
         cls.nginx = Nginx(
-            (BASE + cls.MORE) % values, "/nonexistent", cls.addClassCleanup, outer=cls.OUTER
+            (BASE + cls.MORE) % values,
+            "/nonexistent",
+            cls.addClassCleanup,
+            listen=cls.LISTEN,
+            outer=cls.OUTER,
         )
 
     def get(self, path, accept=None, **options):
@@ -429,6 +438,23 @@ def stuck(request):
 
 
 stuck.go_on, stuck.ended = threading.Semaphore(0), threading.Semaphore(0)
+
+
+def left(request):
+    """/left/<coding>: a long body in three parts, the last two when the test wants them."""
+    body = LONG_PACKED[request.argument]
+    third = len(body) // 3
+    request.start(headers=headers_of(request.argument, Transfer_Encoding="chunked"))
+    request.chunk(body[:third])
+    left.go_on.acquire(timeout=20)
+    request.chunk(body[third : 2 * third])
+    left.go_on.acquire(timeout=20)
+    left.ended.release()
+    request.chunk(body[2 * third :])
+    request.chunk(b"")
+
+
+left.go_on, left.ended = threading.Semaphore(0), threading.Semaphore(0)
 steps = Steps()
 hurried = Steps(X_Autocompress_Hint="low-latency")
 
@@ -1063,6 +1089,7 @@ class Memory(Case):
         "steps": steps,
         "broken": broken,
         "stuck": stuck,
+        "left": left,
         "kept": kept,
         "around": around,
         "growing": Growing.answer,
@@ -1073,7 +1100,7 @@ class Memory(Case):
         proxy_http_version 1.1;
         proxy_pass http://127.0.0.1:%(port)d;
     }
-    location /stuck/ {
+    location ~ ^/(stuck|left)/ {
         proxy_cache pages;
         proxy_cache_valid 1h;
         proxy_http_version 1.1;
@@ -1203,6 +1230,26 @@ class Memory(Case):
                     stuck.go_on.release()
                 self.assertTrue(stuck.ended.acquire(timeout=20))
 
+    def test_the_memory_after_the_client(self):
+        """The client goes in the middle of a body, and nginx reads on for its cache. The
+        decoder must not stay until the upstream is done."""
+        try:
+            with connect(self.nginx.port, "/left/br") as sock:
+                raw = read_until(sock, HEADERS_END)
+                read_until(sock, LONG[:100], raw)
+                self.expect_packed(self.get("/packed/br"), "br")
+                # Closes with a reset, so that nginx knows at once.
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            left.go_on.release()
+            wait_for(
+                lambda: "content-encoding" not in self.get("/packed/br").headers,
+                "the memory of the decoder",
+            )
+            self.assertFalse(left.ended.acquire(blocking=False))
+        finally:
+            left.go_on.release()
+        self.assertTrue(left.ended.acquire(timeout=20))
+
     def in_use(self):
         """What responses count for, which the log only tells of one without room: a Brotli
         body that has not begun leaves none for a part of a page."""
@@ -1287,6 +1334,77 @@ class Memory(Case):
             with self.subTest(path=path):
                 self.assertNotIn("content-encoding", self.get(path).headers)
                 self.expect_plain(self.get("/packed/br"))
+
+
+class LateEnd(Case):
+    """The end of the body comes while the client has not taken what is before it. nginx then
+    calls the filters again, without anything new, when the client has read some."""
+
+    # Far less than the output buffers hold.
+    LISTEN = "sndbuf=4k"
+    ROUTES = {"long": long, "broken": broken}
+
+    def read_slowly(self, path):
+        return Response(read_all(connect(self.nginx.port, path, receive_buffer=4096)))
+
+    def test_whole(self):
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                self.expect_plain(self.read_slowly(f"/long/{coding}"), LONG)
+
+    def test_cut_off(self):
+        """After the error these calls must not end the response as if it were whole."""
+        for coding in PACK:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                response = self.read_slowly(f"/broken/{coding}-cut-long")
+                (line,) = self.nginx.module_log(start)
+                self.assertEqual(line, f"cannot unpack the response: {CUT_OFF}")
+                with self.assertRaisesRegex(AssertionError, "cut short"):
+                    _ = response.body
+
+
+class PoolMemory(Case):
+    """nginx has no memory for one of the pieces that a response takes from its pools."""
+
+    # So that the next response shows whether the one before it still counts.
+    OUTER = "autocompress_memory 16m;"
+    ROUTES = {"packed": packed}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.faults = PoolFaults(cls.addClassCleanup)
+        with (
+            mock.patch.dict(os.environ, cls.faults.environment),
+            mock.patch.object(harness, "MODULE_SO", cls.faults.module),
+        ):
+            super().setUpClass()
+
+    def test_one_piece_is_refused(self):
+        """Each piece in turn. The client never gets a part of the body that looks whole, and
+        the next response has the memory for its decoder again."""
+        worker = self.nginx.worker()
+        for coding in PACK:
+            refused = []
+            for number in range(1, 500):
+                self.faults.refuse(number)
+                raw = read_all(connect(self.nginx.port, f"/packed/{coding}"))
+                name = self.faults.refused()
+                self.faults.refuse(0)
+                if not name:
+                    self.expect_plain(Response(raw))
+                    break
+                refused.append(name)
+                with self.subTest(coding=coding, number=number, function=name):
+                    if raw:
+                        with self.assertRaisesRegex(AssertionError, "cut short"):
+                            _ = Response(raw).body
+                    self.expect_plain(self.get(f"/packed/{coding}"))
+            self.assertEqual(name, "", "the last request had all of its memory")
+            # The context, the input, and the output buffers with their links.
+            self.assertEqual(refused[:2], ["pool_cleanup_add", "chain_add_copy"])
+            self.assertLessEqual({"create_temp_buf", "alloc_chain_link"}, set(refused))
+        self.assertEqual(self.nginx.worker(), worker)
 
 
 if __name__ == "__main__":
