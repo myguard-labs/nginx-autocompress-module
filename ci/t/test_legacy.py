@@ -939,7 +939,7 @@ class DropIn(Case):
             location /legacy/ { ROOT zstd_bypass $http_one $http_two; zstd_bypass_vary One; }
             location /adaptive/ {
                 ROOT autocompress on;
-                gzip_breach_guard off;
+                autocompress_breach_guard off;
                 zstd_bypass ${http_one} $cookie_fixture;
                 zstd_bypass_vary One;
             }
@@ -1032,7 +1032,7 @@ class DropIn(Case):
                     self.assertEqual(unpack(response.body, coding).decode(), body)
 
     def test_the_guard_is_for_all(self):
-        self.start("gzip_breach_guard on;", "gzip on; brotli on; zstd on;")
+        self.start("autocompress_breach_guard on;", "gzip on; brotli on; zstd on;")
         cookie = {"Cookie": "a=1"}
         for accepted in ("zstd", "br", "gzip"):
             self.assertIsNone(self.get("/page.html", cookie | {"Accept-Encoding": accepted}))

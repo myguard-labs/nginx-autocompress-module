@@ -1,4 +1,4 @@
-"""gzip_breach_guard: a request with a cookie or a password that another site may have
+"""autocompress_breach_guard: a request with a cookie or a password that another site may have
 caused gets the response uncompressed."""
 
 import gzip
@@ -74,23 +74,26 @@ def setUpModule():
     http = f"""
         gzip on;
         location /default/ {{ {alias} }}
-        location /off/ {{ {alias} gzip_breach_guard off; }}
-        location /on/ {{ {alias} gzip_breach_guard on; }}
-        location /vary_on/ {{ {alias} gzip_breach_guard on; gzip_vary on; }}
-        location /vary_off/ {{ {alias} gzip_breach_guard on; gzip_vary off; }}
-        location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; gzip_breach_guard on; }}
+        location /off/ {{ {alias} autocompress_breach_guard off; }}
+        location /on/ {{ {alias} autocompress_breach_guard on; }}
+        location /vary_on/ {{ {alias} autocompress_breach_guard on; gzip_vary on; }}
+        location /vary_off/ {{ {alias} autocompress_breach_guard on; gzip_vary off; }}
+        location /up/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; autocompress_breach_guard on; }}
         location /fixed/ {{
             {alias}
-            gzip_breach_guard on;
+            autocompress_breach_guard on;
             add_header Cache-Control no-transform;
         }}
         location /no_gzip/ {{ {alias} gzip off; }}
-        location /no_gzip_on/ {{ {alias} gzip off; gzip_breach_guard on; }}
+        location /no_gzip_on/ {{ {alias} gzip off; autocompress_breach_guard on; }}
         location /up_no_gzip/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; gzip off; }}
     """
     module = Nginx(http, root, unittest.addModuleCleanup)
     plain = Nginx(
-        re.sub(r"gzip_breach_guard \w+;", "", http), root, unittest.addModuleCleanup, module=False
+        re.sub(r"autocompress_breach_guard \w+;", "", http),
+        root,
+        unittest.addModuleCleanup,
+        module=False,
     )
 
 
@@ -253,7 +256,7 @@ class ReadmeDirective(unittest.TestCase):
         nginx = Nginx(
             f"""
             gzip on;
-            gzip_breach_guard on;
+            autocompress_breach_guard on;
             location /page.html {{ gzip_static on; }}
             location /page {{ proxy_pass http://127.0.0.1:{upstream.port}; }}
             """,
@@ -416,10 +419,10 @@ class Ssi(unittest.TestCase):
         cls.nginx = Nginx(
             f"""
             gzip on;
-            location /main_on/ {{ {alias} ssi on; gzip_breach_guard on; }}
+            location /main_on/ {{ {alias} ssi on; autocompress_breach_guard on; }}
             location /main_off/ {{ {alias} ssi on; }}
-            location /part_on/ {{ {alias} gzip_breach_guard on; }}
-            location /part_off/ {{ {alias} gzip_breach_guard off; }}
+            location /part_on/ {{ {alias} autocompress_breach_guard on; }}
+            location /part_off/ {{ {alias} autocompress_breach_guard off; }}
             """,
             root,
             cls.addClassCleanup,
@@ -446,7 +449,9 @@ class Http2(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = web_root({"page.html": PAGE}, cls.addClassCleanup)
-        cls.nginx = Nginx("http2 on; gzip on; gzip_breach_guard on;", root, cls.addClassCleanup)
+        cls.nginx = Nginx(
+            "http2 on; gzip on; autocompress_breach_guard on;", root, cls.addClassCleanup
+        )
 
     def test_headers(self):
         cookies = [("cookie", "a=1"), ("cookie", "b=2")]
@@ -483,7 +488,7 @@ class ProxyCache(unittest.TestCase):
             f"""
             gzip on;
             location / {{
-                gzip_breach_guard on;
+                autocompress_breach_guard on;
                 proxy_pass http://127.0.0.1:{upstream.port};
                 proxy_cache pages;
                 add_header X-Cache $upstream_cache_status;
@@ -526,7 +531,7 @@ class OtherLocation(unittest.TestCase):
         (root / "account/page.html").write_bytes(PAGE)
         (root / "account/page.php").write_bytes(PAGE)
         headers = CREDENTIALS["cookie"] + site("cross-site")
-        on = "gzip_breach_guard on;"
+        on = "autocompress_breach_guard on;"
         for server, location, expected in (("", on, True), (on, "", False)):
             nginx = Nginx(
                 f"""
@@ -570,10 +575,10 @@ class Places(unittest.TestCase):
     def check(self, outer, server, expected):
         locations = f"""
             location /inherit/ {{ alias {root}/; }}
-            location /on/ {{ alias {root}/; gzip_breach_guard on; }}
-            location /off/ {{ alias {root}/; gzip_breach_guard off; }}
-            location /if_on/ {{ alias {root}/; if ($arg_x) {{ gzip_breach_guard on; }} }}
-            location /if_off/ {{ alias {root}/; if ($arg_x) {{ gzip_breach_guard off; }} }}
+            location /on/ {{ alias {root}/; autocompress_breach_guard on; }}
+            location /off/ {{ alias {root}/; autocompress_breach_guard off; }}
+            location /if_on/ {{ alias {root}/; if ($arg_x) {{ autocompress_breach_guard on; }} }}
+            location /if_off/ {{ alias {root}/; if ($arg_x) {{ autocompress_breach_guard off; }} }}
         """
         nginx = Nginx(server + locations, root, self.addCleanup, outer=f"gzip on; {outer}")
         for path, guarded in (
@@ -589,7 +594,7 @@ class Places(unittest.TestCase):
                 self.assertEqual(self.guarded(nginx, path), guarded)
 
     def test_places(self):
-        on, off = "gzip_breach_guard on;", "gzip_breach_guard off;"
+        on, off = "autocompress_breach_guard on;", "autocompress_breach_guard off;"
         self.check("", "", False)
         self.check(on, "", True)
         self.check(off, "", False)
@@ -599,7 +604,7 @@ class Places(unittest.TestCase):
 
     def test_three_levels(self):
         """http or server, a location and one in it, each with an "if" of its own."""
-        on, off = "gzip_breach_guard on;", "gzip_breach_guard off;"
+        on, off = "autocompress_breach_guard on;", "autocompress_breach_guard off;"
         for http, outer_location, inner, in_if, expected in (
             (on, "", "", "", (True, True, True)),
             ("", on, "", "", (True, True, True)),

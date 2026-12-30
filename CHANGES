@@ -45,8 +45,12 @@ Changes with nginx-autocompress-module
        "off" in a block below. What only tunes is ignored, and a notice at the
        start names it.
 
-    *) Change: with "autocompress on", "gzip_breach_guard" is on by default, for
-       all codings.
+    *) Change: the directive "gzip_breach_guard" is now called
+       "autocompress_breach_guard". The old name is gone, and nginx does not
+       start with it.
+
+    *) Change: with "autocompress on", "autocompress_breach_guard" is on by
+       default, for all codings.
 
     *) Feature: the "brotli_static" and "zstd_static" directives send files that
        were compressed before, as those of the Brotli and zstd modules do. The

@@ -405,7 +405,7 @@ http {
 | `autocompress_upstream_hint` | `http`, `server` or `location`. `on` or `off`, default `off`. The upstream of the location may ask for low latency or for a plain response, see below. |
 | `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
 | `autocompress_cpu_budget` | `http` or `server`. A [CPU budget](#a-cpu-budget-for-each-server) for each server: `1%` to `100%` of a CPU per worker, or `off`, the default. |
-| `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
+| `autocompress_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
 
 An unset directive at `http` scope has the same effect as `all`. This enables every built-in coding,
@@ -712,7 +712,7 @@ cache_turbo_no_store $upstream_http_x_autocompress_hint;
 
 Startup and each successful reload log one notice if the Cache Turbo
 compression policy is detected and at least one effective automatic
-location has `gzip_breach_guard` enabled. The notice also covers locations
+location has `autocompress_breach_guard` enabled. The notice also covers locations
 that inherit the guard or use its default setting.
 
 Configuration contract for a recipe that uses both modules:
