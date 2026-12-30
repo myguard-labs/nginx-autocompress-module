@@ -1288,6 +1288,28 @@ class Directives(Case):
                 facts = self.facts(path, {"Accept-Encoding": "zstd"})
                 self.assertEqual((facts["coding"], facts["level"]), ("zstd", str(level)))
 
+    def test_the_level_stays_if_the_one_for_a_late_length_takes_more(self):
+        """As above without a load: "zstd on" asks for level 19, and the worker has little
+        room. A body of which the length is known from the start gets the highest level that
+        fits for it. One of which the length comes with its end began with the level that fits
+        any length, and keeps it: level 19 takes more for this body than it counts for."""
+        self.start(
+            """
+            location /known/ { ROOT }
+            location /late/ { ROOT ssi on; output_buffers 1 512k; }
+            """,
+            "zstd on; zstd_comp_level 19; autocompress_memory 4m;",
+        )
+        for path, level in (
+            ("/known/large.html", 10),
+            ("/late/large.html", 4),
+            ("/known/page.html", 19),
+            ("/late/page.html", 19),
+        ):
+            with self.subTest(path):
+                facts = self.facts(path, {"Accept-Encoding": "zstd"})
+                self.assertEqual((facts["coding"], facts["level"]), ("zstd", str(level)))
+
     def test_gzip_directives_that_tune(self):
         """They change nothing: neither the bytes nor the compressor."""
         self.start(

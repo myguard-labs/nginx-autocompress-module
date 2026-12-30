@@ -374,9 +374,9 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
         }
         contained(r, "body filter that unpacks", || {
             let ctx = &mut *ctx;
-            // Stays set after an error or a panic.
+            // Stays set after an error or a panic. The first of them has seen to the reset.
             if replace(&mut ctx.failed, true) {
-                return Err(Failed);
+                return Ok(ERROR);
             }
             let result = ctx.filter(r, input);
             if result.is_ok() {
@@ -385,7 +385,8 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
                 ctx.release();
                 // The end is out only if the filters after this one took it.
                 ctx.done = false;
-                // They get nothing more. The request can go on for long, as in filter.rs.
+                // They get nothing more. The request can go on for long: nginx reads the rest for
+                // its cache.
                 give_up(r);
             }
             // While this is set nginx comes back for the rest, and does not end a subrequest
