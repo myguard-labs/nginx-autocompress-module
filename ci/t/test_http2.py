@@ -1,6 +1,7 @@
 """Over HTTP/2: whole and flushed responses, resets, several streams and small windows.
 For gzip, and for the coding that CODING names."""
 
+import ctypes
 import random
 import re
 import socket
@@ -9,7 +10,7 @@ import subprocess
 import threading
 import unittest
 
-from codings import CODING, TUNED, decoder, unpack
+from codings import CODING, TUNED, Buffer, decoder, function, unpack
 from harness import Flushes, Nginx, Upstream, wait_for, web_root
 from test_cdn_check import brotli, zstd
 
@@ -30,12 +31,29 @@ NOISE = random.Random(3).randbytes(1 << 20)
 # Each is its own page, and much more than the buffers of its location hold.
 STREAMS = {f"/few/{n}.html": random.Random(10 + n).randbytes(60_000) for n in range(6)}
 
+
+def flushed_zstd(data):
+    """In zstd, with a flush before the end: a block of its own ends the body."""
+    room = ctypes.create_string_buffer(len(data) + 1024)
+    source = ctypes.create_string_buffer(data, len(data))
+    output = Buffer(ctypes.addressof(room), len(room), 0)
+    input_ = Buffer(ctypes.addressof(source), len(data), 0)
+    context = ctypes.c_void_p(function("zstd", "ZSTD_createCCtx", ctypes.c_void_p)())
+    types = [ctypes.c_void_p, *[ctypes.POINTER(Buffer)] * 2, ctypes.c_int]
+    compress = function("zstd", "ZSTD_compressStream2", ctypes.c_size_t, *types)
+    for step in (1, 2):  # ZSTD_e_flush, ZSTD_e_end
+        assert compress(context, output, input_, step) == 0
+    function("zstd", "ZSTD_freeCCtx", ctypes.c_size_t, ctypes.c_void_p)(context)
+    return room.raw[: output.pos]
+
+
 # In a coding that this client does not take. Without its last byte it is cut off.
-OTHER, pack = ("zstd", zstd) if CODING == "br" else ("br", brotli)
+OTHER, pack, pack_short = ("zstd", zstd, flushed_zstd) if CODING == "br" else ("br", brotli, brotli)
 PLAIN = NOISE.hex().encode()
 PACKED = pack(PLAIN)
-# One read of nginx, and nothing in it that a decoder could hold back but its end.
-SHORT = pack(NOISE[:1000].hex().encode())
+# One read of nginx. Without its last byte, a decoder still gives nearly all of it: Brotli does so
+# within a block, zstd only at the end of one, so the body in zstd is flushed.
+SHORT = pack_short(NOISE[:1000].hex().encode())
 # Not the start of anything in that coding, and more than one buffer of nginx.
 NONSENSE = b"\xff" * 20_000
 
