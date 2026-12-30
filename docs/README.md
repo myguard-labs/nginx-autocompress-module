@@ -1200,20 +1200,32 @@ log_format autocompress_replay escape=json
 
 This turns such a log into buckets. It drops responses that are not 200, have no class or sent no body. A
 plain response reports no step, so it counts as step 0. Sizes over 1 KiB are rounded up to a power of
-two, which keeps the size class and says less about a single page. Responses that an upstream encoded
-count with the size as sent.
+two, which keeps the size class and says less about a single page. A size below a `gzip_min_length` of the
+configuration stays below it, so give the script the configuration that you replay, and run it again when a
+length in it changes. Responses that an upstream encoded count with the size as sent.
+
+```sh
+python3 buckets.py config.json <replay.log >buckets.json
+```
 
 ```python
-# Buckets from the replay log, read from standard input.
+# Buckets from the replay log, read from standard input, for the configuration in the argument.
 import collections, json, sys
 
+with open(sys.argv[1]) as file:
+    config = json.load(file)
+settings = [config["baseline"], *config["canaries"].values()]
+minimums = sorted(setting.get("gzip_min_length", 0) for setting in settings)
 counts = collections.Counter()
 for line in sys.stdin:
     entry = json.loads(line)
     size = int(entry["bytes_in"] or entry["sent"])
     if entry["status"] != "200" or not entry["mime"] or size < 1:
         continue
-    size = size if size <= 1024 else 1 << (size - 1).bit_length()
+    if size > 1024:
+        rounded = 1 << (size - 1).bit_length()
+        # Not past a minimum length that the size is below.
+        size = next((least - 1 for least in minimums if size < least <= rounded), rounded)
     codings = tuple(filter(None, entry["codings"].split(",")))
     counts[entry["mime"], size, codings, int(entry["step"] or 0)] += 1
 names = ("mime", "size", "codings", "step", "count")

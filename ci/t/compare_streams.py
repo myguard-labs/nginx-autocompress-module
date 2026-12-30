@@ -245,6 +245,8 @@ class Reader:
             raise AssertionError(f"{len(self.times)} of {len(self.lines)} records")
         if self.coding and not self.decoder.eof:
             raise AssertionError(f"the {self.coding} body has no end")
+        if self.coding and self.decoder.unused_data:
+            raise AssertionError(f"the {self.coding} body goes on after its end")
 
 
 def h1_records(port, path, accept, reader):
