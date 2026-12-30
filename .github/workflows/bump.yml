@@ -21,7 +21,7 @@ permissions:
 jobs:
   advisories:
     name: New advisories
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,7 +34,7 @@ jobs:
 
   bump:
     name: Newer versions
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,7 +58,7 @@ jobs:
   # the commit that started the run.
   crates:
     name: Newer crates
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -46,10 +46,12 @@ class PolicyError(Exception):
 
 # The one approved runner selector. With the repo variable POOL set, jobs run on the
 # self-hosted runners, else on GitHub's. The value of POOL cannot be checked here.
-# Fork trust is GitHub's approval policy for all external contributors, which does not
-# gate pull_request_target: that runs the base repo's secrets against the fork's code,
-# on the pool too, so the ban in check_runners() is the only guard.
-APPROVED_SELECTOR = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+# A pull request from a fork gets a hosted runner, as long as it leaves the workflows
+# alone: GitHub runs its copy of them. So the approval setting for fork pull requests
+# must be "all external contributors". That setting does not gate pull_request_target,
+# which runs the fork's code with the secrets of this repository, so the ban in
+# check_runners() is the only guard there.
+APPROVED_SELECTOR = "${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '[\"ubuntu-latest\"]') }}"
 
 HOSTED = re.compile(r"ubuntu-(?:latest|[0-9]+\.[0-9]+)")
 
