@@ -377,10 +377,6 @@ class Dcb(Case):
                         for module in ("zstd", "brotli")
                     ),
                     *(
-                        place(f"level-{level}", f"{old} brotli_comp_level {level};")
-                        for level in (5, 10, 11)
-                    ),
-                    *(
                         place(name, f"autocompress on; autocompress_codings {codings};")
                         for name, codings in LISTS
                     ),
@@ -496,13 +492,38 @@ class Dcb(Case):
         self.ordinary(self.fetch("auto-bypass", both, query="?plain=1"), None)
 
     def test_level_11_is_level_10(self):
-        bodies = {}
-        for level in (5, 10, 11):
-            response = self.fetch(f"level-{level}", "dcb")
-            self.dcb(response)
-            bodies[level] = response.body
-        self.assertEqual(bodies[11], bodies[10])
-        self.assertNotEqual(bodies[5], bodies[10])
+        """Only with enough autocompress_memory. For a moment level 10 takes 1700 bytes for each
+        byte of the page. For this page that is more than the default, so both become 9."""
+
+        def bodies(memory, used):
+            root = web_root({"a.dict": DICTIONARY, "page.html": PAGE}, self.addCleanup)
+            log = root / "access.log"
+            files = f"zstd_dcz_dict_file {root}/a.dict; zstd_dcz_assume_secure_transport on;"
+            nginx = Nginx(
+                f"access_log {log} level;\n"
+                + "\n".join(
+                    f"location /{level}/ {{ alias {root}/; zstd on; brotli on; "
+                    f"brotli_comp_level {level}; {files} }}"
+                    for level in (5, 10, 11)
+                ),
+                root,
+                self.addCleanup,
+                outer=f"log_format level '$autocompress_coding $autocompress_level'; {memory}",
+            )
+            found = []
+            for level in (5, 10, 11):
+                response = fetch(nginx.port, f"/{level}/page.html", headers_of("dcb", [HAS]))
+                self.dcb(response)
+                found.append(response.body)
+                # One line at a time, so that they are in this order.
+                wait_for(lambda: log.read_text().count("\n") == len(found), "the log line")
+            self.assertEqual(log.read_text().splitlines(), [f"dcb {level}" for level in used])
+            return found
+
+        at_5, at_10, at_11 = bodies("autocompress_memory 128m;", (5, 10, 10))
+        self.assertEqual(at_11, at_10)
+        self.assertNotEqual(at_5, at_10)
+        bodies("", (5, 9, 9))
 
     def test_every_answer_names_the_headers_for_caches(self):
         for path in ("auto", "old", "tls"):
@@ -553,6 +574,9 @@ class CodingSwitches(Case):
             location /legacy-off/ {{
                 alias {root}/; zstd off; autocompress_codings all;
             }}
+            location /legacy-off-no-dcb/ {{
+                alias {root}/; zstd off; autocompress_codings all -dcb;
+            }}
             location /legacy-mode/ {{
                 alias {root}/; zstd on; autocompress off; autocompress_codings gzip;
             }}
@@ -583,7 +607,7 @@ class CodingSwitches(Case):
             ("/reset/page.html", "dcz"),
             ("/old-list/page.html", "dcz"),
             ("/no-both/page.html", None),
-            ("/legacy-off/page.html", None),
+            ("/legacy-off-no-dcb/page.html", None),
             ("/legacy-mode/page.html", "dcz"),
         ):
             with self.subTest(path):
@@ -596,7 +620,12 @@ class CodingSwitches(Case):
                     self.assertNotIn(VARY, vary_of(response))
         self.ordinary(self.request("/page.html", "zstd, dcz"), "zstd")
         self.ordinary(self.request("/no-both/page.html", "zstd, dcz"), None)
-        self.ordinary(self.request("/legacy-off/page.html", "zstd, dcz"), None)
+        self.ordinary(self.request("/legacy-off-no-dcb/page.html", "zstd, dcz, dcb"), None)
+        # "zstd off" takes out zstd and dcz and leaves dcb, so the answer still varies.
+        response = self.request("/legacy-off/page.html", "zstd, dcz")
+        self.ordinary(response, None)
+        self.assertIn(VARY, vary_of(response))
+        self.dcb(self.request("/legacy-off/page.html", "zstd, dcz, dcb"))
 
     def test_dcz_without_plain_zstd(self):
         path = "/dictionary/page.html"
