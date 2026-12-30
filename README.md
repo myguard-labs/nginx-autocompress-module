@@ -3,85 +3,205 @@
 ## Project checks
 
 [![CI status](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
+[![CI Deep](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci-deep.yml)
+[![AddressSanitizer](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/asan.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/asan.yml)
+[![Valgrind](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/valgrind.yml)
+[![CodeQL](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/codeql.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/codeql.yml)
+[![Security scanners](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/security-scanners.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/security-scanners.yml)
+[![Scheduled failure notifications](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/notify-scheduled-failure.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/notify-scheduled-failure.yml)
 [![Build and test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
 [![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
 [![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
 [![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
 
-See the workflow files for [AddressSanitizer](.github/workflows/asan.yml),
-[CI Deep](.github/workflows/ci-deep.yml), [CodeQL](.github/workflows/codeql.yml),
-[Scheduled failure notifications](.github/workflows/notify-scheduled-failure.yml),
-[Security scanners](.github/workflows/security-scanners.yml), and [Valgrind](.github/workflows/valgrind.yml).
+- **CI** runs **Build and test** on nginx mainline, **Lint** and **Security
+  scanners** for pull requests. The scanners run Semgrep, C analysis tools
+  and cargo-deny.
+- **CI Deep** runs the full suites on nginx mainline, stable, the oldest
+  supported nginx and Angie. **Fuzzing** exercises generated inputs.
+- **AddressSanitizer** catches memory errors while nginx handles requests.
+  **Valgrind** uses Memcheck to find invalid memory access and leaks.
+  **CodeQL** analyzes the Rust source for security issues.
+- **Bump versions** maintains the versions used in CI. The **Scheduled failure
+  notifications** workflow opens or updates an issue when a scheduled CI Deep or
+  Bump versions run fails or is cancelled.
 
-- Pull request CI runs [build and test on nginx mainline](.github/workflows/build-test.yml),
-  [lint](.github/workflows/lint.yml) and [security scanners](.github/workflows/security-scanners.yml).
-  Open the CI badge and select a run
-  to see the individual job results.
-- [CI Deep](.github/workflows/ci-deep.yml) runs the full suites on mainline, stable,
-  the oldest supported nginx and Angie. It adds [CodeQL](.github/workflows/codeql.yml),
-  [fuzzing](.github/workflows/fuzzing.yml), [Valgrind](.github/workflows/valgrind.yml)
-  and [AddressSanitizer](.github/workflows/asan.yml).
-  [Bump versions](.github/workflows/bump.yml) maintains the CI version pins.
+## Dynamic and adaptive compression
 
-nginx already has gzip. What it does not have is a tiny committee that checks
-what the client accepts, how large the response is, and whether the worker is
-currently being mugged by traffic. This dynamic module supplies that committee.
+Autocompress is an HTTP response filter for nginx and Angie. It can compress
+a page as your application generates it, even when the final size is unknown.
+That is **dynamic compression**. A precompressed file such as `app.js.br`
+takes a separate path and needs no encoder at request time.
 
-Enable `autocompress on;` and the module negotiates gzip, deflate, Brotli or
-Zstandard for eligible responses. Client `Accept-Encoding` weights come first;
-response size, worker load and your preference help choose a coding and level
-when the client leaves room to choose. Busy worker? Less heroic compression.
-Quiet worker? It can spend more effort saving bytes. This is a trade, not a
-promise that every response gets smaller or every benchmark gets prettier.
+With **adaptive compression**, the worker also chooses the encoding and
+compression level for each response. A quiet worker can spend more CPU time
+saving bandwidth. As demand rises, the next response can use a cheaper level
+or a different encoding that the client accepts equally well.
 
-The module also supports nginx's existing gzip settings through its zlib-ng
-encoder, legacy Brotli and Zstandard configuration, ready-compressed Brotli and
-Zstandard files, and dynamic Zstandard dictionaries. It works with nginx and
-Angie. `gzip on;` alone keeps the legacy gzip mode; adaptive selection stays
-off until you enable `autocompress on;`. It does not decompress general
-response bodies.
+### Roll out on one vhost
 
-## Build and load
-
-Build against nginx 1.26.3 or later, or Angie, with HTTP gzip support. Match
-the exact server version and build options that will load the module. This
-checkout requires Rust 1.85 or later; the default build includes Brotli and
-Zstandard.
-
-On Debian or Ubuntu, install the usual build tools and headers:
-
-```sh
-apt-get install build-essential cmake clang libclang-dev libpcre2-dev zlib1g-dev
-```
-
-Get the matching server source. Check `nginx -V` or `angie -V` and configure
-that source with matching build options; if the running server has
-`--with-compat`, include it. Build the server source first, then build this
-module with `NGINX_BUILD_DIR` pointing at its `objs` directory:
-
-```sh
-NGINX_BUILD_DIR=/absolute/path/to/server-source/objs cargo build --locked --release
-```
-
-Install `target/release/libngx_http_autocompress_filter_module.so` and load it
-at the top level of the server configuration:
+Load the module once at the top level of the server configuration, using
+the path to your installed module.
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
 ```
 
-For an upgrade, install the new module binary at a new path and update
-`load_module`. Check the configuration with `nginx -t` (or `angie -t`), then
-restart the service or perform a server binary upgrade to load the new code.
-For packaged Angie, follow its
-[external module build instructions](https://en.angie.software/angie/docs/installation/external-modules/#building-a-module-for-the-packaged-version-of-angie-or-angie-pro).
+To enable adaptive compression for one virtual host, put this line in its
+`server` block. The other virtual hosts keep their own policies.
 
-## Try it on loopback
+```nginx
+# Canary vhost
+autocompress on;
+```
 
-For a quick check, save this as `nginx.conf` in an empty scratch directory.
-Debian's `nginx.conf` already has `gzip on;`, so a server added to that
-configuration can inherit it. In this standalone example, the server listens
-only on loopback:
+In that server, Autocompress takes over dynamic compression from nginx gzip
+and recognized Brotli and Zstandard filters. To roll back, remove the line
+and restore the previous settings. An explicit `autocompress off;` returns
+control to the legacy switches, which can still enable compression.
+
+### How the worker chooses
+
+1. **Check the response.** The filter considers status, media type, length
+   and bypass rules, including the [BREACH guard](#secrets-in-compressed-pages).
+   The default minimum for a known length is 256 bytes. An existing
+   `Content-Encoding`, `Cache-Control: no-transform` or a supported integrity
+   digest header leaves the body untouched.
+2. **Honor the client's preferences.** With
+   `Accept-Encoding: gzip;q=1, zstd;q=0.5`, gzip wins when both are eligible.
+   A higher weight for `identity` selects the plain body. HTTP `deflate`
+   requires a higher weight than gzip.
+3. **Choose among equally preferred encodings.** The worker looks up the
+   response size and its current load in a table of estimated output sizes
+   and CPU costs. Unknown lengths have their own entry. The worker samples
+   CPU use and, when available, time waiting for the CPU. It backs off under
+   pressure and restores compression effort gradually.
+4. **Stream the body.** The filter sets `Content-Encoding` and feeds chunks
+   to one encoder for the response. A change in worker load affects later
+   responses. Responses that reach negotiation carry `Vary: Accept-Encoding`,
+   including those sent plain.
+
+For example, these are the default model's choices when the client gives
+all four encodings equal weight and memory is available.
+
+| Response size | Light load (step 0) | Higher load (step 3) | Step 5 |
+| --- | --- | --- | --- |
+| 1,000 bytes | Brotli 5 | Zstandard 1 | Zstandard -1 |
+| 64,000 bytes | Zstandard 6 | Zstandard 4 | Zstandard 1 |
+
+A gzip-only client also benefits. For the 64,000-byte response the model
+selects gzip levels 6, 2 and 1 at those same steps.
+[How the model works](docs/README.md#the-automatic-choice)
+
+### Site policy
+
+To enable adaptive selection across servers, merge these settings into
+`http`. Keep just one `gzip_proxied` directive in that block. Here, `any`
+allows compression for requests carrying `Via`. The optional bypass lets
+a request such as `/report?nocompress=1` skip adaptive compression.
+
+```nginx
+http {
+    autocompress on;
+    autocompress_bypass $arg_nocompress;
+    gzip_proxied any;
+}
+```
+
+- `autocompress_prefer balanced;` is the default. Choose `smaller` to favor
+  bandwidth savings or `faster` to favor lower CPU cost.
+- `autocompress_codings all;` allows all available encodings. For example,
+  `autocompress_codings zstd gzip -dcz;` limits selection to plain Zstandard
+  and gzip. A child location inherits the list unless it sets its own.
+- `autocompress_memory` sets the per-worker encoder budget in `http`.
+  The default is 64 MiB. If an encoder would exceed the budget, the worker
+  can choose a lighter option or send the body plain. Other worker allocations
+  are separate.
+- `autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that
+  the compressors of one server use in each worker. It is off by default and
+  soft: as the budget fills, new responses get cheaper codings and then a plain
+  body. See [the details](docs/README.md#a-cpu-budget-for-each-server).
+- `autocompress_upstream_hint on;` in a location lets its upstream send
+  `X-Autocompress-Hint: low-latency` (cheapest level, flushed at once) or
+  `bypass` (plain response). The client never sees the header. Use it only for
+  an upstream that you trust; `Cache-Control: no-transform` remains the way to
+  forbid compression altogether. See
+  [the details and the cache rules](docs/README.md#hints-from-a-trusted-upstream).
+
+A child's `gzip off;` disables inherited adaptive compression for every coding.
+`brotli off;` and `zstd off;` exclude their respective codings. An explicit
+`autocompress on;` in the same block takes precedence over those switches.
+[Configuration reference](docs/README.md#configuration)
+
+## BREACH and sensitive routes
+
+### Secrets in compressed pages
+
+Consider an account page that displays a search term and includes a secret
+CSRF token in a form. Compression can make the response shorter when parts
+of the two strings match. HTTPS encrypts the content, but an observer can
+still see changes in the amount of data sent. This is the compression side
+channel behind [BREACH](https://www.breachattack.com/).
+
+**Keep pages that mix secrets and reflected input uncompressed.** The
+`gzip_breach_guard` directive adds a precaution based on the main request's
+headers. It covers every dynamic encoding this module handles and suppresses
+nginx's built-in gzip when it blocks compression. Adaptive mode enables it
+by default. Legacy modes require an explicit opt-in.
+
+Without `Cookie` or `Authorization`, the guard allows normal negotiation.
+If either header is present, the guard requires exactly one `Sec-Fetch-Site`
+field with the value `same-origin` or `none`. A missing or repeated field,
+`same-site`, `cross-site` or any other value skips dynamic compression.
+
+The guard cannot see secrets in the response body. For a legacy gzip
+location where header-based protection is appropriate, enable it
+explicitly.
+
+```nginx
+location /account/ {
+    gzip_breach_guard on;
+}
+```
+
+For a route that must always stay plain, set `autocompress off;` and
+`gzip off;` in the serving location. Also set `brotli off;` and `zstd off;`
+where available. Disable precompressed files and separate compression
+filters for that route. Make the upstream send a plain body, disable
+compression at any CDN and invalidate cached encoded copies.
+
+If intermediaries also need a `no-transform` policy, this `http` example
+adds it for requests with nonempty credentials unless the request reports
+`same-origin` or `none`. Locations with their own `add_header` directives
+may need to repeat the header rule.
+
+```nginx
+map "$http_sec_fetch_site|$http_cookie$http_authorization" $breach_policy {
+    default                   "no-transform";
+    "~^[^|]*\|$"              "";
+    "~^(same-origin|none)\|"  "";
+}
+add_header Cache-Control $breach_policy always;
+```
+
+[Guard behavior and logging](docs/README.md#logs-and-the-breach-guard)
+
+## Native zlib-ng for gzip and deflate
+
+The module uses [zlib-ng](https://github.com/zlib-ng/zlib-ng) for both gzip
+and HTTP deflate. The Rust encoder calls the native `zng_*` API through
+`flate2` and `libz-ng-sys`. The module carries its own encoder, so nginx can
+keep using its existing zlib for other work. No server-wide zlib replacement
+or nginx patch is required.
+
+The client still receives standard HTTP encodings. Both use DEFLATE data.
+`Content-Encoding: gzip` wraps it in a gzip stream, while
+`Content-Encoding: deflate` uses the zlib wrapper. Clients need no special
+zlib-ng support. Brotli and Zstandard use their own encoders.
+
+With only `gzip on;`, nginx's familiar gzip settings control dynamic
+compression. Debian's `nginx.conf` already has `gzip on;`, so keep that
+directive only once when adapting this standalone configuration.
 
 ```nginx
 load_module /path/to/libngx_http_autocompress_filter_module.so;
@@ -101,166 +221,28 @@ http {
 }
 ```
 
-Replace the module path. Create a test file and run nginx from the scratch
-directory. Change port `8080` in the config and URLs if it is already taken;
-use `angie` instead of `nginx` on Angie.
+In gzip-only mode, nginx's default level and an explicit level 1 have the
+same effect. The module uses zlib-ng level 1 for bodies known to be at most
+1 KiB when compression starts and level 2 otherwise. The example selects
+level 2 explicitly. In adaptive mode the model chooses gzip levels 1 through
+6 and ignores fixed level settings.
 
-```sh
-mkdir -p logs html
-awk 'BEGIN { for (i = 0; i < 80; i++) print "<p>Compression smoke test</p>" }' > html/index.html
-nginx -p "$PWD/" -c nginx.conf -t
-nginx -p "$PWD/" -c nginx.conf
-curl -fsS -D - -o /dev/null -H 'Accept-Encoding: gzip' http://127.0.0.1:8080/index.html
-curl -fsS -D - -o /dev/null -H 'Accept-Encoding: identity' http://127.0.0.1:8080/index.html
-nginx -p "$PWD/" -c nginx.conf -s quit
-```
+Autocompress succeeds the gzip-only
+[nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module).
+Load only one of the two modules per nginx or Angie instance.
 
-Both requests should return HTTP 200 and `Vary: Accept-Encoding`. The gzip
-request should also return `Content-Encoding: gzip`; the identity request is
-plain. Merge the adaptive settings below into `http` and repeat the requests.
+## Proxies and caches
 
-## Enable adaptive compression
+### Who chooses the encoding?
 
-Merge this into your `http` block. `autocompress_bypass` is optional; when set,
-a nonempty value other than `0` bypasses adaptive compression.
-
-The default preference is `balanced`; `smaller` and `faster` are available.
-With `autocompress on`, all built-in dynamic codings are enabled by default.
-They include `zstd`, `br`, `gzip`, `deflate`, and `dcz` for eligible clients
-with a matching [dictionary](#dictionaries). Set `autocompress_codings` in
-`http`, `server` or `location`. A child inherits the list unless it has its own
-directive.
-
-- `autocompress_codings all -br -dcz;` disables Brotli and dictionary negotiation.
-- `autocompress_codings zstd gzip -dcz;` enables plain zstd and gzip in that
-  near-tie order. Existing lists with `zstd` also enable eligible `dcz` by default.
-- `autocompress_codings dcz gzip;` allows dictionary compression and gzip.
-  `autocompress_codings all -zstd;` keeps `dcz` available, and
-  `autocompress_codings all -zstd -dcz;` disables both.
-- `autocompress_codings all;` restores the built-in list in a child. The usual
-  compression bypasses and eligibility rules still apply.
-
-An explicit `autocompress on;` takes precedence over legacy `gzip off;`, `brotli off;` and
-`zstd off;` in that same block. Inherited adaptive mode can be disabled for a
-route with `autocompress off;`, which returns coding control to the legacy
-switches. The `*_static` directives still control precompressed sidecars.
-When no static handler serves an accepted sidecar, a request that only accepts an
-excluded coding gets the plain body when identity is acceptable.
-
-If you are starting from the loopback example above, merge this into its
-`http` block. Keep one `gzip_proxied any;`; for a live site, choose the proxy
-policy you want for requests carrying `Via`.
-
-```nginx
-http {
-    autocompress on;
-    autocompress_bypass $arg_nocompress;
-    gzip_proxied any;
-}
-```
-
-Restart the loopback server with the updated configuration and repeat the
-gzip and identity requests. With the default build and no separate legacy zstd
-filter, also request the page with `Accept-Encoding: zstd`; an eligible
-response should have `Content-Encoding: zstd`. This distinguishes adaptive
-selection from the original gzip-only setup. Responses reaching negotiation
-vary on `Accept-Encoding`, including responses that stay plain. The [operator guide](docs/README.md)
-covers the configuration details and response behavior.
-
-## Roll out on one vhost
-
-Keep the current configuration as a rollback copy, including all existing
-location exclusions. On a site that already has legacy compression enabled,
-add this line inside the canary `server` block only. Leave its sibling vhosts
-unchanged.
-
-```nginx
-# Canary vhost
-autocompress on;
-```
-
-Run `nginx -t` and then `nginx -s reload` (use `angie` for Angie). Check the
-error log at `notice` level for the suppression message below. Request a
-compressible page from both the canary and an unchanged sibling, with the same
-`Accept-Encoding` header, and check the response encoding and decoded body.
-For example, with legacy Brotli and gzip enabled, a request accepting
-`br;q=0.1, gzip;q=1` selects gzip on the canary and Brotli on the sibling.
-The debug error log identifies the adaptive compressor on the canary. Check
-site-specific bypasses and exclusions too.
-
-To roll back, restore the saved configuration, run `nginx -t` and
-`nginx -s reload` again, and repeat the requests: the canary should return to
-its previous legacy behavior while the sibling remains unchanged. Use the same
-service-specific configuration and reload commands as your deployment.
-
-## A few operational facts
-
-Start with `autocompress on;` and check for inherited policy before adding
-more directives. When a child inherits adaptive mode, `gzip off;` disables it
-for all codings in that block. `brotli off;` and `zstd off;` exclude their own
-codings. An explicit `autocompress on;` in the same block takes precedence over
-all three legacy switches. With adaptive mode off, legacy gzip, Brotli and zstd
-settings can still enable their respective filters.
-
-Where `autocompress on` applies, it takes over dynamic compression from built-in
-gzip and recognized standalone Brotli and Zstd filters. At startup and after an
-applied reload, the error log at `notice` level shows one line per filter whose
-dynamic compression was disabled in at least one such context. A suppressed
-gzip filter produces this line.
-
-```text
-autocompress: ngx_http_gzip_filter_module dynamic compression is disabled where autocompress on applies
-```
-
-The notice applies only to dynamic compression in those contexts. Static sidecars
-and locations where `autocompress off` applies keep their existing behavior.
-`nginx -t` does not emit suppression notices.
-
-When upgrading from fixed selection, remove the old `autocompress_types`,
-`autocompress_min_length`, `autocompress_max_length` and codec-specific
-`autocompress_*_level` and `autocompress_*_window` directives before running
-`nginx -t`. See the [configuration reference](docs/README.md#configuration)
-for contexts, defaults and coexistence rules.
-
-- `AUTOCOMPRESS_REPORT=1 nginx -t` prints what holds in each server and
-  location as one JSON object per line. The output has server and location
-  names as written, which can hold secrets. See the
-  [configuration report](docs/README.md#configuration-report).
-- Already encoded upstream responses pass through. The filter also avoids
-  transforming `Cache-Control: no-transform` responses and responses carrying
-  supported integrity digest headers.
-- Compression can be skipped because of status, media type, size, client
-  policy, a configured bypass, a CPU budget, or encoder memory admission. The
-  response can stay plain even when a client sends `identity;q=0` and considers
-  identity unacceptable.
-- Adaptive mode enables the gzip breach guard by default. It checks request
-  headers, but cannot know whether an application reflects a secret beside
-  attacker-controlled text. Keep sensitive routes uncompressed when needed,
-  including static sidecars and any separately loaded filters.
-- `autocompress_memory` is a per-worker encoder admission budget (64 MiB by
-  default), not a cap on all worker memory.
-- For proxied responses, configure the upstream to send a plain response if
-  you expect this filter to compress it. An upstream
-  `Content-Encoding` is left alone.
-
-### Hints from the application
-
-With `autocompress_upstream_hint on;` in a location, its upstream can send
-`X-Autocompress-Hint: low-latency` (cheapest level, flushed at once) or
-`bypass` (plain response). The client never sees the header. Use it only for an
-upstream that you trust; `Cache-Control: no-transform` remains the way to
-forbid compression altogether. See
-[the details and the cache rules](docs/README.md#hints-from-a-trusted-upstream).
-
-### Response eligibility and upstream compression
+Let one layer own dynamic compression so the client preferences and BREACH
+policy apply where the response is encoded.
 
 #### An upstream that compresses by itself
 
-If you want this filter to compress a proxied response, configure the upstream
-to send a plain body. The upstream may still choose a coding even when the
-request omits `Accept-Encoding`; check that its response has no
-`Content-Encoding` header. A `proxy_set_header` in a block replaces inherited
-header settings as a group, so repeat any settings the location needs.
+An encoded upstream response passes through. To let Autocompress choose the
+encoding, configure the application to return a plain body. This location
+also removes `Accept-Encoding` from the request sent to the application.
 
 ```nginx
 location / {
@@ -270,135 +252,55 @@ location / {
 }
 ```
 
-Preserve signed request headers, including `Host` and `Accept-Encoding` when
-they are part of the signature; adapt this example to the signing scheme.
+An upstream can still compress when the header is absent. Preserve any
+headers required by request signing. Defining `proxy_set_header` locally
+replaces inherited settings as a group, so repeat the ones you need.
 
-The [configuration reference and behavior details](docs/README.md) cover
-inheritance, cache keys, dictionaries, static files, logs, the breach guard,
-limits and test evidence. Read it before deploying a configuration assembled
-from snippets found in a server room at 2 a.m.
+With Cache Turbo, adaptive compression follows the cache's per-response
+policy. Eligible public responses use normal negotiation on hits and fills.
+Private responses, bypasses and entries without a decision stay plain.
+[Cache Turbo integration](docs/README.md#cache-turbo)
 
-## Dictionaries
+### Dictionaries
 
-For dictionary-compressed Zstandard, preserve `Available-Dictionary` and
-`Sec-Fetch-Site` as well as `Accept-Encoding` in explicit cache keys. If a
-cache serves both secure and insecure transport, keep their dictionary variants
-separate. Legacy `zstd_dict_file` with `zstd_dict_file_unsafe on;` requires
-clients to have the same pre-shared dictionary. See the [dictionary configuration](docs/README.md#dictionaries)
-for transport, publishing and selection requirements.
-nginx checks TLS on the connection it receives. Use
-`zstd_dcz_assume_secure_transport on;`
-only when all traffic on that listener reached a trusted proxy over TLS. If a
-proxy sends both HTTP and HTTPS clients to nginx over TLS, keep dictionary
-compression disabled on the shared listener or route the HTTPS traffic to a
-separate listener.
+Dictionary-compressed Zstandard (`dcz`) lets the encoder reuse content the
+client already has. It requires a matching dictionary and secure transport.
+Include `Available-Dictionary` and `Sec-Fetch-Site` alongside `Accept-Encoding`
+in explicit cache keys. Keep secure and insecure variants separate.
 
-## Sensitive routes
-
-### Secrets in compressed pages
-
-When using Cache Turbo, `autocompress on;` also respects Cache Turbo's
-per-response compression policy. Eligible public responses use the normal
-client negotiation on a cache hit or fill. Cache bypasses, private responses
-and entries without an eligibility decision use identity. An explicit
-`cache_turbo off;` also keeps dynamic responses plain. See the [combined
-deployment guide](https://github.com/myguard-labs/nginx-cache-turbo-module/blob/main/docs/autocompress.md).
-nginx logs a notice on startup and successful reload when it detects the
-Cache Turbo integration and at least one automatic location has
-`gzip_breach_guard` enabled.
-
-Adaptive mode enables `gzip_breach_guard` by default. It checks request
-headers, but cannot know whether an application reflects a secret beside
-attacker-controlled text. Keep sensitive routes uncompressed when needed,
-including static sidecars and any separately loaded filters. For a legacy gzip
-route, this enables the guard for an account area:
-
-```nginx
-location /account/ {
-    gzip_breach_guard on;
-}
-```
-
-If you manage the policy with a map instead, this `http` fragment marks
-credentialed requests under the indicated conditions as `no-transform`. It
-leaves existing cache-control headers in place. If a location sets its own
-`add_header` directives, repeat the policy there as needed.
-
-```nginx
-map "$http_sec_fetch_site|$http_cookie$http_authorization" $breach_cache_control {
-    default                   "no-transform";
-    "~^[^|]*\|$"              "";  # no cookie and no password
-    "~^(same-origin|none)\|"  "";  # from your own site, or typed in by the user
-}
-add_header Cache-Control $breach_cache_control always;
-```
-
-The guard cannot see secrets embedded by the application, and it does not
-cover static sidecars or an upstream that already sends compressed content.
-To keep a route plain, set `autocompress off;` and `gzip off;` in its serving
-location; also set `brotli off;` and `zstd off;` where those directives are
-available. Disable static compression and separately loaded compression filters,
-and make the upstream send an uncompressed response. Invalidate previously
-encoded entries in any intermediary cache. For every coding the deployed
-filters can emit, make a representative request that would otherwise qualify
-for that coding, including required credentials and codec-specific prerequisites.
-Offer the coding in `Accept-Encoding`. For dictionary compression, exercise
-eligible secure `dcz` negotiation with a matching `Available-Dictionary` as
-described above. Check the expected successful status and intended page body,
-and verify that the response has no `Content-Encoding` header.
-See the [guard details](docs/README.md#logs-and-the-breach-guard).
+nginx sees TLS on its own connection. Use `zstd_dcz_assume_secure_transport on;`
+only on a listener where a trusted proxy guarantees every client used HTTPS.
+[Dictionary configuration](docs/README.md#dictionaries)
 
 ## Performance
 
-Log `$autocompress_coding`, `$autocompress_level`, `$autocompress_step` and
-`$autocompress_reason` to see what the filter chose and why a request stayed
-plain. `autocompress_memory` is a per-worker encoder admission budget, with a
-default of 64 MiB. Buffers and other worker allocations are accounted for
-separately.
-
-`autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that the
-compressors of one server use in each worker. It is off by default and soft: as
-the budget fills, new responses get cheaper codings and then a plain body. See
-[the details](docs/README.md#a-cpu-budget-for-each-server).
-
-For a log format you can select in `access_log`, add this in `http`:
+Log the encoding, level and load step together to see how the worker
+responds to demand. Define this format in `http` and select it with
+`access_log`.
 
 ```nginx
-log_format compression '$status $autocompress_coding $autocompress_level $autocompress_step '
-                       '$autocompress_bytes_in $autocompress_bytes_out $autocompress_reason';
+log_format compression
+    '$status $autocompress_coding $autocompress_level $autocompress_step '
+    '$autocompress_bytes_in $autocompress_bytes_out $autocompress_reason';
 ```
 
-Compare bytes sent and latency under sustained load with a traffic mix and
-`Accept-Encoding` values representative of your clients. The [technical guide](docs/README.md)
-describes the measurements and their limits.
-
-## zlib-ng, the predecessor, and the patch
-
-Autocompress grew from the gzip-only
-[nginx-filter-zlibng2-module](https://github.com/myguard-labs/nginx-filter-zlibng2-module).
-That module uses zlib-ng for gzip responses while retaining nginx's gzip
-configuration. It is in maintenance mode; new work continues here. The
-[WordPress article about nginx-filter-zlibng2-module](https://deb.myguard.nl/articles/nginx-zlib-ng-module/)
-covers the original module. Use one of these two dynamic modules per nginx or
-Angie instance; its virtual hosts share the global module load.
-
-There is also the zlib-ng project's
-[`1.30.0-zlib-ng.patch`](https://github.com/zlib-ng/patches/blob/34ac8aa761329e06d7f79da596bccf2275057c35/nginx/1.30.0-zlib-ng.patch).
-That patch changes nginx's built-in gzip integration to use zlib-ng when
-building nginx. Autocompress is instead a separately loaded response filter
-with its own encoder. The patch and module are different ways to wire zlib-ng
-into the gzip path; pick the one that fits how you build and operate nginx.
-
-For the broader adaptive-compression story, see the
-[WordPress article about nginx-autocompress-module](https://deb.myguard.nl/articles/nginx-autocompress-module/).
+The byte counters show how much each encoded response shrank or grew.
+For a plain response, `$autocompress_reason` can distinguish a client
+preference (`client`), a configured bypass (`bypass`), a hint from the upstream
+(`upstream-hint`), the BREACH guard (`guard`), a CPU budget (`cpu-budget`) and
+an exhausted encoder budget (`memory`). A lighter choice under memory pressure
+can report step 5 even on a quiet worker. `$autocompress_cpu_budget` is
+`cheaper` when the server's CPU budget asked for a cheaper choice than the load
+did, and `plain` when it left the body unencoded.
+[Performance measurements](docs/README.md#what-the-measurements-show)
+and [dashboard](docs/README.md#dashboard).
 
 ## Project links
 
-- [Technical documentation](docs/README.md)
-- [Contributing and CI](CONTRIBUTING.md)
+- [Operator guide](docs/README.md)
+- [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGES)
 - [BSD 2-Clause license](LICENSE)
-- [CI status](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/ci.yml)
 
-If you redistribute a built module, include the [license notices for bundled
-zlib-ng, Zstandard and Brotli](licenses/).
+Redistributions of the module must include the
+[license notices for bundled zlib-ng, Zstandard and Brotli](licenses/).

@@ -841,7 +841,7 @@ of the figures in this guide.
 
 | Where | What runs |
 | --- | --- |
-| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
+| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Lint and security scans run on every PR. Changes confined to Markdown files and `CHANGES` skip coverage and the nginx mainline build and quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
 | Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
 | Scheduled failures | `notify-scheduled-failure.yml` reports failures in an issue. |
@@ -895,6 +895,7 @@ These scripts are in `ci/tools/`.
 
 | Area | Scripts |
 | --- | --- |
+| Documentation-only pull requests | `docs_only.py` |
 | Environment and dependency setup | `env.sh`, `versions-env.sh`, `install-tools.sh` |
 | Build and symbols | `build-nginx.sh`, `build-filter.sh`, `build-comparison.sh`, `check-symbols.sh` |
 | Coverage builds, source maps and the comparison with the base | `coverage.sh`, `coverage.py`, `coverage_compare.py` |
