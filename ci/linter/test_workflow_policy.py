@@ -457,6 +457,14 @@ class Deep(Case):
             self.handover(gate=" && false"),
             "job make of ci-deep.yml does not have the condition of job take",
         )
+        # The same text, but each job has its own list of needs.
+        tree = self.handover()
+        deep = tree["ci-deep.yml"]
+        self.assertEqual(deep.count("    if: always()\n"), 2)
+        tree["ci-deep.yml"] = deep.replace("if: always()", "if: needs.build.result != 'success'")
+        self.findings(
+            "deep", tree, "job make of ci-deep.yml does not have the condition of job take"
+        )
 
     def test_artifact_step_that_can_be_skipped(self):
         for steps in (

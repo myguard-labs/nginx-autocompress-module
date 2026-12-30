@@ -396,11 +396,19 @@ def _artifacts(node: dict, action: str):
 
 # Values that differ between jobs: a condition that reads one can have the same text in
 # two jobs and still not be the same condition.
-JOB_VALUE_RE = re.compile(r"\b(?:env|job|matrix|runner|steps|strategy)\s*[.\[]")
+JOB_VALUE_RE = re.compile(r"\b(?:env|job|matrix|needs|runner|steps|strategy)\s*[.\[]")
+
+
+def _same(one, other) -> bool:
+    """Whether two conditions, of jobs or of steps, surely give the same result."""
+    return one == other and not JOB_VALUE_RE.search(str(one))
 
 
 def _handover(deep: dict[str, dict]) -> list[str]:
-    """A job that takes an artifact waits for the jobs that make it, and they make it then."""
+    """A job that takes an artifact waits for the jobs that make it, and they make it then.
+
+    A step that fails is not looked at: then the run is red with or without the artifact.
+    """
     # The conditions of the steps that upload each artifact of each job.
     made: dict[str, dict[str, set]] = {}
     for job, node in deep.items():
@@ -423,10 +431,6 @@ def _handover(deep: dict[str, dict]) -> list[str]:
             }
             if not any(makers.values()):
                 errors.append(f"job {job} of ci-deep.yml downloads {wanted}, which no job uploads")
-            # An upload step runs with the download if it has no condition, or the same one.
-            enough = {None}
-            if not JOB_VALUE_RE.search(str(condition)):
-                enough.add(condition)
             for maker, found in makers.items():
                 if not found:
                     continue
@@ -434,7 +438,7 @@ def _handover(deep: dict[str, dict]) -> list[str]:
                     errors.append(
                         f"job {job} of ci-deep.yml downloads {wanted} without needing {maker}"
                     )
-                elif deep[maker].get("if") != node.get("if"):
+                elif not _same(deep[maker].get("if"), node.get("if")):
                     errors.append(
                         f"job {maker} of ci-deep.yml does not have the condition of job {job}, "
                         f"which downloads {wanted}"
@@ -443,7 +447,8 @@ def _handover(deep: dict[str, dict]) -> list[str]:
                     f"job {maker} of ci-deep.yml can leave out {artifact}, "
                     f"which job {job} downloads"
                     for artifact in found
-                    if not made[maker][artifact] & enough
+                    # An upload without a condition is there for every download.
+                    if not any(c is None or _same(c, condition) for c in made[maker][artifact])
                 ]
     return errors
 
