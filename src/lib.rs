@@ -236,7 +236,7 @@ struct LocConf {
     /// For gzip and deflate, as a power of two: 9 to 15. The gzip module stores that for
     /// `gzip_window`.
     window: u8,
-    /// `gzip_breach_guard`, or its default.
+    /// `autocompress_breach_guard`, or its default.
     breach_guard: bool,
     zstd_bypass_wildcard: bool,
     /// Those for zstd that a response can have here.
@@ -313,7 +313,7 @@ const DIRECTIVES: usize = if cfg!(feature = "test-directive") {
 
 static mut COMMANDS: [ngx_command_t; DIRECTIVES + 1] = [
     directive(
-        ngx_string!("gzip_breach_guard"),
+        ngx_string!("autocompress_breach_guard"),
         BLOCKS | NGX_HTTP_LIF_CONF | NGX_CONF_FLAG,
         ngx_conf_set_flag_slot,
         offset_of!(LocConf, own.breach_guard),
@@ -1197,7 +1197,8 @@ unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
                 ngx_log_error!(
                     NGX_LOG_NOTICE,
                     (*cycle).log,
-                    "autocompress: Cache Turbo compression policy detected with gzip_breach_guard on"
+                    "autocompress: Cache Turbo compression policy detected with \
+                     autocompress_breach_guard on"
                 );
             }
             // Only ever in a configuration test, see report::wanted().

@@ -846,7 +846,7 @@ class UpstreamHint(Case):
             location /off/ {{ {up}/say/; }}
             location /gzip/ {{ {on} autocompress off; gzip on; {up}/say/; }}
             location /none/ {{ {on} autocompress off; {up}/say/; }}
-            location /guard/ {{ {on} gzip_breach_guard on; {up}/say/; }}
+            location /guard/ {{ {on} autocompress_breach_guard on; {up}/say/; }}
             location /bypass/ {{ {on} autocompress_bypass $arg_plain; {up}/say/; }}
             location /head/ {{ {on} proxy_method GET; {up}/say/; }}
             location /cache/ {{
@@ -1331,14 +1331,14 @@ class Directives(Case):
                 ROOT
                 autocompress_codings gzip;
                 autocompress_bypass $arg_outer;
-                gzip_breach_guard on;
+                autocompress_breach_guard on;
                 location /outer/inner/ { ROOT }
                 location /outer/own/ {
                     ROOT
                     autocompress_codings br;
                     autocompress_bypass $arg_own;
                     autocompress_prefer faster;
-                    gzip_breach_guard off;
+                    autocompress_breach_guard off;
                 }
                 location /outer/smaller/ {
                     ROOT
@@ -1363,7 +1363,7 @@ class Directives(Case):
             autocompress_bypass $arg_http;
             autocompress_prefer smaller;
             autocompress_test step=0;
-            gzip_breach_guard off;
+            autocompress_breach_guard off;
             """,
         )
         everything = {"Accept-Encoding": "zstd, br, gzip"}
@@ -1456,7 +1456,7 @@ class Directives(Case):
             autocompress on;
             location /on/ { ROOT }
             location /gzip/ { ROOT gzip on; }
-            location /off/ { ROOT gzip_breach_guard off; }
+            location /off/ { ROOT autocompress_breach_guard off; }
             location /only_gzip/ { ROOT autocompress off; gzip on; }
             """
         )
@@ -1555,18 +1555,21 @@ class Refused(unittest.TestCase):
                 'invalid number of arguments in "autocompress_bypass" directive',
             ),
             (
-                "gzip_breach_guard yes;",
-                'invalid value "yes" in "gzip_breach_guard" directive, it must be "on" or "off"',
+                "autocompress_breach_guard yes;",
+                'invalid value "yes" in "autocompress_breach_guard" directive, '
+                'it must be "on" or "off"',
             ),
             (
-                "gzip_breach_guard on; gzip_breach_guard off;",
-                '"gzip_breach_guard" directive is duplicate',
+                "autocompress_breach_guard on; autocompress_breach_guard off;",
+                '"autocompress_breach_guard" directive is duplicate',
             ),
+            # The name that it had before.
+            ("gzip_breach_guard on;", 'unknown directive "gzip_breach_guard"'),
         ):
             with self.subTest(directives):
                 self.assertEqual(self.message(directives), expected)
         # The two that a location's "if" does take, asked in the same way.
-        for directive in ("autocompress on;", "gzip_breach_guard off;"):
+        for directive in ("autocompress on;", "autocompress_breach_guard off;"):
             with self.subTest(directive):
                 self.assertIsNone(
                     self.message(f"server {{ location / {{ if ($arg_x) {{ {directive} }} }} }}")

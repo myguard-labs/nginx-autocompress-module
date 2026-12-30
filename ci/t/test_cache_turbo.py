@@ -23,7 +23,9 @@ ENCODED = gzip.compress(PAGE)
 # A part of the page, as an earlier version of it would be.
 DICTIONARY = b"<p>public catalogue and availability</p>\n" * 40 + b"<footer>shop</footer>\n"
 CODINGS = ("identity", "gzip", "deflate", "br", "zstd", "dcz")
-GUARD_NOTICE = "autocompress: Cache Turbo compression policy detected with gzip_breach_guard on"
+GUARD_NOTICE = (
+    "autocompress: Cache Turbo compression policy detected with autocompress_breach_guard on"
+)
 
 
 def load_orders(*competing):
@@ -523,19 +525,20 @@ class CacheTurbo(unittest.TestCase):
 
     def test_guard_notice_uses_effective_automatic_mode_and_guard(self):
         cases = (
-            ("autocompress on; gzip_breach_guard off; location / {}", "", 0),
-            ("autocompress on; gzip off; gzip_breach_guard on; location / {}", "", 1),
-            ("gzip off; location / {}", "autocompress on; gzip_breach_guard on;", 0),
+            ("autocompress on; autocompress_breach_guard off; location / {}", "", 0),
+            ("autocompress on; gzip off; autocompress_breach_guard on; location / {}", "", 1),
+            ("gzip off; location / {}", "autocompress on; autocompress_breach_guard on;", 0),
             (
-                "autocompress on; gzip_breach_guard off;"
-                " location / { gzip off; gzip_breach_guard on; }",
+                "autocompress on; autocompress_breach_guard off;"
+                " location / { gzip off; autocompress_breach_guard on; }",
                 "",
                 0,
             ),
-            ("gzip on; gzip_breach_guard on; location / {}", "", 0),
-            ("autocompress on; location / {}", "gzip_breach_guard on;", 1),
+            ("gzip on; autocompress_breach_guard on; location / {}", "", 0),
+            ("autocompress on; location / {}", "autocompress_breach_guard on;", 1),
             (
-                "autocompress on; gzip_breach_guard off; location / { gzip_breach_guard on; }",
+                "autocompress on; autocompress_breach_guard off;"
+                " location / { autocompress_breach_guard on; }",
                 "",
                 1,
             ),
