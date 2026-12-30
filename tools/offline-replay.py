@@ -66,6 +66,8 @@ class Config(NamedTuple):
     codings: tuple
     dcz: bool
     dcb: bool
+    # Whether dcb wins from dcz for a client that likes both as much.
+    dcb_first: bool
     prefer: str
     min_length: int
 
@@ -163,6 +165,13 @@ def offers_dcb(text):
     return "dcb" in words
 
 
+def prefers_dcb(text):
+    """Whether such a value names dcb before what offers dcz: "all" never does."""
+    before, dcb, _ = " ".join(text.lower().split()).partition("dcb")
+    words = before.split()
+    return bool(dcb) and not {"all", "dcz", "zstd"} & set(words)
+
+
 def parse_config(value, what, names):
     known = ("autocompress_codings", "autocompress_prefer", "gzip_min_length")
     fields(value, what, (), known)
@@ -172,7 +181,9 @@ def parse_config(value, what, names):
     if prefer not in PREFER:
         raise InputError(f"{what}: autocompress_prefer is not smaller, balanced or faster")
     length = integer(value.get("gzip_min_length", MIN_LENGTH), f"{what}: gzip_min_length", 0)
-    return Config(codings, dcz, offers_dcb(text), prefer, length)
+    # Without dcz there is nothing that dcb could go before.
+    dcb_first = dcz and prefers_dcb(text)
+    return Config(codings, dcz, offers_dcb(text), dcb_first, prefer, length)
 
 
 def parse_configs(value, names):
@@ -362,7 +373,8 @@ def policy_of(result, config, names):
             continue
         try:
             # The workloads of the matrix have no dictionary for dcb, so it makes no difference.
-            if parse_config(found, "a policy", names)._replace(dcb=config.dcb) == config:
+            theirs = parse_config(found, "a policy", names)
+            if theirs._replace(dcb=config.dcb, dcb_first=config.dcb_first) == config:
                 return name
         except InputError:
             continue
@@ -475,7 +487,8 @@ def run(options, helper):
     baseline, canaries = parse_configs(files["configuration"], names)
     buckets = parse_buckets(files["buckets"], names, steps)
     notes = []
-    if any((c.dcz, c.dcb) != (baseline.dcz, baseline.dcb) for c in canaries.values()):
+    offers = [(c.dcz, c.dcb, c.dcb_first) for c in (baseline, *canaries.values())]
+    if len(set(offers)) > 1:
         notes.append(
             "dictionary responses (dcz, dcb) are not replayed; a change of them shows none"
         )

@@ -407,6 +407,12 @@ class Replay(unittest.TestCase):
             ("all", f"{listed} dcb", False),
             (listed, "all -dcb", False),
             ("all -br", "all -br -dcb", False),
+            # The order decides between the two for a client that likes both as much.
+            ("dcz dcb br", "dcb dcz br", True),
+            ("zstd dcb", "dcb zstd", True),
+            ("br dcz dcb", "dcz br dcb", False),
+            ("br dcb", "dcb br", False),
+            ("dcb zstd -dcz", "zstd -dcz dcb", False),
         ):
             with self.subTest(today=today, canary=canary):
                 configs = config(

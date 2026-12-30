@@ -987,7 +987,9 @@ server {
 
 The cache keeps an API response only as long as the application's own `Cache-Control` or `Expires`
 allows. A response for one user must say `Cache-Control: private` or `no-store`: the default cache
-key has no cookie and no `Authorization` in it, so another user would get the same copy.
+key has no cookie and no `Authorization` in it, so another user would get the same copy. If a URL
+has a public response too, that one can already be in the cache: add `proxy_cache_bypass` and
+`proxy_no_cache` for requests with a session cookie or `Authorization`.
 
 For versioned JavaScript and CSS, an earlier release is the dictionary for the next one. A
 returning visitor already has that file, so there is nothing extra to download. Keep a copy of each
