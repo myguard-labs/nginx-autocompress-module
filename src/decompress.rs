@@ -38,7 +38,7 @@ use crate::cache::{self, Share};
 use crate::decode::{Decoder, Error, Format, LARGEST_WINDOW, State, most_memory};
 use crate::filter::{
     AGAIN, Admission, ERROR, Failed, OK, allocated, client_weights, contained, fixed, flush_buf,
-    has_response_header, loc_conf, log_line, pop, unread, warn_of_memory,
+    give_up, has_response_header, loc_conf, log_line, pop, unread, warn_of_memory,
 };
 use crate::{MainConf, main_conf, not_modified};
 
@@ -385,6 +385,8 @@ unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, input: *mut ngx_cha
                 ctx.release();
                 // The end is out only if the filters after this one took it.
                 ctx.done = false;
+                // They get nothing more. The request can go on for long, as in filter.rs.
+                give_up(r);
             }
             // While this is set nginx comes back for the rest, and does not end a subrequest
             // of which the client has not taken all yet.
