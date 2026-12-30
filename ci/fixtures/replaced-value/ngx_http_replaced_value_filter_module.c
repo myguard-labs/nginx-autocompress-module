@@ -1,7 +1,13 @@
 /*
- * Test-only filter that puts another value into the response headers with one name:
+ * Test-only filter that changes the response headers with one name:
  *
  *     replaced_value X-Name value;
+ *     shortened_value X-Name value;
+ *     removed_value X-Name value;
+ *
+ * The first puts in another value. The second only cuts off what follows that value in a
+ * header that begins with it, so what is left is still in the memory of the upstream's
+ * header. The third takes out the headers with that value, in nginx's way: with hash 0.
  *
  * It changes the header line in place, so the line keeps the name that came from the
  * upstream. As an HTTP_AUX_FILTER it sees the headers before AutoCompress does.
@@ -10,13 +16,31 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
+enum { REPLACE, SHORTEN, REMOVE };
+
 typedef struct {
     ngx_keyval_t header;
+    ngx_uint_t change;
 } replaced_value_loc_conf_t;
 
 extern ngx_module_t ngx_http_replaced_value_filter_module;
 
 static ngx_http_output_header_filter_pt next_header_filter;
+
+static void replaced_value_change(ngx_table_elt_t *header, const replaced_value_loc_conf_t *conf) {
+    const ngx_str_t *value = &conf->header.value;
+
+    if (conf->change == REPLACE) {
+        header->value = *value;
+    } else if (header->value.len >= value->len
+               && ngx_strncmp(header->value.data, value->data, value->len) == 0) {
+        if (conf->change == SHORTEN) {
+            header->value.len = value->len;
+        } else if (header->value.len == value->len) {
+            header->hash = 0;
+        }
+    }
+}
 
 static ngx_int_t replaced_value_header_filter(ngx_http_request_t *r) {
     const replaced_value_loc_conf_t *conf =
@@ -29,7 +53,7 @@ static ngx_int_t replaced_value_header_filter(ngx_http_request_t *r) {
         for (ngx_uint_t i = 0; i < part->nelts; i++) {
             if (headers[i].key.len == name->len
                 && ngx_strncasecmp(headers[i].key.data, name->data, name->len) == 0) {
-                headers[i].value = conf->header.value;
+                replaced_value_change(&headers[i], conf);
             }
         }
     }
@@ -50,7 +74,7 @@ static void *replaced_value_create_loc_conf(ngx_conf_t *cf) {
 static char *replaced_value_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf) {
     replaced_value_loc_conf_t *own = conf;
     const ngx_str_t *args = cf->args->elts;
-    (void)cmd;
+    own->change = cmd->offset;
     own->header.key = args[1];
     own->header.value = args[2];
     return NGX_CONF_OK;
@@ -58,7 +82,11 @@ static char *replaced_value_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf) 
 
 static ngx_command_t replaced_value_commands[] = {
     { ngx_string("replaced_value"), NGX_HTTP_LOC_CONF|NGX_CONF_TAKE2,
-      replaced_value_set, NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+      replaced_value_set, NGX_HTTP_LOC_CONF_OFFSET, REPLACE, NULL },
+    { ngx_string("shortened_value"), NGX_HTTP_LOC_CONF|NGX_CONF_TAKE2,
+      replaced_value_set, NGX_HTTP_LOC_CONF_OFFSET, SHORTEN, NULL },
+    { ngx_string("removed_value"), NGX_HTTP_LOC_CONF|NGX_CONF_TAKE2,
+      replaced_value_set, NGX_HTTP_LOC_CONF_OFFSET, REMOVE, NULL },
     ngx_null_command
 };
 

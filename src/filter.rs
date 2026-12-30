@@ -2107,7 +2107,11 @@ impl Ctx {
                 let b = pop((*r).pool, &mut self.input);
                 if (*b).last_buf() != 0 {
                     self.op = Op::End;
-                } else if (*b).flush() != 0 {
+                } else if (*b).flush() != 0
+                    // Nothing else is here now, and the end does not follow at once. The
+                    // buffer can be empty: that of a filter such as SSI after some data.
+                    || (self.early && self.input.is_null() && autocompress_upstream_ended(r) == 0)
+                {
                     if self.compressor.is_none() && unread(&*b) == 0 {
                         // Nothing is compressed yet: only the header must go out.
                         // A body that comes in pieces keeps its level.
@@ -2115,13 +2119,6 @@ impl Ctx {
                         self.queue(r, flush_buf(r)?)?;
                         continue;
                     }
-                    self.op = Op::Flush;
-                } else if self.early
-                    && self.input.is_null()
-                    && unread(&*b) != 0
-                    && autocompress_upstream_ended(r) == 0
-                {
-                    // Nothing else is here now, and the end does not follow at once.
                     self.op = Op::Flush;
                 }
                 if unread(&*b) != 0 {

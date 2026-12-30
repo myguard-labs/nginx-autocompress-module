@@ -789,6 +789,8 @@ class UpstreamHint(Case):
     }
     MALFORMED = ("other", "longer", "empty", "twice", "both")
     LONG = PAGE * 4
+    # A command of SSI that leaves nothing in the page: its filter passes an empty buffer on.
+    SET = b'<!--# set var="a" value="b" -->'
 
     def say(self, request):
         headers = [
@@ -811,7 +813,10 @@ class UpstreamHint(Case):
     def wait(self, request):
         """Sends a part of the body, and the end only when the client has seen some of it."""
         request.start(headers={"Transfer-Encoding": "chunked", **dict(self.SAYS["low"])})
-        request.chunk(self.LONG)
+        pieces = [self.LONG, self.SET] if request.argument == "set" else [self.LONG]
+        # In one write, so nginx passes the end of the page and the command on together, in
+        # two buffers.
+        request.wfile.write(b"".join(b"%x\r\n%b\r\n" % (len(p), p) for p in pieces))
         self.waited.append(self.seen.wait(10))
         request.chunk(b"")
 
@@ -859,6 +864,14 @@ class UpstreamHint(Case):
                 proxy_buffers 8 4k;
                 {up}/wait/;
             }}
+            location /ssi/ {{
+                {on}
+                ssi on;
+                gzip_http_version 1.0;
+                proxy_buffer_size 4k;
+                proxy_buffers 8 4k;
+                {up}/wait/;
+            }}
             """,
             outer=f"proxy_cache_path {cache}/cache keys_zone=pages:1m;",
         )
@@ -897,16 +910,20 @@ class UpstreamHint(Case):
             autocompress on;
             gzip_http_version 1.0;
             location /wait/ {{ autocompress_upstream_hint on; {small} {up} }}
+            location /ssi/ {{ ssi on; autocompress_upstream_hint on; {small} {up} }}
         """
         release = Nginx(http, self.root, self.addCleanup)
         for build, nginx in (("test-directive", self.nginx), ("release", release)):
-            with self.subTest(build):
-                self.seen.clear()
-                self.waited.clear()
-                self.sends_what_it_has(nginx)
+            # With buffering on, nginx keeps the end of the page in a buffer that is not full.
+            # The chunk after it, with the command, lets it go.
+            for path, enough in (("/wait/", 4096), ("/ssi/set", len(self.LONG))):
+                with self.subTest(build, path=path):
+                    self.seen.clear()
+                    self.waited.clear()
+                    self.sends_what_it_has(nginx, path, enough)
 
-    def sends_what_it_has(self, nginx):
-        with connect(nginx.port, "/wait/", GZIP, version="1.0") as sock:
+    def sends_what_it_has(self, nginx, path, enough):
+        with connect(nginx.port, path, GZIP, version="1.0") as sock:
             head = b""
             while b"\r\n\r\n" not in head:
                 part = sock.recv(1)
@@ -914,7 +931,7 @@ class UpstreamHint(Case):
                 head += part
             self.assertNotIn(self.NAME.lower().encode(), head.lower())
             stream, plain = decoder("gzip"), b""
-            while len(plain) < 4096:
+            while len(plain) < enough:
                 part = sock.recv(65536)
                 self.assertTrue(part, "nothing before the end of the upstream")
                 plain += stream.decompress(part)
@@ -961,6 +978,9 @@ class UpstreamHint(Case):
                 location /bypass/ {{ {on} replaced_value {self.NAME} bypass; {up} }}
                 location /low/ {{ {on} replaced_value {self.NAME} low-latency; {up} }}
                 location /off/ {{ replaced_value {self.NAME} bypass; {up} }}
+                location /short/ {{ {on} shortened_value {self.NAME} bypass; {up} }}
+                location /removed/ {{ {on} removed_value {self.NAME} low-latency; {up} }}
+                location /short-off/ {{ shortened_value {self.NAME} bypass; {up} }}
                 """
             )
         ordinary = self.ask("/on/none")
@@ -975,6 +995,15 @@ class UpstreamHint(Case):
         for path in ("/bypass/low", "/bypass/other", "/bypass/bypass", "/low/bypass", "/low/low"):
             with self.subTest(path):
                 self.assertEqual(self.ask(path), ordinary)
+        # A header that another module has taken out is no second one, and no hint itself.
+        self.assertEqual(self.ask("/removed/both")["reason"], "upstream-hint")
+        self.assertEqual(self.ask("/removed/low"), ordinary)
+        # A hint that is only the beginning of what the upstream has sent does not count.
+        for key in ("longer", "other"):
+            with self.subTest(shortened=key):
+                self.ask(f"/short-off/{key}", hidden=False)
+                self.assertEqual(self.response.headers[self.NAME.lower()], "bypass")
+                self.assertEqual(self.ask(f"/short/{key}"), ordinary)
 
     def test_malformed_and_doubled(self):
         ordinary = self.ask("/on/none")

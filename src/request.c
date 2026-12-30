@@ -470,6 +470,11 @@ ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer) {
 /* Whether that event is still to come. */
 ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->write->posted; }
 
+/* Whether both are the same piece of memory, not only the same text. */
+static ngx_uint_t same_memory(const ngx_str_t *a, const ngx_str_t *b) {
+    return a->data == b->data && a->len == b->len;
+}
+
 /*
  * Whether the upstream of the request has sent this header, now or when nginx cached the
  * response. nginx copies the header lines, not the name and the value that they point to. The
@@ -483,8 +488,8 @@ ngx_uint_t autocompress_from_upstream(ngx_http_request_t *r, const ngx_table_elt
     for (; part != NULL; part = part->next) {
         const ngx_table_elt_t *headers = part->elts;
         for (ngx_uint_t i = 0; i < part->nelts; i++) {
-            if (headers[i].key.data == header->key.data &&
-                headers[i].value.data == header->value.data) {
+            if (same_memory(&headers[i].key, &header->key) &&
+                same_memory(&headers[i].value, &header->value)) {
                 return 1;
             }
         }
