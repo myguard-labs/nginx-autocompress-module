@@ -13,7 +13,9 @@ A line or branch outcome that a profile ran on the base must still run in that p
 on the head. Code that the base did not measure must run in at least one profile: a
 profile builds or tests only a part of the module. Lines are followed through edits and
 moves by their text; what cannot be followed counts as new, which is the stricter rule.
-A line without text of its own, such as "}", is followed only along with its block.
+A line without text of its own, such as "}", is followed only along with its block. Where
+that block was rewritten as a whole, such a line may have lost its coverage or may be a new
+one: it is printed as undecided, and does not change the exit status.
 Code that no profile compiles is not measured, and so not judged. The unit tests compile
 only a part of the module: with --suite unit, a changed file that no profile measures on
 either side is named and left to the comparison of all profiles.
@@ -225,6 +227,11 @@ class Blocks:
 
 def line_map(base, head):
     """{(path, line) on the base: (path, line) on the head}; lines count from 1."""
+    return follow_blocks(match_text(base, head), base, head)[0]
+
+
+def match_text(base, head):
+    """The same map, by the text of the lines and their order alone."""
     old = {path: split(text) for path, text in base.items()}
     new = {path: split(text) for path, text in head.items()}
     matches = {}
@@ -286,15 +293,20 @@ def line_map(base, head):
         for before, after in pairs:
             matches[before] = after
             taken.add(after)
-    return follow_blocks(matches, base, head)
+    return matches
 
 
 def follow_blocks(matches, base, head):
-    """The same map, but with each line without text of its own where its block went.
+    """The same map, but with each line without text of its own where its block went, and
+    a second map: such lines of blocks that went nowhere known, to where their text matched.
 
     Alone, such a line matches the end of any other block. Two blocks are the same one when
     the lines that open them are matched or, if both of those were edited, when a line
     directly inside the one is matched with a line directly inside the other.
+
+    A block with neither has no known counterpart. An end of it whose text matched nothing
+    either is in no map and counts as new, as any edited line does: if it still runs in
+    another profile, its loss in one profile is not seen.
     """
     old = {path: split(text) for path, text in base.items()}
     new = {path: split(text) for path, text in head.items()}
@@ -346,6 +358,7 @@ def follow_blocks(matches, base, head):
             return partner(path, outer) == (to_path, inner)
         return outer == inner
 
+    unsure = {}
     # Downwards, so that the line that opens a block is known before the one that closes it.
     for path in sorted(old):
         for number, line in enumerate(old[path], 1):
@@ -360,11 +373,13 @@ def follow_blocks(matches, base, head):
                 if new[target[0]][end - 1] != line:
                     continue
             elif not target or not follows(source, target):
+                if target:
+                    unsure[source] = target
                 continue
             if target not in taken:
                 kept[source] = target
                 taken.add(target)
-    return kept
+    return kept, {source: target for source, target in unsure.items() if target not in taken}
 
 
 def locations(report):
@@ -406,11 +421,14 @@ def moved(location, matches):
     return start[0], start[1], start[1] + last - first, branch
 
 
-def compare(base, head, base_texts, head_texts, left=None):
+def compare(base, head, base_texts, head_texts, left=None, undecided=None):
     """Findings, each a dict; the two sides are what load() returned, with the same
     profiles. Where those are only a part of all, "left" gets the changed files that
-    they cannot judge."""
-    matches = line_map(base_texts, head_texts)
+    they cannot judge. "undecided" gets the lines, as findings are, that may have lost
+    coverage: their text matches a line that ran, but whether the block is the same is
+    not known. No finding, for a change that rewrites a tested block is a usual one."""
+    by_text = match_text(base_texts, head_texts)
+    matches, unsure = follow_blocks(by_text, base_texts, head_texts)
     lines = {path: split(text) for path, text in head_texts.items()}
 
     def skip(location):
@@ -431,7 +449,7 @@ def compare(base, head, base_texts, head_texts, left=None):
             }
         )
 
-    known, hits, measured = set(), Counter(), {}
+    known, hits, measured, doubts = set(), Counter(), {}, {}
     for identity in sorted(head):
         profile = " ".join(identity)
         after = locations(head[identity])
@@ -439,6 +457,9 @@ def compare(base, head, base_texts, head_texts, left=None):
             hits[location] += count
             measured.setdefault(location, []).append(profile)
         for old, count in locations(base[identity]).items():
+            maybe = unsure.get(old[:2]) if old[3] is None else None
+            if maybe and count and not after.get((*maybe, maybe[1], None)):
+                doubts.setdefault((maybe, old), []).append(profile)
             new = moved(old, matches)
             if not new or skip(new):
                 continue
@@ -461,6 +482,21 @@ def compare(base, head, base_texts, head_texts, left=None):
             left.append(path)
             continue
         finding("changed file is not measured", "all", (path, 0, 0, None))
+
+    if undecided is not None:
+        reported = {(item["path"], item["line"]) for item in findings}
+        for (new, old), profiles in sorted(doubts.items(), key=lambda item: item[0][0]):
+            if new not in reported:
+                undecided.append(
+                    {
+                        "reason": "undecided, block rewritten: lost coverage or a new line",
+                        "profile": ", ".join(profiles),
+                        "path": new[0],
+                        "line": new[1],
+                        "branch": None,
+                        "base": f"{old[0]}:{old[1]}",
+                    }
+                )
     return sorted(findings, key=lambda item: (item["path"], item["line"], item["profile"]))
 
 
@@ -481,7 +517,7 @@ def main():
     comparison.add_argument("--output", type=Path)
     comparison.add_argument("--suite", choices=sorted(SUITES), default="all")
     args = parser.parse_args()
-    result = {"error": None, "findings": [], "not_judged": []}
+    result = {"error": None, "findings": [], "not_judged": [], "undecided": []}
     try:
         if args.command == "base":
             print(base_commit(os.environ))
@@ -493,7 +529,7 @@ def main():
         head = load(args.head, args.head_sha, head_texts, profiles)
         check_environment(base, head)
         left = None if profiles == PROFILES else result["not_judged"]
-        result["findings"] = compare(base, head, base_texts, head_texts, left)
+        result["findings"] = compare(base, head, base_texts, head_texts, left, result["undecided"])
     except (OSError, ValueError) as error:
         result["error"] = str(error)
     if args.command == "compare" and args.output:
@@ -503,9 +539,12 @@ def main():
         return 2
     for path in sorted(result["not_judged"]):
         print(f"{path}: changed, not measured by these profiles; CI Deep compares all of them")
-    for item in result["findings"]:
+    for item in result["undecided"] + result["findings"]:
         print(describe(item))
-    print(f"coverage comparison: {len(result['findings'])} finding(s)")
+    print(
+        f"coverage comparison: {len(result['findings'])} finding(s), "
+        f"{len(result['undecided'])} undecided line(s)"
+    )
     return 1 if result["findings"] else 0
 
 

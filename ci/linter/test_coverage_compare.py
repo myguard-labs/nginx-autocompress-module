@@ -329,11 +329,26 @@ class Blocks(Tree):
         )
         self.assertIsNone(result["error"], out)
         self.assertEqual(status, 1 if result["findings"] else 0, out)
+        self.undecided = [
+            (item["line"], item["base"], item["profile"]) for item in result["undecided"]
+        ]
+        self.assertIn(f", {len(self.undecided)} undecided line(s)", out)
+        self.assertEqual(out.count(": undecided, block rewritten"), len(self.undecided), out)
         return {(item["line"], item["reason"], item["base"]) for item in result["findings"]}
 
     def test_end_of_another_block_is_no_lost_coverage(self):
         lines = {"1": 4, "2": 4, "3": 8, "4": 4, "5": 4, "7": 4, "8": 4}
         self.assertEqual(self.rust(self.IF, self.IF_LINES, self.LOOP, lines), set())
+        # Each line of the "if" is edited or indented, so that it is the same one is not known.
+        ((line, old, _),) = self.undecided
+        self.assertEqual((line, old), (6, "src/run.rs:4"))
+
+    def test_known_block_is_never_undecided(self):
+        # The end of the "if" is edited; as text it is now that of the block after it.
+        text = self.IF.replace("    }\n", "    };\n    {\n        more();\n    }\n")
+        lines = {"1": 4, "2": 4, "3": 1, "4": 3, "5": 4, "6": 4, "8": 4, "9": 4}
+        self.assertEqual(self.rust(self.IF, self.IF_LINES, text, lines), set())
+        self.assertEqual(self.undecided, [])
 
     def test_end_of_a_new_block_must_still_be_covered(self):
         lines = {"1": 4, "2": 4, "3": 8, "4": 4, "5": 4, "6": 0, "7": 4, "8": 4}
@@ -351,9 +366,33 @@ class Blocks(Tree):
             with self.subTest(text=text):
                 found = self.rust(self.IF, self.IF_LINES, text, self.IF_LINES, {"4": 0})
                 self.assertEqual(found, lost)
+                self.assertEqual(self.undecided, [])
                 gone = {key: count for key, count in self.IF_LINES.items() if key != "4"}
                 found = self.rust(self.IF, self.IF_LINES, text, gone)
                 self.assertEqual(found, {(4, "no longer measured", "src/run.rs:4")})
+
+    def test_end_of_a_rewritten_block_is_undecided(self):
+        # Name and body are new, so nothing tells whether this is the same function.
+        before = "fn one() {\n    a();\n}\n\nfn last() {\n    z();\n}\n"
+        text = before.replace("one", "two").replace("a()", "b(1)")
+        lines = {"1": 1, "2": 1, "3": 1, "5": 1, "6": 1, "7": 1}
+        self.assertEqual(self.rust(before, lines, text, lines), set())
+        self.assertEqual(self.undecided, [])
+        # It still runs in the other profiles, so it is no new line without a test.
+        self.assertEqual(self.rust(before, lines, text, lines, {"3": 0}), set())
+        self.assertEqual(self.undecided, [(3, "src/run.rs:3", "unit zstd/debug")])
+        gone = {key: count for key, count in lines.items() if key != "3"}
+        self.assertEqual(self.rust(before, lines, text, gone), set())
+        ((line, old, profiles),) = self.undecided
+        self.assertEqual((line, old), (3, "src/run.rs:3"))
+        self.assertEqual(len(profiles.split(", ")), len(coverage_compare.PROFILES))
+        # A finding stays one, and is not named twice.
+        found = self.rust(before, lines, text, lines | {"3": 0})
+        self.assertEqual(found, {(3, "new and not covered", None)})
+        self.assertEqual(self.undecided, [])
+        # An end that did not run on the base has nothing to lose.
+        self.assertEqual(self.rust(before, lines | {"3": 0}, text, gone), set())
+        self.assertEqual(self.undecided, [])
 
     def test_block_that_lost_its_test(self):
         # Another block with the same end comes before it.
