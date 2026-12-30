@@ -73,15 +73,18 @@ def header(cpu, trial, known):
     return "".join(f"{line}\n" for line in lines)
 
 
-def said(*command):
-    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+def said(*command, env=None):
+    done = subprocess.run(command, capture_output=True, text=True, check=True, env=env)
+    return done.stdout.strip()
 
 
 def checkout(root):
     """The commit that is checked out, and whether tracked files differ from it."""
     git = ("git", "-c", f"safe.directory={root}", "-C", str(root))
-    commit = said(*git, "rev-parse", "HEAD")
-    changed = said(*git, "status", "--porcelain", "--untracked-files=no")
+    # A git hook that runs this names its own index or repository there.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    commit = said(*git, "rev-parse", "HEAD", env=env)
+    changed = said(*git, "status", "--porcelain", "--untracked-files=no", env=env)
     return f"{commit}, with local changes" if changed else commit
 
 

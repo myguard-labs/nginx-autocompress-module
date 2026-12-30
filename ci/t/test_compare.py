@@ -486,12 +486,19 @@ class FailedDecoding(unittest.TestCase):
         offers = list(compare_matrix.OFFERS["mixed"])
         self.assertEqual(compare_matrix.needed_codings("static", offers), {"zstd", "gzip"})
         self.assertEqual(compare_matrix.needed_codings(BASELINE, offers), set())
+        # Brotli comes before gzip, so these clients never get the .gz file.
+        offers = list(compare_matrix.OFFERS["br-gzip"])
+        self.assertEqual(compare_matrix.needed_codings("static", offers), {"br"})
 
     def test_sidecar_codings(self):
         offers = list(compare_matrix.OFFERS["mixed"])
         self.assertEqual(compare_matrix.sidecar_codings("static", offers), {"zstd", "br", "gzip"})
         self.assertEqual(compare_matrix.sidecar_codings("static", ["zstd, gzip", None]), {"zstd"})
         self.assertEqual(compare_matrix.sidecar_codings(BASELINE, offers), set())
+        for offer, wanted in (("br-gzip", {"br"}), ("zstd-gzip", {"zstd"}), ("gzip", {"gzip"})):
+            with self.subTest(offer):
+                offers = list(compare_matrix.OFFERS[offer])
+                self.assertEqual(compare_matrix.sidecar_codings("static", offers), wanted)
 
     def test_right_body_gives_verdicts(self):
         found = self.run_matrix(b"")
@@ -782,6 +789,7 @@ class Records(unittest.TestCase):
     def test_missing_end_and_wrong_record(self):
         for why, damage in (
             ("has no end", lambda body: body[:-8]),
+            ("goes on after its end", lambda body: body + b"x"),
             ("of 20 records", lambda body: body[: len(body) // 2]),
             ("differs", lambda body: gzip.compress(b"{}\n")),
         ):

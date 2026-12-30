@@ -217,6 +217,54 @@ class Replay(unittest.TestCase):
             done = self.cli(configs, buckets(bucket()), "--measured", path)
             self.assertEqual((done.returncode, done.stdout), (2, ""), wrong)
 
+    def test_the_workloads_of_the_adaptive_dimension_count(self):
+        found = self.measurement()
+        for cell in found["cells"]:
+            cell["workload"] = f"adaptive-{cell['workload']}"
+        done = self.measured_from(
+            json.dumps(found), config(gzip={"autocompress_codings": "gzip"}), "--json"
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        measured = json.loads(done.stdout)["measured"]["gzip"]
+        cells = [cell["workload"] for cell in measured.get("cells", [])]
+        self.assertEqual(cells, ["adaptive-html"], measured)
+        for name, (types, _, _) in compare_matrix.ADAPTIVE.items():
+            self.assertEqual(set(replay.WORKLOADS.get(name, ())), set(types), name)
+
+    def test_every_workload_of_the_matrix_counts(self):
+        stands_for = {"png": "image", "txt": "text"}
+        for name, (types, _, _) in compare_matrix.WORKLOADS.items():
+            expected = {stands_for.get(kind, kind) for kind in types}
+            self.assertEqual(set(replay.WORKLOADS.get(name, ())), expected, name)
+
+    def test_a_workload_that_is_left_out_is_named(self):
+        configs = config(gzip={"autocompress_codings": "gzip"})
+        found = self.measurement()
+        done = self.measured_from(json.dumps(found), configs)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("left out", done.stdout)
+        found["cells"][0]["workload"] = "xml-new"
+        found["cells"][1]["workload"] = "json-gzip"
+        done = self.measured_from(json.dumps(found), configs)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("are left out: xml-new\n", done.stdout)
+        # A workload of the table for another MIME class is not one of them.
+        self.assertNotIn("json-gzip", done.stdout)
+
+    def test_the_coding_specific_workloads_count_as_json(self):
+        configs = config(gzip={"autocompress_codings": "gzip"})
+        for name in ("json-gzip", "json-br-gzip", "json-zstd-gzip", "json-dcz"):
+            with self.subTest(name):
+                found = self.measurement()
+                found["cells"][1]["workload"] = name
+                path = self.root / "result.json"
+                path.write_text(json.dumps(found))
+                done = self.cli(configs, buckets(bucket("json")), "--measured", path, "--json")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                measured = json.loads(done.stdout)["measured"]["gzip"]
+                cells = [cell["workload"] for cell in measured.get("cells", [])]
+                self.assertEqual(cells, [name], measured)
+
     def measured_from(self, text, configs, *more):
         path = self.root / "result.json"
         path.write_text(text)
@@ -442,9 +490,23 @@ class Replay(unittest.TestCase):
         classes = set(re.findall(r"^    ~\S+ (\w+);$", recipe, re.M))
         self.assertEqual(classes, set(replay.TYPES))
 
-    def test_the_snippet_of_the_readme_makes_buckets_that_the_tool_takes(self):
+    def buckets_of_log(self, log, configs):
+        """What the snippet of the README makes of a log for this configuration."""
         guide = (ROOT / "docs" / "README.md").read_text()
         snippet = re.search(r"```python\n(# Buckets from the replay log.*?)```", guide, re.S)[1]
+        path = self.root / "snippet-config.json"
+        path.write_text(json.dumps(configs))
+        done = subprocess.run(
+            [sys.executable, "-c", snippet, path],
+            input="".join(f"{json.dumps(line)}\n" for line in log),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        return json.loads(done.stdout)
+
+    def test_the_snippet_of_the_readme_makes_buckets_that_the_tool_takes(self):
         entry = {
             "status": "200",
             "mime": "json",
@@ -455,20 +517,41 @@ class Replay(unittest.TestCase):
         }
         plain = entry | {"bytes_in": "", "sent": "100", "codings": "", "step": ""}
         log = [entry, entry, plain, entry | {"status": "304"}, entry | {"mime": ""}]
-        done = subprocess.run(
-            [sys.executable, "-c", snippet],
-            input="".join(f"{json.dumps(line)}\n" for line in log),
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        made = json.loads(done.stdout)
+        made = self.buckets_of_log(log, config(a={}))
         self.assertEqual(
             made["buckets"],
             [bucket("json", 100, [], 0, 1), bucket("json", 8192, ["zstd", "gzip"], 2, 2)],
         )
         self.assertEqual(self.report(config(a={}), made)["model_estimate"]["a"]["responses"], 3)
+
+    def test_the_snippet_of_the_readme_keeps_sizes_below_a_minimum_length(self):
+        entry = {"status": "200", "mime": "json", "sent": "9", "codings": "gzip", "step": "0"}
+        configs = config({"gzip_min_length": 3000}, a={"gzip_min_length": 4096}, b={})
+        cases = {
+            1024: 1024,
+            2048: 2048,
+            2500: 2999,
+            2999: 2999,
+            3000: 4095,
+            4095: 4095,
+            4096: 4096,
+            5000: 8192,
+        }
+        for size, wanted in cases.items():
+            with self.subTest(size=size):
+                made = self.buckets_of_log([entry | {"bytes_in": str(size)}], configs)
+                self.assertEqual([row["size"] for row in made["buckets"]], [wanted])
+                # Each configuration compresses it exactly if it would the logged size.
+                exact = buckets(made["buckets"][0] | {"size": size})
+                found, right = (self.report(configs, rows) for rows in (made, exact))
+                for name in ("a", "b"):
+                    ways = [
+                        [(c["from"] == "plain", c["to"] == "plain") for c in changes]
+                        for changes in (
+                            report["model_estimate"][name]["changes"] for report in (found, right)
+                        )
+                    ]
+                    self.assertEqual(*ways, name)
 
 
 if __name__ == "__main__":

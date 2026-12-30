@@ -454,7 +454,7 @@ http {
 | `autocompress_upstream_hint` | `http`, `server` or `location`. `on` or `off`, default `off`. The upstream of the location may ask for low latency or for a plain response, see below. |
 | `autocompress_memory` | `http` only. Sets the per-worker admission budget of encoders, and of the decoders of `autocompress_decompress`. It also decides how long a body can be for [Brotli levels 10 and 11](#brotli-levels-10-and-11). |
 | `autocompress_cpu_budget` | `http` or `server`. A [CPU budget](#a-cpu-budget-for-each-server) for each server: `1%` to `100%` of a CPU per worker, or `off`, the default. |
-| `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
+| `autocompress_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_decompress` | `http`, `server` or `location`. Off by default. Unpacks a br or zstd response for a client that does not accept that coding. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
 
@@ -767,7 +767,7 @@ cache_turbo_no_store $upstream_http_x_autocompress_hint;
 
 Startup and each successful reload log one notice if the Cache Turbo
 compression policy is detected and at least one effective automatic
-location has `gzip_breach_guard` enabled. The notice also covers locations
+location has `autocompress_breach_guard` enabled. The notice also covers locations
 that inherit the guard or use its default setting.
 
 Configuration contract for a recipe that uses both modules:
@@ -1428,7 +1428,7 @@ canary. Those are medians over the workloads of the matrix for your MIME classes
 and there are none if the matrix has no such policy.
 
 The replay counts every client coding as equally wanted, and it does not model dictionaries, memory
-pressure, `autocompress_bypass`, `gzip_breach_guard`, `gzip_types` or other modules. It takes the MIME
+pressure, `autocompress_bypass`, `autocompress_breach_guard`, `gzip_types` or other modules. It takes the MIME
 classes from the built-in types. The exit status is 0 with or without differences, 2 for an input that
 it refuses and 1 if it could not build or ask the selector. `ci/t/test_offline_replay.py` tests the tool,
 with a changed cost table as its control.
@@ -1465,20 +1465,32 @@ log_format autocompress_replay escape=json
 
 This turns such a log into buckets. It drops responses that are not 200, have no class or sent no body. A
 plain response reports no step, so it counts as step 0. Sizes over 1 KiB are rounded up to a power of
-two, which keeps the size class and says less about a single page. Responses that an upstream encoded
-count with the size as sent.
+two, which keeps the size class and says less about a single page. A size below a `gzip_min_length` of the
+configuration stays below it, so give the script the configuration that you replay, and run it again when a
+length in it changes. Responses that an upstream encoded count with the size as sent.
+
+```sh
+python3 buckets.py config.json <replay.log >buckets.json
+```
 
 ```python
-# Buckets from the replay log, read from standard input.
+# Buckets from the replay log, read from standard input, for the configuration in the argument.
 import collections, json, sys
 
+with open(sys.argv[1]) as file:
+    config = json.load(file)
+settings = [config["baseline"], *config["canaries"].values()]
+minimums = sorted(setting.get("gzip_min_length", 0) for setting in settings)
 counts = collections.Counter()
 for line in sys.stdin:
     entry = json.loads(line)
     size = int(entry["bytes_in"] or entry["sent"])
     if entry["status"] != "200" or not entry["mime"] or size < 1:
         continue
-    size = size if size <= 1024 else 1 << (size - 1).bit_length()
+    if size > 1024:
+        rounded = 1 << (size - 1).bit_length()
+        # Not past a minimum length that the size is below.
+        size = next((least - 1 for least in minimums if size < least <= rounded), rounded)
     codings = tuple(filter(None, entry["codings"].split(",")))
     counts[entry["mime"], size, codings, int(entry["step"] or 0)] += 1
 names = ("mime", "size", "codings", "step", "count")

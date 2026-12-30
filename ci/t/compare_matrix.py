@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import adaptive_corpus
-from compare_verdict import BASELINE, BURST, CONTROL, FULL, QUIET, RECOVERY, expected_codings
+from compare_verdict import BASELINE, BURST, CONTROL, FULL, QUIET, RECOVERY
 
 KIB = 1024
 # Raise it when the bytes of a corpus or the request sequence change.
@@ -224,16 +224,21 @@ def needed_codings(name, offers):
     """The codings that the policy has to have sent, or it was not what it stands for."""
     if name in DCZ_POLICIES:
         return {"dcz"}
-    return expected_codings(offers) if name in STATIC_POLICIES else set()
+    found = sidecar_codings(name, offers)
+    # Next to others, those with Brotli alone are few, so a timed window can be without one.
+    return found - {"br"} or found
 
 
 def sidecar_codings(name, offers):
-    """The codings of the sidecars that the whole request sequence has to have got. Those
-    with Brotli alone are few, so a timed window can be without one."""
+    """The codings of the sidecars that the whole request sequence has to have got: for
+    each client the first that it takes, in the order in which the module looks for them."""
     if name not in STATIC_POLICIES:
         return set()
-    brotli = any("br" in (accept or "") and "zstd" not in accept for accept in offers)
-    return expected_codings(offers) | ({"br"} if brotli else set())
+    found = set()
+    for accept in offers:
+        names = {part.partition(";")[0].strip() for part in (accept or "").split(",")}
+        found.update([coding for coding in ("zstd", "br", "gzip") if coding in names][:1])
+    return found
 
 
 def sidecars(root):
