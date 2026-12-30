@@ -1826,6 +1826,27 @@ unsafe extern "C" fn filter_body(
     }
 }
 
+/// Ends the compression after an error in a filter before this one, which passes nothing more
+/// on. `body_filter()` would not learn of it, and the compressor would stay until the end of the
+/// request. If `r` is a part of a page, that page is cut off, and it is what is compressed.
+///
+/// # Safety
+/// `r` is live, and `body_filter()` is not on the stack for its main request: the caller is a
+/// filter before it, after the call of the next one.
+pub(crate) unsafe fn give_up(r: *mut ngx_http_request_t) {
+    // SAFETY: see above, so there is no other reference to the Ctx, which attach() has set if
+    // there is one. All that release() frees is out of the context then, and with `failed`
+    // filter_body() touches nothing in it any more.
+    unsafe {
+        let shared = shared((*r).main);
+        if !shared.is_null() {
+            let ctx = &mut (*shared).ctx;
+            ctx.failed = true;
+            ctx.release();
+        }
+    }
+}
+
 unsafe fn next_body(
     r: *mut ngx_http_request_t,
     chain: *mut ngx_chain_t,

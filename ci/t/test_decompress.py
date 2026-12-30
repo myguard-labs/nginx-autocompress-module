@@ -25,7 +25,7 @@ from codings import Zstd, function, unpack
 from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
 from test_cdn_check import brotli, zstd
 from test_dictionaries import DICTIONARY, HAS, MAGIC, VARY, vary_of
-from test_memory import PoolFaults
+from test_memory import GZIP, PoolFaults
 
 # Text that packs well, and far more than one output buffer of 4 KiB holds.
 PAGE = b"".join(b"<p>line %d of the page</p>\n" % number for number in range(4000))
@@ -449,6 +449,34 @@ def stuck(request):
 stuck.go_on, stuck.ended = threading.Semaphore(0), threading.Semaphore(0)
 
 
+def spoilt(request):
+    """/spoilt/<coding>/<anything>: a part of a long body, then what no decoder takes, and then
+    the end, the last two when the test wants them."""
+    go_on, ended = spoilt.go_on, spoilt.ended
+    coding = request.argument.partition("/")[0]
+    good, bad = SPOILT[coding]
+    request.start(headers=headers_of(coding, Transfer_Encoding="chunked"))
+    request.chunk(good)
+    go_on.acquire(timeout=20)
+    request.chunk(bad)
+    go_on.acquire(timeout=20)
+    ended.release()
+    request.chunk(b"")
+
+
+def around_spoilt(request):
+    """/around/<path>: a page with a part from there."""
+    request.reply(f'start <!--# include virtual="/{request.argument}" --> end'.encode())
+
+
+# nginx can keep the last bytes of a chunk until it has the next one, so the first part must not
+# need them: Brotli can be unpacked byte by byte, and zstd gets several frames.
+SPOILT = {
+    "br": (brotli_pieces([LONG[:50000]], 22)[0], BAD_BLOCK),
+    "zstd": (b"".join(zstd(LONG[at : at + 10000]) for at in range(0, 50000, 10000)), BAD_FRAME),
+}
+
+
 def left(request):
     """/left/<coding>: a long body in three parts, the last two when the test wants them."""
     body = LONG_PACKED[request.argument]
@@ -687,7 +715,7 @@ class Dictionary(Case):
 
     OUTER = "proxy_cache_path cache keys_zone=pages:1m;"
     MORE = """
-    location ~ ^/kept/ {
+    location ~ ^/(kept|spoilt)/ {
         %(proxy)s
         proxy_cache pages;
         proxy_cache_valid 1h;
@@ -695,11 +723,12 @@ class Dictionary(Case):
         add_header X-Cache $upstream_cache_status;
         proxy_pass http://127.0.0.1:%(port)d;
     }
+    location /around/ { %(proxy)s ssi on; proxy_pass http://127.0.0.1:%(port)d; }
     """
 
     @classmethod
     def setUpClass(cls):
-        cls.ROUTES = {"kept": kept}
+        cls.ROUTES = {"kept": kept, "spoilt": spoilt, "around": around_spoilt}
         root = web_root({"a.dict": DICTIONARY}, cls.addClassCleanup)
         cls.PROXY = f"""
             autocompress on;
@@ -747,6 +776,43 @@ class Dictionary(Case):
                     for name, answer in (("HEAD", head), ("304", same)):
                         self.assertEqual(answer.headers["etag"], page.headers["etag"], name)
                         self.assertEqual(vary_of(answer), vary_of(page), name)
+
+    def test_the_memory_after_an_error(self):
+        """The body turns out to be damaged when a part of it has already been compressed. nginx
+        reads on for its cache, but nothing is left to compress, so the compressor goes too. If
+        the body is a part of a page, that is the compressor of the page."""
+        cases = (
+            *itertools.product(("",), PACK, ("gzip", "dcz")),
+            *itertools.product(("/around",), PACK, ("gzip",)),
+        )
+        for number, (place, came, coding) in enumerate(cases):
+            with self.subTest(place=place, came=came, coding=coding):
+                # New ones, so that a failure here does not disturb the next body.
+                go_on, ended = threading.Semaphore(0), threading.Semaphore(0)
+                spoilt.go_on, spoilt.ended = go_on, ended
+                start = len(self.nginx.module_log())
+                headers = {"Accept-Encoding": coding, "Available-Dictionary": HAS}
+
+                def logged(text, start=start):
+                    return any(text in line for line in self.nginx.module_log(start))
+
+                try:
+                    # Not one that the cache has already.
+                    path = f"{place}/spoilt/{came}/{number}"
+                    with connect(self.nginx.port, path, headers):
+                        wait_for(lambda: logged(", level "), "the compressor")
+                        self.assertFalse(logged("compressor returned"))
+                        go_on.release()
+                        wait_for(lambda: logged("cannot unpack"), "the error")
+                        wait_for(lambda: logged("compressor returned"), "the compressor's end")
+                        self.assertTrue(logged("other responses take 0 bytes"))
+                        # All of that while nginx waits for the rest.
+                        self.assertFalse(ended.acquire(blocking=False))
+                finally:
+                    go_on.release(2)
+                    # Whatever happened, the next one begins without this one.
+                    wait_for(lambda: logged("compressor returned"), "the end of the request")
+                self.assertTrue(ended.acquire(timeout=20))
 
 
 class Page(Case):
@@ -1475,7 +1541,8 @@ class PoolMemory(Case):
 
     # So that the next response shows whether the one before it still counts.
     OUTER = "autocompress_memory 16m;"
-    ROUTES = {"packed": packed}
+    ROUTES = {"packed": packed, "again": packed}
+    MORE = "location /again/ { autocompress on; proxy_pass http://127.0.0.1:%(port)d; }"
 
     @classmethod
     def setUpClass(cls):
@@ -1513,6 +1580,31 @@ class PoolMemory(Case):
             # The context, the input, and the output buffers with their links.
             self.assertEqual(refused[:2], ["pool_cleanup_add", "chain_add_copy"])
             self.assertLessEqual({"create_temp_buf", "alloc_chain_link"}, set(refused))
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_one_piece_is_refused_with_a_compressor(self):
+        """An error of either filter ends both, whichever comes first, and neither goes on when
+        it is called again."""
+        worker = self.nginx.worker()
+        for coding in PACK:
+            for number in range(1, 500):
+                self.faults.refuse(number, again=True)
+                raw = read_all(connect(self.nginx.port, f"/again/{coding}", GZIP))
+                name, (_, accepted) = self.faults.refused(), self.faults.repeated()
+                self.faults.refuse(0)
+                if not name:
+                    self.expect_packed(Response(raw), "gzip")
+                    break
+                with self.subTest(coding=coding, number=number, function=name):
+                    if raw:
+                        with self.assertRaisesRegex(AssertionError, "cut short"):
+                            _ = Response(raw).body
+                    self.assertEqual(accepted, 0)
+                    start = len(self.nginx.module_log())
+                    self.expect_packed(self.get(f"/again/{coding}", "gzip"), "gzip")
+                    self.assertIn("other responses take 0 bytes", self.nginx.module_log(start))
+            self.assertEqual(name, "", "the last request had all of its memory")
+            self.assertGreater(number, 10)
         self.assertEqual(self.nginx.worker(), worker)
 
 
