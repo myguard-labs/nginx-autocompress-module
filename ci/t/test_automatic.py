@@ -9,6 +9,7 @@ on HTTP. So the tests do not know which coding wins, but for the ones that say s
 import itertools
 import math
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -17,7 +18,17 @@ from pathlib import Path
 
 from bench import html_page
 from codings import unpack
-from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
+from harness import (
+    BAD_LOG,
+    Nginx,
+    Response,
+    Upstream,
+    connect,
+    fetch,
+    read_all,
+    wait_for,
+    web_root,
+)
 from test_autocompress import PACKED, PAGE, Case
 
 ONE_LINE = "autocompress on;"
@@ -370,10 +381,11 @@ class EveryStep(Answers):
         self.assertEqual({line["step"] for line in lines if line["coding"] != "-"}, {str(step)})
 
 
-# As in src/load.rs: the loads between which the step stays, and the seconds in which the
-# smoothed load falls to 1/e.
+# As in src/load.rs: the loads between which the step stays, the seconds in which the
+# smoothed load falls to 1/e, and the least seconds between a change and a step back.
 LOW, HIGH = 0.5, 0.8
 FALL = 5.0
+WAIT = 5.0
 
 
 class Load(Case):
@@ -392,12 +404,33 @@ class Load(Case):
         upstream = Upstream({"held": cls.page.held}, cls.addClassCleanup)
         up = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
         up += " proxy_read_timeout 310s;"
-        cls.start(f"location /up/ {{ postpone_output 0; {up} }} {cls.LOCATIONS}", ONE_LINE)
+        # The requests that make the load write no debug lines. On a host with a busy disk
+        # such a write can make the worker sleep, and then it never is under a full load. At
+        # level info the lines of the module about a change are still there.
+        cls.load_log = web_root({}, cls.addClassCleanup) / "load.log"
+        quiet = f"location = /large.html {{ error_log {cls.load_log} info; access_log off; }}"
+        cls.start(f"location /up/ {{ postpone_output 0; {up} }} {quiet} {cls.LOCATIONS}", ONE_LINE)
+
+    def look(self):
+        """The step of a small response now, and the times before and after which the module
+        cannot have chosen it. It looks at the load four times a second, and only when there
+        is a request."""
+        number = next(self.ids)
+        before = time.monotonic()
+        fetch(self.nginx.port, "/small.html", {**self.BROWSER, "X-Id": number})
+        # Before the wait for the log line, which can take long on a busy host.
+        after = time.monotonic()
+        return before, int(self.logged(number)["step"]), after
 
     def step(self):
-        """That of a small response now. The module looks at the load four times a second, and
-        only when there is a request."""
-        return int(self.facts("/small.html", self.BROWSER)["step"])
+        """That of a small response now."""
+        return self.look()[1]
+
+    def logged(self, number):
+        """What is in the log line of that request."""
+        line = rf"^id={number} (.*)\n"
+        wait_for(lambda: re.search(line, self.log.read_text(), re.M), "the log line")
+        return dict(re.findall(r"(\w+)=(\S+)", re.search(line, self.log.read_text(), re.M)[1]))
 
     def held(self):
         """What the log says about a response of which the header goes out now and the body
@@ -417,9 +450,7 @@ class Load(Case):
             response = Response(head + read_all(sock))
             coding = response.headers["content-encoding"]
             self.assertTrue(unpack(response.body, coding) == HELD)
-            line = rf"^id={number} (.*)\n"
-            wait_for(lambda: re.search(line, self.log.read_text(), re.M), "the log line")
-            facts = dict(re.findall(r"(\w+)=(\S+)", re.search(line, self.log.read_text(), re.M)[1]))
+            facts = self.logged(number)
             self.assertEqual(facts["coding"], coding)
             return {name: facts[name] for name in ("coding", "level", "step")}
 
@@ -457,31 +488,140 @@ class Load(Case):
     def check_under_load(self):
         """What else must hold while the load is there."""
 
+    def new_worker(self):
+        """One that has seen no load yet, and waits the shortest time before a step back."""
+        old = self.nginx.worker()
+        self.nginx.process.send_signal(signal.SIGHUP)
+        wait_for(
+            lambda: len(self.nginx.workers()) == 1 and self.nginx.worker() != old,
+            "a new worker",
+            30,
+        )
+
+    def watch_the_step_back(self, last, stopped):
+        """Looks until the first step back, and then on while the module must wait before the
+        next one. `last` is the time before a look that showed step 5, and `stopped` a time at
+        which the smoothed load was above HIGH. False: the looks were too far apart to tell
+        anything, so it must be measured again.
+
+        The first step back must wait until the smoothed load is below LOW, although the 5
+        seconds since the last change are over. A slow host can only make that later."""
+        limit = stopped + FALL * math.log(HIGH / LOW)
+        back = []
+
+        def first_step_back():
+            nonlocal last
+            time.sleep(0.25)
+            before, step, after = self.look()
+            if step == 5:
+                last = before
+                return False
+            back.extend((step, after))
+            return True
+
+        wait_for(first_step_back, "the first step back", 180)
+        step, after = back
+        # The change was between `last` and `after`.
+        self.assertGreaterEqual(after, limit, "a step back before the load can have fallen")
+        if last < limit:
+            return False
+        # A second step back must wait WAIT seconds. So each look that is answered within
+        # that time of `last` shows no lower step. A higher one would be right after a load.
+        inside = False
+        while True:
+            # Longer than the time between two looks of the module.
+            time.sleep(0.3)
+            _, again, after = self.look()
+            if after - last >= WAIT:
+                return inside
+            self.assertGreaterEqual(again, step, "a second step back inside the wait")
+            inside = True
+
+    def test_a_sudden_full_load_takes_two_steps_at_once(self):
+        """A load that comes at once and in full skips a step, also on a fast or a busy host.
+
+        A worker that slept for more than a twentieth of the time was not under a full load,
+        and one step is right then. A host that reclaims memory or writes much to its disk can
+        make it sleep so long. The module logs what it saw together with a change, so such a
+        run is told apart and measured again with a new server."""
+        seen = []
+        for _ in range(5):
+            steps, changes = self.sudden_load()
+            shares = re.findall(r"running (\d+)%, waiting (\d+)%", "".join(changes[:1]))
+            load = sum(map(int, shares[0] if shares else ()))
+            # Each part is rounded, and two steps need more than 95% together. So more than 96
+            # must bring two steps, and two steps cannot come at 94 or less.
+            if steps == ["0", "2"] or load > 96:
+                self.assertEqual(steps, ["0", "2"], changes)
+                self.assertEqual(len(changes), 1, changes)
+                self.assertGreater(load, 94, "two steps without a full load")
+                return
+            # Less than a full load brings one step at most.
+            self.assertIn(steps, (["0", "0"], ["0", "1"]), changes)
+            seen.append((steps, changes))
+        self.fail(f"the load of the worker was never full: {seen}")
+
+    def sudden_load(self):
+        """The steps of a response before and one after the load, and the lines that the
+        module logged about changes.
+
+        One response keeps the worker busy without a pause, for as long as the client wants:
+        nginx reads a file that never ends, and the zeros in it become few bytes to send. No
+        other response begins meanwhile. So the next one finds the load of all those seconds
+        in one look, and that is a whole CPU: when the worker did not run, it waited for one."""
+        root = web_root({"small.html": BODIES[6000]}, self.addCleanup)
+        with (root / "endless.html").open("wb") as endless:
+            endless.truncate(1 << 40)  # It takes no space on the disk.
+        log = root / "step.log"
+        locations = self.LOCATIONS.replace("ROOT", f"alias {root}/;")
+        # The logs of the endless response go to a disk that others use too. A write there
+        # can sleep, and sleep is no load. So that response has no log lines.
+        log_off = f"error_log {root}/endless.log crit; access_log off;"
+        locations += f" location = /endless.html {{ {log_off} }}"
+        nginx = Nginx(
+            f"access_log {log} step; {locations}",
+            root,
+            self.addCleanup,
+            outer=f"log_format step '$uri $autocompress_step'; {ONE_LINE}",
+        )
+
+        def small_steps():
+            return re.findall(r"^/small\.html (\d)$", log.read_text(), re.M)
+
+        fetch(nginx.port, "/small.html", self.BROWSER)
+        wait_for(small_steps, "the log line of the first response")
+        self.assertEqual(small_steps(), ["0"])
+        # Longer than the time between two looks. So the endless response begins with one, and
+        # the rest until here does not count as a part of the time after it.
+        time.sleep(1)
+        busy = connect(nginx.port, "/endless.html", {"Accept-Encoding": "br"})
+        self.addCleanup(busy.close)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            part = busy.recv(4096)
+            self.assertTrue(part)
+            head += part.lower()
+        self.assertTrue(head.startswith(b"http/1.1 200 "), head)
+        self.assertIn(b"\r\ncontent-encoding: br\r\n", head)
+        # The smoothed load passes the limit for two steps after a second and a half. The
+        # client reads all the time, or the worker would wait for it.
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            self.assertTrue(busy.recv(1 << 18))
+        # It is there before the endless response ends, so the worker has no rest between them.
+        after = connect(nginx.port, "/small.html", self.BROWSER)
+        self.addCleanup(after.close)
+        busy.close()
+        response = Response(read_all(after))
+        self.assertTrue(unpack(response.body, response.headers["content-encoding"]) == BODIES[6000])
+        wait_for(lambda: len(small_steps()) == 2, "the log line of the second response")
+        return small_steps(), [line for line in nginx.module_log() if "load step" in line]
+
     def test_the_steps_follow_the_load_and_come_back(self):
         """A response keeps the choice that it began with, also if the load changes before its
         compressor is made. A control: the same page, begun under the load, gets another."""
         self.addCleanup(self.page.go_on.set)
-        self.assertEqual(self.step(), 0)
-        quiet = self.held()()
-        self.assertEqual(quiet["step"], "0")
-        early = self.held()
-
-        busy = threading.Event()
-        busy.set()
         bodies, failures = set(), []
-
-        def client():
-            try:
-                while busy.is_set():
-                    response = fetch(self.nginx.port, "/large.html", self.BROWSER)
-                    bodies.add((response.body, response.headers["content-encoding"]))
-            except Exception as failure:
-                failures.append(failure)
-
-        def last_step():
-            if failures:
-                raise failures.pop(0)
-            return self.step() == 5
 
         def report_remaining_failures():
             if failures:
@@ -490,39 +630,63 @@ class Load(Case):
                 raise ExceptionGroup("load clients failed", failed)
 
         self.addCleanup(report_remaining_failures)
-        clients = []
-        try:
-            for _ in range(4):
-                thread = threading.Thread(target=client)
-                thread.start()
-                clients.append(thread)
-            wait_for(last_step, "the last step", 60)
-            self.check_under_load()
-            self.assertEqual(early(), quiet)
-            late = self.held()()
-            self.assertGreater(int(late["step"]), 0)
-            self.assertNotEqual((late["coding"], late["level"]), (quiet["coding"], quiet["level"]))
-            stopped = self.loaded()
-            self.assertEqual(self.step(), 5)
-            busy.clear()
-            self.page.go_on.set()
+        for attempt in range(3):
+            if attempt:
+                self.new_worker()
+            self.assertEqual(self.step(), 0)
+            quiet = self.held()()
+            self.assertEqual(quiet["step"], "0")
+            early = self.held()
 
-            # The first step back must wait until the smoothed load is below LOW, although the 5
-            # seconds since the last change are over. A slow host can only make that later. This
-            # looks before the clients are joined, so that a slow end of theirs hides nothing.
-            def first_step_back():
-                time.sleep(0.25)
-                return self.step() < 5
+            busy = threading.Event()
+            busy.set()
 
-            wait_for(first_step_back, "the first step back", 180)
-            self.assertGreaterEqual(time.monotonic() - stopped, FALL * math.log(HIGH / LOW))
-        finally:
-            busy.clear()
-            self.page.go_on.set()
-            for thread in clients:
-                thread.join()
+            def client(busy):
+                try:
+                    while busy.is_set():
+                        response = fetch(self.nginx.port, "/large.html", self.BROWSER)
+                        bodies.add((response.body, response.headers["content-encoding"]))
+                except Exception as failure:
+                    failures.append(failure)
 
-        report_remaining_failures()
+            def last_step():
+                if failures:
+                    raise failures.pop(0)
+                return self.step() == 5
+
+            clients = []
+            try:
+                for _ in range(4):
+                    thread = threading.Thread(target=client, args=(busy,))
+                    thread.start()
+                    clients.append(thread)
+                wait_for(last_step, "the last step", 60)
+                self.check_under_load()
+                self.assertEqual(early(), quiet)
+                late = self.held()()
+                self.assertGreater(int(late["step"]), 0)
+                self.assertNotEqual(
+                    (late["coding"], late["level"]), (quiet["coding"], quiet["level"])
+                )
+                stopped = self.loaded()
+                before, step, _ = self.look()
+                self.assertEqual(step, 5)
+                busy.clear()
+                self.page.go_on.set()
+                # This looks before the clients are joined, so that a slow end of theirs
+                # hides nothing.
+                measured = self.watch_the_step_back(before, stopped)
+            finally:
+                busy.clear()
+                self.page.go_on.set()
+                for thread in clients:
+                    thread.join()
+
+            report_remaining_failures()
+            if measured:
+                break
+        else:
+            self.fail("the looks at the first step back were always too far apart")
 
         # Each step back takes 5 seconds or more, so this looks less often.
         def quiet_again():
@@ -535,7 +699,12 @@ class Load(Case):
         plain = (self.root / "large.html").read_bytes()
         self.assertTrue(bodies)
         self.assertTrue(all(unpack(*body) == plain for body in bodies))
-        steps = re.findall(r"load step (\d)", "\n".join(self.nginx.module_log()))
+        # The harness looks for these only in the log of the server.
+        load_log = self.load_log.read_text()
+        self.assertEqual(
+            [line for line in load_log.splitlines() if any(m in line for m in BAD_LOG)], []
+        )
+        steps = re.findall(r"autocompress: load step (\d)", self.nginx.log_text() + load_log)
         self.assertGreaterEqual(len(steps), 6, steps)
 
 
