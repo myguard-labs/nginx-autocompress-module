@@ -25,7 +25,7 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static precompress dictionaries upstream readme)
+REQUEST_TESTS=(memory body cache coexist gzip_handlers comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static precompress dictionaries upstream readme)
 # Those that also run for the other codings, see ci/t/codings.py. deflate only has headers of
 # its own.
 CODED_TESTS=({zstd,br}:{body,slice,header,http2,protocol} deflate:{header,protocol})
@@ -133,7 +133,7 @@ run_parts() {
 # Callers wait for the shared build and reuse its results.
 with_filters() {
     mkdir -p .build
-    flock .build/filters.lock ./ci/tools/build-filter.sh zstd brotli incompatible incompatible-order
+    flock .build/filters.lock ./ci/tools/build-filter.sh zstd brotli incompatible incompatible-order redirected-gzip
     "$@"
 }
 
@@ -163,11 +163,11 @@ stage_test() {
     # The request tests first: all but one are short, so the builds start soon.
     local variants variant name jobs compile parts=()
     for name in "${REQUEST_TESTS[@]}"; do
-        if [[ $profile == quick && $name =~ ^(memory|coexist|acme|legacy|readme)$ ]]; then
+        if [[ $profile == quick && $name =~ ^(memory|coexist|gzip_handlers|acme|legacy|readme)$ ]]; then
             continue
         fi
         # Only these load the other modules, so only they wait for their build.
-        if [[ $name =~ ^(coexist|legacy|readme)$ ]]; then
+        if [[ $name =~ ^(coexist|gzip_handlers|legacy|readme)$ ]]; then
             parts+=("with_filters python3 ci/t/test_$name.py")
         else
             parts+=("python3 ci/t/test_$name.py")
@@ -231,14 +231,14 @@ request_tests() {
 
 stage_valgrind() {
     ./ci/tools/build-nginx.sh valgrind
-    ./ci/tools/build-filter.sh zstd brotli incompatible
+    ./ci/tools/build-filter.sh zstd brotli incompatible redirected-gzip
     ./ci/tools/build-filter.sh replaced-value
     NGINX_BIN="$NGINX_DIR-valgrind/objs/${NGINX_BIN##*/}" python3 ci/tools/memcheck.py valgrind
 }
 
 stage_asan() {
     ./ci/tools/build-nginx.sh plain asan
-    ./ci/tools/build-filter.sh zstd brotli incompatible
+    ./ci/tools/build-filter.sh zstd brotli incompatible redirected-gzip
     ./ci/tools/build-filter.sh replaced-value
     local module="$ROOT/target/asan/$TARGET/release/${MODULE_SO##*/}"
     NGINX_BUILD_DIR="$NGINX_DIR-asan/objs" CARGO_TARGET_DIR="$ROOT/target/asan" \
