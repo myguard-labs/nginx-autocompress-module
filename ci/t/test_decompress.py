@@ -13,8 +13,12 @@ import itertools
 import os
 import random
 import re
+import shlex
+import shutil
 import socket
 import struct
+import subprocess
+import tempfile
 import threading
 import unittest
 import zlib
@@ -362,7 +366,37 @@ class Choice(Case):
                 self.assertEqual(head.wire, b"")
 
 
-class TakenOut(Case):
+class OtherFilter(Case):
+    """The module after a filter of another module, which has changed the headers."""
+
+    @classmethod
+    def setUpClass(cls):
+        with load_order(REPLACED_VALUE_SO, harness.MODULE_SO):
+            super().setUpClass()
+
+
+class Lined(OtherFilter):
+    """Another module has set the length of the response as a header line, as a script of perl
+    or Lua does. nginx sends that line, whatever it knows of the length itself."""
+
+    ROUTES = {"packed": packed, "lined": packed}
+    MORE = "location /lined/ { length_line; proxy_pass http://127.0.0.1:%(port)d; }"
+
+    def test_the_line_goes_with_the_packed_body(self):
+        for coding in PACK:
+            for accept in (None, "gzip", coding):
+                with self.subTest(coding=coding, accept=accept):
+                    response = self.get(f"/lined/{coding}", accept)
+                    if accept == coding:
+                        self.expect_packed(response, coding)
+                        length = str(len(PACKED[coding]))
+                        self.assertEqual(response.headers["content-length"], length)
+                    else:
+                        self.expect_plain(response)
+                        self.assertNotIn("content-length", response.headers)
+
+
+class TakenOut(OtherFilter):
     """Another module has taken out the header that names the coding, as one does that unpacks
     the body itself."""
 
@@ -373,11 +407,6 @@ class TakenOut(Case):
         proxy_pass http://127.0.0.1:%(port)d;
     }
     """
-
-    @classmethod
-    def setUpClass(cls):
-        with load_order(REPLACED_VALUE_SO, harness.MODULE_SO):
-            super().setUpClass()
 
     def test_a_coding_that_no_client_sees(self):
         """Then the response is not in that coding any more, and goes on as it is."""
@@ -1625,13 +1654,18 @@ class LateEnd(Case):
                 self.expect_plain(Response(read_all(sock)), LONG)
 
 
+def plain_page(request):
+    request.reply(PAGE)
+
+
 class PoolMemory(Case):
     """nginx has no memory for one of the pieces that a response takes from its pools."""
 
     # So that the next response shows whether the one before it still counts.
     OUTER = "autocompress_memory 16m; proxy_cache_path cache keys_zone=pages:1m;"
-    ROUTES = {"packed": packed, "again": packed, "kept": kept}
+    ROUTES = {"packed": packed, "again": packed, "kept": kept, "plain": plain_page}
     MORE = """
+    location /plain { autocompress on; proxy_pass http://127.0.0.1:%(port)d; }
     location /again/ { autocompress on; proxy_pass http://127.0.0.1:%(port)d; }
     location /kept/ {
         autocompress on;
@@ -1680,27 +1714,33 @@ class PoolMemory(Case):
 
     def test_one_piece_is_refused_with_a_compressor(self):
         """An error of either filter ends both, whichever comes first, and neither goes on when
-        it is called again."""
+        it is called again. For a page that came plain there is only the compressor."""
         worker = self.nginx.worker()
-        for coding in PACK:
+        for path in (*(f"/again/{coding}" for coding in PACK), "/plain"):
+            called_again = 0
             for number in range(1, 500):
                 self.faults.refuse(number, again=True)
-                raw = read_all(connect(self.nginx.port, f"/again/{coding}", GZIP))
-                name, (_, accepted) = self.faults.refused(), self.faults.repeated()
+                raw = read_all(connect(self.nginx.port, path, GZIP))
+                name, (repeated, accepted) = self.faults.refused(), self.faults.repeated()
                 self.faults.refuse(0)
                 if not name:
                     self.expect_packed(Response(raw), "gzip")
                     break
-                with self.subTest(coding=coding, number=number, function=name):
+                called_again += repeated
+                # nginx itself says that all is well, and does not call the compressor, as long
+                # as that has not taken any input: the first error in the body is before that.
+                asked = path != "/plain" or called_again != 1
+                with self.subTest(path=path, number=number, function=name):
                     if raw:
                         with self.assertRaisesRegex(AssertionError, "cut short"):
                             _ = Response(raw).body
-                    self.assertEqual(accepted, 0)
+                    self.assertEqual(accepted, 0 if asked else repeated)
                     start = len(self.nginx.module_log())
-                    self.expect_packed(self.get(f"/again/{coding}", "gzip"), "gzip")
+                    self.expect_packed(self.get(path, "gzip"), "gzip")
                     self.assertIn("other responses take 0 bytes", self.nginx.module_log(start))
             self.assertEqual(name, "", "the last request had all of its memory")
             self.assertGreater(number, 10)
+            self.assertGreater(called_again, 1)
         self.assertEqual(self.nginx.worker(), worker)
 
     def test_one_piece_is_refused_for_a_304(self):
@@ -1731,6 +1771,64 @@ class PoolMemory(Case):
                     expect_304(self.get(path, "gzip", headers=condition))
             self.assertEqual(name, "", "the last request had all of its memory")
             self.assertGreater(number, 1)
+        self.assertEqual(self.nginx.worker(), worker)
+
+
+class Panic(Case):
+    """The Brotli encoder panics if malloc refuses its first block. The module asks malloc for a
+    larger one before, so that this takes a malloc that has the one and then not the other."""
+
+    ROUTES = {"plain": plain_page}
+    MORE = "location /plain { autocompress on; proxy_pass http://127.0.0.1:%(port)d; }"
+    # The module calls this in the place of malloc, by a name of the same length.
+    REFUSING = """
+    #include <stdlib.h>
+    void *refuse(size_t size);
+    void *refuse(size_t size)
+    {
+        static enum { WAITS, REFUSES, DONE } state;
+        if (state == REFUSES) {
+            state = DONE;
+            return NULL;
+        }
+        if (state == WAITS && size == 16 * 1024) {
+            state = REFUSES;
+        }
+        return malloc(size);
+    }
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        work = Path(tempfile.mkdtemp(prefix="autocompress-panic-"))
+        cls.addClassCleanup(shutil.rmtree, work)
+        source, library = work / "refuse.c", work / "refuse.so"
+        source.write_text(cls.REFUSING)
+        options = "-O1 -Wall -Wextra -Werror -shared -fPIC".split()
+        compiler = shlex.split(os.environ.get("CC", "cc"))
+        subprocess.run([*compiler, *options, "-o", library, source], check=True)
+        original = Path(harness.MODULE_SO)
+        (work / "testing").mkdir()
+        for name in (original.name, f"testing/{original.name}"):
+            module = (original.parent / name).read_bytes()
+            (work / name).write_bytes(module.replace(b"\0malloc\0", b"\0refuse\0"))
+        with (
+            mock.patch.dict(os.environ, LD_PRELOAD=str(library)),
+            mock.patch.object(harness, "MODULE_SO", str(work / original.name)),
+        ):
+            super().setUpClass()
+
+    def test_a_panic_ends_the_request_and_not_the_worker(self):
+        line = "autocompress: panic in the body filter, request ended"
+        self.nginx.expect_log(line)
+        worker = self.nginx.worker()
+        raw = read_all(connect(self.nginx.port, "/plain", {"Accept-Encoding": "br"}))
+        self.assertEqual(self.nginx.log_text().count(line), 1)
+        if raw:
+            with self.assertRaisesRegex(AssertionError, "cut short"):
+                _ = Response(raw).body
+        self.expect_packed(self.get("/plain", "br"), "br")
+        self.assertEqual(self.nginx.log_text().count(line), 1)
         self.assertEqual(self.nginx.worker(), worker)
 
 
