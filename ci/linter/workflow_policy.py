@@ -189,7 +189,8 @@ NON_PROSE = re.compile(
 )
 # The start of the file, when it can be a block of settings.
 FRONT_MATTER = re.compile(r"\A---[ \t]*\n(?![ \t]*\n)((?s:.*?))^(?:---|\.\.\.)[ \t]*$", re.M)
-INDENTED = re.compile(r" {4}| {0,3}\t")
+# Code and link definitions: they begin no paragraph.
+NO_START = re.compile(r" {4}| {0,3}(?:\t|\[[^\]]+\]:)")
 EMPTY_TITLE = re.compile(r"[ \t]*#(?:[ \t]+#*)?[ \t]*\n?")
 ATX_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
 UNDERLINE = re.compile(r" {0,3}(=+|-+)[ \t]*$")
@@ -209,10 +210,7 @@ DEFINITION = re.compile(rf"(?:\./)?\.github/workflows/({FILENAME})")
 
 
 def headings(text: str):
-    """Yield start, end and level of each heading, marked with "#" or underlined.
-
-    Link definitions count as text: project_checks() refuses a top that has one.
-    """
+    """Yield start, end and level of each heading, marked with "#" or underlined."""
     offset = 0
     start = None  # of the paragraph that an underline would turn into a heading
     container = False
@@ -229,7 +227,7 @@ def headings(text: str):
             start, container = None, False
         elif NOT_PARAGRAPH.match(bare):
             start, container = None, True
-        elif start is None and not container and not INDENTED.match(bare):
+        elif start is None and not container and not NO_START.match(bare):
             start = offset
         offset = end
 

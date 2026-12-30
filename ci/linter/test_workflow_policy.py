@@ -387,6 +387,19 @@ class Docs(Case):
         readme = f"---\na: {nested}\n# note\n---\n\n# Title\n\n{badge('ci.yml')}"
         self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
 
+    def test_a_rule_does_not_hide_a_link_definition(self):
+        for text in ("[ci]: .github/workflows/ci.yml\n", "Text.\n\n[ci]: x\n[b]: y\n"):
+            readme = f"# Title\n\n{badge('ci.yml')}\n{text}---\n"
+            with self.subTest(readme=readme):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "./README.md": readme},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
+        # Below text it is no definition, so the rule makes a heading of both lines.
+        readme = f"# Title\n\n{badge('ci.yml')}\nText\n[ci]: x\n---\n"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
     def test_badge_of_a_called_workflow(self):
         self.findings(
             "docs",
