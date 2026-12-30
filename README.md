@@ -218,7 +218,8 @@ For that to work:
 In adaptive mode, Autocompress asks Cache Turbo about each response before it
 compresses. Cache Turbo says no when a request bypassed the cache, when the
 response was not fit to store for everyone, or when the request carried
-`Authorization`. A no means a plain page.
+`Authorization`. A no means a plain page, and so does a cached entry without
+an answer.
 
 So a backend preset, which teaches the cache about one application, is also a
 compression rule. Set `cache_turbo_backend wordpress;` or
@@ -231,9 +232,9 @@ the cache and dynamic compression:
 | `woocommerce` | all of the above, plus cart, checkout, `/my-account` and shop sessions |
 
 The guard and the presets answer different questions. The guard asks where a
-request came from, so it still compresses a logged-in page that you opened
-from the same site. The preset asks whose page it is, and keeps that one plain
-too. Use both.
+request came from, so on its own it lets a logged-in page be compressed when
+the browser says `same-origin` or `none`. A sibling subdomain does not count.
+The preset asks whose page it is, and keeps that one plain too. Use both.
 
 A preset only knows its own application. Name your own session cookies with
 `cache_turbo_bypass` and `cache_turbo_no_store`. For a whole route,
