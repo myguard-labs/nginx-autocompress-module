@@ -115,15 +115,14 @@ impl Shared {
         // SAFETY: the state is new, which is when it takes settings and a dictionary. The table
         // is there for as long as `encoder` has its `Rc`, and nobody writes to it.
         let set = unsafe {
-            BrotliEncoderSetParameter(state, LEVEL, level) != 0
-                && BrotliEncoderSetParameter(state, WINDOW, window) != 0
-                && BrotliEncoderAttachPreparedDictionary(state, prepared.table.as_ptr()) != 0
+            BrotliEncoderSetParameter(state, LEVEL, level)
+                & BrotliEncoderSetParameter(state, WINDOW, window)
+                & BrotliEncoderAttachPreparedDictionary(state, prepared.table.as_ptr())
         };
-        if set {
-            Ok(encoder)
-        } else {
-            Err(CodecError("brotli: wrong settings"))
-        }
+        // The library refuses a setting only after it has compressed, and a dictionary only as
+        // the 16th: neither can be so for a new state.
+        debug_assert_eq!(set, 1);
+        Ok(encoder)
     }
 }
 

@@ -8,12 +8,21 @@
 
 #![cfg(test)]
 
+#[path = "../../../src/cache.rs"]
+#[expect(
+    dead_code,
+    reason = "only the list of passing parts is refused memory here"
+)]
+mod cache;
 #[path = "../../../src/codec/mod.rs"]
 #[expect(dead_code, reason = "nothing is made with gzip here")]
 mod codec;
 #[path = "../../../src/decode/mod.rs"]
 #[expect(dead_code, reason = "tests/decode.rs looks at what is decoded")]
 mod decode;
+#[path = "../../../src/dictionaries.rs"]
+#[expect(dead_code, reason = "tests/dictionary.rs reads the files")]
+mod dictionaries;
 
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -23,7 +32,7 @@ use std::sync::Arc;
 
 use codec::brotli_dictionary::{self, WithDictionary};
 use codec::dictionary::Dictionary;
-use codec::{Codec, Encoder, Kind, Op, Wrapper};
+use codec::{Codec, Encoder, Kind, Need, Op, Wrapper};
 use decode::{Decoder, Error, Format, LARGEST_WINDOW, State};
 
 unsafe extern "C" {
@@ -992,4 +1001,43 @@ fn a_decoder_without_memory_gives_an_error() {
         println!("{format:?}: {refused} requests refused");
         assert!(refused >= least, "malloc is not replaced");
     }
+}
+
+/// Fails if a response is let in when there is no memory to note its passing part, or if a
+/// share that could not be noted counts for something.
+#[test]
+fn no_memory_for_the_list_of_passing_parts_refuses_the_response() {
+    let need = Need {
+        own: 100,
+        passing: 500,
+    };
+    assert_eq!(cache::in_use(), 0);
+    start(Some(0));
+    let refused = watch(|| cache::reserve(need, usize::MAX));
+    assert!(SEEN.get().refused, "malloc is not replaced");
+    assert!(refused.is_none(), "not noticed");
+    assert_eq!(cache::in_use(), 0);
+    let share = cache::reserve(need, usize::MAX).expect("there is memory again");
+    assert_eq!(cache::in_use(), need.own + need.passing);
+    drop(share);
+    assert_eq!(cache::in_use(), 0);
+}
+
+/// Fails if a dictionary that cannot be prepared for a level is taken as prepared, or as one
+/// that only has no room, and the error does not name its file.
+#[test]
+fn no_memory_to_prepare_a_dictionary_is_an_error() {
+    let path = std::env::temp_dir().join(format!("autocompress-alloc-{}", std::process::id()));
+    std::fs::write(&path, text(10_000)).unwrap();
+    let mut loader = dictionaries::Loader::default();
+    let mut list = dictionaries::Dictionaries::default();
+    list.add(&mut loader, &path, None).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // The first request is Rust's, which would end the program. The next is libzstd's.
+    start(Some(1));
+    let made = watch(|| list.prepare(&mut loader, 3).map(|left_out| left_out.len()));
+    assert!(SEEN.get().refused, "malloc is not replaced");
+    let error = made.expect_err("not noticed");
+    assert!(error.contains(path.to_str().unwrap()), "{error}");
+    assert!(list.prepare(&mut loader, 3).unwrap().is_empty());
 }

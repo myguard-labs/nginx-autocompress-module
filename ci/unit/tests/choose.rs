@@ -555,3 +555,25 @@ fn the_cost_table_is_up_to_date() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{error}");
 }
+
+/// Fails if a dictionary coding that the site offers without a dictionary too gets other
+/// levels, or loses them.
+#[test]
+fn a_dictionary_for_an_offered_coding_changes_nothing() {
+    let plain = Settings::default();
+    let both = Settings {
+        dcz: true,
+        dcb: true,
+        ..Settings::default()
+    };
+    assert!(plain.codings.contains(&Zstd) && plain.codings.contains(&Br));
+    let (with, without) = (Table::new(&both), Table::new(&plain));
+    assert_eq!(with, without);
+    for coding in [Zstd, Br] {
+        for body in BODIES {
+            let level = with.dictionary_level(coding, body, 0);
+            assert!(level.is_some(), "{coding:?}, {body:?}");
+            assert_eq!(level, with.level(coding, body, 0), "{coding:?}, {body:?}");
+        }
+    }
+}

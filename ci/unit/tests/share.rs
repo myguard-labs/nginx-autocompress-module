@@ -277,3 +277,40 @@ fn a_short_body_gets_level_10_only_if_the_worker_has_room() {
     drop((share, next, last));
     assert_eq!(in_use(), 0);
 }
+
+/// Fails if a change of a response with a small passing part leaves out the larger one of
+/// another response, so that the worker gets more than its budget.
+#[test]
+fn a_change_counts_the_passing_part_of_a_larger_one() {
+    let small = Need {
+        own: 100,
+        passing: 10,
+    };
+    let large = Need {
+        own: 1000,
+        passing: 500,
+    };
+    let mut one = reserve(small, PLENTY).expect("plenty of room");
+    let two = reserve(large, PLENTY).expect("plenty of room");
+    let more = Need { own: 300, ..small };
+    let used = more.own + large.own + large.passing;
+    assert!(!one.change(more, used - 1), "a byte too few");
+    assert!(one.change(more, used));
+    assert_eq!(in_use(), used);
+    drop((one, two));
+    assert_eq!(in_use(), 0);
+}
+
+/// Fails if the end of a worker takes the passing part of a response that is still under way.
+#[test]
+fn clear_keeps_the_passing_part_of_a_response_under_way() {
+    let need = Need {
+        own: 100,
+        passing: 500,
+    };
+    let share = reserve(need, PLENTY).expect("plenty of room");
+    cache::clear();
+    assert_eq!(in_use(), need.own + need.passing);
+    drop(share);
+    assert_eq!(in_use(), 0);
+}

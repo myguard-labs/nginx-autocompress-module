@@ -358,3 +358,39 @@ fn plain_brotli_is_not_changed() {
         }
     }
 }
+
+/// Fails if a compressor of `Encoder` for dcb does not count less for an announced short body,
+/// or if a reset leaves its dictionary or its body behind.
+#[cfg(feature = "zstd")]
+#[test]
+fn an_encoder_takes_a_length_and_a_reset() {
+    let old = text(100_000);
+    let shared = codec::dictionary::Dictionary::dcz(old.clone(), Sha256::digest(&old).into());
+    shared.prepare_brotli(usize::MAX).unwrap().unwrap();
+    let kind = Kind {
+        codec: Codec::BrotliDictionary,
+        wrapper: Wrapper::Dcb,
+        level: 6,
+        window: 19,
+    };
+    let mut encoder = Encoder::new(kind).expect("no compressor");
+    let any = encoder.size();
+    encoder.set_length(1000).expect("refused");
+    assert_eq!(encoder.size(), kind.need(Some(1000)).own);
+    assert!(encoder.size() < any, "{} of {any}", encoder.size());
+
+    encoder.set_dictionary(&shared).expect("no dictionary");
+    let mut out = vec![0; 4096];
+    let step = encoder.step(&old[..500], &mut out, Op::Flush);
+    assert!(step.expect("it fails").done);
+    encoder.reset();
+    let without = encoder.step(&old[..500], &mut out, Op::End);
+    assert_eq!(
+        without,
+        Err(codec::CodecError("brotli: this body has no dictionary"))
+    );
+    encoder.set_dictionary(&shared).expect("no dictionary");
+    let body = &old[2000..3000];
+    let packed = finish(body, |input, out, op| encoder.step(input, out, op));
+    assert!(undcb(&packed, &old).is_ok_and(|(plain, done)| done && plain == body));
+}
