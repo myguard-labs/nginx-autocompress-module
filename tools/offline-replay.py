@@ -47,6 +47,8 @@ TYPES = {
 }
 # The workloads of the comparison matrix that are made of these classes.
 WORKLOADS = {"json": ("json",), "html": ("html",), "jscss": ("js", "css")}
+# --dimension adaptive has the same classes, with other documents.
+WORKLOADS |= {f"adaptive-{name}": classes for name, classes in WORKLOADS.items()}
 WORKLOADS["media"] = ("svg", "text", "image")
 PREFER = ("smaller", "balanced", "faster")
 MIN_LENGTH = 256

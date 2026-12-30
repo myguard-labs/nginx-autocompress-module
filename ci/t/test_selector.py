@@ -523,6 +523,8 @@ class MeasureCosts(unittest.TestCase):
             commit = git("rev-parse", "HEAD")
             (root / "untracked").write_text("1", encoding="ascii")
             self.assertEqual(checkout(root), commit)
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(root / "other-index")}):
+                self.assertEqual(checkout(root), commit, "the index of a git hook")
             (root / "tracked").write_text("2", encoding="ascii")
             self.assertEqual(checkout(root), f"{commit}, with local changes")
             git("add", "tracked")
