@@ -561,9 +561,10 @@ class Load(Case):
             # must bring two steps, and two steps cannot come at 94 or less.
             if steps == ["0", "2"] or load > 96:
                 self.assertEqual(steps, ["0", "2"], changes)
-                self.assertEqual(len(changes), 1, changes)
                 self.assertGreater(load, 94, "two steps without a full load")
+                # A much later look can also see a step back, which is right then.
                 if gap < OVER:
+                    self.assertEqual(len(changes), 1, changes)
                     self.assertEqual(later, steps[-1], "a step after the load was over")
                     return
                 seen.append((steps, gap))
