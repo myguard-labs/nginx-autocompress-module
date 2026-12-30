@@ -7,6 +7,7 @@ The upstream is a server of Python, so that it can also send what is damaged or 
 import ctypes
 import gzip
 import http.client
+import itertools
 import os
 import random
 import re
@@ -74,11 +75,17 @@ def brotli_pieces(pieces, window):
     return parts
 
 
-# For zstd each piece is a frame, and an empty one is the last.
-IN_PIECES = {
-    "br": brotli_pieces(PIECES, 16),
-    "zstd": [zstd(piece) for piece in [*PIECES, b""]],
-}
+def in_pieces(pieces):
+    """In both codings. For zstd each piece is a frame, and an empty one is the last."""
+    return {
+        "br": brotli_pieces(pieces, 16),
+        "zstd": [zstd(piece) for piece in [*pieces, b""]],
+    }
+
+
+IN_PIECES = in_pieces(PIECES)
+# Each ends with a command of SSI that leaves nothing in the page.
+WITH_COMMANDS = in_pieces([piece + b'<!--# set var="a" value="b" -->' for piece in PIECES])
 
 BASE = """
     autocompress_decompress on;
@@ -369,18 +376,18 @@ def empty(request):
 
 
 class Steps:
-    """/steps/<coding>: sends a part of IN_PIECES each time that the test calls go_on().
+    """/steps/<coding>: sends one of the parts each time that the test calls go_on().
     `more` are headers for headers_of()."""
 
-    def __init__(self, **more):
-        self.more = more
+    def __init__(self, parts=IN_PIECES, **more):
+        self.parts, self.more = parts, more
         self.turn = threading.Semaphore(0)
         self.go_on = self.turn.release
 
     def __call__(self, request):
         headers = headers_of(request.argument, Transfer_Encoding="chunked", **self.more)
         request.start(headers=headers)
-        for part in IN_PIECES[request.argument]:
+        for part in self.parts[request.argument]:
             if not self.turn.acquire(timeout=20):
                 request.close_connection = True
                 return
@@ -457,6 +464,7 @@ def left(request):
 left.go_on, left.ended = threading.Semaphore(0), threading.Semaphore(0)
 steps = Steps()
 hurried = Steps(X_Autocompress_Hint="low-latency")
+hurried_ssi = Steps(WITH_COMMANDS, X_Autocompress_Hint="low-latency")
 
 
 class Body(Case):
@@ -469,12 +477,20 @@ class Body(Case):
         "empty": empty,
         "steps": steps,
         "hurried": hurried,
+        "hurried-ssi": hurried_ssi,
         "broken": broken,
         "zeros": zeros,
     }
     MORE = """
     # nginx buffers here: only the hint makes the compressor send what it has.
     location /hurried/ {
+        autocompress on;
+        autocompress_upstream_hint on;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    location /hurried-ssi/ {
+        ssi on;
         autocompress on;
         autocompress_upstream_hint on;
         proxy_http_version 1.1;
@@ -545,14 +561,16 @@ class Body(Case):
 
     def test_low_latency(self):
         """The upstream asks for low latency: each piece is unpacked, compressed in gzip and
-        sent before the next one is there."""
-        for coding in PACK:
-            with self.subTest(coding=coding):
-                sock = connect(self.nginx.port, f"/hurried/{coding}", {"Accept-Encoding": "gzip"})
+        sent before the next one is there. After each command SSI passes on an empty buffer,
+        so there the last buffer of a piece has none of the text."""
+        places = {"hurried": hurried, "hurried-ssi": hurried_ssi}
+        for (place, upstream), coding in itertools.product(places.items(), PACK):
+            with self.subTest(place=place, coding=coding):
+                sock = connect(self.nginx.port, f"/{place}/{coding}", {"Accept-Encoding": "gzip"})
                 with sock:
                     # Less than the upstream waits for go_on(), after which it gives up.
                     sock.settimeout(10)
-                    hurried.go_on()
+                    upstream.go_on()
                     response = http.client.HTTPResponse(sock)
                     response.begin()
                     self.assertEqual(response.getheader("content-encoding"), "gzip")
@@ -560,14 +578,14 @@ class Body(Case):
                     unpacker, got, sent = zlib.decompressobj(31), b"", b""
                     for number, piece in enumerate(PIECES):
                         if number:
-                            hurried.go_on()
+                            upstream.go_on()
                         sent += piece
                         while len(got) < len(sent):
                             data = response.read1(1 << 16)
                             self.assertTrue(data, "the response ended")
                             got += unpacker.decompress(data)
                         self.assertEqual(got, sent)
-                    hurried.go_on()
+                    upstream.go_on()
                     got += unpacker.decompress(response.read())
                 self.assertTrue(unpacker.eof)
                 self.assertEqual(got, b"".join(PIECES))
