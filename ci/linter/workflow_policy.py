@@ -212,9 +212,9 @@ def headings(text: str):
     offset = 0
     start = None  # of the paragraph that an underline would turn into a heading
     container = False
-    for line in text.splitlines(keepends=True):
+    for line in re.findall(r".*\n|.+", text):
         end = offset + len(line)
-        bare = line.rstrip("\r\n")
+        bare = line.rstrip("\n")
         if atx := ATX_HEADING.match(bare):
             yield offset, end, len(atx[1])
             start, container = None, False

@@ -366,6 +366,9 @@ class Docs(Case):
             "- item\ncontinued\n---\n",
             "```\ncode\n```\n---\n",
             "    code\n---\n",
+            # Only a line feed ends a line, not one of the other separators of Unicode.
+            "Intro.\u2028# no heading\n",
+            "Intro.\f# no heading\n",
         ):
             readmes = (
                 f"# Title\n\n{before}\n{ci}",
