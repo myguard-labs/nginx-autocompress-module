@@ -504,6 +504,18 @@ class Load(Case):
             self.assertNotEqual((late["coding"], late["level"]), (quiet["coding"], quiet["level"]))
             stopped = self.loaded()
             self.assertEqual(self.step(), 5)
+            busy.clear()
+            self.page.go_on.set()
+
+            # The first step back must wait until the smoothed load is below LOW, although the 5
+            # seconds since the last change are over. A slow host can only make that later. This
+            # looks before the clients are joined, so that a slow end of theirs hides nothing.
+            def first_step_back():
+                time.sleep(0.25)
+                return self.step() < 5
+
+            wait_for(first_step_back, "the first step back", 180)
+            self.assertGreaterEqual(time.monotonic() - stopped, FALL * math.log(HIGH / LOW))
         finally:
             busy.clear()
             self.page.go_on.set()
@@ -511,15 +523,6 @@ class Load(Case):
                 thread.join()
 
         report_remaining_failures()
-
-        # The first step back must wait until the smoothed load is below LOW, although the 5
-        # seconds since the last change are over. A slow host can only make that later.
-        def first_step_back():
-            time.sleep(0.25)
-            return self.step() < 5
-
-        wait_for(first_step_back, "the first step back", 180)
-        self.assertGreaterEqual(time.monotonic() - stopped, FALL * math.log(HIGH / LOW))
 
         # Each step back takes 5 seconds or more, so this looks less often.
         def quiet_again():
