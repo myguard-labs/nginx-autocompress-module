@@ -43,8 +43,8 @@ A pull request starts `.github/workflows/ci.yml`, which calls these:
   over the dependencies.
 
 For pull requests that change only Markdown files or `CHANGES`, lint and
-security scans run on GitHub-hosted runners. The self-hosted coverage and
-mainline jobs skip those changes. Mixed changes and manual runs keep their
+security scans run on GitHub-hosted runners. The self-hosted
+mainline job skips those changes. Mixed changes and manual runs keep their
 usual checks.
 
 CI Deep (`ci-deep.yml`) runs monthly and on demand. It starts full Build&Test on
@@ -54,7 +54,8 @@ request suite on nginx stable, the oldest supported nginx and Angie.
 It starts Lint, CodeQL, Security Scanners, Valgrind and ASan (all servers),
 Fuzzing (an hour for each compressor) and finally CI, each as a run of its own.
 It also compares with nginx that has the zlib-ng patch
-(`ci/run.sh comparison`), makes a coverage report, and builds and tests the README's
+(`ci/run.sh comparison`), makes a coverage report, which a run on a branch compares
+with the base, and builds and tests the README's
 build with clang (`ci/run.sh clang`).
 
 The coverage artifact contains per-file line and branch counts and uncovered

@@ -229,8 +229,7 @@ jobs:
           retention-days: 90
       - name: The README's build with clang
         run: ./ci/run.sh clang
-      # All mainline profiles against the base; the default branch has none. Pull
-      # request CI compares only those of the unit tests.
+      # All mainline profiles against the base; the default branch has none.
       - name: Compare the mainline coverage with the base
         if: github.ref_name != github.event.repository.default_branch
         shell: bash
