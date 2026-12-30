@@ -61,7 +61,7 @@ def brotli_pieces(pieces, window):
         *[pointer] * 5,
     )
     parts = []
-    room = ctypes.create_string_buffer(1 << 16)
+    room = ctypes.create_string_buffer(1 << 17)
     for piece, operation in [*((piece, flush) for piece in pieces), (b"", finish)]:
         data = ctypes.create_string_buffer(piece, len(piece))
         unread, left = ctypes.c_size_t(len(piece)), ctypes.c_size_t(len(room))
@@ -398,18 +398,21 @@ CUT_OFF = "the body is cut off"
 DAMAGED = "the body is damaged"
 TRAILING = "there is data after the body"
 WINDOW = "the body needs too large a window"
+# A little more than the output buffers of a response hold.
+FULL = LONG[:135000]
 BROKEN = {
     "br-cut": (PACKED["br"][:-1], CUT_OFF),
     "br-cut-early": (PACKED["br"][:1], CUT_OFF),
     "br-cut-long": (LONG_PACKED["br"][:-1], CUT_OFF),
     "br-damaged": (bytes.fromhex("110000"), DAMAGED),
-    "br-damaged-late": (brotli_pieces([LONG[:50000]], 22)[0] + BAD_BLOCK, DAMAGED),
+    "br-damaged-late": (brotli_pieces([FULL], 22)[0] + BAD_BLOCK, DAMAGED),
     "br-trailing": (PACKED["br"] + b"x", TRAILING),
     "br-window": (b"".join(brotli_pieces([PAGE], 24)), WINDOW),
     "zstd-cut": (PACKED["zstd"][:-1], CUT_OFF),
     "zstd-cut-early": (PACKED["zstd"][:1], CUT_OFF),
     "zstd-cut-long": (LONG_PACKED["zstd"][:-1], CUT_OFF),
     "zstd-damaged": (BAD_FRAME, DAMAGED),
+    "zstd-damaged-late": (zstd(FULL) + BAD_FRAME, DAMAGED),
     "zstd-damaged-long": (LONG_PACKED["zstd"] + BAD_FRAME, DAMAGED),
     "zstd-trailing": (PACKED["zstd"] + b"x" * 20, TRAILING),
     "zstd-window": (WIDE_FRAME, WINDOW),
@@ -1337,31 +1340,36 @@ class Memory(Case):
 
 
 class LateEnd(Case):
-    """The end of the body comes while the client has not taken what is before it. nginx then
-    calls the filters again, without anything new, when the client has read some."""
+    """The body ends while the client has not taken what is before that. nginx then calls the
+    filters again, without anything new, when the client has read some."""
 
     # Far less than the output buffers hold.
     LISTEN = "sndbuf=4k"
     ROUTES = {"long": long, "broken": broken}
 
-    def read_slowly(self, path):
-        return Response(read_all(connect(self.nginx.port, path, receive_buffer=4096)))
+    def connect(self, path):
+        return connect(self.nginx.port, path, receive_buffer=4096)
 
     def test_whole(self):
         for coding in PACK:
             with self.subTest(coding=coding):
-                self.expect_plain(self.read_slowly(f"/long/{coding}"), LONG)
+                raw = read_all(self.connect(f"/long/{coding}"))
+                self.expect_plain(Response(raw), LONG)
 
-    def test_cut_off(self):
-        """After the error these calls must not end the response as if it were whole."""
+    def test_damaged(self):
+        """The error comes once, and what the client gets does not look whole."""
         for coding in PACK:
             with self.subTest(coding=coding):
                 start = len(self.nginx.module_log())
-                response = self.read_slowly(f"/broken/{coding}-cut-long")
-                (line,) = self.nginx.module_log(start)
-                self.assertEqual(line, f"cannot unpack the response: {CUT_OFF}")
+                sock = self.connect(f"/broken/{coding}-damaged-late")
+                # Until then the client reads nothing, so there is something left to send.
+                wait_for(lambda: self.nginx.module_log(start), "the error")
+                response = Response(read_all(sock))
                 with self.assertRaisesRegex(AssertionError, "cut short"):
                     _ = response.body
+                self.assertEqual(
+                    self.nginx.module_log(start), [f"cannot unpack the response: {DAMAGED}"]
+                )
 
 
 class PoolMemory(Case):
