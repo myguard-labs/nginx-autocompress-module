@@ -106,7 +106,7 @@ def setUpModule():
     # What nginx's own gzip does not have.
     own = f"""
         set $bypass_query $arg_plain;
-        location /guard/ {{ alias {root}/; gzip_breach_guard on; }}
+        location /guard/ {{ alias {root}/; autocompress_breach_guard on; }}
     """
     legacy = {"br": "brotli", "zstd": "zstd"}.get(CODING)
     if legacy:

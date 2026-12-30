@@ -946,7 +946,7 @@ class BreachGuard(Case):
         root = web_root({"page.html": LINES}, self.addCleanup)
         headers = {"Cookie": "a=1", "Sec-Fetch-Site": "cross-site"}
         for way, server, outer, zstd in (
-            ("directive", "gzip_breach_guard on;", "", "zstd"),
+            ("directive", "autocompress_breach_guard on;", "", "zstd"),
             ("map", "", readme_example(1), None),
         ):
             with load_order(ZSTD_SO, BROTLI_SO, harness.MODULE_SO):

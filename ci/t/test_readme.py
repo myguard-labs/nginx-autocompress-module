@@ -311,7 +311,7 @@ DIRECTIVE_CASES = [
     *(
         (((name, value),))
         for name, value in (
-            ("gzip_breach_guard", "on"),
+            ("autocompress_breach_guard", "on"),
             ("autocompress", "on"),
             ("autocompress_codings", "gzip"),
             ("autocompress_prefer", "balanced"),

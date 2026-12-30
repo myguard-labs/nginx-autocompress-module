@@ -379,7 +379,7 @@ http {
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
 | `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
-| `gzip_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
+| `autocompress_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
 
 An unset directive at `http` scope has the same effect as `all`. This enables every built-in coding,
@@ -629,7 +629,7 @@ with no Cache Turbo configuration follow the standard standalone rules.
 
 Startup and each successful reload log one notice if the Cache Turbo
 compression policy is detected and at least one effective automatic
-location has `gzip_breach_guard` enabled. The notice also covers locations
+location has `autocompress_breach_guard` enabled. The notice also covers locations
 that inherit the guard or use its default setting.
 
 Configuration contract for a recipe that uses both modules:

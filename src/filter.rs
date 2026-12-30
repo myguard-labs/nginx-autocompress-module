@@ -1120,7 +1120,7 @@ pub(crate) unsafe fn cache_turbo_header_veto(r: *mut ngx_http_request_t) -> bool
     }
 }
 
-/// For `gzip_breach_guard`: whether another site may have made the browser send this
+/// For `autocompress_breach_guard`: whether another site may have made the browser send this
 /// request, with the visitor's cookies or password. The response can then hold a secret
 /// next to text which that site chose, and its compressed length tells how much the two
 /// are alike (the BREACH attack). Anything but a clear no is a yes.

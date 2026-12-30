@@ -420,7 +420,7 @@ docs_() {
 page=docs/README.md
 docs_ 0 "lint-docs" "$page" '1' "the page names everything"
 docs_ 1 "the source file src/accept.rs" "$page" 's|`src/accept.rs`|accept|g' "a source file is missing"
-docs_ 1 "the directive gzip_breach_guard" "$page" 's|`gzip_breach_guard`|guard|g' \
+docs_ 1 "the directive autocompress_breach_guard" "$page" 's|`autocompress_breach_guard`|guard|g' \
     "a directive is missing"
 docs_ 1 "the directive brand_new" src/lib.rs \
     's|directive\(\n|directive(ngx_string!("brand_new"), 0);\ndirective(\n|' "a new directive"
