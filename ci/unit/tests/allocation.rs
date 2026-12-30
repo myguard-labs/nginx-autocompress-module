@@ -1028,7 +1028,9 @@ fn no_memory_for_the_list_of_passing_parts_refuses_the_response() {
 #[test]
 fn no_memory_to_prepare_a_dictionary_is_an_error() {
     let path = std::env::temp_dir().join(format!("autocompress-alloc-{}", std::process::id()));
-    // Only a new file: a link that another user put there is not written through.
+    // An earlier run with the same process ID may have left the file. Then only a new file: a
+    // link that another user put there, and that cannot be removed, is not written through.
+    let _ = std::fs::remove_file(&path);
     let mut file = std::fs::File::create_new(&path).unwrap();
     file.write_all(&text(10_000)).unwrap();
     drop(file);
