@@ -129,8 +129,10 @@ def main():
         [sys.executable, TOOLS / "cost-table.py", "--data", data],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if tables.returncode:
+        raise ValueError(f"no table from {data}: {tables.stderr.strip()}")
     (options.out / "tables.rs").write_text(tables.stdout, encoding="utf-8")
     print(f"wrote {data} and {options.out / 'tables.rs'}" + (" (TRIAL)" if options.trial else ""))
 

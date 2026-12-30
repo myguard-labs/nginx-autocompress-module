@@ -508,6 +508,19 @@ class MeasureCosts(unittest.TestCase):
         ):
             runpy.run_path(str(TOOLS / "measure-costs.py"), run_name="__main__")
 
+    def test_failure_of_the_table(self):
+        """The message says why cost-table.py refused the measurements, here none at all."""
+        main = measure_costs["main"]
+        known = dict.fromkeys(("date", "model", "libraries", "commit", "kernel", "rustc"), "")
+        with tempfile.TemporaryDirectory() as out:
+            argv = ["measure-costs.py", "--out", out, "--cpu", str(min(os.sched_getaffinity(0)))]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.dict(main.__globals__, build=lambda: "true", facts=lambda: known),
+                self.assertRaisesRegex(ValueError, "costs.csv: error: no measurement of class"),
+            ):
+                main()
+
 
 if __name__ == "__main__":
     unittest.main()
