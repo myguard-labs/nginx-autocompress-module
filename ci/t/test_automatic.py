@@ -547,11 +547,14 @@ class Load(Case):
         seen = []
         for _ in range(5):
             steps, changes = self.sudden_load()
-            load = re.findall(r"running (\d+)%, waiting (\d+)%", "".join(changes[:1]))
-            # Each part is rounded, and two steps need more than 95% together.
-            if steps == ["0", "2"] or sum(map(int, load[0] if load else ())) > 96:
+            shares = re.findall(r"running (\d+)%, waiting (\d+)%", "".join(changes[:1]))
+            load = sum(map(int, shares[0] if shares else ()))
+            # Each part is rounded, and two steps need more than 95% together. So more than 96
+            # must bring two steps, and two steps cannot come at 94 or less.
+            if steps == ["0", "2"] or load > 96:
                 self.assertEqual(steps, ["0", "2"], changes)
                 self.assertEqual(len(changes), 1, changes)
+                self.assertGreater(load, 94, "two steps without a full load")
                 return
             seen.append((steps, changes))
         self.fail(f"the load of the worker was never full: {seen}")
