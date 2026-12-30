@@ -218,8 +218,9 @@ For that to work:
 In adaptive mode, Autocompress asks Cache Turbo about each response before it
 compresses. Cache Turbo says no when a request bypassed the cache, when the
 response was not fit to store for everyone, or when the request carried
-`Authorization`. A no means a plain page, and so does a cached entry without
-an answer.
+`Authorization`. It also says no for a stored page with no record that it may
+be compressed. A no means a plain page. Locations where Cache Turbo is not
+configured follow the normal rules.
 
 So a backend preset, which teaches the cache about one application, is also a
 compression rule. Set `cache_turbo_backend wordpress;` or
