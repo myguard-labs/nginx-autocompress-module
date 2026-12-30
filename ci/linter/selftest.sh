@@ -613,7 +613,7 @@ def gates(required, key, helper):
     needs = required.get("needs", [])
     if key not in ([needs] if isinstance(needs, str) else needs):
         return False
-    if required.get("if") not in ("always()", "${{ always() }}"):
+    if required.get("if") != "${{ always() && !inputs.docs_only }}":
         return False
     if "continue-on-error" in required or "continue-on-error" in helper:
         return False
@@ -695,7 +695,7 @@ jobs:
 helper="only in ci.yml: Build&Test / Coverage"
 gate_ "$helper" "a helper that is not needed" build-test.yml "needs: [coverage]" "needs: []"
 gate_ "$helper" "a required job that a failed helper skips" build-test.yml \
-    'if: ${{ always() }}' 'if: ${{ !cancelled() }}'
+    'if: ${{ always() && !inputs.docs_only }}' 'if: ${{ !cancelled() && !inputs.docs_only }}'
 gate_ "$helper" "a required job that does not test the result" build-test.yml \
     'run: test "$RESULT" = success' 'run: echo "$RESULT"'
 gate_ "$helper" "a required job that tests another result" build-test.yml \
@@ -1249,6 +1249,21 @@ broken_ 's/^    name: Newer versions$/&\n    needs: [crates]/' "bump has needs" 
 broken_ 's|run: ci/tools/bump-pr.sh crates|run: ci/tools/bump-pr.sh|' "pull request for crates" \
     "crates without the argument is noticed"
 broken_ 's|BUMP_NOTES: .*|GH_TOKEN: x|' "may get a token" "a token for cargo is noticed"
+
+# Request tests with the directive autocompress_test need the second module that build_module
+# makes. So ci/run.sh builds the module no other way; the fuzz programs are no module.
+# Succeeds if a command of <script> breaks that.
+unbuilt_() {
+    sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' -e 's/\(^\|[[:space:]]\)#.*//' "$1" |
+        grep -E '\bcargo\b.* build\b' |
+        grep -vE 'build_module |-p autocompress-fuzz'
+}
+case_ 1 "ci/run.sh builds the module only through build_module" unbuilt_ ci/run.sh
+sed 's/build_module "$MODULE_SO" cargo build --locked --release --target/cargo build --target/' \
+    ci/run.sh >"$badroot/run.sh"
+case_ 0 "a stage that builds the module with plain cargo is noticed" unbuilt_ "$badroot/run.sh"
+sed -i 's/cargo build --target.*/& # not with build_module yet/' "$badroot/run.sh"
+case_ 0 "a comment does not excuse plain cargo" unbuilt_ "$badroot/run.sh"
 
 if [ "$rc" -eq 0 ]; then
     echo "== lint gate selftest: all controls held =="

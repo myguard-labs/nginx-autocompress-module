@@ -230,8 +230,8 @@ half full nothing changes. From half full a new response gets at least step 1, o
 tenth, and step 5 from 90%, within the codings the client likes best. When it is full, a client that accepts an
 unencoded body gets one, with `cpu-budget` as the reason. A client that refuses it, with `identity;q=0` or
 `*;q=0`, gets the step 5 coding. A response that already started keeps its coding and level. The account holds
-at most two seconds of the budget, so plain responses stop at most one second after the last charge, and all
-extra steps are gone after one and a half seconds.
+at most two seconds of the budget, so plain responses stop about one second after the last charge at the latest,
+and all extra steps are gone after about one and a half seconds.
 
 This is a soft limit. In T seconds a server can spend the budget times T + 1 second, plus what responses in
 progress still need and what clients that refuse an unencoded body cost. Each encoder call of a server with a
@@ -738,6 +738,27 @@ Configuration contract for a recipe that uses both modules:
 another. CI Deep runs it on nginx mainline, stable and oldest, and on Angie, in the versions of
 `.github/versions.env`. The quick checks of a pull request leave it out.
 
+#### pagespeed
+
+This module and pagespeed can be loaded in either order. pagespeed puts handlers of its own in front of
+nginx's for `gzip`, `gzip_types`, `gzip_http_version`, `gzip_vary` and `gzip_proxied`. The values still go
+where nginx keeps them, and this module reads them there.
+
+- With `pagespeed on` and no gzip directive, pagespeed turns gzip on itself. An explicit gzip directive makes
+  it take that back. Either way this module compresses, not nginx's gzip filter.
+- Put `pagespeed on` after the gzip directives. When it came before them, `gzip_http_version 1.0` with
+  `gzip_proxied any` had no effect for HTTP/1.0 clients behind a proxy. That is so without this module too.
+- pagespeed compresses some of its optimized CSS and JavaScript itself, also with `gzip off`. This module
+  passes those responses on as they are.
+
+At startup this module checks that an entry with a foreign handler still looks like nginx's directive: its
+name, level, arguments and extra data, and the place and first value of its setting. Otherwise nginx refuses
+to start. The check cannot see what the foreign handler does: one that stores something other than its entry
+says is not detected.
+
+`test_gzip_handlers.py` tests this with a small stand-in for pagespeed. pagespeed itself is not in the tests;
+it was checked once by hand, with the module of nginx 1.31.11 from deb.myguard.nl on Debian trixie.
+
 #### Dictionaries
 
 `zstd_dcz_dict_file` configures a dictionary for eligible clients that offer `dcz` and identify it. The
@@ -789,6 +810,7 @@ establishes a particular behavior.
 | Content coding, headers, HTTP status, and conditional and bodyless responses | `test_autocompress.py`, `test_header.py`, `test_protocol.py` |
 | Automatic choices across types, sizes, clients and protocols. Forced steps and a real load-and-recovery scenario | `test_automatic.py` |
 | Configuration parsing and coexistence with stock gzip | `test_config.py`, `test_coexist.py` |
+| Another module's handlers in front of nginx's gzip directives, and directives that really differ | `test_gzip_handlers.py` |
 | Cache Turbo policy, compression filter order, and startup and reload notices | `test_cache_turbo.py` |
 | Packaged configuration recipes and virtual host routing | `test_readme.py` |
 | Legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
@@ -1000,7 +1022,7 @@ python3 ci/t/compare_selector.py --hosts HOST1.json HOST2.json
 
 | Where | What runs |
 | --- | --- |
-| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Build and test cover nginx mainline with the quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
+| Pull requests | `ci.yml` calls `build-test.yml`, `lint.yml` and `security-scanners.yml`. Lint and security scans run on every PR. Changes confined to Markdown files and `CHANGES` skip coverage and the nginx mainline build and quick request suite. For a branch, the mainline job also fails when the unit tests lose coverage against the base or leave new code unrun. The linter self-test includes failure cases. |
 | Weekly | `bump.yml` checks advisories and proposes version changes. Runtime crate updates have a separate manually merged review path. |
 | Monthly and on demand | `ci-deep.yml` runs full build and test on all four servers, `codeql.yml`, `valgrind.yml`, `asan.yml`, `fuzzing.yml`, comparison, coverage, the clang recipe, HTTP/3 on all four servers and the ordinary checks. A run on a branch also compares the whole mainline coverage matrix with the base. |
 | Monthly on the 20th and on demand | `compare.yml` measures the comparison matrix and keeps the result as an artifact. It is not a required check. |
@@ -1055,6 +1077,7 @@ These scripts are in `ci/tools/`.
 
 | Area | Scripts |
 | --- | --- |
+| Documentation-only pull requests | `docs_only.py` |
 | Environment and dependency setup | `env.sh`, `versions-env.sh`, `install-tools.sh` |
 | Build and symbols | `build-nginx.sh`, `build-filter.sh`, `build-comparison.sh`, `check-symbols.sh` |
 | Coverage builds, source maps and the comparison with the base | `coverage.sh`, `coverage.py`, `coverage_compare.py` |

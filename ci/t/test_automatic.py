@@ -7,11 +7,13 @@ on HTTP. So the tests do not know which coding wins, but for the ones that say s
 """
 
 import itertools
+import math
 import re
 import subprocess
 import threading
 import time
 import unittest
+from pathlib import Path
 
 from bench import html_page
 from codings import unpack
@@ -368,6 +370,12 @@ class EveryStep(Answers):
         self.assertEqual({line["step"] for line in lines if line["coding"] != "-"}, {str(step)})
 
 
+# As in src/load.rs: the loads between which the step stays, and the seconds in which the
+# smoothed load falls to 1/e.
+LOW, HIGH = 0.5, 0.8
+FALL = 5.0
+
+
 class Load(Case):
     """The released module under a load that is really there."""
 
@@ -416,6 +424,35 @@ class Load(Case):
             return {name: facts[name] for name in ("coding", "level", "step")}
 
         return finish
+
+    def loaded(self):
+        """Waits until the smoothed load of the worker is above HIGH for certain, and returns
+        a time at which it was.
+
+        This smooths what the kernel says about the worker, as the module does, but from 0 and
+        as slowly as a fall. The module follows a rise faster, so its own value is not lower.
+        The 0.05 is for its samples, which begin and end at other times than these. From 0 this
+        takes more than 9 seconds, so the wait before a step back is over too."""
+        stat = Path(f"/proc/{self.nginx.worker()}/schedstat")
+
+        def look():
+            # The time first: a pause between the two can only make the time measured from
+            # here longer.
+            return time.monotonic(), sum(map(int, stat.read_text().split()[:2])) / 1e9
+
+        load, (last, wanted) = 0.0, look()
+
+        def above():
+            nonlocal load, last, wanted
+            time.sleep(0.25)
+            now, total = look()
+            share = min((total - wanted) / (now - last), 1.0)
+            load += (share - load) * (1 - math.exp((last - now) / FALL))
+            last, wanted = now, total
+            return load > HIGH + 0.05
+
+        wait_for(above, "a high load", 60)
+        return last
 
     def check_under_load(self):
         """What else must hold while the load is there."""
@@ -521,6 +558,20 @@ class Load(Case):
             late = self.held()()
             self.assertGreater(int(late["step"]), 0)
             self.assertNotEqual((late["coding"], late["level"]), (quiet["coding"], quiet["level"]))
+            stopped = self.loaded()
+            self.assertEqual(self.step(), 5)
+            busy.clear()
+            self.page.go_on.set()
+
+            # The first step back must wait until the smoothed load is below LOW, although the 5
+            # seconds since the last change are over. A slow host can only make that later. This
+            # looks before the clients are joined, so that a slow end of theirs hides nothing.
+            def first_step_back():
+                time.sleep(0.25)
+                return self.step() < 5
+
+            wait_for(first_step_back, "the first step back", 180)
+            self.assertGreaterEqual(time.monotonic() - stopped, FALL * math.log(HIGH / LOW))
         finally:
             busy.clear()
             self.page.go_on.set()

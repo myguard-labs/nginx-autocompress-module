@@ -2,7 +2,7 @@
 # Build the pinned zstd and brotli filters as dynamic modules for the test nginx, for
 # the coexistence tests, with the static modules that come with them. Needs ci/tools/build-nginx.sh first, and libzstd-dev for zstd.
 #
-#   ci/tools/build-filter.sh zstd|brotli|cache-turbo|cache-turbo-misordered|incompatible|incompatible-order...
+#   ci/tools/build-filter.sh zstd|brotli|cache-turbo|cache-turbo-misordered|incompatible|incompatible-order|redirected-gzip...
 #
 # cache-turbo-misordered is a negative control: Cache Turbo placed below AutoCompress.
 set -euo pipefail
@@ -50,6 +50,11 @@ build_filter() (
             fixture="$ROOT/ci/fixtures/incompatible-zstd${name#incompatible}"
             commits="$(sha256sum "$fixture"/*)"
             so="ngx_http_zstd_filter_module.so"
+            ;;
+        redirected-gzip)
+            fixture="$ROOT/ci/fixtures/redirected-gzip"
+            commits="$(sha256sum "$fixture"/*)"
+            so="ngx_http_redirected_gzip_module.so"
             ;;
         *) echo "error: no filter $name" >&2; exit 2 ;;
     esac
@@ -113,7 +118,7 @@ build_filter() (
     echo "$stamp" >"$work/.stamp"
 )
 
-[ "$#" -gt 0 ] || { echo "usage: $0 zstd|brotli|cache-turbo|cache-turbo-misordered|incompatible|incompatible-order..." >&2; exit 2; }
+[ "$#" -gt 0 ] || { echo "usage: $0 zstd|brotli|cache-turbo|cache-turbo-misordered|incompatible|incompatible-order|redirected-gzip..." >&2; exit 2; }
 for name in "$@"; do
     build_filter "$name"
 done

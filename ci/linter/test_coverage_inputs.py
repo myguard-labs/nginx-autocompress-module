@@ -36,6 +36,8 @@ FIXTURES = (
     "ci/fixtures/incompatible-zstd/ngx_http_zstd_filter_module.c",
     "ci/fixtures/incompatible-zstd-order/config",
     "ci/fixtures/incompatible-zstd-order/ngx_http_zstd_filter_module.c",
+    "ci/fixtures/redirected-gzip/config",
+    "ci/fixtures/redirected-gzip/ngx_http_redirected_gzip_module.c",
 )
 
 
