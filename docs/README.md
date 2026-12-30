@@ -286,8 +286,10 @@ The observed wait depends on the workload and test setup.
 
 The response filters catch Rust unwinding panics and report a request error. Codec allocation failures are
 tested, and the build requires Brotli's cleanup-on-OOM configuration. The module checks for progress and stops
-processing a body after a filter failure. If headers have already gone out, an encoder failure can terminate
-the response. Some allocations outside the codec can still exhaust the worker's memory.
+processing a body after a filter failure. After an error the encoder and its reservation are given back at
+once, also when nginx reads the rest of the response for its cache; after a panic, when the request ends. If
+headers have already gone out, an encoder failure can terminate the response. Some allocations outside the
+codec can still exhaust the worker's memory.
 
 Three codec details matter when changing the loop. zlib-ng uses a small intermediate buffer when flush output
 has very little room. Brotli checks for a latent allocation error with an empty follow-up call before reporting

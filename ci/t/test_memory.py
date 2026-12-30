@@ -207,7 +207,7 @@ class Lifecycle(Server):
     def workers(self):
         return set(self.nginx.workers())
 
-    def serve_coded(self, locations, routes, listen=""):
+    def serve_coded(self, locations, routes, listen="", outer=""):
         """Another server, with these locations for each coding: "{coding}", "{on}" for what
         turns it on, and "{origin}" for the upstream. And a page of each."""
         upstream = Upstream(routes, self.addCleanup)
@@ -219,7 +219,7 @@ class Lifecycle(Server):
             for coding, on in CODED.items()
             for text in (page, *locations)
         )
-        self.nginx = Nginx(config, root, self.addCleanup, listen=listen)
+        self.nginx = Nginx(config, root, self.addCleanup, listen=listen, outer=outer)
 
     def read_head(self, sock):
         """All up to the end of the header, and what came with it."""
@@ -417,6 +417,57 @@ class Lifecycle(Server):
                 wait_for(self.settled, "the compressor and its memory to come back", 60)
                 self.assertEqual(self.nginx.output_buffers(start), [1024])
                 self.next_response(coding)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_leaves_a_response_for_the_cache(self):
+        """nginx reads such a response to its end for the cache. The compressor and its memory
+        come back when nothing more can go to the client, not only then."""
+        read, over = threading.Event(), threading.Event()
+        self.addCleanup(over.set)
+        self.addCleanup(read.set)
+
+        def slow(request):
+            request.start_chunked()
+            # Brotli can take 1 MiB before it gives the first output.
+            request.chunk(NOISE[: 1 << 21])
+            read.wait(120)
+            request.chunk(NOISE[1 << 21 :])
+            over.wait(120)
+            request.chunk(b"")
+            request.close_connection = True
+
+        cache = tempfile.mkdtemp(prefix="autocompress-cache-")
+        self.addCleanup(shutil.rmtree, cache)
+        zone = f"proxy_cache_path {cache} keys_zone=pages:1m;"
+        cached = """location /{coding}/up/ {{
+            {on} {origin} proxy_cache pages; proxy_cache_valid 200 1h; proxy_cache_key $uri;
+            add_header X-Cache $upstream_cache_status;
+        }}"""
+        self.serve_coded([cached], {"slow": slow}, outer=zone)
+        worker = self.nginx.worker()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                read.clear()
+                over.clear()
+                start = len(self.nginx.module_log())
+                accept = {"Accept-Encoding": coding}
+                path = f"/{coding}/up/slow"
+                with connect(self.nginx.port, path, accept, receive_buffer=4096) as sock:
+                    self.read_head(sock)
+                    wait_for(lambda first=start: self.taken(first), "the compressor to run")
+                    self.assertFalse(self.settled())
+                read.set()
+                # The upstream does not end its response before this.
+                wait_for(self.settled, "the compressor and its memory to come back", 30)
+                self.next_response(coding)
+                over.set()
+
+                def hit(path=path, coding=coding):
+                    response = fetch(self.nginx.port, path, {"Accept-Encoding": coding})
+                    whole = unpack(response.body, coding) == NOISE
+                    return whole and response.headers["x-cache"] == "HIT"
+
+                wait_for(hit, "the whole response in the cache", 30)
         self.assertEqual(self.nginx.worker(), worker)
 
     def test_output_fits_exactly(self):
