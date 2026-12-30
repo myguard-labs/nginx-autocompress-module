@@ -157,6 +157,9 @@ stage_test() {
         *) echo "error: TEST_PROFILE must be full or quick" >&2; return 2 ;;
     esac
 
+    # The filter that test_autocompress.py loads, in both profiles.
+    ./ci/tools/build-filter.sh replaced-value
+
     # The request tests first: all but one are short, so the builds start soon.
     local variants variant name jobs compile parts=()
     for name in "${REQUEST_TESTS[@]}"; do
@@ -229,12 +232,14 @@ request_tests() {
 stage_valgrind() {
     ./ci/tools/build-nginx.sh valgrind
     ./ci/tools/build-filter.sh zstd brotli incompatible
+    ./ci/tools/build-filter.sh replaced-value
     NGINX_BIN="$NGINX_DIR-valgrind/objs/${NGINX_BIN##*/}" python3 ci/tools/memcheck.py valgrind
 }
 
 stage_asan() {
     ./ci/tools/build-nginx.sh plain asan
     ./ci/tools/build-filter.sh zstd brotli incompatible
+    ./ci/tools/build-filter.sh replaced-value
     local module="$ROOT/target/asan/$TARGET/release/${MODULE_SO##*/}"
     NGINX_BUILD_DIR="$NGINX_DIR-asan/objs" CARGO_TARGET_DIR="$ROOT/target/asan" \
         CC=clang CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g" \
