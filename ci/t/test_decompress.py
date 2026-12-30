@@ -24,7 +24,7 @@ import harness
 from codings import Brotli, Zstd, function, unpack
 from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
 from test_cdn_check import brotli, zstd
-from test_dictionaries import DCB_MAGIC, DICTIONARY, HAS, MAGIC
+from test_dictionaries import DCB_MAGIC, DICTIONARY, HAS, MAGIC, VARY, vary_of
 from test_memory import PoolFaults
 
 # Text that packs well, and far more than one output buffer of 4 KiB holds.
@@ -700,10 +700,25 @@ def second_part(bodies):
 class Dictionary(Case):
     """A client that has a dictionary, and takes no other coding than dcz or dcb."""
 
-    ROUTES = {"packed": packed, "hurried": hurried}
+    ROUTES = {
+        "packed": packed,
+        "hurried": hurried,
+    }
+    OUTER = "proxy_cache_path cache keys_zone=pages:1m;"
+    MORE = """
+    location ~ ^/kept/ {
+        %(proxy)s
+        proxy_cache pages;
+        proxy_cache_valid 1h;
+        proxy_http_version 1.1;
+        add_header X-Cache $upstream_cache_status;
+        proxy_pass http://127.0.0.1:%(port)d;
+    }
+    """
 
     @classmethod
     def setUpClass(cls):
+        cls.ROUTES = {**cls.ROUTES, "kept": kept}
         root = web_root({"a.dict": DICTIONARY}, cls.addClassCleanup)
         cls.PROXY = f"""
             autocompress on;
@@ -712,6 +727,43 @@ class Dictionary(Case):
             zstd_dcz_assume_secure_transport on;
         """
         super().setUpClass()
+
+    def test_a_cached_page_and_its_304(self):
+        """The cache has the page as it came. Only the dictionary decides here what the client
+        gets of it, so the 200, the answer to HEAD and the 304 all name its headers in Vary."""
+        other = "gzip"
+        for came, coding in itertools.product(PACK, ("dcz", "dcb")):
+            path = f"/kept/{came}/with-{coding}"
+            for number, (accept, available, sent) in enumerate(
+                (
+                    (coding, HAS, coding),
+                    (coding, None, None),
+                    (f"{other}, {coding}", HAS, coding),
+                    (f"{other}, {coding}", None, other),
+                )
+            ):
+                with self.subTest(came=came, accept=accept, available=available):
+                    headers = [("Available-Dictionary", available)] if available else []
+                    page = self.get(path, accept, headers=headers)
+                    self.assertEqual(page.headers["x-cache"], "HIT" if number else "MISS")
+                    self.assertEqual(page.headers.get("content-encoding"), sent)
+                    self.assertEqual(page.headers["etag"], f"W/{ETAG}")
+                    self.assertEqual(vary_of(page), ["Accept-Encoding", VARY])
+                    if sent == coding:
+                        start, unpacker = with_dictionary(coding)
+                        self.assertEqual(page.body[: len(start)], start)
+                        self.assertEqual(unpacker.decompress(page.body[len(start) :]), PAGE)
+                        self.assertTrue(unpacker.eof)
+                    else:
+                        self.assertEqual(unpack(page.body, sent), PAGE)
+                    head = self.get(path, accept, headers=headers, method="HEAD")
+                    match = [*headers, ("If-None-Match", ETAG)]
+                    same = self.get(path, accept, headers=match)
+                    self.assertEqual((same.status, same.wire), (304, b""))
+                    self.assertEqual(head.headers.get("content-encoding"), sent)
+                    for name, answer in (("HEAD", head), ("304", same)):
+                        self.assertEqual(answer.headers["etag"], page.headers["etag"], name)
+                        self.assertEqual(vary_of(answer), vary_of(page), name)
 
     def test_a_client_with_the_plain_coding_too(self):
         """It gets what the upstream sent: a dictionary is no reason to unpack that."""
@@ -918,7 +970,7 @@ class Cached(Case):
     CACHE = "sendfile on; proxy_cache pages; add_header X-Cache $upstream_cache_status;"
     PLACES = ("only", "again", "legacy")
     ROUTES = {
-        **dict.fromkeys((*PLACES, "without", "ruled", "guarded"), kept),
+        **dict.fromkeys((*PLACES, "without", "ruled", "guarded", "skipped"), kept),
         "fixed": kept_fixed,
         "hinted": hinted,
         "packed": packed,
@@ -942,6 +994,15 @@ class Cached(Case):
     location /guarded/ {{
         autocompress on;
         autocompress_bypass $arg_stay;
+        {CACHE}
+        proxy_pass http://127.0.0.1:%(port)d;
+    }}
+    location /skipped/ {{
+        autocompress on;
+        # For the length of the plain body, which nobody knows: not that of the packed one.
+        gzip_min_length 1m;
+        zstd_bypass $http_x_plain;
+        zstd_bypass_vary X-Plain;
         {CACHE}
         proxy_pass http://127.0.0.1:%(port)d;
     }}
@@ -1064,6 +1125,28 @@ class Cached(Case):
             with self.subTest(path=path):
                 self.expect_like_its_200(path, "gzip", f"W/{ETAG}")
                 self.expect_like_its_200(path, "br", ETAG)
+
+    def test_the_304_and_the_header_of_a_bypass(self):
+        """The 200 names it in Vary if the page is unpacked and could be packed again."""
+        both = ["Accept-Encoding", "X-Plain"]
+        for coding, plain in itertools.product(PACK, (None, "1")):
+            path = f"/skipped/{coding}/a"
+            headers = [("X-Plain", plain)] if plain else []
+            for accept, vary, sent in (
+                ("gzip", both, None if plain else "gzip"),
+                (None, both, None),
+                (coding, both[:1], coding),
+            ):
+                with self.subTest(coding=coding, plain=plain, accept=accept):
+                    page = self.get(path, accept, headers=[*headers])
+                    self.assertEqual(page.headers.get("content-encoding"), sent)
+                    self.assertEqual(unpack(page.body, sent), PAGE)
+                    match = [*headers, ("If-None-Match", ETAG)]
+                    same = self.get(path, accept, headers=match)
+                    self.assertEqual((same.status, same.wire), (304, b""))
+                    self.assertEqual(same.headers["etag"], page.headers["etag"])
+                    for name, answer in (("200", page), ("304", same)):
+                        self.assertEqual(vary_of(answer), vary, name)
 
 
 class Files(Case):

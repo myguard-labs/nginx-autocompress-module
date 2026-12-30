@@ -142,7 +142,8 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
 }
 
 /// Gives the 304 that nginx has made of a page what the page would have had: `Vary`, and the
-/// weak `ETag` if the client gets it unpacked. Packed again or not, the page has both then.
+/// weak `ETag` if the client gets it unpacked. Packed again or not, the page has both then. What
+/// else the compressor would have put in `Vary` is up to `filter.rs`, which comes later.
 #[cold]
 unsafe fn like_the_page(r: *mut ngx_http_request_t) {
     // SAFETY: r is live. nginx has already compared the client's conditions.
@@ -153,6 +154,8 @@ unsafe fn like_the_page(r: *mut ngx_http_request_t) {
         });
         if unpacks == Some(true) {
             ngx_http_weak_etag(r);
+            // The compressor's rules for Vary are those for the plain page.
+            not_modified::unpacked(r);
         }
     }
 }

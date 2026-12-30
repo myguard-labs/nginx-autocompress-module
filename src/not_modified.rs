@@ -244,7 +244,7 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
                     NGX_HTTP_NOT_MODIFIED => {
                         match autocompress_cache_turbo_page(
                             r,
-                            &raw mut page.length,
+                            page.length.as_ptr(),
                             &raw mut page.content_type,
                         ) {
                             NGX_OK => page.type_len = page.content_type.len,
@@ -270,10 +270,10 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
 
 struct Page {
     /// The page's own coding, or null.
-    encoding: *mut ngx_table_elt_t,
+    encoding: Cell<*mut ngx_table_elt_t>,
     /// That of `encoding`. nginx makes it 0, so that it does not send the header.
     encoding_hash: ngx_uint_t,
-    length: off_t,
+    length: Cell<off_t>,
     content_type: ngx_str_t,
     type_len: usize,
     bypass_state: *mut c_void,
@@ -288,9 +288,9 @@ impl Page {
             let encoding = (*r).headers_out.content_encoding;
             let encoding_hash = encoding.as_ref().map_or(0, |header| header.hash);
             Self {
-                encoding,
+                encoding: Cell::new(encoding),
                 encoding_hash,
-                length: (*r).headers_out.content_length_n,
+                length: Cell::new((*r).headers_out.content_length_n),
                 content_type: (*r).headers_out.content_type,
                 type_len: (*r).headers_out.content_type_len,
                 bypass_state: ptr::null_mut(),
@@ -302,11 +302,11 @@ impl Page {
     unsafe fn write(&self, r: *mut ngx_http_request_t) {
         // SAFETY: r is live, and so are its headers: they are in the request pool.
         unsafe {
-            (*r).headers_out.content_encoding = self.encoding;
-            if let Some(header) = self.encoding.as_mut() {
+            (*r).headers_out.content_encoding = self.encoding.get();
+            if let Some(header) = self.encoding.get().as_mut() {
                 header.hash = self.encoding_hash;
             }
-            (*r).headers_out.content_length_n = self.length;
+            (*r).headers_out.content_length_n = self.length.get();
             (*r).headers_out.content_type = self.content_type;
             (*r).headers_out.content_type_len = self.type_len;
         }
@@ -350,6 +350,18 @@ pub unsafe fn with_page<T>(r: *mut ngx_http_request_t, test: impl FnOnce() -> T)
         (*out).status = NGX_HTTP_OK as ngx_uint_t;
         page.write(r);
         Some(test())
+    }
+}
+
+/// From here on with_page() shows the page of this 304 without its coding and its length. That
+/// is how the filters after the one that unpacks see the 200.
+pub unsafe fn unpacked(r: *mut ngx_http_request_t) {
+    // SAFETY: r is live. The snapshot, if there is one, lives in header_filter() for this call.
+    unsafe {
+        if let Some(page) = (*place(r)).cast::<Page>().as_ref() {
+            page.encoding.set(ptr::null_mut());
+            page.length.set(-1);
+        }
     }
 }
 

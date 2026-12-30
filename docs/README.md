@@ -131,8 +131,9 @@ headers filter gives the 200. An `add_header` whose value depends on `$status`
 can give the 304 other ones, which do not count. This check uses the current
 memory budget and leaves the encoder cache alone. Where `autocompress_decompress`
 is on, the coding of the page is saved too, and the filter that unpacks does the
-same as the compression filter. Static sidecars keep their own
-strong ETags and range support.
+same as the compression filter. If it would unpack the page, the compression
+filter evaluates a page without a coding and of unknown length, as for the 200.
+Static sidecars keep their own strong ETags and range support.
 
 An upstream 304 carries the metadata supplied by the upstream. Body transforms
 such as SSI and sub_filter can change the length of a 200 or remove its
