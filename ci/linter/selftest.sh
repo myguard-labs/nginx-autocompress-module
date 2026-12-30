@@ -832,6 +832,10 @@ deep_ 1 "downloads coverage-base, which no job uploads" "a base report under ano
     "sed -i '/^    name: Base coverage$/,/^    name: Coverage report$/s/^          name: coverage-base$/          name: coverage-other/' .github/workflows/ci-deep.yml"
 deep_ 1 "job coverage-base of ci-deep.yml can leave out coverage-base" "a download without the condition of the upload" \
     "sed -i '/^    name: Coverage report$/,/^          name: coverage-base$/{/^        if: /d}' .github/workflows/ci-deep.yml"
+deep_ 1 "job coverage-base of ci-deep.yml can leave out coverage-base" "an equal condition that reads the name of the job" \
+    "sed -i \"s/^        if: github.ref_name != .*/        if: github.job == 'coverage'/\" .github/workflows/ci-deep.yml"
+deep_ 0 "ci-deep: CI Deep has" "an upload without a name, which is called artifact" \
+    "sed -i -e '/^    name: Base coverage$/,/^    name: Coverage report$/{/^          name: coverage-base$/d}' -e 's/^          name: coverage-base$/          name: artifact/' .github/workflows/ci-deep.yml"
 deep_ 1 "downloads coverage-serve[r]-mainline, which no job uploads" "a name that is written as a pattern" \
     "sed -i 's/pattern: coverage-server-\*/name: coverage-serve[r]-mainline/' .github/workflows/ci-deep.yml"
 deep_ 1 "job ci of ci-deep.yml does not need coverage-server" "a single need without a list" \

@@ -571,6 +571,10 @@ class Deep(Case):
             {"upload": "github.ref_name != 'x'", "download": "always()"},
             # The same text, but each job has its own matrix.
             {"upload": "matrix.n == 'a'", "download": "matrix.n == 'a'"},
+            # The same text, but each job has its own name. Case does not count.
+            {"upload": "github.job == 'take'", "download": "github.job == 'take'"},
+            {"upload": "GitHub['Job'] == 'take'", "download": "GitHub['Job'] == 'take'"},
+            {"upload": "toJSON(matrix) == 'x'", "download": "toJSON(matrix) == 'x'"},
         ):
             with self.subTest(steps=steps):
                 self.findings(
@@ -599,6 +603,18 @@ class Deep(Case):
                 self.clean(
                     "deep", self.handover(uploads="report[a]", takes=takes), "CI Deep has 1 stages"
                 )
+
+    def test_artifact_uploaded_without_a_name(self):
+        for takes, text in (("name: artifact", None), ("name: part-a", "downloads part-a, which")):
+            with self.subTest(takes=takes):
+                tree = self.handover(takes=takes)
+                deep = tree["ci-deep.yml"]
+                self.assertEqual(deep.count("name: part-${{ matrix.n }}"), 1)
+                tree["ci-deep.yml"] = deep.replace("name: part-${{ matrix.n }}", "path: out")
+                if text:
+                    self.findings("deep", tree, text)
+                else:
+                    self.clean("deep", tree, "CI Deep has 1 stages")
 
     def test_single_need_without_a_list(self):
         self.clean(

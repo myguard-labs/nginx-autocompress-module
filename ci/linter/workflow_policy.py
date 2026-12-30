@@ -447,12 +447,15 @@ def _artifacts(node: dict, action: str):
                 continue
             inputs = step.get("with") or {}
             name, pattern = (_expand(inputs.get(key) or "", leg) for key in ("name", "pattern"))
+            if action == "upload" and not name:
+                name = "artifact"  # what the action calls it
             yield name, pattern, step.get("if")
 
 
 # Values that differ between jobs: a condition that reads one can have the same text in
-# two jobs and still not be the same condition.
-JOB_VALUE_RE = re.compile(r"\b(?:env|job|matrix|needs|runner|steps|strategy)\s*[.\[]")
+# two jobs and still not be the same condition. The word is enough, so that github.job and
+# toJSON(matrix) count too. One inside a string is a finding too many, not one too few.
+JOB_VALUE_RE = re.compile(r"\b(?:env|job|matrix|needs|runner|steps|strategy)\b", re.IGNORECASE)
 
 
 def _same(one, other) -> bool:
