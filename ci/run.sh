@@ -313,6 +313,7 @@ stage_comparison() {
 # decoders: link-time optimisation moves their code too. In a subshell, because of the exports.
 stage_clang() (
     ./ci/tools/build-nginx.sh
+    ./ci/tools/build-filter.sh replaced-value
     export CC=clang CFLAGS=-flto RUSTFLAGS=-Clinker-plugin-lto CARGO_TARGET_DIR="$ROOT/target/clang"
     MODULE_SO="$CARGO_TARGET_DIR/$TARGET/release/${MODULE_SO##*/}"
     build_module "$MODULE_SO" cargo build --locked --release --target "$TARGET"

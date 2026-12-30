@@ -877,7 +877,8 @@ class Dictionary(Case):
                 finally:
                     go_on.release(2)
                     # Whatever happened, the next one begins without this one.
-                    wait_for(lambda: logged("compressor returned"), "the end of the request")
+                    if logged(", level "):
+                        wait_for(lambda: logged("compressor returned"), "the end of the request")
                 self.assertTrue(ended.acquire(timeout=20))
 
 

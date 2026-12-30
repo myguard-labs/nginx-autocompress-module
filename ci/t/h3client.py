@@ -144,7 +144,7 @@ class H3:
         a datagram from the client could make nginx send what it has kept back."""
         deadline = time.monotonic() + patience
         while not self.streams[stream]["done"]:
-            if not self.receive(deadline):
+            if time.monotonic() >= deadline or not self.receive(deadline):
                 raise AssertionError(f"waited too long for the end of stream {stream}")
             self.handle_events(time.monotonic())
 
