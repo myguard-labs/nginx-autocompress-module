@@ -12,8 +12,8 @@
 [![Build and test](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/build-test.yml)
 [![Lint](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/lint.yml)
 [![Fuzzing](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/fuzzing.yml)
-[![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
 [![Compression benchmark](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/compare.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/compare.yml)
+[![Bump versions](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml/badge.svg)](https://github.com/myguard-labs/nginx-autocompress-module/actions/workflows/bump.yml)
 
 - **CI** runs **Build and test** on nginx mainline, **Lint** and **Security
   scanners** for pull requests. The scanners run Semgrep, C analysis tools
@@ -23,11 +23,11 @@
 - **AddressSanitizer** catches memory errors while nginx handles requests.
   **Valgrind** uses Memcheck to find invalid memory access and leaks.
   **CodeQL** analyzes the Rust source for security issues.
+- **Compression benchmark** measures output sizes, speed and CPU cost each month
+  on GitHub's runners. Only the sizes are exact there.
 - **Bump versions** maintains the versions used in CI. The **Scheduled failure
-  notifications** workflow opens or updates an issue when a scheduled CI Deep or
-  Bump versions run fails or is cancelled.
-- **Compression benchmark** measures the comparison matrix every month. It is not
-  a required check.
+  notifications** workflow opens or updates an issue when a scheduled CI Deep,
+  Bump versions or Compression benchmark run fails or is cancelled.
 
 ## Dynamic and adaptive compression
 

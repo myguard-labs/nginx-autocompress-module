@@ -182,9 +182,12 @@ def claims(cells, split, context):
     """For each workload and policy of a split, its figures relative to the baseline: the
     size of the whole request sequence, and the worst CPU time and bytes under load.
     "sure" says that the CPU time of every load of it can be relied on."""
-    found = {}
+    found, unequal = {}, set()
     for cell in cells:
-        if cell["split"] != split or baseline_reason(cell, context["hashes"]):
+        if cell["split"] != split:
+            continue
+        if baseline_reason(cell, context["hashes"]):
+            unequal.add(cell["workload"])
             continue
         fixed = cell["policies"][BASELINE]
         for name, rows in cell["policies"].items():
@@ -204,6 +207,9 @@ def claims(cells, split, context):
             claim["cpu"] = max(claim["cpu"], median(rows, "cpu") / median(fixed, "cpu"))
             claim["loaded"] = max(claim["loaded"], median(rows, "bytes") / median(fixed, "bytes"))
             claim["sure"] = claim["sure"] and sure
+    # A load without the agreed baseline has no figures here, but it is one of the loads.
+    for (workload, _), claim in found.items():
+        claim["sure"] = claim["sure"] and workload not in unequal
     return found
 
 

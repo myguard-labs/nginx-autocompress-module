@@ -73,15 +73,24 @@ def header(cpu, trial, known):
     return "".join(f"{line}\n" for line in lines)
 
 
-def facts():
-    def said(*command):
-        return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+def said(*command):
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
 
+
+def checkout(root):
+    """The commit that is checked out, and whether tracked files differ from it."""
+    git = ("git", "-c", f"safe.directory={root}", "-C", str(root))
+    commit = said(*git, "rev-parse", "HEAD")
+    changed = said(*git, "status", "--porcelain", "--untracked-files=no")
+    return f"{commit}, with local changes" if changed else commit
+
+
+def facts():
     return {
         "date": datetime.datetime.now(datetime.UTC).date().isoformat(),
         "model": cpu_model(Path("/proc/cpuinfo").read_text(encoding="utf-8")),
         "libraries": versions((ROOT / "Cargo.lock").read_text(encoding="utf-8")),
-        "commit": said("git", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), "rev-parse", "HEAD"),
+        "commit": checkout(ROOT),
         "kernel": platform.release(),
         "rustc": said("rustc", "--version"),
     }
@@ -129,8 +138,10 @@ def main():
         [sys.executable, TOOLS / "cost-table.py", "--data", data],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if tables.returncode:
+        raise ValueError(f"no table from {data}: {tables.stderr.strip()}")
     (options.out / "tables.rs").write_text(tables.stdout, encoding="utf-8")
     print(f"wrote {data} and {options.out / 'tables.rs'}" + (" (TRIAL)" if options.trial else ""))
 

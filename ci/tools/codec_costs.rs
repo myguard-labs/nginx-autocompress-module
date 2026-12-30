@@ -6,10 +6,12 @@
 //!
 //!     codec-costs RUNS MILLISECONDS DIR CODING:LEVEL...
 //!
-//! DIR has a directory for each class with its documents. Each body is compressed like the
-//! one that src/filter.rs would: in pieces of 16 KiB, with a window that fits its length,
-//! with a compressor that is used again if it can be. The time is the CPU time of this
-//! thread, the best of RUNS runs of at least MILLISECONDS, each after two bodies to warm up.
+//! DIR has a directory for each class with its documents. As in src/filter.rs,
+//! the window fits the length of the body if that is known, and a compressor is used again if
+//! it can be. The buffers are not those of nginx: the compressor gets a body of known length
+//! whole and one of unknown length in two halves, and it writes into a buffer of 16 KiB, where
+//! the filter has buffers of 4 KiB by default. The time is the CPU time of this thread, the
+//! best of RUNS runs of at least MILLISECONDS, after two bodies to warm up.
 
 #[path = "../../src/codec/mod.rs"]
 #[allow(dead_code, reason = "only the compressors are used")]
@@ -22,6 +24,7 @@ use std::path::PathBuf;
 use codec::{Codec, Encoder, Kind, Op, Wrapper};
 use rustix::time::{ClockId, clock_gettime};
 
+/// The room for the output of one step.
 const PIECE: usize = 16 * 1024;
 const SIZES: [usize; 5] = [1024, 4096, 16384, 65536, 262144];
 /// The body of unknown length, which only zstd is told about differently.
