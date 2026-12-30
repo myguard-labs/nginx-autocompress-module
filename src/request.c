@@ -476,7 +476,7 @@ ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->wr
  * value alone proves nothing: another module can use that of any header for its own.
  */
 ngx_uint_t autocompress_from_upstream(ngx_http_request_t *r, const ngx_table_elt_t *header) {
-    if (r->upstream == NULL || header->value.data == NULL) {
+    if (r->upstream == NULL) {
         return 0;
     }
     const ngx_list_part_t *part = &r->upstream->headers_in.headers.part;

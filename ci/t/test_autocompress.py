@@ -887,7 +887,22 @@ class UpstreamHint(Case):
         self.assertEqual(self.ask("/on/low"), cheapest)
 
     def test_low_latency_sends_what_it_has(self):
-        with connect(self.nginx.port, "/wait/", GZIP, version="1.0") as sock:
+        up = f"proxy_pass http://127.0.0.1:{self.upstream.port}/wait/;"
+        small = "proxy_buffer_size 4k; proxy_buffers 8 4k;"
+        http = f"""
+            autocompress on;
+            gzip_http_version 1.0;
+            location /wait/ {{ autocompress_upstream_hint on; {small} {up} }}
+        """
+        release = Nginx(http, self.root, self.addCleanup)
+        for build, nginx in (("test-directive", self.nginx), ("release", release)):
+            with self.subTest(build):
+                self.seen.clear()
+                self.waited.clear()
+                self.sends_what_it_has(nginx)
+
+    def sends_what_it_has(self, nginx):
+        with connect(nginx.port, "/wait/", GZIP, version="1.0") as sock:
             head = b""
             while b"\r\n\r\n" not in head:
                 part = sock.recv(1)

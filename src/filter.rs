@@ -210,23 +210,6 @@ const REASONS: [&str; Reason::Memory as usize] = [
     "memory",
 ];
 
-/// Every response comes through here, so these are only the tests for a location where the
-/// module is off and leaves all headers alone.
-unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
-    // SAFETY: r is live, see the module comment. Nothing here can panic.
-    unsafe {
-        let hint = if (*loc_conf(r)).reads_hint() {
-            take_hint(r)
-        } else {
-            Hint::None
-        };
-        if !enabled(r) {
-            return next_header(r).unwrap_or(ERROR);
-        }
-        filter_header(r, hint)
-    }
-}
-
 /// Takes the header with a hint out of the response, however often and from wherever it is
 /// there, and returns the hint if it counts. It does for the upstream of this location, which
 /// the directive says is trusted: nginx copies each header line of an upstream, or of its
@@ -266,6 +249,23 @@ unsafe extern "C" fn early_hints_filter(r: *mut ngx_http_request_t) -> ngx_int_t
             take_hint(r);
         }
         NEXT_EARLY.map_or(ERROR, |next| next(r))
+    }
+}
+
+/// Every response comes through here, so these are only the tests for a location where the
+/// module is off and leaves all headers alone.
+unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
+    // SAFETY: r is live, see the module comment. Nothing here can panic.
+    unsafe {
+        let hint = if (*loc_conf(r)).reads_hint() {
+            take_hint(r)
+        } else {
+            Hint::None
+        };
+        if !enabled(r) {
+            return next_header(r).unwrap_or(ERROR);
+        }
+        filter_header(r, hint)
     }
 }
 

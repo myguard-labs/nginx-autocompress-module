@@ -423,6 +423,7 @@ static int check_from_upstream(void) {
         {1, ngx_string("X-Empty"), ngx_null_string, NULL, NULL},
         {1, ngx_string("X-Autocompress-Hint"), ngx_string("low-latency"), NULL, NULL}};
     ngx_table_elt_t copy = second[1], value_of_another = second[1], name_only = second[1];
+    ngx_table_elt_t no_value = second[1];
     u_char written[] = "low-latency";
     ngx_list_part_t *part = &upstream.headers_in.headers.part;
     ngx_list_part_t last = {second, 2, NULL};
@@ -430,6 +431,7 @@ static int check_from_upstream(void) {
 
     value_of_another.value = first[0].value;
     name_only.value.data = written;
+    ngx_str_null(&no_value.value);
     faults += autocompress_from_upstream(&r, &copy) != 0;
     r.upstream = &upstream;
     faults += autocompress_from_upstream(&r, &copy) != 0;
@@ -437,7 +439,9 @@ static int check_from_upstream(void) {
     faults += autocompress_from_upstream(&r, &copy) != 1;
     faults += autocompress_from_upstream(&r, &value_of_another) != 0;
     faults += autocompress_from_upstream(&r, &name_only) != 0;
-    faults += autocompress_from_upstream(&r, &second[0]) != 0;
+    faults += autocompress_from_upstream(&r, &no_value) != 0;
+    /* It is the upstream's without a value too, and then asks for nothing. */
+    faults += autocompress_from_upstream(&r, &second[0]) != 1;
     if (faults) {
         printf("from upstream: %d faults\n", faults);
     }
