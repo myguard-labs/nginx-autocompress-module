@@ -370,7 +370,9 @@ class Deep(Case):
             "build.yml": workflow(
                 "{workflow_call: , workflow_dispatch: }", job(run="ci/run.sh build")
             ),
-            "ci-deep.yml": workflow(SCHEDULE, start("ci") + start("build") + needs),
+            "ci-deep.yml": workflow(
+                SCHEDULE, start("ci") + "    needs: [build]\n" + start("build") + needs
+            ),
         }
         for name, (old, new) in change.items():
             name = {"run": "ci/run.sh", "env": "ci/tools/env.sh"}.get(name, f"{name}.yml")
@@ -411,6 +413,77 @@ class Deep(Case):
                 )
             ),
             "starts gone.yml, which cannot be started",
+            "job ci of ci-deep.yml does not need gone",
+        )
+
+    def handover(self, needs="[build, make]", uploads="part-${{ matrix.n }}", takes=None, gate=""):
+        """CI Deep with a job that uploads an artifact per matrix leg, and one that takes them."""
+        takes = takes or "pattern: part-*"
+        extra = (
+            "  make:\n    runs-on: ubuntu-latest\n    if: always()\n"
+            "    strategy:\n      matrix:\n        n: [a, b]\n"
+            "    steps:\n      - uses: actions/upload-artifact@v1\n"
+            f"        with:\n          name: {uploads}\n"
+            f"  take:\n    runs-on: ubuntu-latest\n    if: always(){gate}\n    needs: {needs}\n"
+            "    steps:\n      - uses: actions/download-artifact@v1\n"
+            f"        with:\n          {takes}\n"
+        )
+        tree = self.tree()
+        deep = tree["ci-deep.yml"].replace("needs: [build]", "needs: [build, make, take]")
+        deep = deep.replace("needs: [ci, build]", "needs: [ci, build, make, take]")
+        tree["ci-deep.yml"] = deep + extra
+        return tree
+
+    def test_artifact_handover(self):
+        self.clean("deep", self.handover(), "CI Deep has 1 stages")
+        self.clean("deep", self.handover(takes="name: part-b"), "CI Deep has 1 stages")
+
+    def test_artifact_taken_without_need(self):
+        self.findings(
+            "deep",
+            self.handover(needs="[build]"),
+            "job take of ci-deep.yml downloads part-* without needing make",
+        )
+
+    def test_artifact_maker_with_another_condition(self):
+        self.findings(
+            "deep",
+            self.handover(gate=" && false"),
+            "job make of ci-deep.yml does not have the condition of job take",
+        )
+
+    def test_artifact_nobody_uploads(self):
+        self.findings(
+            "deep",
+            self.handover(takes="name: part-c"),
+            "job take of ci-deep.yml downloads part-c, which no job uploads",
+        )
+
+    def test_artifact_without_a_name(self):
+        self.findings(
+            "deep",
+            self.handover(takes="path: out"),
+            "job take of ci-deep.yml downloads every artifact: name it",
+        )
+
+    def test_ci_not_last(self):
+        self.findings(
+            "deep",
+            self.tree(ci_deep=("needs: [build]", "needs: []")),
+            "job ci of ci-deep.yml does not need build",
+        )
+
+    def test_coverage_on_every_server(self):
+        tree = self.tree(
+            run=("stage_build", "stage_coverage() {\n    true\n}\nstage_build"),
+            env=("NGINX_RELEASE=1 ;;", "NGINX_RELEASE=1 ;;\n    stable) NGINX_RELEASE=2 ;;"),
+            build=("ci/run.sh build", "ci/run.sh build coverage"),
+        )
+        self.findings(
+            "deep",
+            tree,
+            "stage build is not run on stable in CI Deep",
+            "stage coverage is not run on stable in CI Deep",
         )
 
     def test_stage_not_run(self):
@@ -459,7 +532,8 @@ class Deep(Case):
             self.tree(ci_deep=("  complete:\n    needs: [ci, build]", "  complete-not:")),
             "does not need ci",
             "does not need build",
-            "does not need complete-not",
+            "job complete of ci-deep.yml does not need complete-not",
+            "job ci of ci-deep.yml does not need complete-not",
             "ci-deep.yml has no job complete",
         )
 
@@ -740,14 +814,38 @@ class BuildGate(unittest.TestCase):
     def test_ci_deep_compares_every_mainline_profile(self):
         root = SCRIPT.parents[2]
         flow = yaml.safe_load((root / ".github/workflows/ci-deep.yml").read_text())
+        branch = "github.ref_name != github.event.repository.default_branch"
+        base_steps = flow["jobs"]["coverage-base"]["steps"]
+        self.assertEqual(base_steps[0]["with"]["fetch-depth"], 0)
+        for step in base_steps:
+            self.assertEqual(step["if"], branch)
+            self.assertNotIn("continue-on-error", step)
+        (collect,) = [s for s in base_steps if "coverage" in s.get("run", "") and "name" in s]
+        self.assertEqual(collect["shell"], "bash")
+        self.assertIn('base="$(python3 -B ci/tools/coverage_compare.py base)"', collect["run"])
+        self.assertIn('git worktree add --force --detach "$tree" "$base"', collect["run"])
+        self.assertIn('NGINX=mainline "$tree/ci/run.sh" coverage', collect["run"])
+        self.assertIn('cp -r "$tree/target/coverage/mainline" target/coverage-base', collect["run"])
+
         steps = flow["jobs"]["coverage"]["steps"]
         self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
         (compare,) = [s for s in steps if "coverage_compare.py compare" in s.get("run", "")]
-        self.assertEqual(compare["if"], "github.ref_name != github.event.repository.default_branch")
+        self.assertEqual(compare["if"], branch)
         self.assertEqual(compare["shell"], "bash")
         self.assertNotIn("continue-on-error", compare)
         self.assertNotIn("--suite", compare["run"])
-        self.assertIn("NGINX=mainline", compare["run"])
+        self.assertIn('base="$(python3 -B ci/tools/coverage_compare.py base)"', compare["run"])
+        self.assertIn('--base target/coverage-base --base-sha "$base"', compare["run"])
+        self.assertIn('--head target/coverage/mainline --head-sha "$head"', compare["run"])
+        (taken,) = [
+            s
+            for s in steps
+            if s.get("with", {}).get("name") == "coverage-base"
+            and "download-artifact" in s.get("uses", "")
+        ]
+        self.assertEqual(taken["if"], branch)
+        self.assertEqual(taken["with"]["path"], "target/coverage-base")
+        self.assertLess(steps.index(taken), steps.index(compare))
 
 
 if __name__ == "__main__":

@@ -817,7 +817,19 @@ deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a workflow that is no longe
 deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete without a job" \
     "sed -i 's/coverage, ci]/coverage]/' .github/workflows/ci-deep.yml"
 deep_ 1 "job complete of ci-deep.yml does not need compatibility" "the release gate omits compatibility" \
-    "sed -i '/coverage, ci]/s/build-test, compatibility/build-test/' .github/workflows/ci-deep.yml"
+    "sed -i '/^  complete:$/,\$s/build-test, compatibility/build-test/' .github/workflows/ci-deep.yml"
+deep_ 1 "stage coverage is not run on angie" "a server without coverage" \
+    "sed -i 's/nginx: \[mainline, stable, oldest, angie\]/nginx: [mainline, stable, oldest]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job ci of ci-deep.yml does not need coverage-base" "a run of CI beside a coverage job" \
+    "sed -i 's/coverage-base, coverage]\$/coverage]/' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-base without needing coverage-base" "a comparison before the base report" \
+    "sed -i 's/needs: \[coverage-server, coverage-base\]/needs: [coverage-server]/' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-server-* without needing coverage-server" "a union before the server reports" \
+    "sed -i 's/needs: \[coverage-server, coverage-base\]/needs: [coverage-base]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job coverage-base of ci-deep.yml does not have the condition" "a base that a run of one part leaves out" \
+    "sed -i \"/^    name: Base coverage\$/,/runs-on/s/ || inputs.part == 'coverage'//\" .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-base, which no job uploads" "a base report under another name" \
+    "sed -i '/^    name: Base coverage$/,/^    name: Coverage report$/s/^          name: coverage-base$/          name: coverage-other/' .github/workflows/ci-deep.yml"
 deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
     "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
 
