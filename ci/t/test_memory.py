@@ -578,14 +578,30 @@ class Lifecycle(Server):
             plain += unpacker.decompress(part)
         return response, unpacker, plain
 
+    def read_rest(self, sock):
+        """The client takes all that nginx has for it so far. If the socket stayed full, nginx
+        would not call the module for more."""
+        sock.setblocking(False)
+
+        def empty():
+            rest = self.nginx._at_rest()
+            try:
+                while sock.recv(1 << 20):
+                    rest = False
+                self.fail("the response ended")
+            except BlockingIOError:
+                return rest
+
+        wait_for(empty, "nginx to wait, with an empty socket")
+
     def test_client_leaves_a_response_for_the_cache(self):
         """nginx reads such a response to its end for the cache. The compressor and its memory
         come back when nothing more can go to the client, not only then. Here the module has
         paused when nginx sees that the client has gone."""
-        clock, origin = self.serve_from_origin(br_level=3)
+        clock, origin = self.serve_from_origin()
         worker = self.nginx.worker()
-        first = origin.ROOM - 4096
-        second = 2 * first
+        first = 2 << 20
+        second = first + origin.ROOM - 4096
         for coding in CODED:
             with self.subTest(coding=coding):
                 clock.slow(0)
@@ -593,24 +609,26 @@ class Lifecycle(Server):
                 path = f"/{coding}/up/page"
                 with connect(self.nginx.port, path, {"Accept-Encoding": coding}) as sock:
                     origin.accept()
-                    origin.start(DATA[:first])
-                    response, *_ = self.read_most(sock, coding, first)
-                    self.at_rest()
+                    origin.start(NOISE[:first])
+                    # Brotli can take 1 MiB before it gives the first output.
+                    self.read_head(sock)
+                    self.read_rest(sock)
                     self.assertEqual(self.taken(start), 1)
                     self.assertFalse(self.settled())
                     clock.slow()
                     paused = len(self.nginx.module_log())
                     with self.stopped():
-                        # nginx sees these in this order.
-                        origin.send(DATA[first:second])
-                        response.close()
-                        sock.close()
-                # The upstream does not end its response before this.
-                wait_for(self.settled, "the compressor and its memory to come back", 30)
+                        # nginx sees these in this order. That the client sends no more is the
+                        # end of it for nginx. A socket that is closed at both sides could fail
+                        # at the first output, before the module pauses.
+                        origin.send(NOISE[first:second])
+                        sock.shutdown(socket.SHUT_WR)
+                    # The upstream does not end its response before this.
+                    wait_for(self.settled, "the compressor and its memory to come back", 30)
                 self.assertGreater(self.pauses(paused), 0)
                 self.next_response(coding)
-                origin.end(DATA[second:])
-                self.stored(path, coding, DATA)
+                origin.end(NOISE[second:])
+                self.stored(path, coding, NOISE)
         self.assertEqual(self.nginx.worker(), worker)
 
     def test_upstream_waits_after_a_pause(self):
