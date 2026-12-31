@@ -500,6 +500,23 @@ class Load(Case):
             30,
         )
 
+    def quiet_start_step(self):
+        """Measure the first step on a worker that was not held up by the scheduler."""
+        waited = []
+        for attempt in range(3):
+            if attempt:
+                self.new_worker()
+            stat = Path(f"/proc/{self.nginx.worker()}/schedstat")
+            step = self.step()
+            waited.append(int(stat.read_text(encoding="ascii").split()[1]))
+            # A worker that already spent a whole 250 ms sample interval waiting for
+            # a CPU can legitimately start at a higher step.
+            if waited[-1] < 250_000_000:
+                return step
+        raise self.failureException(
+            f"the worker waited for a CPU at every starting probe: {waited} ns"
+        )
+
     def watch_the_step_back(self, last, stopped):
         """Looks until the first step back, and then on while the module must wait before the
         next one. `last` is the time before a look that showed step 5, and `stopped` a time at
@@ -653,7 +670,7 @@ class Load(Case):
         for attempt in range(3):
             if attempt:
                 self.new_worker()
-            self.assertEqual(self.step(), 0)
+            self.assertEqual(self.quiet_start_step(), 0)
             quiet = self.held()()
             self.assertEqual(quiet["step"], "0")
             early = self.held()
