@@ -587,10 +587,12 @@ static int check_resume(void) {
     connection.data = &request;
     upstream.pipe = &pipe;
     pipe.output_ctx = &request;
-    enum { NO_UPSTREAM, RUNS, FAILS, DONE, FAILED, UNBUFFERED, ENDED, STATES };
+    enum { NO_UPSTREAM, RUNS, FAILS, DONE, FAILED, UNBUFFERED, ENDED, DELAYED, STATES };
     for (int state = 0; state < STATES; state++) {
         ngx_queue_init(&ngx_posted_events);
         event.posted = 0;
+        /* limit_rate has a timer for the event then. */
+        event.delayed = state == DELAYED;
         request.upstream = state == NO_UPSTREAM ? NULL : &upstream;
         upstream.cleanup = state == ENDED ? NULL : &cleanup;
         pipe.output_filter = state == UNBUFFERED ? NULL : pipe_filter;
@@ -599,9 +601,13 @@ static int check_resume(void) {
         filters_answer = state == FAILS ? NGX_ERROR : NGX_AGAIN;
         filter_calls = 0;
         autocompress_resume(&connection);
-        int wrong = filter_calls != (state == RUNS || state == FAILS);
+        int wrong = filter_calls != (state == RUNS || state == FAILS || state == DELAYED);
         wrong += pipe.downstream_error != (state == FAILS || state == FAILED);
-        wrong += ngx_queue_head(&ngx_posted_events) != &event.queue || !event.posted;
+        if (state == DELAYED) {
+            wrong += !ngx_queue_empty(&ngx_posted_events) || event.posted;
+        } else {
+            wrong += ngx_queue_head(&ngx_posted_events) != &event.queue || !event.posted;
+        }
         if (wrong) {
             printf("resume in state %d: %d faults\n", state, wrong);
         }
