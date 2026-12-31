@@ -4,6 +4,7 @@ ci/tools/memcheck.py runs the lifecycle part again, checking all memory.
 """
 
 import contextlib
+import gzip
 import http.client
 import mmap
 import os
@@ -637,24 +638,87 @@ class Lifecycle(Server):
         self.assertEqual(self.nginx.worker(), worker)
 
     def test_upstream_waits_with_all_buffers_in_use(self):
-        """The module pauses more than once with as much as nginx hands out at a time. nginx
-        takes the buffers back after that, and reads what is still in its socket."""
-        clock, origin = self.serve_from_origin(cached=False, buffers="16 8k", busy="64k")
+        """The module pauses with as much as nginx hands out at a time, once or more often: that
+        depends on how much it is. nginx takes the buffers back after the last pause, and reads
+        what is still in its socket."""
+        for busy in range(32, 72, 8):
+            clock, origin = self.serve_from_origin(
+                cached=False, br_level=3, buffers="16 8k", busy=f"{busy}k"
+            )
+            clock.slow()
+            worker = self.nginx.worker()
+            body = DATA[: origin.ROOM - 4096]
+            for coding in CODED:
+                with self.subTest(coding=coding, busy=busy):
+                    start = len(self.nginx.module_log())
+                    accept = {"Accept-Encoding": coding}
+                    with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                        origin.accept()
+                        with self.stopped():
+                            origin.start(body, length=len(body))
+                        # The upstream leaves the connection open, but this is the whole body.
+                        response = harness.Response(harness.read_all(sock))
+                    self.assertTrue(unpack(response.body, coding) == body)
+                    self.assertGreater(self.pauses(start), 1)
+                    wait_for(self.settled, "all memory of the response to come back")
+            self.assertEqual(self.nginx.worker(), worker)
+
+    def test_filters_before_it_go_on_after_a_pause(self):
+        """nginx unpacks the gzip of the upstream first. Its buffers are all with the module when
+        that pauses, and it holds the rest of what the upstream has sent. A response for the
+        cache comes from a file, which does not count as a buffer in use."""
+        clock, origin = self.serve_from_origin("gunzip on;", br_level=3)
         clock.slow()
         worker = self.nginx.worker()
-        body = DATA[: origin.ROOM - 4096]
+        packed = gzip.compress(DATA[: 1 << 19], 1)
+        first = len(packed) - 1000
+        self.assertLess(first, origin.ROOM - 4096)
+        sent = len(decoder("gzip").decompress(packed[:first]))
+        for coding in ("zstd", "br"):
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                path = f"/{coding}/up/page"
+                with connect(self.nginx.port, path, {"Accept-Encoding": coding}) as sock:
+                    origin.accept()
+                    with self.stopped():
+                        origin.start(packed[:first], headers={"Content-Encoding": "gzip"})
+                    response, unpacker, plain = self.read_most(sock, coding, sent)
+                    self.assertGreater(self.pauses(start), 1)
+                    origin.end(packed[first:])
+                    plain += unpacker.decompress(response.read())
+                self.assertTrue(plain == DATA[: 1 << 19])
+                self.assertTrue(unpacker.eof)
+                self.stored(path, coding, plain)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_page_goes_on_while_a_part_waits(self):
+        """The module pauses in the text of a page, and nginx turns to the part after it. The
+        client gets the text while the upstream has not answered yet."""
+        text = DATA[:600_000]
+        pages = {
+            f"{coding}.html": text + f'<!--# include virtual="/{coding}/up/part" -->'.encode()
+            for coding in CODED
+        }
+        root = web_root(pages, self.addCleanup)
+        # nginx reads the whole page at once.
+        page = f"location /{{coding}}/page/ {{{{ {{on}} ssi on; output_buffers 1 1m; alias {root}/; }}}}"
+        clock, origin = self.serve_from_origin(cached=False, br_level=3, locations=[page])
+        clock.slow()
+        worker = self.nginx.worker()
         for coding in CODED:
             with self.subTest(coding=coding):
                 start = len(self.nginx.module_log())
                 accept = {"Accept-Encoding": coding}
-                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                path = f"/{coding}/page/{coding}.html"
+                with connect(self.nginx.port, path, accept) as sock:
                     origin.accept()
-                    with self.stopped():
-                        origin.start(body, length=len(body))
-                    # The upstream leaves the connection open, but this is the whole body.
-                    response = harness.Response(harness.read_all(sock))
-                self.assertTrue(unpack(response.body, coding) == body)
-                self.assertGreater(self.pauses(start), 1)
+                    response, unpacker, plain = self.read_most(sock, coding, len(text))
+                    self.assertGreater(self.pauses(start), 0)
+                    origin.start(b"the part")
+                    origin.end()
+                    plain += unpacker.decompress(response.read())
+                self.assertTrue(plain == text + b"the part")
+                self.assertTrue(unpacker.eof)
                 wait_for(self.settled, "all memory of the response to come back")
         self.assertEqual(self.nginx.worker(), worker)
 

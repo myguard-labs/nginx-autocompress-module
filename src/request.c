@@ -524,60 +524,50 @@ static ngx_event_pipe_t *running_pipe(const ngx_http_request_t *r) {
 }
 
 /*
- * Lets the other connections of the worker go first. The response goes on in the next round
- * of the event loop, with the write event of its connection, which nginx's own write filter
- * uses in the same way. nginx deletes the event when it closes the connection. That event also
- * marks a socket as ready that is full, and the next write finds out: without it, a response
- * to a slow client would keep its compressor until the client has read enough. If limit_rate
- * holds the response back, there is a timer for the event already.
+ * Lets the other connections of the worker go first. The response goes on in the next round of
+ * the event loop, with an event of its own: see on_event() in filter.rs, and
+ * autocompress_resume(). The write event of the connection would not do. nginx's event pipe calls
+ * the filters on such an event only if there is more to pass on, or if they hold enough of its
+ * memory, and what has been in a temporary file, as all of a response for the cache, does not
+ * count. A subrequest that has no response yet does not call them at all. Until the upstream
+ * goes on, the rest would wait with it.
  *
- * nginx's event pipe calls the filters on such an event only if there is more to pass on, or
- * if the filters hold enough of its memory. What has been in a temporary file, as all of a
- * response for the cache, does not count. If the upstream waits, the rest would wait with it.
- * So while there is a pipe the response goes on with an event of its own: see
- * autocompress_resume(). "gzip_no_buffer" says that nothing must wait.
- *
- * Returns the event that the response goes on with, or NULL if it must go on now.
+ * "gzip_no_buffer" says that nothing must wait. Returns whether the response pauses.
  */
-ngx_event_t *autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer, ngx_event_t *own) {
+ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer, ngx_event_t *own) {
     ngx_connection_t *c = r->connection;
     ngx_http_request_t *active = c->data;
     ngx_event_pipe_t *p = active->upstream ? active->upstream->pipe : NULL;
-    ngx_event_t *next = c->write;
     if (no_buffer && p && !p->downstream_done) {
-        return NULL;
+        return 0;
     }
-    if (running_pipe(active)) {
-        next = own;
-        ngx_post_event(own, &ngx_posted_next_events);
-    }
-    if (!c->write->delayed) {
-        ngx_post_event(c->write, &ngx_posted_next_events);
-    }
+    ngx_post_event(own, &ngx_posted_next_events);
     /* A flush before the rest has cleared it. */
     c->buffered |= NGX_HTTP_GZIP_BUFFERED;
-    return next;
+    return 1;
 }
 
 /* Whether that event is still to come. */
 ngx_uint_t autocompress_posted(const ngx_event_t *ev) { return ev->posted; }
 
 /*
- * Calls the filters for the rest of a response that paused, as its pipe does when they hold
- * enough. After an error the filters fail again, and so the pipe learns of it with the next part
- * of the response; what it saves for the cache does not go through them.
+ * nginx goes on with a response after a pause, now that the compressor has done so.
+ *
+ * The filters before it can have waited for the buffers that it has given back: they are called
+ * as the pipe does it. After an error they fail again. The pipe has to know, or a response that
+ * is not for the cache would wait for its upstream with nobody to send it to.
+ *
+ * Then the write event of the connection does its work. All buffers of the pipe can have been in
+ * use, and it has stopped reading then: it takes back those that are free now, and reads on. If
+ * all of the response is in its socket already, no other event would come. Without a pipe, nginx
+ * sends what it still has. This can free the request.
  */
 void autocompress_resume(ngx_connection_t *c) {
-    ngx_http_request_t *r = c->data;
-    ngx_event_pipe_t *p = running_pipe(r);
-    if (p) {
-        (void)p->output_filter(p->output_ctx, NULL);
-        /* A filter such as SSI can have started another request. */
-        ngx_http_run_posted_requests(c);
-    } else {
-        /* The upstream has ended since, and nginx sends the rest itself. */
-        ngx_post_event(c->write, &ngx_posted_events);
+    ngx_event_pipe_t *p = running_pipe(c->data);
+    if (p && p->output_filter(p->output_ctx, NULL) == NGX_ERROR) {
+        p->downstream_error = 1;
     }
+    c->write->handler(c->write);
 }
 
 #if (NGX_HTTP_V2)
