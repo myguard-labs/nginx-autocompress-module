@@ -16,7 +16,7 @@ from unittest import mock
 
 import harness
 from codings import CODING, TUNED, Buffer, decoder, function, unpack
-from harness import Flushes, Nginx, Upstream, wait_for, web_root
+from harness import Flushes, Nginx, Upstream, fetch, wait_for, web_root
 from test_cdn_check import brotli, zstd
 from test_memory import PoolFaults
 
@@ -552,6 +552,220 @@ class Http2(unittest.TestCase):
             )
 
         self.reset_beside_an_idle_stream("/late/nonsense", failed)
+
+
+def unsent(port, peer):
+    """How much the kernel still holds of what was sent from this port of the loopback."""
+    ends = [f"0100007F:{port:04X}", f"0100007F:{peer:04X}"]
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        fields = line.split()
+        if fields[1:3] == ends:
+            return int(fields[4].partition(":")[0], 16)
+    return 0
+
+
+class Silent:
+    """A route that sends this much of PLAIN and then nothing, on an open connection, until the
+    test says so. A path that it has served already, it answers as a later request."""
+
+    def __init__(self):
+        self.responses = {}
+
+    def open(self, key, size):
+        """What tells that the noise is out, and what ends the response."""
+        sent, end = threading.Event(), threading.Event()
+        self.responses[key] = (size, sent, end)
+        return sent, end
+
+    def __call__(self, request):
+        response = self.responses.pop(request.argument, None)
+        if response is None:
+            # Not for a cache: what is stored can only be the first response.
+            request.reply(b"asked again", {"Cache-Control": "no-store"})
+            return
+        size, sent, end = response
+        request.start_chunked()
+        request.chunk(PLAIN[:size])
+        sent.set()
+        if not end.wait(PATIENCE):
+            # The tests look at this: memory that comes back from here on proves nothing.
+            end.set()
+        request.chunk(b"")
+        request.close_connection = True
+
+
+class LostClient(unittest.TestCase):
+    """The client wants no more of a response while its upstream says nothing. nginx then
+    calls no body filter, and the compressor and its memory must come back all the same."""
+
+    def serve(self, listen=""):
+        self.silent = Silent()
+        upstream = Upstream({"silent": self.silent}, self.addCleanup)
+        root = web_root({"small.html": b"small page " * 100}, self.addCleanup)
+        self.log = root / "ended.log"
+        origin = f"proxy_pass http://127.0.0.1:{upstream.port}/;"
+        self.server = Nginx(
+            f"""
+            http2 on;
+            {TUNED}
+            gzip_min_length 0;
+            send_timeout 10m;
+            proxy_read_timeout {2 * PATIENCE}s;
+            access_log {self.log} ended;
+            location /kept/ {{
+                {origin}
+                proxy_cache lost;
+                proxy_cache_valid 200 1h;
+                proxy_cache_key $uri;
+                add_header X-Cache $upstream_cache_status;
+            }}
+            location /passed/ {{ {origin} }}
+            """,
+            root,
+            self.addCleanup,
+            listen=listen,
+            outer=f"""
+            log_format ended "$uri";
+            proxy_cache_path {root}/lost keys_zone=lost:1m;
+            """,
+        )
+        # Its cleanup runs before that of the server: no upstream outlasts its test.
+        self.addCleanup(lambda: [end.set() for end in self.ends])
+        self.ends = []
+
+    def open(self, key, size):
+        sent, end = self.silent.open(key, size)
+        self.ends.append(end)
+        return sent, end
+
+    def taken(self, start):
+        log = self.server.module_log(start)
+        return sum(line.startswith(("compressor created", "compressor reused")) for line in log)
+
+    def settled(self, start):
+        """Whether every compressor since then is back and no response counts for memory."""
+        log = self.server.module_log(start)
+        counts = [line for line in log if line.startswith("other responses take")]
+        returned = sum(line.startswith("compressor returned") for line in log)
+        return (
+            self.taken(start) == returned == len(counts) > 0
+            and counts[-1] == "other responses take 0 bytes"
+        )
+
+    def whole_response(self, client, start):
+        stream = client.request("/small.html")
+        client.finish(stream)
+        self.assertTrue(client.body(stream) == b"small page " * 100)
+        wait_for(lambda: self.settled(start), "all memory to come back", SOON)
+
+    def request_ends(self, end, path):
+        """The upstream ends its response, and with it nginx ends the request."""
+        end.set()
+        wait_for(
+            lambda: self.log.exists() and path in self.log.read_text().split(),
+            "the end of the request",
+            SOON,
+        )
+
+    def stored(self, path, size):
+        """The cache has all of it, not what the lost client got."""
+
+        def hit():
+            response = fetch(self.server.port, path, {"Accept-Encoding": CODING})
+            if response.headers.get("x-cache") != "HIT":
+                return False
+            self.assertTrue(unpack(response.body) == PLAIN[:size])
+            return True
+
+        wait_for(hit, "the whole response in the cache", SOON)
+
+    def test_reset_of_a_cached_response_while_the_upstream_is_silent(self):
+        self.serve()
+        worker = self.server.worker()
+        sent, end = self.open("reset", 1 << 16)
+        start = len(self.server.module_log())
+        client = H2(self.server.port, window=100)
+        self.addCleanup(client.close)
+        stream = client.request("/kept/silent/reset")
+        self.assertTrue(sent.wait(PATIENCE))
+        wait_for(lambda: self.taken(start), "the compressor to run", PATIENCE)
+        self.assertFalse(self.settled(start))
+        client.reset(stream)
+        wait_for(lambda: self.settled(start), "the compressor and its memory", SOON)
+        # The upstream has not ended: nothing else can have given it back.
+        self.assertFalse(end.is_set())
+        self.whole_response(client, start)
+        self.request_ends(end, "/kept/silent/reset")
+        self.whole_response(client, start)
+        self.stored("/kept/silent/reset", 1 << 16)
+        self.assertEqual(self.server.worker(), worker)
+
+    def test_connection_closed_while_the_window_is_full(self):
+        """The stream waits for its window, and nothing of it is in the queue of the
+        connection: nginx only marks the response when the client goes, and calls no
+        filter."""
+        self.serve()
+        worker = self.server.worker()
+        sent, end = self.open("full", 1 << 16)
+        start = len(self.server.module_log())
+        client = H2(self.server.port, window=100)
+        self.addCleanup(client.close)
+        client.request("/kept/silent/full")
+        self.assertTrue(sent.wait(PATIENCE))
+        wait_for(lambda: self.taken(start), "the compressor to run", PATIENCE)
+        wait_for(self.server._at_rest, "nginx to wait", PATIENCE)
+        self.assertFalse(self.settled(start))
+        client.close()
+        wait_for(lambda: self.settled(start), "the compressor and its memory", SOON)
+        self.assertFalse(end.is_set())
+        self.request_ends(end, "/kept/silent/full")
+        after = H2(self.server.port)
+        self.addCleanup(after.close)
+        self.whole_response(after, start)
+        self.stored("/kept/silent/full", 1 << 16)
+        self.assertEqual(self.server.worker(), worker)
+
+    def test_connection_closed_while_frames_are_queued(self):
+        """Here nginx does call the body filter after the client has gone, for the frames
+        it still holds. That call fails, and the compressor and its memory must come back
+        with it: this holds without the watch on a paused response too."""
+        # Little fits in the socket, and the client reads nothing.
+        self.serve(listen="sndbuf=16k")
+        worker = self.server.worker()
+        for location in ("kept", "passed"):
+            with self.subTest(location=location):
+                self.close_with_queued_frames(location)
+                self.assertEqual(self.server.worker(), worker)
+
+    def close_with_queued_frames(self, location):
+        path = f"/{location}/silent/{location}"
+        sent, end = self.open(location, 1 << 21)
+        start = len(self.server.module_log())
+        client = H2(self.server.port, window=1 << 30)
+        self.addCleanup(client.close)
+        client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        client.send(WINDOW_UPDATE, 0, 0, struct.pack("!I", 1 << 30))
+        client.request(path)
+        self.assertTrue(sent.wait(PATIENCE))
+        wait_for(lambda: self.taken(start), "the compressor to run", PATIENCE)
+
+        # The client allows everything: only the full socket holds the frames back.
+        peer = client.sock.getsockname()[1]
+        wait_for(
+            lambda: unsent(self.server.port, peer) and self.server._at_rest(),
+            "queued frames",
+            PATIENCE,
+        )
+        self.assertFalse(self.settled(start))
+        client.close()
+        wait_for(lambda: self.settled(start), "the compressor and its memory", SOON)
+        self.assertFalse(end.is_set())
+        self.request_ends(end, path)
+        after = H2(self.server.port)
+        self.addCleanup(after.close)
+        self.whole_response(after, start)
+        if location == "kept":
+            self.stored(path, 1 << 21)
 
 
 class PoolMemory(unittest.TestCase):

@@ -134,6 +134,17 @@ Changes with nginx-autocompress-module
        and "autocompress on" then work on the plain body. It is off by
        default, and its decoders count for "autocompress_memory".
 
+    *) Bugfix: when the client of a compressed or unpacked response had gone
+       while nginx read on for "proxy_cache" or "proxy_store", the memory of
+       the compressor or decompressor could stay taken until the upstream had
+       ended. It is now given back within about a second, and the stored copy
+       stays complete. The README names the cases where nginx does not learn
+       that the client has left.
+
+    *) Bugfix: a response that nginx read into its cache could stop after
+       this module had paused it, and the client, still there, then got no
+       more until the upstream sent more or ended.
+
     *) Feature: the variables $autocompress_coding, $autocompress_level,
        $autocompress_ratio, $autocompress_bytes_in, $autocompress_bytes_out,
        $autocompress_reason and $autocompress_accept.

@@ -50,6 +50,15 @@ class CoverageInputs(unittest.TestCase):
             with self.subTest(path=name):
                 self.assertEqual(hashes[name], coverage.digest(ROOT / name))
 
+    def test_snapshot_hashes_the_c_sources_of_the_suites(self):
+        sources = sorted((ROOT / "ci/t").glob("*.c"))
+        self.assertTrue(sources)
+        hashes = coverage.build_input_hashes()
+        for path in sources:
+            name = path.relative_to(ROOT).as_posix()
+            with self.subTest(path=name):
+                self.assertEqual(hashes.get(name), coverage.digest(path))
+
     def test_snapshot_hashes_the_workspace_rustc_wrapper(self):
         wrapper = "ci/tools/coverage-rustc.sh"
         self.assertEqual(
