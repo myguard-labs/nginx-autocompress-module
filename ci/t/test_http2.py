@@ -554,6 +554,16 @@ class Http2(unittest.TestCase):
         self.reset_beside_an_idle_stream("/late/nonsense", failed)
 
 
+def unsent(port, peer):
+    """How much the kernel still holds of what was sent from this port of the loopback."""
+    ends = [f"0100007F:{port:04X}", f"0100007F:{peer:04X}"]
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        fields = line.split()
+        if fields[1:3] == ends:
+            return int(fields[4].partition(":")[0], 16)
+    return 0
+
+
 class Silent:
     """A route that sends this much of PLAIN and then nothing, on an open connection, until the
     test says so. A path that it has served already, it answers as a later request."""
@@ -687,6 +697,70 @@ class LostClient(unittest.TestCase):
         self.whole_response(client, start)
         self.stored("/kept/silent/reset", 1 << 16)
         self.assertEqual(self.server.worker(), worker)
+
+    def test_connection_closed_while_the_window_is_full(self):
+        """The stream waits for its window, and nothing of it is in the queue of the
+        connection: nginx only marks the response when the client goes, and calls no
+        filter."""
+        self.serve()
+        worker = self.server.worker()
+        sent, end = self.open("full", 1 << 16)
+        start = len(self.server.module_log())
+        client = H2(self.server.port, window=100)
+        self.addCleanup(client.close)
+        client.request("/kept/silent/full")
+        self.assertTrue(sent.wait(PATIENCE))
+        wait_for(lambda: self.taken(start), "the compressor to run", PATIENCE)
+        wait_for(self.server._at_rest, "nginx to wait", PATIENCE)
+        self.assertFalse(self.settled(start))
+        client.close()
+        wait_for(lambda: self.settled(start), "the compressor and its memory", SOON)
+        self.assertFalse(end.is_set())
+        self.request_ends(end, "/kept/silent/full")
+        after = H2(self.server.port)
+        self.addCleanup(after.close)
+        self.whole_response(after, start)
+        self.stored("/kept/silent/full", 1 << 16)
+        self.assertEqual(self.server.worker(), worker)
+
+    def test_connection_closed_while_frames_are_queued(self):
+        # Little fits in the socket, and the client reads nothing.
+        self.serve(listen="sndbuf=16k")
+        worker = self.server.worker()
+        for location in ("kept", "passed"):
+            with self.subTest(location=location):
+                self.close_with_queued_frames(location)
+                self.assertEqual(self.server.worker(), worker)
+
+    def close_with_queued_frames(self, location):
+        path = f"/{location}/silent/{location}"
+        sent, end = self.open(location, 1 << 21)
+        start = len(self.server.module_log())
+        client = H2(self.server.port, window=1 << 30)
+        self.addCleanup(client.close)
+        client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        client.send(WINDOW_UPDATE, 0, 0, struct.pack("!I", 1 << 30))
+        client.request(path)
+        self.assertTrue(sent.wait(PATIENCE))
+        wait_for(lambda: self.taken(start), "the compressor to run", PATIENCE)
+
+        # The client allows everything: only the full socket holds the frames back.
+        peer = client.sock.getsockname()[1]
+        wait_for(
+            lambda: unsent(self.server.port, peer) and self.server._at_rest(),
+            "queued frames",
+            PATIENCE,
+        )
+        self.assertFalse(self.settled(start))
+        client.close()
+        wait_for(lambda: self.settled(start), "the compressor and its memory", SOON)
+        self.assertFalse(end.is_set())
+        self.request_ends(end, path)
+        after = H2(self.server.port)
+        self.addCleanup(after.close)
+        self.whole_response(after, start)
+        if location == "kept":
+            self.stored(path, 1 << 21)
 
 
 class PoolMemory(unittest.TestCase):
