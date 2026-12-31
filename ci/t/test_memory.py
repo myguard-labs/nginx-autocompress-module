@@ -1010,5 +1010,59 @@ class LostStored(Abandoned):
                 self.assert_stored(store, coding)
 
 
+class LostSubrequest(Abandoned):
+    """An included part that is for the cache. The compressor belongs to the page, which has
+    no upstream of its own."""
+
+    BEFORE, AFTER = b"before ", b" after"
+
+    def serve_page(self):
+        include = '<!--# include virtual="/{coding}/up/page" -->'
+        page = f"""location = /{{coding}}/page {{{{
+            {{on}} ssi on; default_type text/html;
+            return 200 '{self.BEFORE.decode()}{include}{self.AFTER.decode()}';
+        }}}}"""
+        _, origin = self.serve_from_origin(locations=[page], br_level=3)
+        return origin
+
+    def assert_cached(self, coding):
+        self.at_rest()
+        response = fetch(self.nginx.port, f"/{coding}/up/page", {"Accept-Encoding": coding})
+        self.assertEqual(response.headers["x-cache"], "HIT")
+        self.assertTrue(unpack(response.body, coding) == DATA)
+        wait_for(self.free, "nothing to be left in use")
+
+    def test_client_leaves(self):
+        origin = self.serve_page()
+        worker = self.nginx.worker()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    response, *_ = self.read_most(sock, coding, len(self.BEFORE) + self.FIRST)
+                    self.at_rest()
+                    self.assertEqual(self.taken(start), 1)
+                    self.assertFalse(self.free())
+                    response.close()
+                wait_for(self.free, "the compressor and its memory to come back", 30)
+                origin.end(DATA[self.FIRST :])
+                self.assert_cached(coding)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_stays(self):
+        origin = self.serve_page()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    self.rest_arrives(origin, sock, coding, self.FIRST, self.BEFORE, self.AFTER)
+                self.assert_cached(coding)
+
+
 if __name__ == "__main__":
     unittest.main()
