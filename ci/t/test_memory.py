@@ -281,6 +281,11 @@ class Server(unittest.TestCase):
         log = self.nginx.module_log(start)
         return sum(m.startswith(("compressor created", "compressor reused")) for m in log)
 
+    def returned(self):
+        """How often a response that had a compressor has given back all."""
+        log = self.nginx.module_log()
+        return sum(m.startswith("other responses take") for m in log)
+
     def settled(self):
         """Whether every compressor is back and no response counts for memory any more. The
         line about that memory is the last one that a response writes."""
@@ -327,11 +332,17 @@ class Lifecycle(Server):
             head += part
         return head
 
-    def next_response(self, coding):
-        """The worker goes on: a whole response, after which nothing is left in use."""
+    def next_page(self, coding):
+        """A whole response, and its end."""
+        returned = self.returned()
         response = fetch(self.nginx.port, f"/{coding}/page.html", {"Accept-Encoding": coding})
         self.assertEqual(response.headers["content-encoding"], coding)
         self.assertTrue(unpack(response.body, coding) == DATA[: SIZES[2]])
+        wait_for(lambda: self.returned() > returned, "the compressor to come back", 60)
+
+    def next_response(self, coding):
+        """The worker goes on: a whole response, after which nothing is left in use."""
+        self.next_page(coding)
         wait_for(self.settled, "all memory of the responses to come back", 60)
 
     def cut_short(self, response, coding):
@@ -629,6 +640,115 @@ class Lifecycle(Server):
                 self.next_response(coding)
                 origin.end(NOISE[second:])
                 self.stored(path, coding, NOISE)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_upstream_waits_after_the_client_left(self):
+        """The compressor has done all that it can when the client leaves, and the upstream says
+        nothing more. No filter is called then."""
+        _, origin = self.serve_from_origin()
+        worker = self.nginx.worker()
+        first = 100 << 10
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                path = f"/{coding}/up/page"
+                with connect(self.nginx.port, path, {"Accept-Encoding": coding}):
+                    origin.accept()
+                    origin.start(DATA[:first])
+                    wait_for(lambda first=start: self.taken(first), "the compressor to run")
+                    self.at_rest()
+                    self.assertFalse(self.settled())
+                # The upstream does not end its response before this.
+                wait_for(self.settled, "the compressor and its memory to come back", 30)
+                self.next_response(coding)
+                origin.end(DATA[first:])
+                self.stored(path, coding, DATA)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_leaves_before_the_body(self):
+        """A response counts for memory as soon as it has a header. If the client leaves while the
+        upstream has not sent any of the body, no filter is called for it. The upstream can be
+        that of a part of a page, and that page the one that is compressed."""
+        pages = {
+            f"{coding}.html": f'<!--# include virtual="/{coding}/up/part" -->'.encode()
+            for coding in CODED
+        }
+        root = web_root(pages, self.addCleanup)
+        page = f"location /{{coding}}/page/ {{{{ {{on}} ssi on; alias {root}/; }}}}"
+        # With "gzip on;" alone a response does not count for memory.
+        counting = CODED["zstd"].replace("zstd", "gzip")
+        with mock.patch.dict(CODED, gzip=counting):
+            _, origin = self.serve_from_origin(locations=[page])
+        worker = self.nginx.worker()
+
+        def counted(coding):
+            """What responses count for, which only one with a compressor writes at its end."""
+            self.next_page(coding)
+            log = self.nginx.module_log()
+            return [m for m in log if m.startswith("other responses take")][-1]
+
+        nothing = "other responses take 0 bytes"
+        for coding in CODED:
+            for path, upstream in ((f"page/{coding}.html", "part"), ("up/page", "page")):
+                with self.subTest(coding=coding, path=path):
+                    accept = {"Accept-Encoding": coding}
+                    with connect(self.nginx.port, f"/{coding}/{path}", accept):
+                        origin.accept()
+                        origin.start()
+                        self.at_rest()
+                        self.assertNotEqual(counted(coding), nothing)
+                    wait_for(
+                        lambda name=coding: counted(name) == nothing, "the memory to come back", 30
+                    )
+                    origin.end(DATA)
+                    self.stored(f"/{coding}/up/{upstream}", coding, DATA)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_upstream_goes_on_after_the_client_left(self):
+        """Nothing is compressed any more for a client of which nginx knows that it has gone. The
+        first output would fail, but Brotli can take much before it gives any."""
+        _, origin = self.serve_from_origin()
+        worker = self.nginx.worker()
+        first, second = 100 << 10, 356 << 10
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                path = f"/{coding}/up/page"
+                with connect(self.nginx.port, path, {"Accept-Encoding": coding}) as sock:
+                    origin.accept()
+                    origin.start(NOISE[:first])
+                    wait_for(lambda first=start: self.taken(first), "the compressor to run")
+                    self.at_rest()
+                    with self.stopped():
+                        # nginx sees these in this order.
+                        sock.close()
+                        origin.send(NOISE[first:second])
+                # In the call for these bytes, not up to a second later.
+                self.at_rest()
+                self.assertTrue(self.settled())
+                origin.end(NOISE[second : 1 << 20])
+                self.stored(path, coding, NOISE[: 1 << 20])
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_stops_reading(self):
+        """nginx gives up a client that takes nothing for send_timeout, and only marks the
+        connection: it still reads the response for its cache."""
+        _, origin = self.serve_from_origin("send_timeout 1s;", listen="sndbuf=4k", br_level=3)
+        worker = self.nginx.worker()
+        first = origin.ROOM - 4096
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start, log = len(self.nginx.module_log()), len(self.nginx.log_text())
+                path = f"/{coding}/up/page"
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, path, accept, receive_buffer=4096):
+                    origin.accept()
+                    origin.start(DATA[:first])
+                    wait_for(lambda first=start: self.taken(first), "the compressor to run")
+                    wait_for(self.settled, "the compressor and its memory to come back", 30)
+                self.assertIn("client timed out", self.nginx.log_text()[log:])
+                origin.end(DATA[first:])
+                self.stored(path, coding, DATA)
         self.assertEqual(self.nginx.worker(), worker)
 
     def test_upstream_waits_after_a_pause(self):

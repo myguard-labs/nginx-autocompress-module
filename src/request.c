@@ -507,9 +507,6 @@ ngx_uint_t autocompress_client_gone(const ngx_connection_t *c) {
     return c->error || c->timedout || c->write->error;
 }
 
-/* Whether the response came from an upstream, so that its parts can be far apart. */
-ngx_uint_t autocompress_has_upstream(const ngx_http_request_t *r) { return r->upstream != NULL; }
-
 /* The pipe that reads the response of a buffered upstream, until it has passed on all of it. */
 static ngx_event_pipe_t *running_pipe(const ngx_http_request_t *r) {
     ngx_http_upstream_t *u = r->upstream;

@@ -22,11 +22,11 @@ unsafe extern "C" {
     fn autocompress_watch(event: *mut ngx_event_t);
     fn autocompress_unwatch(event: *mut ngx_event_t);
     fn autocompress_client_gone(c: *const ngx_connection_t) -> ngx_uint_t;
-    fn autocompress_has_upstream(r: *const ngx_http_request_t) -> ngx_uint_t;
 }
 
-/// Writes the event, and starts its timer if the response has an upstream: nginx may not call
-/// the body filters before the client leaves.
+/// Writes the event, and starts its timer: nginx may not call the body filters before the client
+/// leaves. That is not only so for a response from an upstream. The first part of a page can come
+/// from one, and it is the page that is compressed.
 ///
 /// # Safety
 /// `r` is live. `event` is a place in its pool, and `stop()` runs before that pool goes.
@@ -38,9 +38,7 @@ pub(crate) unsafe fn start(
     // SAFETY: see above. nginx frees the connection after the request.
     unsafe {
         autocompress_event(event, (*r).connection, handler);
-        if autocompress_has_upstream(r) != 0 {
-            autocompress_watch(event);
-        }
+        autocompress_watch(event);
     }
 }
 
