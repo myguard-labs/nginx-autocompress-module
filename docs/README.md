@@ -259,10 +259,12 @@ the default offer and rejects positive names for them in `autocompress_codings`.
 that encoder through the module in legacy mode. The static content handler serves precompressed bytes and
 needs no encoder for those files.
 
-There is one encoder accounting budget per worker. `autocompress_memory` is set in `http`, defaults to
-64 MiB, and accepts a minimum of 1 MiB. It covers reservations and encoder memory rather than everything the
-worker allocates. The reservation starts as a size estimate. Once the encoder has run, the accounting reflects
-its allocation or, for Brotli, its memory bound. Output and request buffers have separate controls.
+Encoders and decoders share one accounting budget per worker.
+`autocompress_memory` is set in `http`, defaults to 64 MiB, and accepts a
+minimum of 1 MiB. It covers reservations and encoder and decoder memory rather
+than everything the worker allocates. An encoder reservation starts as a size
+estimate. Once the encoder has run, the accounting reflects its allocation or,
+for Brotli, its memory bound. Output and request buffers have separate controls.
 
 - **Automatic mode.** If the initial plan would take more than three quarters of the budget, the filter checks
   step-5 options of equally preferred codings and takes one only if it is lighter. It sends a plain response if
