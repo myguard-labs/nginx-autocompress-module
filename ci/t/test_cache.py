@@ -23,6 +23,8 @@ from harness import (
 )
 
 MAX_IDLE = 16
+# How many responses return a compressor before the worker looks for one that it does not need.
+FREE_EVERY = 1024
 # What a compressor takes with a window of 32 KiB, and of 1 KiB.
 LARGE, SMALLER = 344 << 10, 220 << 10
 CLIENTS = MAX_IDLE + 2
@@ -326,6 +328,99 @@ class Cache(unittest.TestCase):
         resource.prlimit(worker, resource.RLIMIT_AS, before)
         self.page()
         self.assertEqual(self.nginx.worker(), worker)
+
+
+class Unneeded(unittest.TestCase):
+    """After every FREE_EVERY responses that returned a compressor, the worker frees the one
+    idle longest, if none of them needed it."""
+
+    # What only the build with autocompress_test takes.
+    DIRECTIVE = ""
+
+    def setUp(self):
+        root = web_root({"page.html": PAGE}, self.addCleanup)
+        self.nginx = Nginx(
+            f"""
+            gzip on;
+            location /level2/ {{ alias {root}/; gzip_comp_level 2; }}
+            location /level3/ {{ alias {root}/; gzip_comp_level 3; }}
+            location /window1k/ {{ alias {root}/; gzip_window 1k; }}
+            {self.DIRECTIVE}
+            """,
+            root,
+            self.addCleanup,
+        )
+        self.seen = 0
+        self.unpacked = set()
+        self.returned = 0
+
+    def pages(self, level, count=1):
+        """Gets the page that many times, one response after the other. Returns what the
+        module said about compressors and their memory."""
+        for _ in range(count):
+            body = fetch(self.nginx.port, f"/{level}/page.html", GZIP).body
+            # The same bytes unpack to the same.
+            if body not in self.unpacked:
+                self.assertTrue(gunzip(body) == PAGE)
+                self.unpacked.add(body)
+        self.returned += count
+
+        def lines():
+            log = self.nginx.module_log(self.seen)
+            wanted = ("compressor ", "idle compressors take ")
+            return [m for m in log if m.startswith(wanted)], len(log)
+
+        # A client can have its response before the worker has logged the end of it.
+        wait_for(
+            lambda: sum(m.startswith("compressor returned") for m in lines()[0]) == count,
+            "every compressor to come back",
+        )
+        found, length = lines()
+        self.seen += length
+        return found
+
+    def kept(self, level, count, idle, memory):
+        """Gets the page `count` times with a compressor that is idle already, and none goes."""
+        self.assertEqual(
+            Counter(self.pages(level, count)),
+            {
+                f"compressor reused, level {level.removeprefix('level')}": count,
+                f"compressor returned, {idle} idle": count,
+                f"idle compressors take {memory} bytes": count,
+            },
+        )
+
+    def one(self, level, how, idle, memory):
+        number = 2 if level == "window1k" else level.removeprefix("level")
+        self.assertEqual(
+            self.pages(level),
+            [
+                f"compressor {how}, level {number}",
+                f"compressor returned, {idle} idle",
+                f"idle compressors take {memory} bytes",
+            ],
+        )
+
+    def test_the_compressor_idle_longest_goes_when_no_response_needed_it(self):
+        self.one("window1k", "created", 1, SMALLER)  # response 1
+        self.one("level2", "created", 2, SMALLER + LARGE)
+        # Response 1024 is the first that looks: the small one is 1023 responses old.
+        self.kept("level2", FREE_EVERY - 2, 2, SMALLER + LARGE)
+        self.kept("level2", FREE_EVERY - 1, 2, SMALLER + LARGE)
+        # Response 2048 looks again. The small one goes, and the one of level 3 stays.
+        self.one("level3", "created", 2, 2 * LARGE)
+        self.kept("level2", FREE_EVERY - 1, 2, 2 * LARGE)
+        # Response 3072: the one of level 3 is FREE_EVERY responses old, just enough.
+        self.one("level2", "reused", 1, LARGE)
+        self.assertEqual(self.returned, 3 * FREE_EVERY)
+        self.one("level3", "created", 2, 2 * LARGE)
+
+
+class UnneededWithTestModule(Unneeded):
+    """The same with the module that has the directive autocompress_test, which is a build of
+    its own. No location here gets a step from it."""
+
+    DIRECTIVE = "location /fixed/ { autocompress_test step=0; }"
 
 
 if __name__ == "__main__":

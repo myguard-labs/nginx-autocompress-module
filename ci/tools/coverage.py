@@ -35,6 +35,7 @@ BUILD_INPUTS = (
     "ci/t/malloc_trace.c",
     "ci/t/pool_faults.c",
     "ci/t/request_test.c",
+    "ci/t/slow_clock.c",
     "ci/tools/adaptive_corpus.py",
     "ci/tools/build-filter.sh",
     "ci/tools/build-nginx.sh",
