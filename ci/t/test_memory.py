@@ -3,6 +3,8 @@
 ci/tools/memcheck.py runs the lifecycle part again, checking all memory.
 """
 
+import contextlib
+import http.client
 import mmap
 import os
 import random
@@ -10,6 +12,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
@@ -104,6 +107,90 @@ class Kept:
         request.close_connection = True
 
 
+def preloaded(source, work):
+    """Compiles this file into a library for LD_PRELOAD, in this directory."""
+    library = (work / source).with_suffix(".so")
+    options = "-O1 -Wall -Wextra -Werror -shared -fPIC -Wl,-z,lazy".split()
+    compiler = shlex.split(os.environ.get("CC", "cc"))
+    path = Path(__file__).with_name(source)
+    subprocess.run([*compiler, *options, "-o", library, path], check=True)
+    return library
+
+
+class SlowClock:
+    """The clock of a busy host, with slow_clock.c: the module pauses each time that it looks
+    how long it has worked. Without it a test only sees a pause if the host is slow."""
+
+    def __init__(self, add_cleanup):
+        work = Path(tempfile.mkdtemp(prefix="autocompress-clock-"))
+        add_cleanup(shutil.rmtree, work)
+        shared = work / "shared"
+        shared.write_bytes(bytes(4))
+        with shared.open("r+b") as file:
+            self.shared = mmap.mmap(file.fileno(), 4)
+        add_cleanup(self.shared.close)
+        library = preloaded("slow_clock.c", work)
+        self.environment = {"LD_PRELOAD": str(library), "SLOW_CLOCK": str(shared)}
+
+    def slow(self, milliseconds=2):
+        """How much later each reading is than the last; 0 is a clock that is right."""
+        struct.pack_into("I", self.shared, 0, milliseconds)
+
+
+class Origin:
+    """An upstream that sends only what the test tells it to, at that moment. It has a Unix
+    socket: what send() has written is in the socket that nginx reads, also while nginx is
+    stopped, and up to ROOM bytes fit in there."""
+
+    ROOM = 384 << 10
+
+    def __init__(self, add_cleanup):
+        work = Path(tempfile.mkdtemp(prefix="autocompress-origin-"))
+        add_cleanup(shutil.rmtree, work)
+        self.listener = socket.socket(socket.AF_UNIX)
+        add_cleanup(self.listener.close)
+        self.listener.settimeout(30)
+        self.listener.bind(str(work / "socket"))
+        self.listener.listen()
+        self.url = f"http://unix:{work}/socket:/"
+        self.add_cleanup = add_cleanup
+        self.connection = None
+
+    def accept(self):
+        """Reads the next request that nginx passes on."""
+        self.connection, _ = self.listener.accept()
+        self.add_cleanup(self.connection.close)
+        self.connection.settimeout(30)
+        # The kernel takes less if this is over its limit, which leaves twice of that.
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        request = b""
+        while b"\r\n\r\n" not in request:
+            part = self.connection.recv(1 << 16)
+            assert part, "nginx has closed the connection in its request"
+            request += part
+
+    def start(self, body=b"", length=None, headers=()):
+        """The header and the start of the body, in one piece. Without a length the body goes
+        on until end()."""
+        size = "Transfer-Encoding: chunked" if length is None else f"Content-Length: {length}"
+        lines = ["HTTP/1.1 200 OK", "Content-Type: text/html", size]
+        lines += [f"{name}: {value}" for name, value in dict(headers).items()]
+        head = "\r\n".join([*lines, "", ""]).encode()
+        self.connection.sendall(head + (self.framed(body) if length is None else body))
+
+    def send(self, body):
+        self.connection.sendall(self.framed(body))
+
+    def end(self, body=b""):
+        """The rest of the body, and its end."""
+        with self.connection:
+            self.connection.sendall(self.framed(body) + b"0\r\n\r\n")
+
+    @staticmethod
+    def framed(body):
+        return b"%x\r\n%b\r\n" % (len(body), body) if body else b""
+
+
 class PoolFaults:
     """Refuses the module one piece of memory from nginx's pools, with pool_faults.c."""
 
@@ -116,10 +203,7 @@ class PoolFaults:
     def __init__(self, add_cleanup):
         work = Path(tempfile.mkdtemp(prefix="autocompress-faults-"))
         add_cleanup(shutil.rmtree, work)
-        source, library = Path(__file__).with_name("pool_faults.c"), work / "pool_faults.so"
-        options = "-O1 -Wall -Wextra -Werror -shared -fPIC -Wl,-z,lazy".split()
-        compiler = shlex.split(os.environ.get("CC", "cc"))
-        subprocess.run([*compiler, *options, "-o", library, source], check=True)
+        library = preloaded("pool_faults.c", work)
         # The module, which asks for these functions by another name of the same length.
         original = Path(harness.MODULE_SO)
         (work / "testing").mkdir()
@@ -220,6 +304,18 @@ class Lifecycle(Server):
             for text in (page, *locations)
         )
         self.nginx = Nginx(config, root, self.addCleanup, listen=listen, outer=outer)
+
+    @contextlib.contextmanager
+    def stopped(self):
+        """The worker does nothing meanwhile, so all that happens is there at once for it."""
+        worker = self.nginx.worker()
+        os.kill(worker, signal.SIGSTOP)
+        try:
+            stat = Path(f"/proc/{worker}/stat")
+            wait_for(lambda: stat.read_text().rpartition(")")[2].split()[0] == "T", "the stop")
+            yield
+        finally:
+            os.kill(worker, signal.SIGCONT)
 
     def read_head(self, sock):
         """All up to the end of the header, and what came with it."""
@@ -419,63 +515,168 @@ class Lifecycle(Server):
                 self.next_response(coding)
         self.assertEqual(self.nginx.worker(), worker)
 
-    def test_client_leaves_a_response_for_the_cache(self):
-        """nginx reads such a response to its end for the cache. The compressor and its memory
-        come back when nothing more can go to the client, not only then."""
-        read, over, asked = threading.Event(), threading.Event(), threading.Event()
-        self.addCleanup(over.set)
-        self.addCleanup(read.set)
-
-        def slow(request):
-            if asked.is_set():
-                # Not for the cache: what is there can only come from the first response.
-                request.reply(b"asked again", {"Cache-Control": "no-store"})
-                return
-            asked.set()
-            request.start_chunked()
-            # Brotli can take 1 MiB before it gives the first output.
-            request.chunk(NOISE[: 1 << 21])
-            read.wait(120)
-            request.chunk(NOISE[1 << 21 :])
-            over.wait(120)
-            request.chunk(b"")
-            request.close_connection = True
-
+    def serve_from_origin(
+        self,
+        extra="",
+        cached=True,
+        locations=(),
+        listen="",
+        br_level=4,
+        buffers="16 32k",
+        busy="448k",
+    ):
+        """A location of each coding, for an upstream that the test drives. All that it has sent
+        fits in these buffers, so nginx passes it on in one call."""
+        clock, origin = SlowClock(self.addCleanup), Origin(self.addCleanup)
         cache = tempfile.mkdtemp(prefix="autocompress-cache-")
         self.addCleanup(shutil.rmtree, cache)
+        if cached:
+            extra += """ proxy_cache pages; proxy_cache_valid 200 1h; proxy_cache_key $uri;
+                add_header X-Cache $upstream_cache_status;"""
+        up = f"""location /{{coding}}/up/ {{{{
+            {{on}} proxy_pass {origin.url}; proxy_buffer_size 4k; proxy_buffers {buffers};
+            proxy_busy_buffers_size {busy}; {extra}
+        }}}}"""
         zone = f"proxy_cache_path {cache} keys_zone=pages:1m;"
-        cached = """location /{coding}/up/ {{
-            {on} {origin} proxy_cache pages; proxy_cache_valid 200 1h; proxy_cache_key $uri;
-            add_header X-Cache $upstream_cache_status;
-        }}"""
-        self.serve_coded([cached], {"slow": slow}, outer=zone)
+        br = CODED["br"].replace("level=4", f"level={br_level}")
+        with mock.patch.dict(os.environ, clock.environment), mock.patch.dict(CODED, br=br):
+            self.serve_coded([up, *locations], {}, listen=listen, outer=zone)
+        return clock, origin
+
+    def pauses(self, start):
+        """How often the module paused since then."""
+        return sum(m.startswith("pause after") for m in self.nginx.module_log(start))
+
+    def at_rest(self):
+        """nginx has done all that it can with what it got so far."""
+        wait_for(self.nginx._at_rest, "nginx to wait")
+
+    def stored(self, path, coding, plain):
+        """The cache has the whole response: nothing asks the upstream for it again. And all
+        memory is back at the end."""
+        self.at_rest()
+        response = fetch(self.nginx.port, path, {"Accept-Encoding": coding})
+        self.assertEqual(response.headers["x-cache"], "HIT")
+        self.assertTrue(unpack(response.body, coding) == plain)
+        wait_for(self.settled, "all memory of the responses to come back")
+
+    def read_most(self, sock, coding, sent):
+        """The response, its decoder, and what the client got of these bytes: all but what the
+        coding can hold back."""
+        response = http.client.HTTPResponse(sock)
+        self.addCleanup(response.close)
+        response.begin()
+        self.assertEqual(response.headers["content-encoding"], coding)
+        # zstd packs blocks of 128 KiB, and the end of one that is packed can wait in an output
+        # buffer that is not full. The others hold back much less: Brotli at level 3.
+        held = 256 << 10 if coding == "zstd" else 128 << 10
+        unpacker, plain = decoder(coding), b""
+        while len(plain) < sent - held:
+            part = response.read1(1 << 16)
+            self.assertTrue(part, "the response ended")
+            plain += unpacker.decompress(part)
+        return response, unpacker, plain
+
+    def test_client_leaves_a_response_for_the_cache(self):
+        """nginx reads such a response to its end for the cache. The compressor and its memory
+        come back when nothing more can go to the client, not only then. Here the module has
+        paused when nginx sees that the client has gone."""
+        clock, origin = self.serve_from_origin(br_level=3)
+        worker = self.nginx.worker()
+        first = origin.ROOM - 4096
+        second = 2 * first
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                clock.slow(0)
+                start = len(self.nginx.module_log())
+                path = f"/{coding}/up/page"
+                with connect(self.nginx.port, path, {"Accept-Encoding": coding}) as sock:
+                    origin.accept()
+                    origin.start(DATA[:first])
+                    response, *_ = self.read_most(sock, coding, first)
+                    self.at_rest()
+                    self.assertEqual(self.taken(start), 1)
+                    self.assertFalse(self.settled())
+                    clock.slow()
+                    paused = len(self.nginx.module_log())
+                    with self.stopped():
+                        # nginx sees these in this order.
+                        origin.send(DATA[first:second])
+                        response.close()
+                        sock.close()
+                # The upstream does not end its response before this.
+                wait_for(self.settled, "the compressor and its memory to come back", 30)
+                self.assertGreater(self.pauses(paused), 0)
+                self.next_response(coding)
+                origin.end(DATA[second:])
+                self.stored(path, coding, DATA)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_upstream_waits_after_a_pause(self):
+        """The module pauses in the middle of what the upstream has sent, and nothing more comes.
+        The client gets the rest of it all the same, up to what the coding holds back."""
+        clock, origin = self.serve_from_origin(br_level=3)
+        clock.slow()
+        worker = self.nginx.worker()
+        first = origin.ROOM - 4096
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                path = f"/{coding}/up/page"
+                with connect(self.nginx.port, path, {"Accept-Encoding": coding}) as sock:
+                    origin.accept()
+                    with self.stopped():
+                        origin.start(DATA[:first])
+                    response, unpacker, plain = self.read_most(sock, coding, first)
+                    self.assertGreater(self.pauses(start), 0)
+                    origin.end(DATA[first:])
+                    plain += unpacker.decompress(response.read())
+                self.assertTrue(plain == DATA)
+                self.assertTrue(unpacker.eof)
+                self.stored(path, coding, DATA)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_upstream_waits_with_all_buffers_in_use(self):
+        """The module pauses more than once with as much as nginx hands out at a time. nginx
+        takes the buffers back after that, and reads what is still in its socket."""
+        clock, origin = self.serve_from_origin(cached=False, buffers="16 8k", busy="64k")
+        clock.slow()
+        worker = self.nginx.worker()
+        body = DATA[: origin.ROOM - 4096]
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                    origin.accept()
+                    with self.stopped():
+                        origin.start(body, length=len(body))
+                    # The upstream leaves the connection open, but this is the whole body.
+                    response = harness.Response(harness.read_all(sock))
+                self.assertTrue(unpack(response.body, coding) == body)
+                self.assertGreater(self.pauses(start), 1)
+                wait_for(self.settled, "all memory of the response to come back")
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_failure_after_a_pause_ends_the_response(self):
+        """The first output finds a client that has gone, which only an error of the socket
+        tells: nginx has been told not to look. All of the body is with the module then, so the
+        event after a pause is where the error comes. nginx leaves the upstream, which waits."""
+        clock, origin = self.serve_from_origin("proxy_ignore_client_abort on;", cached=False)
+        clock.slow()
         worker = self.nginx.worker()
         for coding in CODED:
             with self.subTest(coding=coding):
-                read.clear()
-                over.clear()
-                asked.clear()
                 start = len(self.nginx.module_log())
                 accept = {"Accept-Encoding": coding}
-                path = f"/{coding}/up/slow"
-                with connect(self.nginx.port, path, accept, receive_buffer=4096) as sock:
-                    self.read_head(sock)
-                    wait_for(lambda first=start: self.taken(first), "the compressor to run")
-                    self.assertFalse(self.settled())
-                read.set()
-                # The upstream does not end its response before this.
-                wait_for(self.settled, "the compressor and its memory to come back", 30)
+                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                    origin.accept()
+                    with self.stopped():
+                        origin.start(NOISE[: origin.ROOM - 4096])
+                        sock.close()
+                self.assertEqual(origin.connection.recv(1), b"")
+                self.assertGreater(self.pauses(start), 0)
                 self.next_response(coding)
-                over.set()
-
-                def hit(path=path, coding=coding):
-                    response = fetch(self.nginx.port, path, {"Accept-Encoding": coding})
-                    if response.headers["x-cache"] != "HIT":
-                        return False
-                    self.assertTrue(unpack(response.body, coding) == NOISE)
-                    return True
-
-                wait_for(hit, "the whole response in the cache", 30)
         self.assertEqual(self.nginx.worker(), worker)
 
     def test_output_fits_exactly(self):
