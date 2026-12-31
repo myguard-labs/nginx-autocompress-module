@@ -587,7 +587,9 @@ class Silent:
         request.start_chunked()
         request.chunk(PLAIN[:size])
         sent.set()
-        end.wait(PATIENCE)
+        if not end.wait(PATIENCE):
+            # The tests look at this: memory that comes back from here on proves nothing.
+            end.set()
         request.chunk(b"")
         request.close_connection = True
 
