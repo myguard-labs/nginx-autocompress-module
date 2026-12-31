@@ -557,17 +557,19 @@ ngx_uint_t autocompress_posted(const ngx_event_t *ev) { return ev->posted; }
  * as the pipe does it. After an error they fail again. The pipe has to know, or a response that
  * is not for the cache would wait for its upstream with nobody to send it to.
  *
- * Then the write event of the connection does its work. All buffers of the pipe can have been in
- * use, and it has stopped reading then: it takes back those that are free now, and reads on. If
- * all of the response is in its socket already, no other event would come. Without a pipe, nginx
- * sends what it still has. This can free the request.
+ * Then the write event of the connection has to do its work, still in this round. All buffers of
+ * the pipe can have been in use, and it has stopped reading then: it takes back those that are
+ * free now, and reads on. If all of the response is in its socket already, no other event would
+ * come. Without a pipe, nginx sends what it still has. The handler of that event waits for the
+ * timer of limit_rate itself. It can free the request, so it is not called from here. nginx takes
+ * the event back when it closes the connection.
  */
 void autocompress_resume(ngx_connection_t *c) {
     ngx_event_pipe_t *p = running_pipe(c->data);
     if (p && p->output_filter(p->output_ctx, NULL) == NGX_ERROR) {
         p->downstream_error = 1;
     }
-    c->write->handler(c->write);
+    ngx_post_event(c->write, &ngx_posted_events);
 }
 
 #if (NGX_HTTP_V2)

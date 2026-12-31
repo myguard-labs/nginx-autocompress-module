@@ -726,7 +726,11 @@ class Lifecycle(Server):
         """The first output finds a client that has gone, which only an error of the socket
         tells: nginx has been told not to look. All of the body is with the module then, so the
         event after a pause is where the error comes. nginx leaves the upstream, which waits."""
-        clock, origin = self.serve_from_origin("proxy_ignore_client_abort on;", cached=False)
+        # Brotli holds back all of a body like NOISE while the upstream waits, and then no output
+        # finds out.
+        clock, origin = self.serve_from_origin(
+            "proxy_ignore_client_abort on;", cached=False, br_level=3
+        )
         clock.slow()
         worker = self.nginx.worker()
         for coding in CODED:
@@ -736,7 +740,7 @@ class Lifecycle(Server):
                 with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
                     origin.accept()
                     with self.stopped():
-                        origin.start(NOISE[: origin.ROOM - 4096])
+                        origin.start(DATA[: origin.ROOM - 4096])
                         sock.close()
                 self.assertEqual(origin.connection.recv(1), b"")
                 self.assertGreater(self.pauses(start), 0)

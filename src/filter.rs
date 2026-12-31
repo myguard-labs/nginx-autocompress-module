@@ -1800,9 +1800,9 @@ unsafe extern "C" fn cleanup(data: *mut c_void) {
 unsafe extern "C" fn on_event(event: *mut ngx_event_t) {
     // SAFETY: event is the one in the Shared written by attach(), and points to its connection.
     // release() has taken it back if the request is gone or needs it no more. No filter is on
-    // the stack, so there is no other reference to the Ctx. No filter frees the request, but
-    // autocompress_resume() can: nothing is used after it. Nothing outside catch_unwind() can
-    // panic.
+    // the stack, so there is no other reference to the Ctx; the one in body_filter() ends with
+    // it. Nothing called here frees the request: autocompress_resume() leaves that to an event.
+    // Nothing outside catch_unwind() can panic.
     unsafe {
         let c: *mut ngx_connection_t = (*event).data.cast();
         if autocompress_expired(event) == 0 {

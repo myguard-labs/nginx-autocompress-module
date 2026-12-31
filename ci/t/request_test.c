@@ -3,7 +3,8 @@
 
 // autocompress_allowed() of src/request.c with an ngx_http_gzip_ok() of this file, which
 // shows what a client cannot see: that the request is afterwards as it was before. And
-// autocompress_pause(): when it posts an event, and when the response has to go on.
+// autocompress_pause() and autocompress_resume(): which event they post, when the response has
+// to go on, and what nginx's event pipe learns.
 // The headers probe must also restore the real response when it fails, at every allocation
 // that it makes. Then autocompress_upstream_ended() and autocompress_file_body(), whose rare
 // cases depend on what nginx has read when it calls a filter.
@@ -33,6 +34,7 @@ ngx_int_t ngx_http_gzip_ok(ngx_http_request_t *r) {
 
 /* What else src/request.c needs. */
 ngx_module_t ngx_http_core_module, ngx_http_copy_filter_module;
+ngx_queue_t ngx_posted_events;
 ngx_queue_t ngx_posted_next_events;
 void ngx_http_weak_etag(ngx_http_request_t *r) { (void)r; }
 #if (NGX_HTTP_DEGRADATION)
@@ -499,11 +501,16 @@ static int check(ngx_table_elt_t *header, ngx_uint_t tested, ngx_uint_t ok, ngx_
     return faults;
 }
 
-/* A pause in one state of the connection. Returns whether an event was posted. */
-static ngx_uint_t posts(ngx_uint_t ready, ngx_uint_t delayed, int *faults) {
-    static ngx_event_t event;
+/*
+ * A pause, with the write event in one state. Only the module's own event may be posted: nginx
+ * must not take a socket for ready, or a wait of limit_rate for over. Returns the number of faults.
+ */
+static int check_pause_event(ngx_uint_t ready, ngx_uint_t delayed) {
+    static ngx_event_t event, own;
     static ngx_connection_t connection;
+    int faults = 0;
     ngx_memzero(&event, sizeof(event));
+    ngx_memzero(&own, sizeof(own));
     ngx_memzero(&connection, sizeof(connection));
     ngx_queue_init(&ngx_posted_next_events);
     event.ready = ready;
@@ -511,50 +518,96 @@ static ngx_uint_t posts(ngx_uint_t ready, ngx_uint_t delayed, int *faults) {
     connection.write = &event;
     connection.data = &request;
     request.connection = &connection;
+    faults += autocompress_posted(&own) != 0;
     /* The second one while the event is still to come. */
     for (int i = 0; i < 2; i++) {
-        *faults += autocompress_pause(&request, 1) != 1;
-        *faults += autocompress_posted(&request) != event.posted;
+        faults += autocompress_pause(&request, 1, &own) != 1;
+        faults += autocompress_posted(&own) != 1;
     }
-    *faults += connection.buffered != NGX_HTTP_GZIP_BUFFERED;
-    *faults += ngx_queue_empty(&ngx_posted_next_events) == event.posted;
-    return event.posted;
+    faults += connection.buffered != NGX_HTTP_GZIP_BUFFERED;
+    faults += ngx_queue_head(&ngx_posted_next_events) != &own.queue;
+    faults += ngx_queue_last(&ngx_posted_next_events) != &own.queue;
+    faults += event.posted || event.ready != ready || event.delayed != delayed;
+    request.connection = NULL;
+    return faults;
 }
 
 /* Returns the number of faults. */
 static int check_pause(void) {
-    int faults = 0;
-    /* Also for a client that cannot take more now. */
-    /* A statement each for the call, which counts faults too. */
-    int posted = posts(1, 0, &faults);
-    faults += posted != 1;
-    posted = posts(0, 0, &faults);
-    faults += posted != 1;
-    /* limit_rate has a timer. */
-    posted = posts(1, 1, &faults);
-    faults += posted != 0;
+    /* Also for a client that cannot take more now, and while limit_rate holds it back. */
+    int faults = check_pause_event(1, 0) + check_pause_event(0, 0) + check_pause_event(1, 1);
 
     /* With "gzip_no_buffer", not as long as nginx's event pipe passes the body on. */
     static ngx_event_pipe_t pipe;
     static ngx_http_upstream_t upstream;
-    static ngx_event_t event;
+    static ngx_event_t event, own;
     static ngx_connection_t connection;
+    ngx_queue_init(&ngx_posted_next_events);
     connection.write = &event;
     connection.data = &request;
     request.connection = &connection;
     request.upstream = &upstream;
-    faults += autocompress_pause(&request, 1) != 1;
+    faults += autocompress_pause(&request, 1, &own) != 1;
     upstream.pipe = &pipe;
-    faults += autocompress_pause(&request, 0) != 1;
+    faults += autocompress_pause(&request, 0, &own) != 1;
+    faults += own.posted != 1;
+    own.posted = 0;
+    ngx_queue_init(&ngx_posted_next_events);
     connection.buffered = 0;
-    faults += autocompress_pause(&request, 1) != 0 || connection.buffered != 0;
+    faults += autocompress_pause(&request, 1, &own) != 0;
+    faults += connection.buffered != 0 || own.posted != 0;
     pipe.downstream_done = 1;
-    faults += autocompress_pause(&request, 1) != 1;
+    faults += autocompress_pause(&request, 1, &own) != 1 || own.posted != 1;
     request.upstream = NULL;
     request.connection = NULL;
     if (faults) {
         printf("pause: %d faults\n", faults);
     }
+    return faults;
+}
+
+static ngx_int_t filters_answer;
+static int filter_calls;
+
+static ngx_int_t pipe_filter(void *data, ngx_chain_t *chain) {
+    filter_calls += data == &request && chain == NULL;
+    return filters_answer;
+}
+
+/* After a pause the filters are called for a pipe that still runs, and nginx always goes on.
+ * Returns the number of faults. */
+static int check_resume(void) {
+    static ngx_event_t event;
+    static ngx_connection_t connection;
+    static ngx_http_upstream_t upstream;
+    static ngx_event_pipe_t pipe;
+    static ngx_http_cleanup_pt cleanup;
+    int faults = 0;
+    connection.write = &event;
+    connection.data = &request;
+    upstream.pipe = &pipe;
+    pipe.output_ctx = &request;
+    enum { NO_UPSTREAM, RUNS, FAILS, DONE, FAILED, UNBUFFERED, ENDED, STATES };
+    for (int state = 0; state < STATES; state++) {
+        ngx_queue_init(&ngx_posted_events);
+        event.posted = 0;
+        request.upstream = state == NO_UPSTREAM ? NULL : &upstream;
+        upstream.cleanup = state == ENDED ? NULL : &cleanup;
+        pipe.output_filter = state == UNBUFFERED ? NULL : pipe_filter;
+        pipe.downstream_done = state == DONE;
+        pipe.downstream_error = state == FAILED;
+        filters_answer = state == FAILS ? NGX_ERROR : NGX_AGAIN;
+        filter_calls = 0;
+        autocompress_resume(&connection);
+        int wrong = filter_calls != (state == RUNS || state == FAILS);
+        wrong += pipe.downstream_error != (state == FAILS || state == FAILED);
+        wrong += ngx_queue_head(&ngx_posted_events) != &event.queue || !event.posted;
+        if (wrong) {
+            printf("resume in state %d: %d faults\n", state, wrong);
+        }
+        faults += wrong;
+    }
+    request.upstream = NULL;
     return faults;
 }
 
@@ -578,6 +631,7 @@ int main(void) {
     }
     faults += calls != 12 || wrong_header != 0;
     faults += check_pause();
+    faults += check_resume();
     faults += check_headers_probe(0);
     faults += check_headers_probe(1);
     faults += check_probe_failures();

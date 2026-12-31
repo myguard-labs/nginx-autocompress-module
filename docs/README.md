@@ -279,7 +279,8 @@ New reservations can evict idle entries. A return counter periodically frees an 
 must match the codec, wrapper, level and window. Each active response has exclusive use of its encoder.
 
 The body filter feeds at most 64 KiB of input per encoder call. After 16 KiB of combined input and output progress in an event-loop turn, slice timing starts. After about 1 ms of timed work the filter can
-yield through the connection's write event. A codec call already underway runs to completion. The
+yield to nginx's event loop, and goes on in its next round with an event of its own. nginx's write event would not do: while an
+upstream waits, nginx may not call the filters on it. A codec call already underway runs to completion. The
 `gzip_no_buffer` path suppresses the pause on a live upstream event pipe. In an earlier test with 16 MiB
 bodies, the largest observed wait for a small request went from 148 ms to 10 ms for the default gzip case.
 The observed wait depends on the workload and test setup.
