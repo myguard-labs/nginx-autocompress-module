@@ -948,5 +948,67 @@ class LostUnbuffered(Abandoned):
                 wait_for(self.free, "nothing to be left in use")
 
 
+class LostStored(Abandoned):
+    """proxy_store, for which nginx does not watch the client. A reset of an HTTP/2 stream
+    still marks the request, and nothing else happens before the upstream sends more."""
+
+    def serve_coded(self, locations, routes, listen="", outer=""):
+        Lifecycle.serve_coded(self, locations, routes, listen, f"http2 on;\n{outer}")
+
+    def serve_stored(self):
+        store = Path(tempfile.mkdtemp(prefix="autocompress-store-"))
+        self.addCleanup(shutil.rmtree, store)
+        _, origin = self.serve_from_origin(f"proxy_store {store}$uri;", cached=False, br_level=3)
+        return origin, store
+
+    def assert_stored(self, store, coding):
+        file = store / coding / "up" / "page"
+        wait_for(file.exists, "the stored file")
+        self.assertTrue(file.read_bytes() == DATA)
+        wait_for(self.free, "nothing to be left in use")
+
+    def test_client_leaves(self):
+        from test_http2 import END_HEADERS, END_STREAM, H2, HEADERS, literal
+
+        origin, store = self.serve_stored()
+        worker = self.nginx.worker()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                client = H2(self.nginx.port)
+                with contextlib.closing(client):
+                    block = b"\x82\x86" + literal(4, f"/{coding}/up/page")
+                    block += literal(1, "test") + literal(16, coding)
+                    state = {"body": b"", "window": client.window, "done": False}
+                    client.streams[1] = state
+                    client.send(HEADERS, END_STREAM | END_HEADERS, 1, block)
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    unpacker, plain = decoder(coding), b""
+                    while len(plain) < self.FIRST // 4:
+                        stream, data = client.next_data()
+                        client.grant(stream, len(data))
+                        plain += unpacker.decompress(data)
+                    self.at_rest()
+                    self.assertEqual(self.taken(start), 1)
+                    self.assertFalse(self.free())
+                    client.reset(1)
+                    wait_for(self.free, "the compressor and its memory to come back", 30)
+                    origin.end(DATA[self.FIRST :])
+                    self.assert_stored(store, coding)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_stays(self):
+        origin, store = self.serve_stored()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    self.rest_arrives(origin, sock, coding, self.FIRST)
+                self.assert_stored(store, coding)
+
+
 if __name__ == "__main__":
     unittest.main()
