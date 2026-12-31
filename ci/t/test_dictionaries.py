@@ -1028,6 +1028,37 @@ class Budget(Case):
         self.assertIn(coding, ("br", "gzip"))
         self.coded(response, coding)
 
+    def test_a_part_of_a_page_takes_no_memory(self):
+        """nginx hands on the body of a part as that of the page, so a coding for the part would
+        only take memory until the page ends. There is too little here, which the log would say."""
+        page = b'before<!--# include virtual="/old/page.html" -->after'
+        root = web_root(
+            {"a.dict": DICTIONARY, "page.html": PAGE, "ssi.html": page}, self.addCleanup
+        )
+        files = f"zstd_dcz_dict_file {root}/a.dict; zstd_dcz_assume_secure_transport on;"
+        for coding in ("dcz", "dcb"):
+            with self.subTest(coding=coding):
+                nginx = Nginx(
+                    f"""
+                    zstd_comp_level 19;
+                    brotli_comp_level 10;
+                    location /old/ {{ alias {root}/; zstd on; brotli on; {files} }}
+                    location = /ssi.html {{ ssi on; }}
+                    """,
+                    root,
+                    self.addCleanup,
+                    outer="autocompress_memory 1m;",
+                )
+                headers = headers_of(coding, [named(DICTIONARY)])
+                response = fetch(nginx.port, "/ssi.html", headers)
+                self.assertEqual(response.status, 200)
+                self.assertIsNone(response.headers.get("content-encoding"))
+                self.assertEqual(response.body, b"before" + PAGE + b"after")
+                self.assertNotIn('"autocompress_memory" is used up', nginx.log_text())
+                # The same page alone asks for that memory.
+                self.ordinary(fetch(nginx.port, "/old/page.html", headers), None)
+                self.assertIn('"autocompress_memory" is used up', nginx.log_text())
+
     def test_a_cpu_budget(self):
         """It lowers the level of a dcz body too, and in the end there is a plain one."""
         root = web_root({"a.dict": DICTIONARY, "page.html": PAGE}, self.addCleanup)

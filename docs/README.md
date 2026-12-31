@@ -933,8 +933,10 @@ rollout, with version 2 introduced and version 1 still served.
 The cache does not compress and does not need the module, but it must be nginx 1.23.0 or later.
 Older versions use only the last `Vary` line of a response, so they could send a compressed copy to a
 client that cannot read it. The cache accepts HTTPS only, which is why the server behind it may say
-`zstd_dcz_assume_secure_transport on;`. That server listens on loopback so that nothing else can
-reach it.
+`zstd_dcz_assume_secure_transport on;`. That server listens on loopback, so only programs on the same
+machine can reach it. It treats every request from them as one that came over HTTPS. If you do not
+trust every user of that machine, connect the two over a Unix socket instead, in a directory that
+only the cache may enter.
 
 ```nginx
 # Dictionary cache in front
