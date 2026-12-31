@@ -3,10 +3,12 @@
 import os
 import random
 import resource
+import socket
 import threading
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 import harness
 from harness import (
@@ -421,6 +423,54 @@ class UnneededWithTestModule(Unneeded):
     its own. No location here gets a step from it."""
 
     DIRECTIVE = "location /fixed/ { autocompress_test step=0; }"
+
+
+class Memcached(unittest.TestCase):
+    def test_response_resumes_without_an_event_pipe(self):
+        """The memcached upstream sends straight to the filters without an event pipe."""
+        from test_memory import SlowClock
+
+        root = web_root({}, self.addCleanup)
+        address = str(root / "memcached.sock")
+        clock = SlowClock(self.addCleanup)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(address)
+            listener.listen()
+            listener.settimeout(30)
+            with mock.patch.dict(os.environ, clock.environment):
+                nginx = Nginx(
+                    f"""
+                    gzip on;
+                    gzip_buffers 16 4k;
+                    # The write filter posts its event when it can send another chunk.
+                    sendfile_max_chunk 1k;
+                    location = /page.html {{
+                        set $memcached_key page;
+                        memcached_pass unix:{address};
+                        memcached_buffer_size 128k;
+                    }}
+                    """,
+                    root,
+                    self.addCleanup,
+                )
+            clock.slow()
+            start = len(nginx.module_log())
+            with connect(nginx.port, "/page.html", GZIP) as client:
+                upstream, _ = listener.accept()
+                with upstream:
+                    upstream.settimeout(30)
+                    with upstream.makefile("rb") as request:
+                        self.assertEqual(request.readline(), b"get page\r\n")
+                    upstream.sendall(b"VALUE page 0 %d\r\n" % len(PAGE) + PAGE + b"\r\nEND\r\n")
+                    response = harness.Response(read_all(client))
+            self.assertEqual(
+                (response.status, response.headers.get("content-encoding")), (200, "gzip")
+            )
+            self.assertTrue(gunzip(response.body) == PAGE)
+            self.assertTrue(
+                any(line.startswith("pause after") for line in nginx.module_log(start)),
+                "the memcached response never paused",
+            )
 
 
 if __name__ == "__main__":

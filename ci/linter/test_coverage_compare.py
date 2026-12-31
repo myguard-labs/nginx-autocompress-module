@@ -1,5 +1,6 @@
 """Check that the coverage comparison fails on lost and missing coverage, and only then."""
 
+import argparse
 import hashlib
 import json
 import subprocess
@@ -38,6 +39,9 @@ FILES = {
     "src/request.c": {"lines": C_LINES, "branches": C_BRANCHES},
 }
 RUST_PROFILE = "unit default/debug"
+C_PROFILES = coverage_compare.PROFILES | {coverage.C_REQUEST_PROFILE}
+MODULE = {"name": "module.so", "build_id": "aa", "sha256": "a" * 64}
+C_TOOLS = {"gcov": "1", "gcc": "1", "gcno_sha256": "b" * 64, "request_object_sha256": "c" * 64}
 
 
 def git(root, *args):
@@ -78,9 +82,14 @@ class Tree(unittest.TestCase):
         }
         for number, (suite, profile) in enumerate(sorted(profiles)):
             real = suite == "real-server"
+            c_unit = suite == "c-unit"
             measured = json.loads(
                 json.dumps(
-                    {path: record for path, record in files.items() if real or path[-1] != "c"}
+                    {
+                        path: record
+                        for path, record in files.items()
+                        if real or ((path == "src/request.c") if c_unit else path.endswith(".rs"))
+                    }
                 )
             )
             report = {
@@ -89,12 +98,21 @@ class Tree(unittest.TestCase):
                 "build_inputs_sha256": {".github/versions.env": "pins"},
                 "suite": suite,
                 "profile": profile,
-                "rustc": "rustc 1",
-                "tools": {"llvm_profdata": "1", "llvm_cov": "1"}
-                | ({"gcov": "1", "gcc": "1"} if real else {}),
+                "rustc": None if c_unit else "rustc 1",
+                "tools": {"llvm_profdata": "1", "llvm_cov": "1"} if not c_unit else {},
                 "server": {"name": "nginx"} if real else None,
                 "files": measured,
             }
+            if real or c_unit:
+                report["tools"].update(C_TOOLS)
+                report["tools"]["gcda_sha256"] = ("d" if real else "e") * 64
+                report["objects"] = (
+                    [{"name": "request_test", "build_id": "bb", "sha256": "f" * 64}]
+                    if c_unit
+                    else [MODULE]
+                )
+            if c_unit:
+                report["module"] = MODULE.copy()
             report["counts"] = coverage.counts(measured)
             if change and change(report) is False:
                 continue
@@ -135,6 +153,172 @@ def edit(path, kind, **counts):
         else:
             files[path][kind][key] = value
     return files
+
+
+class CFixtureCoverage(Tree):
+    def setUp(self):
+        super().setUp()
+        (self.root / "ci/tools").mkdir(parents=True)
+        self.script = "ci/tools/coverage.sh"
+
+    def supported_head(self, **texts):
+        return self.commit(
+            {self.script: "python3 ci/tools/coverage.py collect-c-request \\n", **texts}
+        )
+
+    def head_reports(self, head, *, fixture_hits=True, mutate=None):
+        def change(report):
+            if report["suite"] == "real-server" or (
+                report["suite"] == "c-unit" and not fixture_hits
+            ):
+                report["files"]["src/request.c"]["branches"]["2:request:15.1:0x1:0x2:1"] = 0
+            if (report["suite"], report["profile"]) == coverage.C_REQUEST_PROFILE and mutate:
+                mutate(report)
+            report["counts"] = coverage.counts(report["files"])
+
+        return self.reports(head, profiles=C_PROFILES, change=change)
+
+    def test_c_fixture_covers_new_branch_with_old_base(self):
+        head = self.supported_head(**{"src/request.c": C.replace("if (value)", "if (value > 0)")})
+        base_dir = self.reports(self.base)
+        status, out, result = self.run_compare(head, base_dir, self.head_reports(head))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(result["findings"], [])
+        status, out, result = self.run_compare(
+            head, base_dir, self.head_reports(head, fixture_hits=False)
+        )
+        self.assertEqual(status, 1, out)
+        self.assertEqual([item["reason"] for item in result["findings"]], ["new and not covered"])
+        self.assertIn("src/request.c:2 branch outcome 1", out)
+
+    def test_missing_modern_fixture_is_rejected_on_either_side(self):
+        head = self.supported_head()
+        status, out, _ = self.run_compare(head, self.reports(self.base), self.reports(head))
+        self.assertEqual(status, 2, out)
+        self.assertIn("missing ['c-unit mainline/default/release']", out)
+        newer = self.commit({})
+        status, out, _ = self.run_compare(
+            newer, self.reports(head), self.reports(newer, profiles=C_PROFILES), base_sha=head
+        )
+        self.assertEqual(status, 2, out)
+        self.assertIn("missing ['c-unit mainline/default/release']", out)
+        # Once present on the base, removing its suite from the head does not drop retention.
+        removed = self.commit({self.script: "# fixture removed\n"})
+        status, out, _ = self.run_compare(
+            removed, self.reports(head, profiles=C_PROFILES), self.reports(removed), base_sha=head
+        )
+        self.assertEqual(status, 2, out)
+        self.assertIn("missing ['c-unit mainline/default/release']", out)
+
+    def test_fixture_cannot_hide_a_lost_real_server_hit(self):
+        head = self.supported_head()
+        status, out, result = self.run_compare(
+            head, self.reports(self.base), self.head_reports(head)
+        )
+        self.assertEqual(status, 1, out)
+        self.assertEqual(len(result["findings"]), 8)
+        self.assertEqual({item["reason"] for item in result["findings"]}, {"lost coverage"})
+        self.assertTrue(
+            all(item["profile"].startswith("real-server ") for item in result["findings"])
+        )
+
+    def test_fixture_retains_its_own_previous_hits(self):
+        base = self.supported_head()
+        head = self.commit({})
+
+        def lose_fixture_hit(report):
+            if report["suite"] == "c-unit":
+                report["files"]["src/request.c"]["branches"]["2:request:15.1:0x1:0x2:1"] = 0
+                report["counts"] = coverage.counts(report["files"])
+
+        status, out, result = self.run_compare(
+            head,
+            self.reports(base, profiles=C_PROFILES),
+            self.reports(head, change=lose_fixture_hit, profiles=C_PROFILES),
+            base_sha=base,
+        )
+        self.assertEqual(status, 1, out)
+        self.assertEqual(
+            [item["profile"] for item in result["findings"]], ["c-unit mainline/default/release"]
+        )
+
+    def test_union_requires_the_independent_c_fixture_and_checks_its_map(self):
+        head = self.supported_head()
+        all_profiles = C_PROFILES | {
+            ("real-server", f"{server}/default/{mode}")
+            for server in ("stable", "oldest", "angie")
+            for mode in ("release", "test-directive")
+        }
+
+        def change(report):
+            report["build_inputs_sha256"].update(dict.fromkeys(coverage.BUILD_INPUTS, "input"))
+            if report["suite"] == "real-server":
+                report["files"]["src/request.c"]["branches"]["2:request:15.1:0x1:0x2:1"] = 0
+
+        root = self.work / "all"
+        root.mkdir()
+        directory = self.reports(head, profiles=all_profiles, change=change)
+        directory.rename(root / "reports")
+        args = argparse.Namespace(reports=root)
+        coverage.union(args)
+        result = json.loads((root / "union.json").read_text())
+        self.assertIn(list(coverage.C_REQUEST_PROFILE), result["profiles"])
+        self.assertEqual(
+            result["files"]["src/request.c"]["branches"]["2:request:15.1:0x1:0x2:1"], 1
+        )
+
+        for path in (root / "reports").glob("*.json"):
+            report = json.loads(path.read_text())
+            if report["suite"] == "c-unit":
+                break
+        report["tools"]["gcno_sha256"] = "0" * 64
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "different gcno_sha256"):
+            coverage.union(args)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "disagree with CI profiles"):
+            coverage.union(args)
+
+    def test_mismatched_c_fixture_cannot_contribute(self):
+        head = self.supported_head(**{"src/request.c": C.replace("if (value)", "if (value > 0)")})
+        base_dir = self.reports(self.base)
+        changes = (
+            ("different gcc", lambda report: report["tools"].update(gcc="other")),
+            ("different gcov", lambda report: report["tools"].update(gcov="other")),
+            ("different gcno_sha256", lambda report: report["tools"].update(gcno_sha256="0" * 64)),
+            (
+                "different request_object_sha256",
+                lambda report: report["tools"].update(request_object_sha256="0" * 64),
+            ),
+            ("independent gcda", lambda report: report["tools"].update(gcda_sha256="d" * 64)),
+            ("module identity", lambda report: report.update(module={"name": "other.so"})),
+            (
+                "independent executable",
+                lambda report: report.update(objects=[{**MODULE, "name": "request_test"}]),
+            ),
+            (
+                "different measured branches",
+                lambda report: report["files"]["src/request.c"]["branches"].update(
+                    {"2:request:15.1:0x1:0x4:1": 1}
+                ),
+            ),
+            (
+                "different measured lines",
+                lambda report: report["files"]["src/request.c"]["lines"].pop("3"),
+            ),
+            (
+                "measured sources differ",
+                lambda report: report["source_sha256"].update({"src/request.c": "0" * 64}),
+            ),
+        )
+        for expected, mutate in changes:
+            with self.subTest(expected=expected):
+                status, out, result = self.run_compare(
+                    head, base_dir, self.head_reports(head, mutate=mutate)
+                )
+                self.assertEqual(status, 2, out)
+                self.assertIn(expected, result["error"])
+                self.assertEqual(result["findings"], [])
 
 
 class Coverage(Tree):

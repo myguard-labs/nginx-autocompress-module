@@ -70,6 +70,12 @@ coverage_requests() (
             --profile "$NGINX/$codecs/$mode" \
             --output "$report/$codecs-$mode.json" --server "$NGINX_BIN" \
             --note "${notes[0]}" --peer "$peer" "$object"
+        if [[ "$smoke" = 0 && "$NGINX" = mainline && "$codecs" = default && "$mode" = release ]]; then
+            python3 ci/tools/coverage.py collect-c-request --baseline "$baseline" \
+                --note "${notes[0]}" --module "$object" \
+                --server-report "$report/default-release.json" \
+                --output "$report/c-unit-request.json"
+        fi
     done
 )
 

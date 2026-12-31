@@ -10,11 +10,25 @@
 // cases depend on what nginx has read when it calls a filter.
 // test_request.py compiles and runs it. Exit status 0 is a pass.
 
+#ifdef REQUEST_EVENT_FIXTURE
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
+
+ngx_queue_t ngx_posted_events, ngx_posted_next_events;
+
+ngx_uint_t autocompress_client_gone(const ngx_connection_t *c);
+ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer, ngx_event_t *own);
+ngx_uint_t autocompress_posted(const ngx_event_t *ev);
+void autocompress_resume(ngx_connection_t *c);
+#else
 #include "../../src/request.c"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifndef REQUEST_EVENT_FIXTURE
 static ngx_int_t answer;
 static ngx_uint_t calls, wrong_header;
 
@@ -483,8 +497,11 @@ static int check_file_body(void) {
     return faults;
 }
 
+#endif
+
 static ngx_http_request_t request;
 
+#ifndef REQUEST_EVENT_FIXTURE
 /* The call from one state of the request. Returns the number of faults. */
 static int check(ngx_table_elt_t *header, ngx_uint_t tested, ngx_uint_t ok, ngx_uint_t expected) {
     request.headers_in.accept_encoding = header;
@@ -500,6 +517,8 @@ static int check(ngx_table_elt_t *header, ngx_uint_t tested, ngx_uint_t ok, ngx_
     }
     return faults;
 }
+
+#endif
 
 /*
  * A pause, with the write event in one state. Only the module's own event may be posted: nginx
@@ -566,6 +585,19 @@ static int check_pause(void) {
     return faults;
 }
 
+/* A send failure can set only the write event's error flag, as in HTTP/3. */
+static int check_client_gone(void) {
+    ngx_event_t write = {0};
+    ngx_connection_t connection = {.write = &write};
+    int faults = autocompress_client_gone(&connection) != 0;
+    write.error = 1;
+    faults += autocompress_client_gone(&connection) != 1;
+    if (faults) {
+        printf("client with a write error: %d faults\n", faults);
+    }
+    return faults;
+}
+
 static ngx_int_t filters_answer;
 static int filter_calls;
 
@@ -577,7 +609,7 @@ static ngx_int_t pipe_filter(void *data, ngx_chain_t *chain) {
 /* After a pause the filters are called for a pipe that still runs, and nginx always goes on.
  * Returns the number of faults. */
 static int check_resume(void) {
-    static ngx_event_t event;
+    static ngx_event_t event, after;
     static ngx_connection_t connection;
     static ngx_http_upstream_t upstream;
     static ngx_event_pipe_t pipe;
@@ -587,7 +619,7 @@ static int check_resume(void) {
     connection.data = &request;
     upstream.pipe = &pipe;
     pipe.output_ctx = &request;
-    enum { NO_UPSTREAM, RUNS, FAILS, DONE, FAILED, UNBUFFERED, ENDED, DELAYED, STATES };
+    enum { NO_UPSTREAM, RUNS, FAILS, DONE, FAILED, UNBUFFERED, ENDED, DELAYED, POSTED, STATES };
     for (int state = 0; state < STATES; state++) {
         ngx_queue_init(&ngx_posted_events);
         event.posted = 0;
@@ -600,13 +632,23 @@ static int check_resume(void) {
         pipe.downstream_error = state == FAILED;
         filters_answer = state == FAILS ? NGX_ERROR : NGX_AGAIN;
         filter_calls = 0;
+        if (state == POSTED) {
+            /* The write filter has already queued the connection before someone else. */
+            ngx_post_event((&event), &ngx_posted_events);
+            ngx_post_event((&after), &ngx_posted_events);
+        }
         autocompress_resume(&connection);
-        int wrong = filter_calls != (state == RUNS || state == FAILS || state == DELAYED);
+        int wrong = filter_calls
+                    != (state == RUNS || state == FAILS || state == DELAYED || state == POSTED);
         wrong += pipe.downstream_error != (state == FAILS || state == FAILED);
         if (state == DELAYED) {
             wrong += !ngx_queue_empty(&ngx_posted_events) || event.posted;
         } else {
             wrong += ngx_queue_head(&ngx_posted_events) != &event.queue || !event.posted;
+        }
+        if (state == POSTED) {
+            wrong += ngx_queue_next(&event.queue) != &after.queue;
+            wrong += ngx_queue_last(&ngx_posted_events) != &after.queue;
         }
         if (wrong) {
             printf("resume in state %d: %d faults\n", state, wrong);
@@ -618,6 +660,9 @@ static int check_resume(void) {
 }
 
 int main(void) {
+#ifdef REQUEST_EVENT_FIXTURE
+    return (check_pause() + check_resume() + check_client_gone()) != 0;
+#else
     ngx_table_elt_t br = {1, ngx_string("Accept-Encoding"), ngx_string("br"), NULL, NULL};
     ngx_table_elt_t *headers[] = {NULL, &br};
     /* Not tested yet, and both answers of an earlier test. */
@@ -638,6 +683,7 @@ int main(void) {
     faults += calls != 12 || wrong_header != 0;
     faults += check_pause();
     faults += check_resume();
+    faults += check_client_gone();
     faults += check_headers_probe(0);
     faults += check_headers_probe(1);
     faults += check_probe_failures();
@@ -656,4 +702,5 @@ int main(void) {
 
     printf("%d faults, %d calls\n", faults, (int)calls);
     return faults != 0;
+#endif
 }

@@ -1558,17 +1558,19 @@ class Memory(Case):
             with connect(self.nginx.port, "/left/br") as sock:
                 raw = read_until(sock, HEADERS_END)
                 read_until(sock, LONG[:100], raw)
+                # The watch runs and rearms while the client is still here. The upstream
+                # sends nothing meanwhile or after the reset.
+                threading.Event().wait(1.5)
                 self.expect_packed(self.get("/packed/br"), "br")
                 # Closes with a reset, so that nginx knows at once.
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            left.go_on.release()
             wait_for(
                 lambda: "content-encoding" not in self.get("/packed/br").headers,
                 "the memory of the decoder",
             )
             self.assertFalse(left.ended.acquire(blocking=False))
         finally:
-            left.go_on.release()
+            left.go_on.release(2)
         self.assertTrue(left.ended.acquire(timeout=20))
 
     def in_use(self):

@@ -114,7 +114,9 @@ def check_report(report, label, commit, hashes, lengths):
     if VERSIONS not in inputs:
         raise Incomparable(f"{label}: no {VERSIONS} among the build inputs")
     server = report["server"]
-    if not isinstance(report["rustc"], str):
+    rustc = report["rustc"]
+    c_fixture = report["suite"] == coverage.C_REQUEST_PROFILE[0]
+    if (c_fixture and rustc is not None) or (not c_fixture and not isinstance(rustc, str)):
         raise Incomparable(f"{label}: malformed compiler identity")
     if not isinstance(report["tools"], dict) or not (server is None or isinstance(server, dict)):
         raise Incomparable(f"{label}: malformed tools or server identity")
@@ -135,6 +137,20 @@ def check_report(report, label, commit, hashes, lengths):
     if report["counts"] != coverage.counts(report["files"]):
         raise Incomparable(f"{label}: counts disagree with the measurements")
     coverage.require_measurements(report)
+
+
+def profiles_for(commit, suite):
+    profiles = SUITES[suite]
+    # CI runs the base revision's own coverage script. Require its C report only
+    # once that revision contains the collector call.
+    path = "ci/tools/coverage.sh"
+    if (
+        suite == "all"
+        and git("ls-tree", commit, "--", path)
+        and "coverage.py collect-c-request" in git("show", f"{commit}:{path}")
+    ):
+        return profiles | {coverage.C_REQUEST_PROFILE}
+    return profiles
 
 
 def load(directory, commit, texts, profiles=PROFILES):
@@ -163,6 +179,10 @@ def load(directory, commit, texts, profiles=PROFILES):
     inputs = [report["build_inputs_sha256"] for report in reports.values()]
     if any(item != inputs[0] for item in inputs):
         raise Incomparable(f"reports of {commit} were built from different build inputs")
+    if coverage.C_REQUEST_PROFILE in reports:
+        coverage.check_c_request(
+            reports[coverage.C_REQUEST_PROFILE], reports[coverage.C_REQUEST_SERVER]
+        )
     return reports
 
 
@@ -425,7 +445,8 @@ def moved(location, matches):
 
 def compare(base, head, base_texts, head_texts, left=None, undecided=None):
     """Findings, each a dict; the two sides are what load() returned, with the same
-    profiles. Where those are only a part of all, "left" gets the changed files that
+    profiles except when the head adds C fixture coverage. Where the profiles are
+    only a part of all, "left" gets the changed files that
     they cannot judge. "undecided" gets the lines, as findings are, that may have lost
     coverage: their text matches a line that ran, but whether the block is the same is
     not known. No finding, for a change that rewrites a tested block is a usual one."""
@@ -458,6 +479,10 @@ def compare(base, head, base_texts, head_texts, left=None, undecided=None):
         for location, count in after.items():
             hits[location] += count
             measured.setdefault(location, []).append(profile)
+        # A newly introduced suite can cover new code. Existing hits are checked
+        # only against that suite's corresponding head profile.
+        if identity not in base:
+            continue
         for old, count in locations(base[identity]).items():
             maybe = unsure.get(old[:2]) if old[3] is None else None
             if maybe and count and not after.get((*maybe, maybe[1], None)):
@@ -526,11 +551,12 @@ def main():
             return 0
         result.update(base=args.base_sha, head=args.head_sha)
         base_texts, head_texts = sources(args.base_sha), sources(args.head_sha)
-        profiles = SUITES[args.suite]
-        base = load(args.base, args.base_sha, base_texts, profiles)
-        head = load(args.head, args.head_sha, head_texts, profiles)
+        base_profiles = profiles_for(args.base_sha, args.suite)
+        head_profiles = profiles_for(args.head_sha, args.suite) | base_profiles
+        base = load(args.base, args.base_sha, base_texts, base_profiles)
+        head = load(args.head, args.head_sha, head_texts, head_profiles)
         check_environment(base, head)
-        left = None if profiles == PROFILES else result["not_judged"]
+        left = None if args.suite == "all" else result["not_judged"]
         result["findings"] = compare(base, head, base_texts, head_texts, left, result["undecided"])
     except (OSError, ValueError) as error:
         result["error"] = str(error)

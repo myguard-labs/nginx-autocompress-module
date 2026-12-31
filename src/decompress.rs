@@ -376,9 +376,11 @@ unsafe extern "C" fn cleanup(data: *mut c_void) {
 
 /// Runs from nginx's event loop, once a second, for a look at the client.
 unsafe extern "C" fn on_event(event: *mut ngx_event_t) {
-    // SAFETY: as for the one in filter.rs. Only the timer calls this.
+    // SAFETY: as for the one in filter.rs. The decoder event is never posted.
     unsafe {
-        if autocompress_expired(event) != 0 && watch::client_gone((*event).data.cast()) {
+        // nginx expires the timer before calling us. Clear its timedout flag before rearming.
+        _ = autocompress_expired(event);
+        if watch::client_gone((*event).data.cast()) {
             let place = event.byte_sub(offset_of!(Place, event)).cast::<Place>();
             let ctx = &mut (*place).ctx;
             ctx.failed = true;

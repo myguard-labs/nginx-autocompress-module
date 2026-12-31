@@ -1,8 +1,9 @@
-"""Check that coverage snapshots include tracked build fixtures."""
+"""Check coverage inputs and command diagnostics."""
 
 import importlib.util
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +26,8 @@ class CoverageTool(Protocol):
 
     def digest(self, path: Path) -> str: ...
 
+    def run(self, *args: str) -> str: ...
+
 
 coverage_module: ModuleType = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(coverage_module)
@@ -41,6 +44,36 @@ FIXTURES = (
     "ci/fixtures/replaced-value/config",
     "ci/fixtures/replaced-value/ngx_http_replaced_value_filter_module.c",
 )
+
+
+class CoverageCommands(unittest.TestCase):
+    def test_subprocess_failure_diagnostic_prefers_stderr(self):
+        for status, stderr, expected in (
+            (1, "", "pause fixture failed"),
+            (1, "stderr diagnostic", "stderr diagnostic"),
+            (0, "stderr diagnostic", "stderr diagnostic"),
+        ):
+            with self.subTest(status=status, stderr=stderr):
+                command = (
+                    f"import sys; print('pause fixture failed'); "
+                    f"sys.stderr.write({stderr!r}); sys.exit({status})"
+                )
+                with self.assertRaises(ValueError) as error:
+                    coverage.run(sys.executable, "-c", command)
+                self.assertEqual(
+                    str(error.exception), f"{sys.executable} (status {status}): {expected}"
+                )
+
+    def test_subprocess_failure_keeps_a_bounded_stdout_tail(self):
+        command = "import sys; print('x' * 5000 + 'fixture summary'); sys.exit(1)"
+        with self.assertRaises(ValueError) as error:
+            coverage.run(sys.executable, "-c", command)
+        diagnostic = str(error.exception).split("(status 1): ", 1)[1]
+        self.assertEqual(len(diagnostic), 4096)
+        self.assertTrue(diagnostic.endswith("fixture summary"))
+
+    def test_subprocess_success_returns_stdout(self):
+        self.assertEqual(coverage.run(sys.executable, "-c", "print('success')"), "success\n")
 
 
 class CoverageInputs(unittest.TestCase):
