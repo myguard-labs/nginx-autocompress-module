@@ -1086,5 +1086,265 @@ class FlatMemory(Server):
         print(f"\nresident: {start} KiB at {WARMUP}, {start + growth} KiB at {REQUESTS}")
 
 
+class Abandoned(Server):
+    """For a client that leaves while the upstream waits. It has the helpers of Lifecycle,
+    without its tests."""
+
+    serve_coded = Lifecycle.serve_coded
+    serve_from_origin = Lifecycle.serve_from_origin
+    at_rest = Lifecycle.at_rest
+    read_most = Lifecycle.read_most
+    FIRST = Origin.ROOM - 4096
+
+    def free(self):
+        """Whether no response holds a compressor or memory. Another response takes one and
+        gives it back, and the last line that it writes tells what the others count for."""
+        fetch(self.nginx.port, "/gzip/page.html", GZIP)
+        return self.settled()
+
+    def idle(self):
+        """Longer than the timer that looks at the client, so that it has run."""
+        threading.Event().wait(1.5)
+        self.at_rest()
+
+    def rest_arrives(self, origin, sock, coding, sent, before=b"", after=b""):
+        """The client stays, the upstream waits for a while and then ends: nothing is lost."""
+        response, unpacker, plain = self.read_most(sock, coding, len(before) + sent)
+        self.idle()
+        origin.end(DATA[sent:])
+        plain += unpacker.decompress(response.read())
+        self.assertTrue(plain == before + DATA + after)
+        self.assertTrue(unpacker.eof)
+
+
+class LostUnbuffered(Abandoned):
+    """proxy_buffering off for a response that is also for the cache: nginx notes that the
+    client has gone, and calls no filter before the upstream sends more."""
+
+    def test_client_leaves(self):
+        _, origin = self.serve_from_origin("proxy_buffering off;", br_level=3)
+        worker = self.nginx.worker()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    response, *_ = self.read_most(sock, coding, self.FIRST)
+                    self.at_rest()
+                    self.assertEqual(self.taken(start), 1)
+                    self.assertFalse(self.free())
+                    response.close()
+                wait_for(self.free, "the compressor and its memory to come back", 30)
+                origin.end()
+                self.at_rest()
+                wait_for(self.free, "nothing to be left in use")
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_stays(self):
+        _, origin = self.serve_from_origin("proxy_buffering off;", br_level=3)
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    self.rest_arrives(origin, sock, coding, self.FIRST)
+                wait_for(self.free, "nothing to be left in use")
+
+
+class LostStored(Abandoned):
+    """proxy_store, for which nginx does not watch the client. A reset of an HTTP/2 stream
+    still marks the request, and nothing else happens before the upstream sends more."""
+
+    def serve_coded(self, locations, routes, listen="", outer=""):
+        Lifecycle.serve_coded(self, locations, routes, listen, f"http2 on;\n{outer}")
+
+    def serve_stored(self):
+        store = Path(tempfile.mkdtemp(prefix="autocompress-store-"))
+        self.addCleanup(shutil.rmtree, store)
+        _, origin = self.serve_from_origin(f"proxy_store {store}$uri;", cached=False, br_level=3)
+        return origin, store
+
+    def assert_stored(self, store, coding):
+        file = store / coding / "up" / "page"
+        wait_for(file.exists, "the stored file")
+        self.assertTrue(file.read_bytes() == DATA)
+        wait_for(self.free, "nothing to be left in use")
+
+    def test_client_leaves(self):
+        from test_http2 import END_HEADERS, END_STREAM, H2, HEADERS, literal
+
+        origin, store = self.serve_stored()
+        worker = self.nginx.worker()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                client = H2(self.nginx.port)
+                with contextlib.closing(client):
+                    block = b"\x82\x86" + literal(4, f"/{coding}/up/page")
+                    block += literal(1, "test") + literal(16, coding)
+                    state = {"body": b"", "window": client.window, "done": False}
+                    client.streams[1] = state
+                    client.send(HEADERS, END_STREAM | END_HEADERS, 1, block)
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    unpacker, plain = decoder(coding), b""
+                    while len(plain) < self.FIRST // 4:
+                        stream, data = client.next_data()
+                        client.grant(stream, len(data))
+                        plain += unpacker.decompress(data)
+                    self.at_rest()
+                    self.assertEqual(self.taken(start), 1)
+                    self.assertFalse(self.free())
+                    client.reset(1)
+                    wait_for(self.free, "the compressor and its memory to come back", 30)
+                    origin.end(DATA[self.FIRST :])
+                    self.assert_stored(store, coding)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_stays(self):
+        origin, store = self.serve_stored()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    self.rest_arrives(origin, sock, coding, self.FIRST)
+                self.assert_stored(store, coding)
+
+
+class LostSubrequest(Abandoned):
+    """An included part that is for the cache. The compressor belongs to the page, which has
+    no upstream of its own."""
+
+    BEFORE, AFTER = b"before ", b" after"
+
+    def serve_page(self):
+        include = '<!--# include virtual="/{coding}/up/page" -->'
+        page = f"""location = /{{coding}}/page {{{{
+            {{on}} ssi on; default_type text/html;
+            return 200 '{self.BEFORE.decode()}{include}{self.AFTER.decode()}';
+        }}}}"""
+        _, origin = self.serve_from_origin(locations=[page], br_level=3)
+        return origin
+
+    def assert_cached(self, coding):
+        self.at_rest()
+        response = fetch(self.nginx.port, f"/{coding}/up/page", {"Accept-Encoding": coding})
+        self.assertEqual(response.headers["x-cache"], "HIT")
+        self.assertTrue(unpack(response.body, coding) == DATA)
+        wait_for(self.free, "nothing to be left in use")
+
+    def test_client_leaves(self):
+        origin = self.serve_page()
+        worker = self.nginx.worker()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    response, *_ = self.read_most(sock, coding, len(self.BEFORE) + self.FIRST)
+                    self.at_rest()
+                    self.assertEqual(self.taken(start), 1)
+                    self.assertFalse(self.free())
+                    response.close()
+                wait_for(self.free, "the compressor and its memory to come back", 30)
+                origin.end(DATA[self.FIRST :])
+                self.assert_cached(coding)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_stays(self):
+        origin = self.serve_page()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    self.rest_arrives(origin, sock, coding, self.FIRST, self.BEFORE, self.AFTER)
+                self.assert_cached(coding)
+
+
+class LostUnpacked(Abandoned):
+    """A packed response for the cache, which is unpacked for this client: the decoder alone
+    for a client that takes no coding, and both stages for one that takes another."""
+
+    ALONE = (("br", None), ("zstd", None))
+    BOTH = (("br", "gzip"), ("zstd", "gzip"), ("zstd", "br"))
+
+    def serve_packed(self):
+        _, origin = self.serve_from_origin("autocompress_decompress on;", br_level=3)
+        return origin
+
+    def ask(self, origin, packing, coding):
+        """A request that the upstream answers with the first half of a packed body."""
+        from test_decompress import PACK
+
+        packed = PACK[packing](DATA)
+        path = f"/{coding or 'gzip'}/up/{packing}"
+        accept = {"Accept-Encoding": coding} if coding else {}
+        sock = connect(self.nginx.port, path, accept)
+        self.addCleanup(sock.close)
+        origin.accept()
+        origin.start(packed[: len(packed) // 2], headers={"Content-Encoding": packing})
+        response = http.client.HTTPResponse(sock)
+        self.addCleanup(response.close)
+        response.begin()
+        self.assertEqual(response.headers["content-encoding"], coding)
+        return path, sock, response, packed[len(packed) // 2 :]
+
+    def assert_cached(self, path):
+        self.at_rest()
+        response = fetch(self.nginx.port, path, {})
+        self.assertEqual(response.headers["x-cache"], "HIT")
+        self.assertTrue(response.body == DATA)
+        wait_for(self.free, "nothing to be left in use")
+
+    def leave(self, cases):
+        origin = self.serve_packed()
+        worker = self.nginx.worker()
+        for packing, coding in cases:
+            with self.subTest(packing=packing, coding=coding):
+                start = len(self.nginx.module_log())
+                path, sock, response, rest = self.ask(origin, packing, coding)
+                self.at_rest()
+                self.assertEqual(self.taken(start), 1 if coding else 0)
+                self.assertFalse(self.free())
+                response.close()
+                sock.close()
+                wait_for(self.free, "the decoder and the compressor to come back", 30)
+                origin.end(rest)
+                self.assert_cached(path)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def stay(self, cases):
+        origin = self.serve_packed()
+        for packing, coding in cases:
+            with self.subTest(packing=packing, coding=coding):
+                path, _, response, rest = self.ask(origin, packing, coding)
+                self.idle()
+                origin.end(rest)
+                body = response.read()
+                self.assertTrue((unpack(body, coding) if coding else body) == DATA)
+                self.assert_cached(path)
+
+    def test_client_leaves_the_decoder_alone(self):
+        self.leave(self.ALONE)
+
+    def test_client_leaves_both_stages(self):
+        self.leave(self.BOTH)
+
+    def test_client_stays_with_the_decoder_alone(self):
+        self.stay(self.ALONE)
+
+    def test_client_stays_with_both_stages(self):
+        self.stay(self.BOTH)
+
+
 if __name__ == "__main__":
     unittest.main()
