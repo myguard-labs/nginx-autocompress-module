@@ -3,8 +3,10 @@
 ci/tools/memcheck.py runs the lifecycle part again, checking all memory.
 """
 
+import base64
 import contextlib
 import gzip
+import hashlib
 import http.client
 import mmap
 import os
@@ -1344,6 +1346,89 @@ class LostUnpacked(Abandoned):
 
     def test_client_stays_with_both_stages(self):
         self.stay(self.BOTH)
+
+
+class LostDictionary(Abandoned):
+    """Compressors with a dictionary, for a response that is also for the cache. Brotli at level 10
+    also counts for memory that it only needs for a moment."""
+
+    BODY = DATA[:16_000]
+    DICTIONARY = DATA[4000:24_000]
+    # The names of the locations, with the coding and the level of each.
+    CASES = {"dcz": ("dcz", 3), "dcb": ("dcb", 5), "dcb10": ("dcb", 10)}
+
+    def serve_dictionary(self):
+        root = web_root({"a.dict": self.DICTIONARY}, self.addCleanup)
+        file = f"zstd_dcz_dict_file {root}/a.dict; zstd_dcz_assume_secure_transport on;"
+        coded = {
+            name: f"zstd on; brotli on; zstd_comp_level {level}; brotli_comp_level {level}; {file}"
+            for name, (_, level) in self.CASES.items()
+        }
+        with mock.patch.dict(CODED, coded):
+            _, origin = self.serve_from_origin()
+        return origin
+
+    def ask(self, origin, name):
+        """The connection of a client whose compressor has half of the body."""
+        coding, level = self.CASES[name]
+        start = len(self.nginx.module_log())
+        sock = connect(self.nginx.port, f"/{name}/up/page", self.accept(coding))
+        self.addCleanup(sock.close)
+        origin.accept()
+        origin.start(self.BODY[:8000], length=len(self.BODY))
+        wait_for(lambda: self.taken(start), "the compressor to run")
+        self.at_rest()
+        log = self.nginx.module_log(start)
+        self.assertEqual([m for m in log if m.endswith(f", level {level}")], log[-1:])
+        self.assertFalse(self.free())
+        return sock
+
+    def accept(self, coding):
+        digest = base64.b64encode(hashlib.sha256(self.DICTIONARY).digest()).decode()
+        return {"Accept-Encoding": coding, "Available-Dictionary": f":{digest}:"}
+
+    def end(self, origin):
+        with origin.connection:
+            origin.connection.sendall(self.BODY[8000:])
+
+    def assert_whole(self, response, coding):
+        from test_dictionaries import unbrotli, unzstd
+
+        self.assertEqual(response.headers["content-encoding"], coding)
+        # libzstd skips what goes before a dcz body.
+        packed = response.body[36:] if coding == "dcb" else response.body
+        unpacked = (unbrotli if coding == "dcb" else unzstd)(packed, self.DICTIONARY)
+        self.assertTrue(unpacked == self.BODY)
+
+    def assert_cached(self, name):
+        coding, _ = self.CASES[name]
+        self.at_rest()
+        response = fetch(self.nginx.port, f"/{name}/up/page", self.accept(coding))
+        self.assertEqual(response.headers["x-cache"], "HIT")
+        self.assert_whole(response, coding)
+        wait_for(self.free, "nothing to be left in use")
+
+    def test_client_leaves(self):
+        origin = self.serve_dictionary()
+        worker = self.nginx.worker()
+        for name in self.CASES:
+            with self.subTest(name=name):
+                self.ask(origin, name).close()
+                # The upstream does not go on before this.
+                wait_for(self.free, "the compressor and its memory to come back", 30)
+                self.end(origin)
+                self.assert_cached(name)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_stays(self):
+        origin = self.serve_dictionary()
+        for name, (coding, _) in self.CASES.items():
+            with self.subTest(name=name):
+                sock = self.ask(origin, name)
+                self.idle()
+                self.end(origin)
+                self.assert_whole(harness.Response(harness.read_all(sock)), coding)
+                self.assert_cached(name)
 
 
 if __name__ == "__main__":
