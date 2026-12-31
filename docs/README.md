@@ -286,7 +286,9 @@ client has left, because nginx itself does not know and keeps its own buffers an
 
 - Over HTTP/1, with `proxy_store` or with `proxy_ignore_client_abort on`, nginx does not watch the client
   connection. A client that closes without a sound is noticed only when the next send to it fails.
-- A request that waits for one of its subrequests does not watch the client. It notices at its next output.
+- Over HTTP/1, a page that waits for an included part has nginx watch the client through the part that it is busy
+  with. A proxied part does that, unless `proxy_store` or `proxy_ignore_client_abort on` is set for it. Where
+  nginx does not watch, the client is noticed at the next output.
 
 The body filter feeds at most 64 KiB of input per encoder call. After 16 KiB of combined input and output progress in an event-loop turn, slice timing starts. After about 1 ms of timed work the filter can
 yield to nginx's event loop, and goes on in its next round with an event of its own. nginx's write event would not do: while an
@@ -1114,7 +1116,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 
 | Area | Start with |
 | --- | --- |
-| nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables, `src/watch.rs` for the event of a response: a look at its client each second, and going on after a pause |
+| nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables, `src/watch.rs` for the timer that looks at the client of a response each second, `src/request.c` and `on_event()` in `src/filter.rs` for going on after a pause |
 | Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance, `src/legacy/descriptor.rs` for standalone Zstd directive metadata |
 | Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
 | Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/hint.rs` for the upstream hint, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
