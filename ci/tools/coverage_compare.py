@@ -320,7 +320,8 @@ def match_text(base, head):
 
 def follow_blocks(matches, base, head):
     """The same map, but with each line without text of its own where its block went, and
-    a second map: such lines of blocks that went nowhere known, to where their text matched.
+    a second map: such lines of blocks that went nowhere known, to where their text matched,
+    and block ends that contend for the same head end, to that end.
 
     Alone, such a line matches the end of any other block. Two blocks are the same one when
     the lines that open them are matched or, if both of those were edited, when a line
@@ -380,7 +381,7 @@ def follow_blocks(matches, base, head):
             return partner(path, outer) == (to_path, inner)
         return outer == inner
 
-    unsure = {}
+    unsure, collisions = {}, {}
     # Downwards, so that the line that opens a block is known before the one that closes it.
     for path in sorted(old):
         for number, line in enumerate(old[path], 1):
@@ -401,7 +402,11 @@ def follow_blocks(matches, base, head):
             if target not in taken:
                 kept[source] = target
                 taken.add(target)
-    return kept, {source: target for source, target in unsure.items() if target not in taken}
+            elif end:
+                collisions[source] = target
+    return kept, {
+        source: target for source, target in unsure.items() if target not in taken
+    } | collisions
 
 
 def locations(report):

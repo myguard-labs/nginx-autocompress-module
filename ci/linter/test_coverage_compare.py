@@ -520,6 +520,27 @@ class Blocks(Tree):
         self.assertEqual(out.count(": undecided, block rewritten"), len(self.undecided), out)
         return {(item["line"], item["reason"], item["base"]) for item in result["findings"]}
 
+    def test_merged_blocks_preserve_covered_end_uncertainty(self):
+        path = "src/run.rs"
+        before = "fn first() {\n    one();\n}\nfn second() {\n    two();\n}\n"
+        head = "fn merged() {\n    one();\n    two();\n}\n"
+
+        def report(lines):
+            return {("unit", "debug"): {"files": {path: {"lines": lines, "branches": {}}}}}
+
+        base = report({"3": 0, "6": 1})
+        undecided = []
+        findings = coverage_compare.compare(
+            base, report({"4": 0}), {path: before}, {path: head}, undecided=undecided
+        )
+        self.assertEqual(findings, [])
+        self.assertEqual([(item["line"], item["base"]) for item in undecided], [(4, f"{path}:6")])
+        undecided = []
+        findings = coverage_compare.compare(
+            base, report({"4": 1}), {path: before}, {path: head}, undecided=undecided
+        )
+        self.assertEqual((findings, undecided), ([], []))
+
     def test_end_of_another_block_is_no_lost_coverage(self):
         lines = {"1": 4, "2": 4, "3": 8, "4": 4, "5": 4, "7": 4, "8": 4}
         self.assertEqual(self.rust(self.IF, self.IF_LINES, self.LOOP, lines), set())
