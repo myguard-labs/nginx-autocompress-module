@@ -1064,5 +1064,81 @@ class LostSubrequest(Abandoned):
                 self.assert_cached(coding)
 
 
+class LostUnpacked(Abandoned):
+    """A packed response for the cache, which is unpacked for this client: the decoder alone
+    for a client that takes no coding, and both stages for one that takes another."""
+
+    ALONE = (("br", None), ("zstd", None))
+    BOTH = (("br", "gzip"), ("zstd", "gzip"), ("zstd", "br"))
+
+    def serve_packed(self):
+        _, origin = self.serve_from_origin("autocompress_decompress on;", br_level=3)
+        return origin
+
+    def ask(self, origin, packing, coding):
+        """A request that the upstream answers with the first half of a packed body."""
+        from test_decompress import PACK
+
+        packed = PACK[packing](DATA)
+        path = f"/{coding or 'gzip'}/up/{packing}"
+        accept = {"Accept-Encoding": coding} if coding else {}
+        sock = connect(self.nginx.port, path, accept)
+        self.addCleanup(sock.close)
+        origin.accept()
+        origin.start(packed[: len(packed) // 2], headers={"Content-Encoding": packing})
+        response = http.client.HTTPResponse(sock)
+        self.addCleanup(response.close)
+        response.begin()
+        self.assertEqual(response.headers["content-encoding"], coding)
+        return path, sock, response, packed[len(packed) // 2 :]
+
+    def assert_cached(self, path):
+        self.at_rest()
+        response = fetch(self.nginx.port, path, {})
+        self.assertEqual(response.headers["x-cache"], "HIT")
+        self.assertTrue(response.body == DATA)
+        wait_for(self.free, "nothing to be left in use")
+
+    def leave(self, cases):
+        origin = self.serve_packed()
+        worker = self.nginx.worker()
+        for packing, coding in cases:
+            with self.subTest(packing=packing, coding=coding):
+                start = len(self.nginx.module_log())
+                path, sock, response, rest = self.ask(origin, packing, coding)
+                self.at_rest()
+                self.assertEqual(self.taken(start), 1 if coding else 0)
+                self.assertFalse(self.free())
+                response.close()
+                sock.close()
+                wait_for(self.free, "the decoder and the compressor to come back", 30)
+                origin.end(rest)
+                self.assert_cached(path)
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def stay(self, cases):
+        origin = self.serve_packed()
+        for packing, coding in cases:
+            with self.subTest(packing=packing, coding=coding):
+                path, _, response, rest = self.ask(origin, packing, coding)
+                self.idle()
+                origin.end(rest)
+                body = response.read()
+                self.assertTrue((unpack(body, coding) if coding else body) == DATA)
+                self.assert_cached(path)
+
+    def test_client_leaves_the_decoder_alone(self):
+        self.leave(self.ALONE)
+
+    def test_client_leaves_both_stages(self):
+        self.leave(self.BOTH)
+
+    def test_client_stays_with_the_decoder_alone(self):
+        self.stay(self.ALONE)
+
+    def test_client_stays_with_both_stages(self):
+        self.stay(self.BOTH)
+
+
 if __name__ == "__main__":
     unittest.main()
