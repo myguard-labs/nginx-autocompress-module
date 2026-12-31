@@ -18,6 +18,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1173,6 +1174,40 @@ class LostStored(Abandoned):
         self.assertTrue(file.read_bytes() == DATA)
         wait_for(self.free, "nothing to be left in use")
 
+    def origin_close_events(self, coding):
+        try:
+            lines = self.nginx.log_text().splitlines()
+        except OSError as error:
+            return f"nginx log unavailable ({error})"
+        uri = f"/{coding}/up/page"
+        request = f'request: "GET {uri} HTTP/2.0"'
+        upstream = f'http upstream request: "{uri}?"'
+        events = (
+            "client canceled stream",
+            "client prematurely closed connection",
+            "upstream prematurely closed connection",
+            "upstream timed out",
+            "http upstream downstream error",
+            "finalize http upstream request:",
+            "close http upstream connection:",
+            'upstream stores "',
+        )
+        entries = []
+        for line in lines:
+            if entry := re.search(r" \*(\d+) (.+)", line):
+                entries.append((entry[1], entry[2], line))
+        connections = {
+            connection
+            for connection, message, _ in entries
+            if request in message or message == upstream
+        }
+        selected = [
+            line
+            for connection, message, line in entries
+            if connection in connections and message.startswith(events)
+        ]
+        return "\n".join(selected[-8:]) or "No matching nginx close events."
+
     def test_client_leaves(self):
         from test_http2 import END_HEADERS, END_STREAM, H2, HEADERS, literal
 
@@ -1189,6 +1224,7 @@ class LostStored(Abandoned):
                     client.streams[1] = state
                     client.send(HEADERS, END_STREAM | END_HEADERS, 1, block)
                     origin.accept()
+                    started = time.monotonic()
                     origin.start(DATA[: self.FIRST])
                     unpacker, plain = decoder(coding), b""
                     while len(plain) < self.FIRST // 4:
@@ -1198,9 +1234,22 @@ class LostStored(Abandoned):
                     self.at_rest()
                     self.assertEqual(self.taken(start), 1)
                     self.assertFalse(self.free())
+                    reset = time.monotonic()
                     client.reset(1)
                     wait_for(self.free, "the compressor and its memory to come back", 30)
-                    origin.end(DATA[self.FIRST :])
+                    released = time.monotonic()
+                    try:
+                        origin.end(DATA[self.FIRST :])
+                    except BrokenPipeError as error:
+                        failed = time.monotonic()
+                        error.add_note(
+                            f"{coding} worker {worker}, elapsed since the first origin send "
+                            f"to reset {(reset - started) * 1000:.1f} ms, "
+                            f"to compressor release {(released - started) * 1000:.1f} ms, "
+                            f"to failed final send {(failed - started) * 1000:.1f} ms.\n"
+                            f"{self.origin_close_events(coding)}"
+                        )
+                        raise
                     self.assert_stored(store, coding)
         self.assertEqual(self.nginx.worker(), worker)
 
