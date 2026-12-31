@@ -880,5 +880,73 @@ class FlatMemory(Server):
         print(f"\nresident: {start} KiB at {WARMUP}, {start + growth} KiB at {REQUESTS}")
 
 
+class Abandoned(Server):
+    """For a client that leaves while the upstream waits. It has the helpers of Lifecycle,
+    without its tests."""
+
+    serve_coded = Lifecycle.serve_coded
+    serve_from_origin = Lifecycle.serve_from_origin
+    at_rest = Lifecycle.at_rest
+    read_most = Lifecycle.read_most
+    FIRST = Origin.ROOM - 4096
+
+    def free(self):
+        """Whether no response holds a compressor or memory. Another response takes one and
+        gives it back, and the last line that it writes tells what the others count for."""
+        fetch(self.nginx.port, "/gzip/page.html", GZIP)
+        return self.settled()
+
+    def idle(self):
+        """Longer than the timer that looks at the client, so that it has run."""
+        threading.Event().wait(1.5)
+        self.at_rest()
+
+    def rest_arrives(self, origin, sock, coding, sent, before=b"", after=b""):
+        """The client stays, the upstream waits for a while and then ends: nothing is lost."""
+        response, unpacker, plain = self.read_most(sock, coding, len(before) + sent)
+        self.idle()
+        origin.end(DATA[sent:])
+        plain += unpacker.decompress(response.read())
+        self.assertTrue(plain == before + DATA + after)
+        self.assertTrue(unpacker.eof)
+
+
+class LostUnbuffered(Abandoned):
+    """proxy_buffering off for a response that is also for the cache: nginx notes that the
+    client has gone, and calls no filter before the upstream sends more."""
+
+    def test_client_leaves(self):
+        _, origin = self.serve_from_origin("proxy_buffering off;", br_level=3)
+        worker = self.nginx.worker()
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                start = len(self.nginx.module_log())
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    response, *_ = self.read_most(sock, coding, self.FIRST)
+                    self.at_rest()
+                    self.assertEqual(self.taken(start), 1)
+                    self.assertFalse(self.free())
+                    response.close()
+                wait_for(self.free, "the compressor and its memory to come back", 30)
+                origin.end()
+                self.at_rest()
+                wait_for(self.free, "nothing to be left in use")
+        self.assertEqual(self.nginx.worker(), worker)
+
+    def test_client_stays(self):
+        _, origin = self.serve_from_origin("proxy_buffering off;", br_level=3)
+        for coding in CODED:
+            with self.subTest(coding=coding):
+                accept = {"Accept-Encoding": coding}
+                with connect(self.nginx.port, f"/{coding}/up/page", accept) as sock:
+                    origin.accept()
+                    origin.start(DATA[: self.FIRST])
+                    self.rest_arrives(origin, sock, coding, self.FIRST)
+                wait_for(self.free, "nothing to be left in use")
+
+
 if __name__ == "__main__":
     unittest.main()
