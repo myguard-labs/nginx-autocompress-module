@@ -724,6 +724,9 @@ class LostClient(unittest.TestCase):
         self.assertEqual(self.server.worker(), worker)
 
     def test_connection_closed_while_frames_are_queued(self):
+        """Here nginx does call the body filter after the client has gone, for the frames
+        it still holds. That call fails, and the compressor and its memory must come back
+        with it: this holds without the watch on a paused response too."""
         # Little fits in the socket, and the client reads nothing.
         self.serve(listen="sndbuf=16k")
         worker = self.server.worker()
