@@ -3,14 +3,19 @@
 import argparse
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from collections import Counter
 from itertools import groupby
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+C_REQUEST_PROFILE = ("c-unit", "mainline/default/release")
+C_REQUEST_SERVER = ("real-server", C_REQUEST_PROFILE[1])
 
 
 # Fixed entry points and support files read by the coverage builds and suites.
@@ -35,6 +40,7 @@ BUILD_INPUTS = (
     "ci/t/malloc_trace.c",
     "ci/t/pool_faults.c",
     "ci/t/request_test.c",
+    "ci/t/slow_clock.c",
     "ci/tools/adaptive_corpus.py",
     "ci/tools/build-filter.sh",
     "ci/tools/build-nginx.sh",
@@ -64,10 +70,11 @@ TRACKED_FIXTURES = (
 )
 
 
-def run(*args):
-    result = subprocess.run(args, capture_output=True, text=True, check=False)
+def run(*args, env=None):
+    result = subprocess.run(args, capture_output=True, text=True, check=False, env=env)
     if result.returncode or result.stderr:
-        raise ValueError(f"{args[0]} (status {result.returncode}): {result.stderr.strip()}")
+        diagnostic = result.stderr.strip() if result.stderr else result.stdout.strip()[-4096:]
+        raise ValueError(f"{args[0]} (status {result.returncode}): {diagnostic}")
     return result.stdout
 
 
@@ -198,12 +205,16 @@ def rust_coverage(tools, profiles, objects, files, peer):
     }
 
 
-def c_coverage(note, object_path, files):
-    profile = note.with_suffix(".gcda")
+def c_coverage(note, object_path, files, profile=None):
+    original = note.with_suffix(".gcda")
+    if b"\0" + bytes(original.resolve()) + b"\0" not in object_path.read_bytes():
+        raise ValueError(f"C profile path in {object_path} does not match {original}")
+    if profile is None:
+        profile = original
+    else:
+        shutil.copyfile(note, profile.with_suffix(".gcno"))
     if not profile.is_file():
         raise ValueError(f"missing C profile: {profile}")
-    if b"\0" + bytes(profile.resolve()) + b"\0" not in object_path.read_bytes():
-        raise ValueError(f"C profile path in {object_path} does not match {profile}")
     # gcov checks the original stamp and function checksums when it reads this pair.
     export = json.loads(run("gcov", "-b", "-c", "-j", "-t", profile))
 
@@ -236,6 +247,7 @@ def c_coverage(note, object_path, files):
     return {
         "gcov": run("gcov", "--version").splitlines()[0],
         "gcno_sha256": digest(note),
+        "request_object_sha256": digest(note.with_suffix(".o")),
         "gcda_sha256": digest(profile),
         "gcov_profile_count": 1,
     }
@@ -313,27 +325,126 @@ def collect(args):
         "files": files,
         "counts": counts(files),
     }
+    write_checked(args.output, source, report)
+
+
+def collect_c_request(args):
+    source = json.loads(args.baseline.read_text())
+    server_report = json.loads(args.server_report.read_text())
+    note, module = args.note.resolve(), args.module
+    request_object = note.with_suffix(".o")
+    original = note.with_suffix(".gcda")
+    server_tools = server_report["tools"]
+    if digest(request_object) != server_tools.get("request_object_sha256"):
+        raise ValueError("the module C object changed since the real-server collection")
+    original_digest = digest(original)
+    if original_digest != server_tools.get("gcda_sha256"):
+        raise ValueError("the module C profile changed since the real-server collection")
+    files = {}
+    with tempfile.TemporaryDirectory(prefix="request-fixture-", dir=args.output.parent) as work:
+        work = Path(work)
+        program = work / "request_test"
+        run(
+            sys.executable,
+            ROOT / "ci/t/test_request.py",
+            "--coverage-object",
+            request_object,
+            "--output",
+            program,
+            env={**os.environ, "CC": "gcc"},
+        )
+        # libgcov keeps the original notes basename; relocate only this process's data.
+        run(
+            program,
+            env={
+                **os.environ,
+                "GCOV_PREFIX": str(work),
+                "GCOV_PREFIX_STRIP": str(len(original.parent.parts) - 1),
+            },
+        )
+        measured = c_coverage(note, program, files, work / original.name)
+        if digest(original) != original_digest:
+            raise ValueError("running the C request fixture changed the real-server profile")
+        report = {
+            **source,
+            "suite": C_REQUEST_PROFILE[0],
+            "profile": C_REQUEST_PROFILE[1],
+            "rustc": None,
+            "tools": {**measured, "gcc": run("gcc", "--version").splitlines()[0]},
+            "objects": [object_identity(program)],
+            "module": object_identity(module),
+            "server": None,
+            "files": files,
+            "counts": counts(files),
+        }
+    require_measurements(report)
+    check_c_request(report, server_report)
+    write_checked(args.output, source, report)
+
+
+def write_checked(output, source, report):
     current = source_identity()
     if source.get("build_inputs_sha256") != current["build_inputs_sha256"]:
         raise ValueError("coverage build inputs changed after the prebuild snapshot")
     if source != current:
         raise ValueError("coverage source changed after the prebuild snapshot")
-    write(args.output, report)
+    write(output, report)
 
 
 def require_measurements(report):
     files = report["files"]
+    label = f"{report['suite']} {report['profile']}"
+    if report["suite"] == C_REQUEST_PROFILE[0]:
+        if files.keys() != {"src/request.c"} or report["server"] is not None:
+            raise ValueError(f"{label}: expected only standalone src/request.c coverage")
+        if not all(any(files["src/request.c"][kind].values()) for kind in ("lines", "branches")):
+            raise ValueError(f"{label}: missing executed C lines or branches")
+        return
     owned_rust = [
         record
         for path, record in files.items()
         if path in report["source_sha256"] and path.startswith("src/") and path.endswith(".rs")
     ]
-    label = f"{report['suite']} {report['profile']}"
     for kind in ("lines", "branches"):
         if not any(record.get(kind) for record in owned_rust):
             raise ValueError(f"{label}: missing measured Rust {kind}")
         if report["suite"] == "real-server" and not files.get("src/request.c", {}).get(kind):
             raise ValueError(f"{label}: missing measured C {kind}")
+
+
+def check_c_request(fixture, server):
+    """Match the independent fixture to the default release module and its C map."""
+    if (server["suite"], server["profile"]) != C_REQUEST_SERVER:
+        raise ValueError("C request fixture requires the mainline default release server report")
+    if any(
+        fixture[key] != server[key] for key in ("commit", "source_sha256", "build_inputs_sha256")
+    ):
+        raise ValueError("C request fixture and server have different source or build inputs")
+    module = fixture.get("module")
+    if not isinstance(module, dict) or server.get("objects") != [module]:
+        raise ValueError("C request fixture module identity differs from the release module")
+    objects = fixture.get("objects")
+    if not isinstance(objects, list) or len(objects) != 1 or not isinstance(objects[0], dict):
+        raise ValueError("C request fixture lacks an independent executable identity")
+    for key in ("build_id", "sha256"):
+        if not module.get(key) or not objects[0].get(key) or module[key] == objects[0][key]:
+            raise ValueError(f"C request fixture lacks an independent executable {key}")
+    measured, original = fixture["tools"], server["tools"]
+    for key in ("gcc", "gcov", "gcno_sha256", "request_object_sha256"):
+        if not measured.get(key) or measured[key] != original.get(key):
+            raise ValueError(f"C request fixture and server have different {key}")
+    if (
+        not measured.get("gcda_sha256")
+        or not original.get("gcda_sha256")
+        or (measured["gcda_sha256"] == original["gcda_sha256"])
+    ):
+        raise ValueError("C request fixture requires an independent gcda profile")
+    for kind in ("lines", "branches"):
+        if (
+            fixture["files"]["src/request.c"][kind].keys()
+            != server["files"]["src/request.c"][kind].keys()
+        ):
+            raise ValueError(f"C request fixture and server have different measured {kind}")
 
 
 def union(args):
@@ -351,6 +462,7 @@ def union(args):
             for mode in ("release", "test-directive")
         }
         | {("unit", f"{codecs}/debug") for codecs in ("default", "brotli", "zstd", "minimal")}
+        | {C_REQUEST_PROFILE}
     )
     identities = Counter((report["suite"], report["profile"]) for report in reports)
     duplicates = sorted(key for key, count in identities.items() if count > 1)
@@ -372,6 +484,9 @@ def union(args):
         raise ValueError("coverage reports were built from different build inputs")
     for report in reports:
         require_measurements(report)
+    by_profile = {(report["suite"], report["profile"]): report for report in reports}
+    check_c_request(by_profile[C_REQUEST_PROFILE], by_profile[C_REQUEST_SERVER])
+    for report in reports:
         for path, record in report["files"].items():
             for kind, values in record.items():
                 target = file_map(files, path)[kind]
@@ -408,6 +523,9 @@ def main():
     collection.add_argument("--server", type=Path)
     collection.add_argument("--cargo", type=Path)
     collection.add_argument("objects", type=Path, nargs="*")
+    request = commands.add_parser("collect-c-request")
+    for option in ("baseline", "note", "module", "server-report", "output"):
+        request.add_argument(f"--{option}", type=Path, required=True)
     merge = commands.add_parser("union")
     merge.add_argument("reports", type=Path)
     args = parser.parse_args()
@@ -416,6 +534,8 @@ def main():
             write(args.output, source_identity())
         elif args.command == "collect":
             collect(args)
+        elif args.command == "collect-c-request":
+            collect_c_request(args)
         else:
             union(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

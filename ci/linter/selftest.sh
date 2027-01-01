@@ -817,7 +817,32 @@ deep_ 1 "stage asan of ci/run.sh is not in CI Deep" "a workflow that is no longe
 deep_ 1 "job complete of ci-deep.yml does not need ci" "a run that is complete without a job" \
     "sed -i 's/coverage, ci]/coverage]/' .github/workflows/ci-deep.yml"
 deep_ 1 "job complete of ci-deep.yml does not need compatibility" "the release gate omits compatibility" \
-    "sed -i '/coverage, ci]/s/build-test, compatibility/build-test/' .github/workflows/ci-deep.yml"
+    "sed -i '/^  complete:$/,\$s/build-test, compatibility/build-test/' .github/workflows/ci-deep.yml"
+deep_ 1 "stage coverage is not run on angie" "a server without coverage" \
+    "sed -i 's/nginx: \[mainline, stable, oldest, angie\]/nginx: [mainline, stable, oldest]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job ci of ci-deep.yml does not need coverage-base" "a run of CI beside a coverage job" \
+    "sed -i 's/coverage-base, coverage]\$/coverage]/' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-base without needing coverage-base" "a comparison before the base report" \
+    "sed -i 's/needs: \[coverage-server, coverage-base\]/needs: [coverage-server]/' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-server-* without needing coverage-server" "a union before the server reports" \
+    "sed -i 's/needs: \[coverage-server, coverage-base\]/needs: [coverage-base]/' .github/workflows/ci-deep.yml"
+deep_ 1 "job coverage-base of ci-deep.yml does not have the condition" "a base that a run of one part leaves out" \
+    "sed -i \"/^    name: Base coverage\$/,/runs-on/s/ || inputs.part == 'coverage'//\" .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-base, which no job uploads" "a base report under another name" \
+    "sed -i '/^    name: Base coverage$/,/^    name: Coverage report$/s/^          name: coverage-base$/          name: coverage-other/' .github/workflows/ci-deep.yml"
+deep_ 1 "job coverage-base of ci-deep.yml can leave out coverage-base" "a download without the condition of the upload" \
+    "sed -i '/^    name: Coverage report$/,/^          name: coverage-base$/{/^        if: /d}' .github/workflows/ci-deep.yml"
+deep_ 1 "job coverage-base of ci-deep.yml can leave out coverage-base" "an equal condition that reads the name of the job" \
+    "sed -i \"s/^        if: github.ref_name != .*/        if: github.job == 'coverage'/\" .github/workflows/ci-deep.yml"
+deep_ 0 "ci-deep: CI Deep has" "an upload without a name, which is called artifact" \
+    "sed -i -e '/^    name: Base coverage$/,/^    name: Coverage report$/{/^          name: coverage-base$/d}' -e 's/^          name: coverage-base$/          name: artifact/' .github/workflows/ci-deep.yml"
+deep_ 1 "downloads coverage-serve[r]-mainline, which no job uploads" "a name that is written as a pattern" \
+    "sed -i 's/pattern: coverage-server-\*/name: coverage-serve[r]-mainline/' .github/workflows/ci-deep.yml"
+deep_ 1 "job ci of ci-deep.yml does not need coverage-server" "a single need without a list" \
+    "sed -i '/^  ci:$/,/^    if: /{s/needs: .*/needs: coverage-base/;/^ *comparison/d}' .github/workflows/ci-deep.yml"
+case_ 9 "ci-deep: a single need without a list is not reported" \
+    says_ "job ci of ci-deep.yml does not need coverage-base" \
+    env "WORKFLOW_POLICY_ROOT=$badroot/deep" python3 ci/linter/workflow_policy.py deep
 deep_ 1 "job asan of ci-deep.yml starts a run without exec" "a step that a cancel cannot reach" \
     "sed -i 's/run: exec \(.*asan.yml\)/run: \\1/' .github/workflows/ci-deep.yml"
 
@@ -884,6 +909,39 @@ for profile in quick full; do
 done
 case_ 2 "test profiles: unknown selection fails" says_ "TEST_PROFILE must be full or quick" \
     env "PATH=$profiles/bin:$PATH" TEST_PROFILE=typo "$profiles/ci/run.sh" test
+
+# check-symbols.sh with a stub for nm, which has the names of a module: the three tables for
+# nginx, zlib-ng, both compressors, and those in STUB_NAMES.
+symbols="$badroot/symbols"
+mkdir "$symbols"
+: > "$symbols/module.so"
+cat > "$symbols/nm" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    "-D --defined-only "*) names="ngx_modules ngx_module_names ngx_module_order" ;;
+    "-D --undefined-only "*) names=malloc ;;
+    "--defined-only "*)
+        names="zng_deflateInit2 ZSTD_compressStream2 BrotliEncoderCompressStream $STUB_NAMES" ;;
+    *) echo "stub: unexpected call" >&2; exit 1 ;;
+esac
+printf '0000000000001000 t %s\n' $names
+STUB
+chmod +x "$symbols/nm"
+# symbols_ <exit> <output text> <description> <names>
+symbols_() {
+    case_ "$1" "check-symbols: $3" says_ "$2" env -u RUSTFLAGS CFLAGS= "PATH=$symbols:$PATH" \
+        "STUB_NAMES=$4" ci/tools/check-symbols.sh "$symbols/module.so"
+}
+symbols_ 0 "symbol check: ok" "decoders that the optimiser put into their caller" \
+    "LL_defaultDTable kCmdLut"
+symbols_ 0 "symbol check: ok" "tables that the optimiser gave a suffix" \
+    "LL_defaultDTable.lto_priv.0 kCmdLut.llvm.123"
+symbols_ 1 "zstd, by its table LL_defaultDTable" "a module without the decoder of zstd" \
+    "kCmdLut ZSTD_freeDCtx"
+symbols_ 1 "Brotli, by its table kCmdLut" "a module without the decoder of Brotli" \
+    "LL_defaultDTable BrotliDecoderDestroyInstance"
+symbols_ 1 "ZSTDv07_decompressContinue" "a decoder for an old format" \
+    "LL_defaultDTable kCmdLut ZSTDv07_decompressContinue"
 
 # dispatch-run.sh with a stub for GitHub. It logs its arguments.
 run="$badroot/run"

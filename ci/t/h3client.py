@@ -22,10 +22,12 @@ from aioquic.quic.events import (
     ProtocolNegotiated,
     StreamReset,
 )
-from test_http2 import H2, INITIAL_WINDOW_SIZE, SETTINGS, WINDOW, literal
+from test_http2 import H2, INITIAL_WINDOW_SIZE, SETTINGS, WINDOW, Reset, literal
 
 # The name in the test server's certificate.
 HOST = "test"
+# So long without a datagram: nginx has sent all it has, and has its acknowledgements.
+QUIET = 0.3
 
 
 class NoQuic(AssertionError):
@@ -69,21 +71,31 @@ class H3:
             self.sock.send(data)
 
     def pump(self, deadline):
-        """Sends what is due, then waits for one datagram or for the connection's timer."""
+        """Sends what is due, then waits for one datagram or for the connection's timer.
+        Returns whether there was a datagram."""
         self.transmit()
-        now = time.monotonic()
         timer = self.quic.get_timer()
         wake = deadline if timer is None else min(deadline, timer)
-        if select.select([self.sock], [], [], max(0, wake - now))[0]:
-            data = self.sock.recv(65536)
-            self.quic.receive_datagram(data, self.address, now=time.monotonic())
+        received = self.receive(wake)
         arrived = time.monotonic()
         timer = self.quic.get_timer()
         if timer is not None and timer <= arrived:
             self.quic.handle_timer(now=arrived)
+        self.handle_events(arrived)
+        self.transmit()
+        return received
+
+    def receive(self, deadline):
+        """Waits for one datagram, and returns whether there was one."""
+        if not select.select([self.sock], [], [], max(0, deadline - time.monotonic()))[0]:
+            return False
+        data = self.sock.recv(65536)
+        self.quic.receive_datagram(data, self.address, now=time.monotonic())
+        return True
+
+    def handle_events(self, arrived):
         while event := self.quic.next_event():
             self.handle(event, arrived)
-        self.transmit()
 
     def handle(self, event, arrived):
         if isinstance(event, ProtocolNegotiated):
@@ -97,7 +109,7 @@ class H3:
             raise AssertionError(f"connection closed: {event.error_code} {event.reason_phrase}")
         elif isinstance(event, StreamReset) and event.stream_id in self.streams:
             if not self.streams[event.stream_id]["cancelled"]:
-                raise AssertionError(f"the server reset stream {event.stream_id}")
+                raise Reset(event.stream_id, event.error_code)
         for part in self.h3.handle_event(event) if self.h3 else ():
             state = self.streams.get(part.stream_id)
             if state is None or state["cancelled"]:
@@ -115,6 +127,26 @@ class H3:
             if time.monotonic() >= deadline:
                 raise AssertionError(f"waited too long for {what}")
             self.pump(deadline)
+
+    def settle(self):
+        """Reads until nginx has nothing more to send."""
+        deadline = time.monotonic() + self.patience
+        quiet = time.monotonic() + QUIET
+        while time.monotonic() < quiet:
+            # Without a datagram it was a timer of this client, or all of the time is over.
+            if self.pump(quiet):
+                quiet = time.monotonic() + QUIET
+            if time.monotonic() >= deadline:
+                raise AssertionError("waited too long for nginx to be quiet")
+
+    def finish_in_silence(self, stream, patience):
+        """Reads until this stream has ended, and sends nothing, not even an acknowledgement:
+        a datagram from the client could make nginx send what it has kept back."""
+        deadline = time.monotonic() + patience
+        while not self.streams[stream]["done"]:
+            if time.monotonic() >= deadline or not self.receive(deadline):
+                raise AssertionError(f"waited too long for the end of stream {stream}")
+            self.handle_events(time.monotonic())
 
     def request(self, path, coding=None):
         """A GET from a client that takes this coding, or with None no coding."""

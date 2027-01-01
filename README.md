@@ -71,7 +71,10 @@ To roll back, remove the line and restore the previous settings. Writing
    [BREACH guard](#secrets-in-compressed-pages). A body known to be shorter
    than 256 bytes is skipped by default. A response that already has a
    `Content-Encoding`, says `Cache-Control: no-transform` or carries a
-   supported digest header is left alone.
+   supported digest header is left alone. The exception is a Brotli or
+   Zstandard body that
+   [`autocompress_decompress on;`](#an-upstream-that-sends-brotli-or-zstandard-to-everyone)
+   has unpacked first, which it never does with `no-transform` or a digest header.
 2. **What does the client prefer?** With
    `Accept-Encoding: gzip;q=1, zstd;q=0.5`, gzip wins when both are eligible.
    A higher weight for `identity` means a plain body. HTTP `deflate` is chosen
@@ -123,9 +126,10 @@ http {
 - `autocompress_codings all;` allows every available encoding, and is also the
   default. `autocompress_codings zstd gzip -dcz;` allows only plain Zstandard
   and gzip. A child location inherits the list unless it sets its own.
-- `autocompress_memory` sets the encoder budget of each worker, in `http`. The
-  default is 64 MiB. When an encoder does not fit, the worker picks a lighter
-  one or sends the page plain. Other memory the worker uses is not counted.
+- `autocompress_memory` sets the budget of each worker, in `http`, for encoders
+  and for the decoders of `autocompress_decompress`. The default is 64 MiB. When
+  an encoder does not fit, the worker picks a lighter one or sends the page
+  plain. Other memory the worker uses is not counted.
 - `autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that
   the compressors of one server may use in each worker. It is off by default,
   and soft: as the budget fills up, new responses get cheaper encodings and
@@ -268,9 +272,9 @@ the place where the page is packed.
 #### An upstream that compresses by itself
 
 If the application behind nginx has already compressed a page, Autocompress
-passes it through untouched and none of the clever choices above happen. Set
-the application to send plain pages. This location also keeps nginx from
-passing `Accept-Encoding` on to it:
+passes it through untouched and none of the clever choices above happen, unless
+`autocompress_decompress` unpacks it. Set the application to send plain pages.
+This location also keeps nginx from passing `Accept-Encoding` on to it:
 
 ```nginx
 location / {
@@ -283,6 +287,44 @@ location / {
 Some applications compress even when nobody asked, so check. Also note that a
 single `proxy_set_header` in a location replaces *all* the inherited ones.
 Repeat the ones you need, including any that sign requests.
+
+#### An upstream that sends Brotli or Zstandard to everyone
+
+`autocompress_decompress on;` does for Brotli and Zstandard what nginx's
+`gunzip on;` does for gzip: a client that does not accept the coding gets the
+plain body. It is off by default, works with and without `autocompress on;`,
+and can be set in `http`, `server` or `location`.
+
+```nginx
+location / {
+    autocompress_decompress on;
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+A client that accepts the coding still gets the upstream's bytes unchanged, so
+`sub_filter` and SSI cannot see into those. If they must work for everyone, ask
+the upstream for a plain body as above. For all other clients they get the plain
+body, and `autocompress on;` can then compress the result in a coding that the
+client does accept. Caches keep what the upstream sent.
+
+A response stays as it came, with its `Content-Encoding`, if it has
+`Cache-Control: no-transform` or a digest header, is a partial response or made
+by the `slice` module, or has more than one coding. That is also so if
+`autocompress_memory` has no room; the error log then has a warning. A part of
+an SSI page cannot stay as it came, because the page does not have that header:
+without room the page is cut off there, and the error log says so. Before the
+first byte of a body arrives a Brotli response counts for almost 15 MiB, so the
+default of 64 MiB admits four at that moment. After that byte it counts for its
+real window. A Zstandard body can have several frames. If a later one needs more
+memory than there is room for, the response is cut off, and the error log says
+so. Raise the budget if many slow responses start at once.
+
+The headers have left before the body is known to be good. If it turns out to be
+damaged or cut off, to need a window over 8 MiB, or to be a bomb (over 64 MiB
+plus 1032 times its packed size), the error log says so and the response
+ends without being completed: nginx closes the connection, or in HTTP/2 resets
+only that stream. An HTTP/1.0 client cannot tell that from the end of the body.
 
 ### Dictionaries
 
@@ -360,8 +402,8 @@ The two byte counters show what went in and what came out. When a page went
 out plain, `$autocompress_reason` can say why: the client preferred it
 (`client`), your bypass matched (`bypass`), the upstream asked for it
 (`upstream-hint`), the BREACH guard stepped in (`guard`), the server had spent
-its CPU budget (`cpu-budget`) or the encoder budget was full (`memory`). A
-nearly full encoder budget can also show up as step 5 on a worker that is
+its CPU budget (`cpu-budget`) or the memory budget was full (`memory`). A
+nearly full memory budget can also show up as step 5 on a worker that is
 otherwise half asleep. `$autocompress_cpu_budget` is `cheaper` when the CPU
 budget asked for a cheaper choice than the load did, and `plain` when it left
 the page unencoded.

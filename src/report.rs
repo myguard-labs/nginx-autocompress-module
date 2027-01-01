@@ -53,6 +53,7 @@ pub fn wanted() -> bool {
 pub struct Written {
     autocompress: bool,
     codings: bool,
+    decompress: bool,
 }
 
 impl Written {
@@ -60,6 +61,7 @@ impl Written {
         Self {
             autocompress: own.autocompress != NGX_CONF_UNSET,
             codings: own.codings.is_some(),
+            decompress: own.decompress != NGX_CONF_UNSET,
         }
     }
 }
@@ -82,6 +84,7 @@ pub struct Entry {
     block: &'static str,
     autocompress: Origin,
     codings_from: Origin,
+    decompress: Origin,
     /// Preferred first.
     codings: Codings,
     /// Why the others are not there, in the order of `NAMES`.
@@ -329,6 +332,7 @@ pub unsafe fn record(
                     prev.own.autocompress != NGX_CONF_UNSET,
                 ),
                 codings_from: origin(written.codings, prev.own.codings.is_some()),
+                decompress: origin(written.decompress, prev.own.decompress != NGX_CONF_UNSET),
                 codings,
                 excluded: excluded(conf, old, recognized, &codings),
                 location,
@@ -559,6 +563,7 @@ fn excluded(
 fn depends_on_request(entry: &Entry, conf: &LocConf, settled: &Settled) -> Vec<&'static str> {
     let on = conf.mode != Mode::Off;
     let automatic = conf.mode == Mode::On;
+    let unpacks = conf.own.decompress == 1;
     let has = |coding| on && entry.codings.as_slice().contains(&coding);
     // The static module has gzip_static's rules for that directive only.
     let gzip_sidecar = entry.gzip_static == "on";
@@ -570,11 +575,11 @@ fn depends_on_request(entry: &Entry, conf: &LocConf, settled: &Settled) -> Vec<&
             || ((automatic || has(Coding::Zstd)) && configured(conf.old().zstd.bypass.value))
     };
     [
-        ("status", on),
+        ("status", on || unpacks),
         ("type", on),
-        ("length", on),
-        ("headers", on),
-        ("accept-encoding", on || sidecar),
+        ("length", on || unpacks),
+        ("headers", on || unpacks),
+        ("accept-encoding", on || unpacks || sidecar),
         ("bypass", on && bypass()),
         ("breach-guard", on && conf.breach_guard),
         // gzip_http_version, gzip_proxied and gzip_disable.
@@ -583,7 +588,10 @@ fn depends_on_request(entry: &Entry, conf: &LocConf, settled: &Settled) -> Vec<&
             automatic || has(Coding::Gzip) || gzip_sidecar,
         ),
         ("cache-turbo", automatic && settled.cache_turbo),
-        ("memory", automatic || has(Coding::Zstd) || has(Coding::Br)),
+        (
+            "memory",
+            automatic || unpacks || has(Coding::Zstd) || has(Coding::Br),
+        ),
         ("load", automatic),
         ("upstream-hint", automatic && conf.reads_hint()),
         ("cpu-budget", automatic && entry.cpu_budget),
@@ -620,6 +628,11 @@ fn word(origin: Origin) -> &'static str {
         Origin::Above => "above",
         Origin::Default => "default",
     }
+}
+
+fn switch(on: bool, origin: Origin) -> String {
+    let value = if on { "on" } else { "off" };
+    format!("[\"{value}\",\"{}\"]", word(origin))
 }
 
 /// # Safety
@@ -682,8 +695,7 @@ unsafe fn line(out: &mut String, entry: &Entry) {
         out.push_str(&format!("{before}\"{name}\":"));
         match set {
             Some(Set { value, origin }) => {
-                let value = if value { "on" } else { "off" };
-                out.push_str(&format!("[\"{value}\",\"{}\"]", word(origin)));
+                out.push_str(&switch(value, origin));
             }
             None => out.push_str("null"),
         }
@@ -729,6 +741,10 @@ unsafe fn line(out: &mut String, entry: &Entry) {
         .map(|((name, ..), word)| format!("\"{name}\":\"{word}\""))
         .collect();
     out.push_str(&format!(",\"filters\":{{{}}}", filters.join(",")));
+    out.push_str(&format!(
+        ",\"decompress\":{}",
+        switch(conf.own.decompress == 1, entry.decompress)
+    ));
     let depends: Vec<String> = depends_on_request(entry, conf, &settled)
         .into_iter()
         .map(|word| format!("\"{word}\""))

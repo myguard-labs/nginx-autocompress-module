@@ -386,6 +386,8 @@ class EveryStep(Answers):
 LOW, HIGH = 0.5, 0.8
 FALL = 5.0
 WAIT = 5.0
+# A full load that ended not longer ago than this is still above HIGH when smoothed.
+OVER = 0.7
 
 
 class Load(Case):
@@ -498,6 +500,23 @@ class Load(Case):
             30,
         )
 
+    def quiet_start_step(self):
+        """Measure the first step on a worker that was not held up by the scheduler."""
+        waited = []
+        for attempt in range(3):
+            if attempt:
+                self.new_worker()
+            stat = Path(f"/proc/{self.nginx.worker()}/schedstat")
+            step = self.step()
+            waited.append(int(stat.read_text(encoding="ascii").split()[1]))
+            # A worker that already spent a whole 250 ms sample interval waiting for
+            # a CPU can legitimately start at a higher step.
+            if waited[-1] < 250_000_000:
+                return step
+        raise self.failureException(
+            f"the worker waited for a CPU at every starting probe: {waited} ns"
+        )
+
     def watch_the_step_back(self, last, stopped):
         """Looks until the first step back, and then on while the module must wait before the
         next one. `last` is the time before a look that showed step 5, and `stopped` a time at
@@ -523,6 +542,10 @@ class Load(Case):
         step, after = back
         # The change was between `last` and `after`.
         self.assertGreaterEqual(after, limit, "a step back before the load can have fallen")
+        # A change is one step, and the next one WAIT seconds later at the earliest. After a
+        # longer gap between the two looks, more than one step can be right.
+        if after - last < WAIT:
+            self.assertEqual(step, 4, "the first step back skips steps")
         if last < limit:
             return False
         # A second step back must wait WAIT seconds. So each look that is answered within
@@ -539,6 +562,8 @@ class Load(Case):
 
     def test_a_sudden_full_load_takes_two_steps_at_once(self):
         """A load that comes at once and in full skips a step, also on a fast or a busy host.
+        A response just after it gets no further step, although the smoothed load is still
+        high: the worker is not busy any more.
 
         A worker that slept for more than a twentieth of the time was not under a full load,
         and one step is right then. A host that reclaims memory or writes much to its disk can
@@ -546,24 +571,30 @@ class Load(Case):
         run is told apart and measured again with a new server."""
         seen = []
         for _ in range(5):
-            steps, changes = self.sudden_load()
+            (*steps, later), changes, gap = self.sudden_load()
             shares = re.findall(r"running (\d+)%, waiting (\d+)%", "".join(changes[:1]))
             load = sum(map(int, shares[0] if shares else ()))
             # Each part is rounded, and two steps need more than 95% together. So more than 96
             # must bring two steps, and two steps cannot come at 94 or less.
             if steps == ["0", "2"] or load > 96:
                 self.assertEqual(steps, ["0", "2"], changes)
-                self.assertEqual(len(changes), 1, changes)
                 self.assertGreater(load, 94, "two steps without a full load")
-                return
+                # A much later look can also see a step back, which is right then.
+                if gap < OVER:
+                    self.assertEqual(len(changes), 1, changes)
+                    self.assertEqual(later, steps[-1], "a step after the load was over")
+                    return
+                seen.append((steps, gap))
+                continue
             # Less than a full load brings one step at most.
             self.assertIn(steps, (["0", "0"], ["0", "1"]), changes)
             seen.append((steps, changes))
-        self.fail(f"the load of the worker was never full: {seen}")
+        self.fail(f"the load was never full, or the next look was late each time: {seen}")
 
     def sudden_load(self):
-        """The steps of a response before and one after the load, and the lines that the
-        module logged about changes.
+        """The steps of a response before the load, one at its end and one soon after it, the
+        lines that the module logged about changes, and the most seconds that can be between
+        the looks of the last two.
 
         One response keeps the worker busy without a pause, for as long as the client wants:
         nginx reads a file that never ends, and the zeros in it become few bytes to send. No
@@ -609,13 +640,19 @@ class Load(Case):
         while time.monotonic() < end:
             self.assertTrue(busy.recv(1 << 18))
         # It is there before the endless response ends, so the worker has no rest between them.
+        ended = time.monotonic()
         after = connect(nginx.port, "/small.html", self.BROWSER)
         self.addCleanup(after.close)
         busy.close()
         response = Response(read_all(after))
         self.assertTrue(unpack(response.body, response.headers["content-encoding"]) == BODIES[6000])
         wait_for(lambda: len(small_steps()) == 2, "the log line of the second response")
-        return small_steps(), [line for line in nginx.module_log() if "load step" in line]
+        # Longer than the time between two looks, so the next response looks again.
+        time.sleep(0.35)
+        fetch(nginx.port, "/small.html", self.BROWSER)
+        ended = time.monotonic() - ended
+        wait_for(lambda: len(small_steps()) == 3, "the log line of the third response")
+        return small_steps(), [line for line in nginx.module_log() if "load step" in line], ended
 
     def test_the_steps_follow_the_load_and_come_back(self):
         """A response keeps the choice that it began with, also if the load changes before its
@@ -633,7 +670,7 @@ class Load(Case):
         for attempt in range(3):
             if attempt:
                 self.new_worker()
-            self.assertEqual(self.step(), 0)
+            self.assertEqual(self.quiet_start_step(), 0)
             quiet = self.held()()
             self.assertEqual(quiet["step"], "0")
             early = self.held()

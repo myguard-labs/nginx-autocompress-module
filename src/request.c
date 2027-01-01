@@ -389,6 +389,28 @@ void autocompress_mark_compressed(ngx_http_request_t *r) {
     ngx_http_weak_etag(r);
 }
 
+/* What a response needs that is unpacked: the filters after gunzip's place get another body. */
+void autocompress_mark_decompressed(ngx_http_request_t *r) {
+    r->filter_need_in_memory = 1;
+    ngx_http_clear_content_length(r);
+    ngx_http_clear_accept_ranges(r);
+    ngx_http_weak_etag(r);
+}
+
+/* Whether the filter that unpacks still holds a part of the body. nginx then calls the filters
+ * again. Without it nginx would end a subrequest as soon as its whole input is read, while a
+ * slow client still has to take output that has no buffer yet: what c->buffered says counts
+ * for the main request only. The bit is free in r->buffered: only image_filter has the same
+ * one, on the connection. */
+void autocompress_hold_unpacked(ngx_http_request_t *r, ngx_uint_t holds) {
+    static const unsigned bit = 0x08;
+    if (holds) {
+        r->buffered |= bit;
+    } else {
+        r->buffered &= ~bit;
+    }
+}
+
 /* Whether a filter such as SSI or sub_filter rewrites this body. */
 ngx_uint_t autocompress_rewritten(ngx_http_request_t *r) { return r->filter_need_in_memory; }
 
@@ -440,35 +462,155 @@ void autocompress_file_body(ngx_http_request_t *r, ngx_open_file_info_t *of, ngx
     b->file->directio = of->is_directio;
 }
 
+/* The event of a response that has a compressor or a decoder: a timer, and a posted event. */
+void autocompress_event(ngx_event_t *ev, ngx_connection_t *c, ngx_event_handler_pt handler) {
+    ngx_memzero(ev, sizeof(ngx_event_t));
+    /* nginx's debug log takes the number of the connection from there. */
+    ev->data = c;
+    ev->log = c->log;
+    ev->handler = handler;
+    /* A worker that shuts down does not wait for the timer. */
+    ev->cancelable = 1;
+}
+
 /*
- * Lets the other connections of the worker go first. The response goes on in the next round
- * of the event loop, with the write event of its connection, which nginx's own write filter
- * uses in the same way. nginx deletes the event when it closes the connection. That event also
- * marks a socket as ready that is full, and the next write finds out: without it, a response
- * to a slow client would keep its compressor until the client has read enough. If limit_rate
- * holds the response back, there is a timer for the event already.
- *
- * Returns 0 if the response must go on now. nginx's event pipe calls the filters on such an
- * event only if there is more to pass on, or if the filters hold enough. If the upstream
- * waits, the rest would wait with it, and "gzip_no_buffer" says that it must not.
+ * Looks at the client again in a second. nginx does not tell a filter that the client has gone:
+ * it stops calling the filters then. It still reads the response of an upstream to its end if
+ * that is for the cache, or for proxy_store, and that can take as long as the upstream likes.
  */
-ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer) {
+void autocompress_watch(ngx_event_t *ev) {
+    if (!ev->timer_set) {
+        ngx_add_timer(ev, 1000);
+    }
+}
+
+/* Forgets the timer, and what was posted. */
+void autocompress_unwatch(ngx_event_t *ev) {
+    if (ev->timer_set) {
+        ngx_del_timer(ev);
+    }
+    if (ev->posted) {
+        ngx_delete_posted_event(ev);
+    }
+}
+
+/* Whether the handler runs for the timer, not for the posted event. */
+ngx_uint_t autocompress_expired(ngx_event_t *ev) {
+    ngx_uint_t expired = ev->timedout;
+    ev->timedout = 0;
+    return expired;
+}
+
+/* Whether nothing more can go to the client. A client of HTTP/3 that wants no more of a response
+ * shows only in the write event, and one that takes nothing for send_timeout only in timedout. */
+ngx_uint_t autocompress_client_gone(const ngx_connection_t *c) {
+    return c->error || c->timedout || c->write->error;
+}
+
+/* The pipe that reads the response of a buffered upstream, until it has passed on all of it. */
+static ngx_event_pipe_t *running_pipe(const ngx_http_request_t *r) {
+    ngx_http_upstream_t *u = r->upstream;
+    /* Without buffering there is a pipe too, but not its output filter. nginx clears "cleanup"
+     * when it is done with the upstream. */
+    if (u == NULL || u->pipe == NULL || u->pipe->output_filter == NULL || u->cleanup == NULL
+        || u->pipe->downstream_done || u->pipe->downstream_error)
+    {
+        return NULL;
+    }
+    return u->pipe;
+}
+
+/*
+ * Lets the other connections of the worker go first. The response goes on in the next round of
+ * the event loop, with an event of its own: see on_event() in filter.rs, and
+ * autocompress_resume(). The write event of the connection would not do. nginx's event pipe calls
+ * the filters on such an event only if there is more to pass on, or if they hold enough of its
+ * memory, and what has been in a temporary file, as all of a response for the cache, does not
+ * count. A subrequest that has no response yet does not call them at all. Until the upstream
+ * goes on, the rest would wait with it.
+ *
+ * "gzip_no_buffer" says that nothing must wait. Returns whether the response pauses.
+ */
+ngx_uint_t autocompress_pause(ngx_http_request_t *r, ngx_uint_t no_buffer, ngx_event_t *own) {
     ngx_connection_t *c = r->connection;
     ngx_http_request_t *active = c->data;
     ngx_event_pipe_t *p = active->upstream ? active->upstream->pipe : NULL;
     if (no_buffer && p && !p->downstream_done) {
         return 0;
     }
-    if (!c->write->delayed) {
-        ngx_post_event(c->write, &ngx_posted_next_events);
-    }
+    ngx_post_event(own, &ngx_posted_next_events);
     /* A flush before the rest has cleared it. */
     c->buffered |= NGX_HTTP_GZIP_BUFFERED;
     return 1;
 }
 
 /* Whether that event is still to come. */
-ngx_uint_t autocompress_posted(ngx_http_request_t *r) { return r->connection->write->posted; }
+ngx_uint_t autocompress_posted(const ngx_event_t *ev) { return ev->posted; }
+
+/*
+ * nginx goes on with a response after a pause, now that the compressor has done so.
+ *
+ * The filters before it can have waited for the buffers that it has given back: they are called
+ * as the pipe does it. After an error they fail again. The pipe has to know, or a response that
+ * is not for the cache would wait for its upstream with nobody to send it to.
+ *
+ * Then the write event of the connection has to do its work, still in this round. All buffers of
+ * the pipe can have been in use, and it has stopped reading then: it takes back those that are
+ * free now, and reads on. If all of the response is in its socket already, no other event would
+ * come. Without a pipe, nginx sends what it still has. The handler of that event can free the
+ * request, so it is not called from here. nginx takes the event back when it closes the connection.
+ *
+ * While limit_rate holds the response back, the timer of that event calls the handler. It must not
+ * run before: for a part of a page that is not buffered, nginx would forget the timer.
+ */
+void autocompress_resume(ngx_connection_t *c) {
+    ngx_event_pipe_t *p = running_pipe(c->data);
+    if (p && p->output_filter(p->output_ctx, NULL) == NGX_ERROR) {
+        p->downstream_error = 1;
+    }
+    if (!c->write->delayed) {
+        ngx_post_event(c->write, &ngx_posted_events);
+    }
+}
+
+#if (NGX_HTTP_V2)
+/*
+ * Runs when nginx frees the request of a stream, right after it has queued the reset. The stream
+ * still counts in "processing". If it is the last one, or nginx is in one of its handlers for the
+ * whole connection ("blocked"), nginx sends the queue itself.
+ *
+ * Otherwise the write event of the connection sends it, in this round of the event loop. nginx
+ * deletes that event when it closes the connection, and changes its handler before that if the
+ * connection must not send any more. The handler finds out if the socket is full.
+ */
+static void send_queue(void *data) {
+    const ngx_http_v2_connection_t *h2c = data;
+    if (h2c->processing > 1 && !h2c->blocked) {
+        ngx_post_event(h2c->connection->write, &ngx_posted_events);
+    }
+}
+#endif
+
+/*
+ * This module has given up the response. Over HTTP/2, nginx then puts a reset of the stream in the
+ * queue of the connection, but sends nothing while other streams are open: until one of them sends,
+ * or the client does, the client waits for the rest of the response. So the queue is sent as soon
+ * as the reset is in it. That can be long after this call, because nginx may read the rest of the
+ * response for its cache first. HTTP/1 has no such queue, and QUIC sends its own.
+ */
+void autocompress_send_reset(ngx_http_request_t *r) {
+#if (NGX_HTTP_V2)
+    if (r->stream != NULL) {
+        ngx_pool_cleanup_t *entry = ngx_pool_cleanup_add(r->pool, 0);
+        if (entry != NULL) {
+            entry->handler = send_queue;
+            entry->data = r->stream->connection;
+        }
+    }
+#else
+    (void)r;
+#endif
+}
 
 /* Whether both are the same piece of memory, not only the same text. */
 static ngx_uint_t same_memory(const ngx_str_t *a, const ngx_str_t *b) {

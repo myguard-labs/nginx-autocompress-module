@@ -3,7 +3,9 @@
 
 // Loaded into a test nginx with LD_PRELOAD by test_memory.py. The module calls the functions
 // of nginx that take memory from a pool by the name flt_* there, and one call, of which the
-// test chooses the number, gets nothing. nginx itself is left alone.
+// test chooses the number, gets nothing. nginx itself is left alone, unless the test wants the
+// body filters called once more after an error. nginx never does that for a request, but a
+// handler of another module can, such as a script that catches the error and sends on.
 
 #include <fcntl.h>
 #include <stddef.h>
@@ -18,6 +20,9 @@ struct faults {
     uint32_t refuse; // the number of the call to refuse, from 1; 0 is none
     uint32_t calls;
     char refused[32]; // the function that was refused
+    uint32_t again;    // whether to call the body filters again after an error
+    uint32_t repeated; // how often that was done
+    uint32_t accepted; // how many of those calls did not fail
 };
 
 static struct faults none;
@@ -38,12 +43,33 @@ __attribute__((constructor)) static void start(void)
     close(file);
 }
 
+typedef intptr_t body_filter(void *request, void *chain);
+
+// The first body filter. Weak, because the programs that start nginx do not have it.
+extern body_filter *ngx_http_top_body_filter __attribute__((weak));
+static body_filter *first;
+
+static intptr_t twice(void *request, void *chain)
+{
+    intptr_t status = first(request, chain);
+    if (status == -1 && faults->again) { // NGX_ERROR
+        faults->repeated++;
+        faults->accepted += first(request, NULL) != -1;
+    }
+    return status;
+}
+
 static int refused(const char *name)
 {
     if (++faults->calls != faults->refuse) {
         return 0;
     }
     strncpy(faults->refused, name, sizeof(faults->refused) - 1);
+    // A worker serves a request now, so all filters are in place.
+    if (faults->again && first == NULL) {
+        first = ngx_http_top_body_filter;
+        ngx_http_top_body_filter = twice;
+    }
     return 1;
 }
 
