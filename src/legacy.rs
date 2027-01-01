@@ -48,11 +48,12 @@ use nginx_sys::{
 use ngx::core::NGX_CONF_ERROR;
 use ngx::{ngx_conf_log_error, ngx_log_error, ngx_string};
 
+use crate::choose::Coding;
 use crate::filter::{OldVariable, answer, dictionary_hit, old_variable};
 use crate::offer::{List, Location, Rules, Store, WINDOW};
 use crate::{
-    BLOCKS, DUPLICATE, Handler, MIN_BUFFER_SIZE, UNSET_LIST, arguments, current_conf, directive,
-    ngx_http_gzip_filter_module, refuse, setting, stores_like,
+    BLOCKS, Codings, DUPLICATE, Handler, MIN_BUFFER_SIZE, UNSET_LIST, arguments, current_conf,
+    directive, ngx_http_gzip_filter_module, refuse, setting, stores_like,
 };
 use values::{
     Buffers, Set, Tuning, ZSTD_BLOCKS, ZSTD_BUFFER, ZSTD_LEVEL, ZSTD_LEVELS, ZSTD_WINDOWS,
@@ -207,7 +208,8 @@ unsafe fn read_dictionary(cf: *mut ngx_conf_t, line: DictionaryLine<'_>) -> Resu
 }
 
 /// Prepares the dictionaries of the block that nginx is merging now, in which responses can
-/// get plain zstd or dcz at these levels. None if that is wrong, which is logged.
+/// get plain zstd or dcz at these levels, and what else `offered` has. None if that is wrong,
+/// which is logged.
 /// `automatic` is whether `autocompress on` holds.
 ///
 /// `zstd_dict_file` counts only where `zstd on` does, as in the zstd module: a client without the
@@ -220,23 +222,23 @@ pub unsafe fn dictionaries(
     levels: &[i8],
     window: Option<u8>,
     automatic: bool,
-    [plain, dcz]: [bool; 2],
+    offered: &Codings,
 ) -> Option<Location> {
     const NONE: ngx_str_t = ngx_str_t::empty();
     // SAFETY: as in ignore_tuning(). The list is from read_dictionary().
     unsafe {
         let zstd = &settings(cf).zstd;
         let main = &mut *main_conf(cf);
+        let plain = offered.as_slice().contains(&Coding::Zstd);
         if automatic && plain && !zstd.on.value && !levels.is_empty() && !zstd.dictionary.is_empty()
         {
             main.dictionary_left_out = true;
         }
         let rules = Rules {
-            list: if dcz {
-                zstd.dictionaries.value.1
-            } else {
-                ptr::null_mut()
-            },
+            list: zstd.dictionaries.value.1,
+            dcz: offered.dcz,
+            dcb: offered.dcb,
+            dcb_first: offered.dcb_first,
             plain: if plain && zstd.on.value {
                 &zstd.dictionary
             } else {

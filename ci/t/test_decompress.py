@@ -26,12 +26,12 @@ from pathlib import Path
 from unittest import mock
 
 import harness
-from codings import Zstd, function, unpack
+from codings import Brotli, Zstd, function, unpack
 from harness import Nginx, Response, Upstream, connect, fetch, read_all, wait_for, web_root
 from test_autocompress import REPLACED_VALUE_SO
 from test_cdn_check import brotli, zstd
 from test_coexist import load_order
-from test_dictionaries import DICTIONARY, HAS, MAGIC, VARY, vary_of
+from test_dictionaries import DCB_MAGIC, DICTIONARY, HAS, MAGIC, VARY, vary_of
 from test_memory import GZIP, PoolFaults
 
 # Text that packs well, and far more than one output buffer of 4 KiB holds.
@@ -305,7 +305,7 @@ class Choice(Case):
 
     def test_names_of_a_coding(self):
         self.expect_plain(self.get("/named/BR"))
-        for name in ("gzip", "identity", "brotli", "br,gzip", "x-br", "dcz"):
+        for name in ("gzip", "identity", "brotli", "br,gzip", "x-br", "dcz", "dcb"):
             with self.subTest(name=name):
                 response = self.get(f"/named/{name}")
                 self.assertEqual(response.headers["content-encoding"], name)
@@ -563,6 +563,23 @@ hurried = Steps(X_Autocompress_Hint="low-latency")
 hurried_ssi = Steps(WITH_COMMANDS, X_Autocompress_Hint="low-latency")
 
 
+def with_dictionary(coding):
+    """What goes before a body in dcz or dcb, and a decoder for the rest that has DICTIONARY."""
+    size = ctypes.c_size_t(len(DICTIONARY))
+    if coding == "dcz":
+        stream = Zstd()
+        stream.call("ZSTD_DCtx_loadDictionary", ctypes.c_char_p(DICTIONARY), size)
+        return MAGIC + hashlib.sha256(DICTIONARY).digest(), stream
+    stream = Brotli()
+    types = (ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_char_p)
+    attach = function("brotlidec", "BrotliDecoderAttachDictionary", ctypes.c_int, *types)
+    # 0 is a raw dictionary, whose bytes have to stay where they are.
+    attached = attach(stream.state, 0, size, DICTIONARY)
+    if not attached:
+        raise AssertionError
+    return DCB_MAGIC + hashlib.sha256(DICTIONARY).digest(), stream
+
+
 class Body(Case):
     """How the body goes through."""
 
@@ -777,8 +794,14 @@ def second_part(bodies):
 
 
 class Dictionary(Case):
-    """A client that has a dictionary."""
+    """A client that has a dictionary, and takes no other coding than dcz or dcb."""
 
+    ROUTES = {
+        "packed": packed,
+        "hurried": hurried,
+        "spoilt": spoilt,
+        "around": around_spoilt,
+    }
     OUTER = "proxy_cache_path cache keys_zone=pages:1m;"
     MORE = """
     location ~ ^/(kept|spoilt)/ {
@@ -794,10 +817,11 @@ class Dictionary(Case):
 
     @classmethod
     def setUpClass(cls):
-        cls.ROUTES = {"kept": kept, "spoilt": spoilt, "around": around_spoilt}
+        cls.ROUTES = {**cls.ROUTES, "kept": kept}
         root = web_root({"a.dict": DICTIONARY}, cls.addClassCleanup)
         cls.PROXY = f"""
             autocompress on;
+            autocompress_upstream_hint on;
             zstd_dcz_dict_file {root}/a.dict;
             zstd_dcz_assume_secure_transport on;
         """
@@ -806,14 +830,15 @@ class Dictionary(Case):
     def test_a_cached_page_and_its_304(self):
         """The cache has the page as it came. Only the dictionary decides here what the client
         gets of it, so the 200, the answer to HEAD and the 304 all name its headers in Vary."""
-        for came in PACK:
-            path = f"/kept/{came}/a"
+        other = "gzip"
+        for came, coding in itertools.product(PACK, ("dcz", "dcb")):
+            path = f"/kept/{came}/with-{coding}"
             for number, (accept, available, sent) in enumerate(
                 (
-                    ("dcz", HAS, "dcz"),
-                    ("dcz", None, None),
-                    ("gzip, dcz", HAS, "dcz"),
-                    ("gzip, dcz", None, "gzip"),
+                    (coding, HAS, coding),
+                    (coding, None, None),
+                    (f"{other}, {coding}", HAS, coding),
+                    (f"{other}, {coding}", None, other),
                 )
             ):
                 with self.subTest(came=came, accept=accept, available=available):
@@ -823,13 +848,9 @@ class Dictionary(Case):
                     self.assertEqual(page.headers.get("content-encoding"), sent)
                     self.assertEqual(page.headers["etag"], f"W/{ETAG}")
                     self.assertEqual(vary_of(page), ["Accept-Encoding", VARY])
-                    if sent == "dcz":
-                        start = MAGIC + hashlib.sha256(DICTIONARY).digest()
+                    if sent == coding:
+                        start, unpacker = with_dictionary(coding)
                         self.assertEqual(page.body[: len(start)], start)
-                        unpacker = Zstd()
-                        size = ctypes.c_size_t(len(DICTIONARY))
-                        dictionary = ctypes.c_char_p(DICTIONARY)
-                        unpacker.call("ZSTD_DCtx_loadDictionary", dictionary, size)
                         self.assertEqual(unpacker.decompress(page.body[len(start) :]), PAGE)
                         self.assertTrue(unpacker.eof)
                     else:
@@ -848,7 +869,7 @@ class Dictionary(Case):
         reads on for its cache, but nothing is left to compress, so the compressor goes too. If
         the body is a part of a page, that is the compressor of the page."""
         cases = (
-            *itertools.product(("",), PACK, ("gzip", "dcz")),
+            *itertools.product(("",), PACK, ("gzip", "dcz", "dcb")),
             *itertools.product(("/around",), PACK, ("gzip",)),
         )
         for number, (place, came, coding) in enumerate(cases):
@@ -880,6 +901,48 @@ class Dictionary(Case):
                     if logged(", level "):
                         wait_for(lambda: logged("compressor returned"), "the end of the request")
                 self.assertTrue(ended.acquire(timeout=20))
+
+    def test_a_client_with_the_plain_coding_too(self):
+        """It gets what the upstream sent: a dictionary is no reason to unpack that."""
+        available = [("Available-Dictionary", HAS)]
+        for coding, accept in (("br", "br, dcb"), ("zstd", "zstd, dcz")):
+            with self.subTest(coding=coding):
+                response = self.get(f"/packed/{coding}", accept, headers=available)
+                self.expect_packed(response, coding)
+                self.assertEqual(response.body, PACKED[coding])
+
+    def test_low_latency(self):
+        """Each piece is unpacked, compressed with the dictionary and sent before the next one
+        is there. The first has the magic number and the hash of the dictionary before it."""
+        for came, coding in itertools.product(PACK, ("dcz", "dcb")):
+            with self.subTest(came=came, coding=coding):
+                headers = {"Accept-Encoding": coding, "Available-Dictionary": HAS}
+                start, unpacker = with_dictionary(coding)
+                sock = connect(self.nginx.port, f"/hurried/{came}", headers)
+                with sock:
+                    # Less than the upstream waits for go_on(), after which it gives up.
+                    sock.settimeout(10)
+                    hurried.go_on()
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    self.assertEqual(response.getheader("content-encoding"), coding)
+                    self.assertIsNone(response.getheader("x-autocompress-hint"))
+                    self.assertEqual(response.read(len(start)), start)
+                    got = sent = b""
+                    for number, piece in enumerate(PIECES):
+                        if number:
+                            hurried.go_on()
+                        sent += piece
+                        while len(got) < len(sent):
+                            data = response.read1(1 << 16)
+                            self.assertTrue(data, "the response ended")
+                            got += unpacker.decompress(data)
+                        self.assertEqual(got, sent)
+                    hurried.go_on()
+                    got += unpacker.decompress(response.read())
+                self.assertTrue(unpacker.eof)
+                self.assertEqual(unpacker.unused_data, b"")
+                self.assertEqual(got, b"".join(PIECES))
 
 
 class Page(Case):

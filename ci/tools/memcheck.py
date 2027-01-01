@@ -66,7 +66,10 @@ CHECKED = {
     "static": [
         ["Choice", "LikeGzipStatic", "ZstdFiles", "Together", "StaticValidators", "ProbeLifetime"],
     ],
-    "memory": [["Lifecycle"], ["LostUnbuffered", "LostStored", "LostSubrequest", "LostUnpacked"]],
+    "memory": [
+        ["Lifecycle"],
+        ["LostUnbuffered", "LostStored", "LostSubrequest", "LostUnpacked", "LostDictionary"],
+    ],
     # With TEST_PROFILE=quick, see run_group(): its own cases only. Those it names from
     # other files run here in their own groups.
     "matrix": [[]],

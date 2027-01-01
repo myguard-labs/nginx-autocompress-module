@@ -3,7 +3,7 @@
 
 //! How the fuzzers of the compressors read their input.
 
-use crate::codec::{CodecError, Encoder, Op};
+use crate::codec::{CodecError, Op, Step};
 
 /// As in src/lib.rs.
 const MIN_BUFFER_SIZE: usize = 1024;
@@ -47,12 +47,16 @@ impl Piece {
     /// Compresses it the way the body filter does: again until the operation is done, in a
     /// new output buffer when one is full. The first one can have any room left, but a new
     /// one has at least 1 KiB.
-    pub fn feed(self, encoder: &mut Encoder, packed: &mut Vec<u8>) -> Result<(), CodecError> {
+    pub fn feed(
+        self,
+        mut step: impl FnMut(&[u8], &mut [u8], Op) -> Result<Step, CodecError>,
+        packed: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
         let mut input = &self.input[..];
         let mut room = self.room;
         let mut buffer = vec![0; room.max(MIN_BUFFER_SIZE)];
         loop {
-            let step = encoder.step(input, &mut buffer[..room], self.op)?;
+            let step = step(input, &mut buffer[..room], self.op)?;
             input = &input[step.read..];
             packed.extend_from_slice(&buffer[..step.written]);
             if step.done {

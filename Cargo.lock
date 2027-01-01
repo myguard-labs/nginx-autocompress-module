@@ -32,6 +32,7 @@ dependencies = [
  "brotlic-sys",
  "flate2",
  "libfuzzer-sys",
+ "sha2",
  "zstd-safe",
 ]
 

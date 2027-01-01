@@ -436,7 +436,8 @@ class Replay(unittest.TestCase):
         self.refused(config(a={"autocompress_level": 9}), found, "unknown field")
         self.refused(config(a={"autocompress_prefer": "fast"}), found, "autocompress_prefer")
         self.refused(config(a={"gzip_min_length": -1}), found, "gzip_min_length")
-        for codings in ("", "lz4", "all gzip", "-br", "br br", "all all", "br -dcz", 5):
+        refused = ("", "lz4", "all gzip", "-br", "br br", "all all", "br -dcz", 5)
+        for codings in (*refused, "all dcb", "br -dcb", "br dcb dcb", "all -dcb -dcb"):
             with self.subTest(codings=codings):
                 value = {"autocompress_codings": codings}
                 self.refused(config(a=value), found, "autocompress_codings")
@@ -445,6 +446,34 @@ class Replay(unittest.TestCase):
         report = self.report(config(a={"autocompress_codings": "all -dcz"}), buckets(bucket()))
         self.assertIn("dcz", report["notes"][0])
         self.assertEqual(self.report(config(a={}), buckets(bucket()))["notes"], [])
+
+    def test_a_change_of_dcb_is_said_to_be_left_out(self):
+        listed = "zstd br gzip deflate"
+        for today, canary, said in (
+            ("all", "all -dcb", True),
+            (listed, f"{listed} dcb", True),
+            ("all", f"{listed} dcb", False),
+            (listed, "all -dcb", False),
+            ("all -br", "all -br -dcb", False),
+            # The order decides between the two for a client that likes both as much.
+            ("dcz dcb br", "dcb dcz br", True),
+            ("zstd dcb", "dcb zstd", True),
+            ("br dcz dcb", "dcz br dcb", False),
+            ("br dcb", "dcb br", False),
+            ("dcb zstd -dcz", "zstd -dcz dcb", False),
+        ):
+            with self.subTest(today=today, canary=canary):
+                configs = config(
+                    {"autocompress_codings": today}, a={"autocompress_codings": canary}
+                )
+                notes = self.report(configs, buckets(bucket()))["notes"]
+                self.assertEqual(any("dcb" in note for note in notes), said, notes)
+
+    def test_a_list_of_only_dcb_gives_no_coding_without_a_dictionary(self):
+        names = tuple(ALL)
+        self.assertEqual(replay.parse_codings("dcb", names), ((), False))
+        self.assertEqual(replay.parse_codings("br dcb", names), (("br",), False))
+        self.report(config(a={"autocompress_codings": "dcb"}), buckets(bucket()))
 
     def test_the_log_format_of_the_readme_has_only_variables_that_exist(self):
         guide = (ROOT / "docs" / "README.md").read_text()

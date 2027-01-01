@@ -46,7 +46,7 @@ use ngx::log::{LOG_BUFFER_SIZE, write_fmt};
 use ngx::ngx_string;
 
 use crate::accept::Weights;
-use crate::filter::{client_weights, dcz, loc_conf};
+use crate::filter::{client_weights, loc_conf, named_dictionary};
 use crate::{BLOCKS, Handler, current_conf, directive, ngx_http_autocompress_filter_module};
 use zstd_frame::{HEADER, Problem};
 
@@ -227,7 +227,7 @@ unsafe extern "C" fn merge_loc_conf(
         // The dynamic filter module has already merged this location.
         let dynamic: *const crate::LocConf =
             current_conf(cf, &raw const ngx_http_autocompress_filter_module).cast();
-        if conf.varies || (conf.dict_bypass == 1 && (*dynamic).dictionaries.has_dcz()) {
+        if conf.varies || (conf.dict_bypass == 1 && (*dynamic).dictionaries.has_named()) {
             // nginx sends Vary only if gzip_vary is on, and the core module's own merge is
             // done.
             let core = current_conf(cf, &raw const ngx_http_core_module);
@@ -359,11 +359,11 @@ unsafe fn answer(r: *mut ngx_http_request_t, conf: &LocConf) -> Result<ngx_int_t
         let client = client_weights((*r).headers_in.accept_encoding);
         if conf.dict_bypass == 1 && ptr::eq(r, (*r).main) {
             let dynamic = &*loc_conf(r);
-            if dynamic.dictionaries.has_dcz() {
+            if dynamic.dictionaries.has_named() {
                 // Include misses and pre-encoded sidecars in the same Vary contract.
                 autocompress_vary(r);
                 dynamic.dictionaries.vary(r).ok_or(NO_MEMORY)?;
-                if dcz(r, dynamic, &client).is_some() {
+                if named_dictionary(r, dynamic, &client).is_some() {
                     return stock_gzip(r, conf.gzip);
                 }
             }

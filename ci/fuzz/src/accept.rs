@@ -30,9 +30,10 @@ fuzz_target!(|data: &[u8]| {
         zstd,
         br,
         dcz,
+        dcb,
         identity,
     } = result;
-    for weight in [gzip, deflate, zstd, br, dcz, identity] {
+    for weight in [gzip, deflate, zstd, br, dcz, dcb, identity] {
         assert!(weight <= HIGHEST, "{result:?}");
     }
 

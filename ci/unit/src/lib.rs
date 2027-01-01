@@ -10,6 +10,7 @@
 #![cfg(test)]
 
 #[path = "../../../src/cache.rs"]
+#[expect(dead_code, reason = "tests/share.rs has the change of a level")]
 mod cache;
 #[path = "../../../src/codec/mod.rs"]
 #[expect(dead_code, reason = "tests/allocation.rs has the estimates of memory")]
@@ -21,6 +22,7 @@ mod brotli;
 mod contract;
 mod dictionary;
 mod files;
+mod undcb;
 mod zstd;
 
 use cache::{Compressor, Share, clear, idle, in_use, memory, reserve};
@@ -562,7 +564,7 @@ fn a_response_that_was_cut_off_leaves_nothing_behind() {
                     gunzip(&packed, plain.len()) == plain,
                     "level {level}, window {window}, {op:?} after {input} bytes in {room}"
                 );
-                let fresh = compress(&mut cache_miss(level, window), &plain);
+                let fresh = cache_miss(level, window, |fresh| compress(fresh, &plain));
                 assert!(
                     packed == fresh,
                     "level {level}, window {window}: output depends on the past"
@@ -661,7 +663,8 @@ fn any_cut_off_response_leaves_correct_data() {
         let fresh: Vec<_> = next
             .iter()
             .map(|body| {
-                [whole, pieces].map(|how| feed(&mut cache_miss(level, window), body, how).0)
+                [whole, pieces]
+                    .map(|how| cache_miss(level, window, |fresh| feed(fresh, body, how).0))
             })
             .collect();
         let mut count = 0;
@@ -709,7 +712,7 @@ fn any_cut_off_response_leaves_correct_data() {
 fn a_level_1_stream_cut_off_anywhere_leaves_correct_data() {
     let text = text();
     let (body, next) = (&text[..1024], &text[5000..6024]);
-    let size = compress(&mut cache_miss(1, 15), body).len();
+    let size = cache_miss(1, 15, |fresh| compress(fresh, body).len());
     // The input, what to do with it, and the room for the output.
     let inputs =
         (0..=body.len()).flat_map(|n| [Op::Run, Op::Flush].map(|op| (&body[..n], op, 4096)));
@@ -733,11 +736,15 @@ fn a_level_1_stream_cut_off_anywhere_leaves_correct_data() {
     assert_eq!(reused, 0, "a compressor was kept");
 }
 
-/// A compressor that no response used before.
-fn cache_miss(level: i32, window: u8) -> Compressor {
-    std::thread::spawn(move || take_window(level, window).0)
-        .join()
-        .unwrap()
+/// Gives this work a compressor that no response used before: every thread has its own idle ones.
+/// The compressor stays in its thread, because one for dcb may not go to another.
+fn cache_miss<T: Send>(
+    level: i32,
+    window: u8,
+    work: impl FnOnce(&mut Compressor) -> T + Send,
+) -> T {
+    let fresh = move || work(&mut take_window(level, window).0);
+    std::thread::scope(|scope| scope.spawn(fresh).join()).unwrap()
 }
 
 /// Fails if `clear` does nothing: a worker would end with its compressors.

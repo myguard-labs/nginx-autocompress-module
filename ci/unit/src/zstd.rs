@@ -265,7 +265,7 @@ fn a_response_that_was_cut_off_leaves_nothing_behind() {
     };
     for (level, window) in [1, 3, 5, 7, 13, 19].map(|level| (level, 17 + level as u8 % 3)) {
         let fresh = next.map(|body| {
-            [whole, pieces].map(|how| feed(&mut cache_miss(level, window), body, how).0)
+            [whole, pieces].map(|how| cache_miss(level, window, |fresh| feed(fresh, body, how).0))
         });
         let mut count = 0;
         for plain in [&text[..300_000], &noise] {
@@ -305,11 +305,15 @@ fn a_response_that_was_cut_off_leaves_nothing_behind() {
     }
 }
 
-/// A compressor that no response used before.
-fn cache_miss(level: i32, window: u8) -> Compressor {
-    std::thread::spawn(move || take(level, window).0)
-        .join()
-        .unwrap()
+/// Gives this work a compressor that no response used before: every thread has its own idle ones.
+/// The compressor stays in its thread, because one for dcb may not go to another.
+fn cache_miss<T: Send>(
+    level: i32,
+    window: u8,
+    work: impl FnOnce(&mut Compressor) -> T + Send,
+) -> T {
+    let fresh = move || work(&mut take(level, window).0);
+    std::thread::scope(|scope| scope.spawn(fresh).join()).unwrap()
 }
 
 /// Fails if `take` looks at the level and the window only.

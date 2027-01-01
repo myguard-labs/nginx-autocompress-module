@@ -10,6 +10,7 @@ coverage_unit() (
     elif [ "$codecs" != default ]; then
         # The complete unit suite assumes both optional encoders are available.
         args+=(--test memory)
+        if [ "$codecs" = brotli ]; then args+=(--test dcb); fi
     fi
     mkdir "$profiles"
     export CARGO_TARGET_DIR="$work/unit"

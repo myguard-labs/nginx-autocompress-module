@@ -17,6 +17,8 @@
 //! | 1 MiB | 78 | 782 | 2574 | 10254 | 20494 | 32782 | 32782 |
 //! | 8 MiB | 78 | 782 | 2574 | 10254 | 40974 | 65550 | 81934 |
 
+#[cfg(feature = "brotli")]
+use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -24,6 +26,8 @@ use std::sync::Arc;
 use zstd_safe::zstd_sys::ZSTD_estimateCDictSize;
 use zstd_safe::{CCtx, CDict};
 
+#[cfg(feature = "brotli")]
+use super::brotli_dictionary;
 use super::zstd::{error, memory};
 use super::{CodecError, PROLOGUE, Wrapper};
 
@@ -48,6 +52,9 @@ pub struct Dictionary {
     prologue: Option<[u8; PROLOGUE]>,
     /// For each level that was asked for.
     prepared: RefCell<Vec<(i32, CDict<'static>)>>,
+    /// What Brotli makes of the same bytes, for the coding dcb: one for all levels.
+    #[cfg(feature = "brotli")]
+    brotli: OnceCell<brotli_dictionary::Dictionary>,
 }
 
 /// A dictionary for dcz without its first bytes.
@@ -80,6 +87,8 @@ impl Dictionary {
             bytes: Arc::new(bytes),
             prologue,
             prepared: RefCell::default(),
+            #[cfg(feature = "brotli")]
+            brotli: OnceCell::new(),
         }
     }
 
@@ -143,7 +152,29 @@ impl Dictionary {
         Ok(Some(size))
     }
 
-    /// The memory that it takes, in bytes: once for all worker processes together.
+    /// Prepares it for dcb too, for every level, and gives the memory that this took: 0 if it
+    /// was done before. None if that could be more than `room`, or if the dictionary has no hash
+    /// that a client could name.
+    #[cfg(feature = "brotli")]
+    pub fn prepare_brotli(&self, room: usize) -> Result<Option<usize>, CodecError> {
+        if self.brotli.get().is_some() {
+            return Ok(Some(0));
+        }
+        let Some(hash) = self.hash().and_then(|hash| hash.try_into().ok()) else {
+            return Ok(None);
+        };
+        let made = brotli_dictionary::Dictionary::prepare(self.bytes.clone(), hash, room)?;
+        Ok(made.map(|made| self.brotli.get_or_init(|| made).size()))
+    }
+
+    /// The one for dcb. None if `prepare_brotli()` has not made it: no response does that.
+    #[cfg(feature = "brotli")]
+    pub fn brotli(&self) -> Option<&brotli_dictionary::Dictionary> {
+        self.brotli.get()
+    }
+
+    /// The memory that it takes, in bytes: once for all worker processes together, and without
+    /// the table for dcb.
     #[allow(dead_code, reason = "only the unit tests ask")]
     pub fn size(&self) -> usize {
         let prepared = self.prepared.borrow();

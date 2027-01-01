@@ -266,7 +266,7 @@ def records(table, replaced=()):
     def record(location, block, mode, *rest):
         *switches, codings, codings_from, excluded = rest
         every = ",".join(CODINGS)
-        reasons = excluded.replace("*", f"dcz,{every}")
+        reasons = excluded.replace("*", f"dcz,dcb,{every}")
         codings = [] if codings == "-" else codings.replace("*", every).split(",")
         return {
             "location": None if location == "-" else location,
@@ -386,15 +386,15 @@ class Report(unittest.TestCase):
         )
         self.check(
             """
-            -         server   automatic on:here  -         -        -        *                 default dcz=no-dictionary
+            -         server   automatic on:here  -         -        -        *                 default dcz,dcb=no-dictionary
             /gzip/    location off       on:above off:here  -        -        -                 -       *=gzip-off
             /gzip/in/ location off       on:above off:above -        -        -                 -       *=gzip-off
-            /gzip/on/ location automatic on:here  off:above -        -        *                 default dcz=no-dictionary
-            /br/      location automatic on:above -         off:here -        zstd,gzip,deflate default dcz=no-dictionary;br=brotli-off
+            /gzip/on/ location automatic on:here  off:above -        -        *                 default dcz,dcb=no-dictionary
+            /br/      location automatic on:above -         off:here -        zstd,gzip,deflate default dcz=no-dictionary;br,dcb=brotli-off
             /off/     location off       off:here -         -        -        -                 -       *=not-enabled
-            /off/     if       automatic on:here  -         -        -        *                 default dcz=no-dictionary
-            /some/    location automatic on:above -         -        -        br,gzip,deflate   here    dcz=no-dictionary;zstd=not-listed
-            /some/in/ location automatic on:above -         -        off:here br,gzip,deflate   above   dcz,zstd=zstd-off
+            /off/     if       automatic on:here  -         -        -        *                 default dcz,dcb=no-dictionary
+            /some/    location automatic on:above -         -        -        br,gzip,deflate   here    dcz,dcb=no-dictionary;zstd=not-listed
+            /some/in/ location automatic on:above -         -        off:here br,gzip,deflate   above   dcz,zstd=zstd-off;dcb=no-dictionary
             """,
             {"/off/": "?on=1"},
         )
@@ -413,9 +413,9 @@ class Report(unittest.TestCase):
         )
         self.check(
             """
-            -      server   legacy - on:above on:here  -       br,gzip - dcz,zstd,deflate=not-enabled
-            /gzip/ location gzip   - on:above off:here -       gzip    - dcz,zstd,br,deflate=not-enabled
-            /both/ location legacy - off:here on:above on:here zstd,br - dcz=no-dictionary;gzip,deflate=not-enabled
+            -      server   legacy - on:above on:here  -       br,gzip - dcz,dcb,zstd,deflate=not-enabled
+            /gzip/ location gzip   - on:above off:here -       gzip    - dcz,dcb,zstd,br,deflate=not-enabled
+            /both/ location legacy - off:here on:above on:here zstd,br - dcz,dcb=no-dictionary;gzip,deflate=not-enabled
             /none/ location off    - off:here off:here -       -       - *=not-enabled
             """,
             replaced=("-", "/gzip/"),
@@ -635,15 +635,16 @@ class Report(unittest.TestCase):
     def test_dictionaries(self):
         self.dictionaries()
         found = {r["location"]: r for r in self.report()}
-        for location, codings, reason, word in (
-            ("/auto/", ["dcz", *CODINGS], None, True),
-            ("/old/", ["dcz", "zstd"], None, True),
-            ("/out/", CODINGS, "not-listed", False),
+        for location, codings, reason, dcb, word in (
+            ("/auto/", ["dcz", "dcb", *CODINGS], None, None, True),
+            ("/old/", ["dcz", "zstd"], None, "not-enabled", True),
+            ("/out/", CODINGS, "not-listed", "not-listed", False),
         ):
             with self.subTest(location):
                 record = found[location]
                 self.assertEqual(record["codings"], codings)
                 self.assertEqual(record["excluded"].get("dcz"), reason)
+                self.assertEqual(record["excluded"].get("dcb"), dcb)
                 self.assertEqual("dictionary" in record["depends_on_request"], word)
                 for available, coding in ((named(self.dictionary), "dcz"), (None, "zstd")):
                     headers = {"Accept-Encoding": "zstd, dcz"}
@@ -653,6 +654,121 @@ class Report(unittest.TestCase):
                     self.assertEqual(
                         response.headers.get("content-encoding"), coding if word else "zstd"
                     )
+
+    def test_dcz_and_dcb(self):
+        """Both codings with a dictionary, in the order that the location prefers, and why one
+        is not there. A client that takes all of them gets the first one that is named."""
+        small = PAGE[:20_000] + b"the dictionary"
+        # The tables for dcb of all dictionaries have 64 MiB. That of the first of these two
+        # takes more than half, so Brotli gets none for the second.
+        filler, large = (random.Random(seed).randbytes(9 << 20) for seed in (2, 3))
+        files = {"page.html": PAGE, "small.dict": small}
+        self.root = web_root({**files, "filler.dict": filler, "large.dict": large}, self.addCleanup)
+        alias = f"alias {self.root}/;"
+        small_file = f"zstd_dcz_dict_file {self.root}/small.dict;"
+        filler_file = f"zstd_dcz_dict_file {self.root}/filler.dict;"
+        large_file = f"zstd_dcz_dict_file {self.root}/large.dict;"
+        auto = f"autocompress on; {small_file}"
+        old = f"brotli on; zstd on; {small_file}"
+        both = {"dcz": None, "dcb": None}
+        # For each location: its directives, its dictionary, the codings and the reasons.
+        wanted = {
+            "/filler/": (
+                f"autocompress on; {filler_file}",
+                filler,
+                ["dcz", "dcb", *CODINGS],
+                both,
+            ),
+            "/both/": (auto, small, ["dcz", "dcb", *CODINGS], both),
+            "/dcb-first/": (
+                f"{auto} autocompress_codings dcb dcz br gzip;",
+                small,
+                ["dcb", "dcz", "br", "gzip"],
+                both,
+            ),
+            "/only-dcb/": (
+                f"{auto} autocompress_codings dcb br gzip;",
+                small,
+                ["dcb", "br", "gzip"],
+                {"dcz": "not-listed", "dcb": None},
+            ),
+            "/only-dcz/": (
+                f"{auto} autocompress_codings all -dcb;",
+                small,
+                ["dcz", *CODINGS],
+                {"dcz": None, "dcb": "not-listed"},
+            ),
+            "/zstd-off/in/": (
+                f"zstd off; {small_file}",
+                small,
+                ["dcb", "br", "gzip", "deflate"],
+                {"dcz": "zstd-off", "dcb": None},
+            ),
+            "/brotli-off/in/": (
+                f"brotli off; {small_file}",
+                small,
+                ["dcz", "zstd", "gzip", "deflate"],
+                {"dcz": None, "dcb": "brotli-off"},
+            ),
+            "/neither/": (
+                "autocompress on;",
+                small,
+                CODINGS,
+                {"dcz": "no-dictionary", "dcb": "no-dictionary"},
+            ),
+            "/large/": (
+                f"autocompress on; {large_file}",
+                large,
+                ["dcz", *CODINGS],
+                {"dcz": None, "dcb": "no-dictionary"},
+            ),
+            "/old/": (old, small, ["dcz", "dcb", "zstd", "br"], both),
+            "/old-brotli/": (
+                f"brotli on; {small_file}",
+                small,
+                ["br"],
+                {"dcz": "not-enabled", "dcb": "not-enabled"},
+            ),
+            "/old-zstd/": (
+                f"zstd on; {small_file}",
+                small,
+                ["dcz", "zstd"],
+                {"dcz": None, "dcb": "not-enabled"},
+            ),
+            "/old-large/": (
+                f"brotli on; zstd on; {large_file}",
+                large,
+                ["dcz", "zstd", "br"],
+                {"dcz": None, "dcb": "no-dictionary"},
+            ),
+        }
+        locations = ""
+        for location, (directives, *_) in wanted.items():
+            block = f"location {location} {{ {alias} {directives} }}"
+            if location.endswith("/in/"):
+                # An "off" beside "autocompress on" in one block does not count.
+                outer = location.removesuffix("in/")
+                block = f"location {outer} {{ autocompress on; {block} }}"
+            locations += f"{block}\n"
+        self.start(f"server_name tested; zstd_dcz_assume_secure_transport on;\n{locations}")
+        found = {r["location"]: r for r in self.report()}
+        for location, (_, dictionary, codings, reasons) in wanted.items():
+            with self.subTest(location):
+                record = found[location]
+                self.assertEqual(record["codings"], codings)
+                self.assertEqual({k: record["excluded"].get(k) for k in reasons}, reasons)
+                first = codings[0] if codings[0] in ("dcz", "dcb") else None
+                self.assertEqual("dictionary" in record["depends_on_request"], first is not None)
+                headers = {
+                    "Accept-Encoding": "dcb, dcz, br, zstd",
+                    "Available-Dictionary": named(dictionary),
+                }
+                response = fetch(self.nginx.port, f"{location}page.html", headers)
+                got = response.headers.get("content-encoding")
+                if first is None:
+                    self.assertNotIn(got, ("dcz", "dcb"))
+                else:
+                    self.assertEqual(got, first)
 
     def test_dictionary_and_sidecar(self):
         """The bypass of a sidecar for a dictionary needs a block that can send dcz: only

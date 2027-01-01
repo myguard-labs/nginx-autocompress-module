@@ -21,9 +21,21 @@
 
 #[cfg(feature = "brotli")]
 pub mod brotli;
+#[cfg(feature = "brotli")]
+#[cfg_attr(
+    not(feature = "zstd"),
+    allow(dead_code, reason = "dcb needs the directives for zstd's dictionaries")
+)]
+pub mod brotli_dictionary;
 #[cfg(feature = "zstd")]
 pub mod dictionary;
 pub mod gzip;
+#[cfg(feature = "brotli")]
+#[cfg_attr(
+    not(feature = "zstd"),
+    allow(dead_code, reason = "as brotli_dictionary")
+)]
+mod shared_brotli;
 #[cfg(feature = "zstd")]
 pub mod with_dictionary;
 #[cfg(feature = "zstd")]
@@ -76,6 +88,12 @@ pub enum Codec {
     /// serves the other.
     ZstdDictionary,
     Brotli,
+    /// Brotli with a dictionary, at the levels of `brotli_dictionary::LEVELS`.
+    #[cfg_attr(
+        not(feature = "zstd"),
+        allow(dead_code, reason = "only a dictionary needs it")
+    )]
+    BrotliDictionary,
 }
 
 /// What goes around the data.
@@ -87,7 +105,30 @@ pub enum Wrapper {
     /// Nothing: the format of the compressor is that of the body.
     None,
     /// The hash of the dictionary goes first: the coding dcz.
+    #[cfg_attr(
+        not(feature = "zstd"),
+        allow(dead_code, reason = "only a dictionary needs it")
+    )]
     Dcz,
+    /// The same for the coding dcb, with another start.
+    #[cfg_attr(
+        not(feature = "zstd"),
+        allow(dead_code, reason = "only a dictionary needs it")
+    )]
+    Dcb,
+}
+
+impl Wrapper {
+    /// The bytes that go before the data and are not from the compressor: RFC 9842, sections 4
+    /// and 5.
+    pub fn prologue(self) -> usize {
+        match self {
+            Self::Dcz => PROLOGUE,
+            #[cfg(feature = "brotli")]
+            Self::Dcb => brotli_dictionary::PROLOGUE,
+            _ => 0,
+        }
+    }
 }
 
 /// All that is fixed when a compressor is made: one of another kind will not do. The length
@@ -99,9 +140,27 @@ pub struct Kind {
     /// For gzip from 1 to 9, for zstd from -7 to 19, for Brotli from 0 to 11.
     pub level: i32,
     /// The window is 2 to the power of this many bytes: for gzip from 9 to 15, for zstd
-    /// from 10 to 23, for Brotli from 10 to 24. A client that keeps no more than that could
-    /// not unpack what a larger window makes. Brotli has at least 18 at levels 0 and 1.
+    /// from 10 to 23, for Brotli from 10 to 24, also with a dictionary. A client that keeps no
+    /// more than that could not unpack what a larger window makes. Brotli has at least 18 at
+    /// levels 0 and 1.
     pub window: u8,
+}
+
+/// The memory for a compressor, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Need {
+    /// What the response has for itself until it ends.
+    pub own: usize,
+    /// What a step can take besides, and has given back when it ends. A worker does one step at
+    /// a time, so all its responses together need no more of this than the one with the most.
+    pub passing: usize,
+}
+
+/// A compressor that gives nothing back after a step: any but Brotli at levels 10 and 11.
+impl From<usize> for Need {
+    fn from(own: usize) -> Self {
+        Self { own, passing: 0 }
+    }
 }
 
 /// The bytes that go before a dcz body: RFC 9842, section 5.
@@ -114,13 +173,26 @@ pub const PROLOGUE: usize = 40;
 const MAX_INPUT: usize = 64 * 1024;
 
 impl Kind {
-    /// The memory that a new compressor takes for a body of this length, or of any length:
+    /// The memory that a new compressor takes for a body of this length, or of any length.
+    pub fn need(self, length: Option<u64>) -> Need {
+        Need {
+            own: self.most_own(length),
+            passing: self.most_passing(length),
+        }
+    }
+
+    /// Both parts of `need()`: the most that one compressor has at any moment.
+    pub fn most_memory(self, length: Option<u64>) -> usize {
+        let Need { own, passing } = self.need(length);
+        own.saturating_add(passing)
+    }
+
     /// `Encoder::size()` after the first step, or somewhat more.
     #[cfg_attr(
         not(any(feature = "brotli", feature = "zstd")),
         expect(unused_variables)
     )]
-    pub fn most_memory(self, length: Option<u64>) -> usize {
+    fn most_own(self, length: Option<u64>) -> usize {
         let body = length.map_or(usize::MAX, |n| n.try_into().unwrap_or(usize::MAX));
         match self.codec {
             Codec::Gzip => gzip::size(self.window),
@@ -130,8 +202,22 @@ impl Kind {
             #[cfg(feature = "zstd")]
             Codec::ZstdDictionary => zstd::most_memory(self.level, self.window, usize::MAX),
             #[cfg(feature = "brotli")]
-            Codec::Brotli => brotli::most_memory(self.level, self.window, body),
+            Codec::Brotli => brotli::most_own(self.level, self.window, body),
+            #[cfg(feature = "brotli")]
+            Codec::BrotliDictionary => brotli_dictionary::most_own(self.level, self.window, body),
             #[cfg(not(all(feature = "brotli", feature = "zstd")))]
+            _ => 0,
+        }
+    }
+
+    #[cfg_attr(not(feature = "brotli"), expect(unused_variables))]
+    fn most_passing(self, length: Option<u64>) -> usize {
+        match self.codec {
+            #[cfg(feature = "brotli")]
+            Codec::Brotli | Codec::BrotliDictionary => {
+                let body = length.map_or(usize::MAX, |n| n.try_into().unwrap_or(usize::MAX));
+                brotli::most_passing(self.level, self.window, body)
+            }
             _ => 0,
         }
     }
@@ -162,13 +248,27 @@ impl Kind {
         certain: bool,
         most: usize,
     ) {
+        self.settle_if(known, level, length, certain, |other, known| {
+            other.most_memory(known) <= most
+        });
+    }
+
+    /// As `settle()`, where `fits` tells whether there is memory for the other level.
+    pub fn settle_if(
+        &mut self,
+        known: &mut Option<u64>,
+        level: Option<i8>,
+        length: usize,
+        certain: bool,
+        fits: impl FnOnce(Self, Option<u64>) -> bool,
+    ) {
         self.fit(known, length, certain);
         if let Some(level) = level {
             let other = Self {
                 level: level.into(),
                 ..*self
             };
-            if other.most_memory(*known) <= most {
+            if fits(other, *known) {
                 *self = other;
             }
         }
@@ -235,11 +335,7 @@ impl Kind {
             // is at least 1 KiB; Brotli has less.
             _ => length / 256 + MARGIN,
         };
-        let prologue = match self.wrapper {
-            Wrapper::Dcz => PROLOGUE,
-            _ => 0,
-        };
-        length.saturating_add(growth + prologue)
+        length.saturating_add(growth + self.wrapper.prologue())
     }
 }
 
@@ -252,6 +348,8 @@ pub enum Encoder {
     ZstdDictionary(WithDictionary),
     #[cfg(feature = "brotli")]
     Brotli(Brotli),
+    #[cfg(all(feature = "brotli", feature = "zstd"))]
+    BrotliDictionary(brotli_dictionary::WithDictionary),
 }
 
 impl Encoder {
@@ -275,6 +373,11 @@ impl Encoder {
             #[cfg(feature = "brotli")]
             (Codec::Brotli, Wrapper::None) => {
                 Brotli::new(kind.level, kind.window).map(Self::Brotli)
+            }
+            #[cfg(all(feature = "brotli", feature = "zstd"))]
+            (Codec::BrotliDictionary, Wrapper::Dcb) => {
+                brotli_dictionary::WithDictionary::new(kind.level, kind.window)
+                    .map(Self::BrotliDictionary)
             }
             _ => Err(CodecError("no such kind of compressor")),
         }
@@ -302,6 +405,11 @@ impl Encoder {
                 brotli.set_length(length);
                 Ok(())
             }
+            #[cfg(all(feature = "brotli", feature = "zstd"))]
+            Self::BrotliDictionary(brotli) => {
+                brotli.set_length(length);
+                Ok(())
+            }
         }
     }
 
@@ -311,6 +419,12 @@ impl Encoder {
     pub fn set_dictionary(&mut self, dictionary: &Dictionary) -> Result<(), CodecError> {
         match self {
             Self::ZstdDictionary(zstd) => zstd.set_dictionary(dictionary),
+            #[cfg(feature = "brotli")]
+            Self::BrotliDictionary(brotli) => brotli.set_dictionary(
+                dictionary
+                    .brotli()
+                    .ok_or(CodecError("brotli: the dictionary is not prepared"))?,
+            ),
             _ => Err(CodecError("this compressor takes no dictionary")),
         }
     }
@@ -318,14 +432,18 @@ impl Encoder {
     /// Before it waits for another body, maybe for long: lets go of the dictionary, or it would
     /// keep that in memory after nginx has dropped the configuration.
     pub fn drop_dictionary(&mut self) {
-        #[cfg(feature = "zstd")]
-        if let Self::ZstdDictionary(zstd) = self {
-            zstd.reset();
+        match self {
+            #[cfg(feature = "zstd")]
+            Self::ZstdDictionary(zstd) => zstd.reset(),
+            #[cfg(all(feature = "brotli", feature = "zstd"))]
+            Self::BrotliDictionary(brotli) => brotli.reset(),
+            _ => {}
         }
     }
 
     /// The memory that it takes, in bytes. For zstd that is now, and most of it comes with
-    /// the first step. For Brotli it is the most that it can become.
+    /// the first step. For Brotli it is the most that it can become, without
+    /// `Need::passing`.
     pub fn size(&self) -> usize {
         match self {
             Self::Gzip(gzip) => gzip.size(),
@@ -335,6 +453,8 @@ impl Encoder {
             Self::ZstdDictionary(zstd) => zstd.size(),
             #[cfg(feature = "brotli")]
             Self::Brotli(brotli) => brotli.size(),
+            #[cfg(all(feature = "brotli", feature = "zstd"))]
+            Self::BrotliDictionary(brotli) => brotli.size(),
         }
     }
 
@@ -348,6 +468,8 @@ impl Encoder {
             Self::ZstdDictionary(zstd) => zstd.step(input, out, op),
             #[cfg(feature = "brotli")]
             Self::Brotli(brotli) => brotli.step(input, out, op),
+            #[cfg(all(feature = "brotli", feature = "zstd"))]
+            Self::BrotliDictionary(brotli) => brotli.step(input, out, op),
         }
     }
 
@@ -360,6 +482,9 @@ impl Encoder {
             Self::Zstd(_) | Self::ZstdDictionary(_) => true,
             #[cfg(feature = "brotli")]
             Self::Brotli(_) => false,
+            // It takes all its memory again for every body, so there is nothing to keep.
+            #[cfg(all(feature = "brotli", feature = "zstd"))]
+            Self::BrotliDictionary(_) => false,
         }
     }
 
@@ -374,6 +499,8 @@ impl Encoder {
             // Google's encoder has no reset, and `can_reset()` says so.
             #[cfg(feature = "brotli")]
             Self::Brotli(_) => {}
+            #[cfg(all(feature = "brotli", feature = "zstd"))]
+            Self::BrotliDictionary(brotli) => brotli.reset(),
         }
     }
 }
