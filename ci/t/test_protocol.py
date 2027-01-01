@@ -398,12 +398,28 @@ class NotModified(unittest.TestCase):
 
     def test_fixed_header_in_a_later_part_of_the_list(self):
         """nginx keeps the headers in parts of 20. "expires" rewrites Cache-Control where it
-        is, so the headers that a 304 is judged by must be found in every part."""
+        is, so the headers that a 304 is judged by must be found in every part.
+        The replay must leave the 304's repeated headers in origin order."""
+        cache_control = ["no-transform", *(f"x-probe-{n}" for n in range(24))]
+        links = [f"</asset-{n}>; rel=preload" for n in range(24)]
 
         def origin(request):
-            headers = {f"X-Filler-{number}": "public" for number in range(30)}
-            headers |= {"Content-Type": "text/html", "ETag": '"page"'}
-            request.reply(PAGE, headers | {"Cache-Control": "no-transform"})
+            request.send_response(200)
+            for number in range(30):
+                request.send_header(f"X-Filler-{number}", "public")
+            request.send_header("Content-Type", "text/html")
+            request.send_header("ETag", '"page"')
+            request.send_header("Last-Modified", MODIFIED)
+            request.send_header("Cache-Control", cache_control[0])
+            for directive, link in zip(cache_control[1:], links, strict=True):
+                request.send_header("Cache-Control", directive)
+                request.send_header("Link", link)
+            request.send_header("Content-Length", str(len(PAGE)))
+            request.end_headers()
+            request.wfile.write(PAGE)
+
+        def values(response, name):
+            return re.findall(rb"\r\n" + name + rb": ([^\r\n]+)", head_lines(response), re.I)
 
         root = web_root({}, self.addCleanup)
         upstream = Upstream({"page": origin}, self.addCleanup)
@@ -426,15 +442,20 @@ class NotModified(unittest.TestCase):
         self.assertEqual(full.status, 200)
         # The 200 has no "no-transform" any more, so it is compressed.
         self.assertEqual(full.headers["cache-control"], "no-cache")
+        self.assertEqual(values(full, b"Cache-Control"), [b"no-cache"])
         self.assertEqual(full.headers["content-encoding"], CODING)
         self.assertEqual(unpack(full.body), PAGE)
         self.assertEqual(full.headers["x-filler-29"], "public")
+        self.assertEqual(values(full, b"Link"), [link.encode() for link in links])
         tag = full.headers["etag"]
         self.assertEqual(tag, 'W/"page"')
         response = fetch(server.port, "/page", {**ACCEPT, "If-None-Match": tag})
         self.assertEqual((response.status, response.wire), (304, b""))
         self.assertEqual(response.headers["etag"], tag)
-        self.assertEqual(response.headers["cache-control"], "no-transform")
+        self.assertEqual(response.headers["last-modified"], MODIFIED)
+        self.assertEqual(response.headers["vary"], full.headers["vary"])
+        self.assertEqual(values(response, b"Cache-Control"), [v.encode() for v in cache_control])
+        self.assertEqual(values(response, b"Link"), values(full, b"Link"))
         self.assertEqual(response.headers["x-filler-29"], "public")
 
     def test_status_dependent_expires_preserves_different_cache_control(self):
