@@ -53,11 +53,12 @@ use nginx_sys::{
     NGX_HTTP_SRV_CONF, NGX_HTTP_SRV_CONF_OFFSET, NGX_LOG_EMERG, NGX_LOG_NOTICE, NGX_OK,
     ngx_array_t, ngx_bufs_t, ngx_command_t, ngx_conf_set_bufs_slot, ngx_conf_set_flag_slot,
     ngx_conf_set_num_slot, ngx_conf_set_size_slot, ngx_conf_t, ngx_current_msec, ngx_cycle_t,
-    ngx_flag_t, ngx_hash_key_t, ngx_hash_t, ngx_http_conf_ctx_t, ngx_http_core_loc_conf_t,
-    ngx_http_core_main_conf_t, ngx_http_core_module, ngx_http_html_default_types,
-    ngx_http_merge_types, ngx_http_module, ngx_http_module_t, ngx_http_set_predicate_slot,
-    ngx_http_types_slot, ngx_http_variable_t, ngx_int_t, ngx_module_t, ngx_palloc, ngx_parse_size,
-    ngx_pcalloc, ngx_pool_t, ngx_str_t, ngx_test_config, ngx_uint_t,
+    ngx_flag_t, ngx_hash_find, ngx_hash_key, ngx_hash_key_t, ngx_hash_t, ngx_http_conf_ctx_t,
+    ngx_http_core_loc_conf_t, ngx_http_core_main_conf_t, ngx_http_core_module,
+    ngx_http_html_default_types, ngx_http_merge_types, ngx_http_module, ngx_http_module_t,
+    ngx_http_request_t, ngx_http_set_predicate_slot, ngx_http_types_slot, ngx_http_variable_t,
+    ngx_int_t, ngx_module_t, ngx_palloc, ngx_parse_size, ngx_pcalloc, ngx_pool_t, ngx_str_t,
+    ngx_test_config, ngx_uint_t,
 };
 use ngx::core::NGX_CONF_ERROR;
 use ngx::{ngx_conf_log_error, ngx_log_error, ngx_string};
@@ -194,8 +195,10 @@ struct MainConf {
     tables: *mut Tables,
     /// Blocks where automatic mode owns dynamic compression, including opt-outs.
     automatic: *mut LocConf,
-    /// Whether this cycle should log the Cache Turbo guard notice once it is installed.
-    cache_turbo_guard_notice: bool,
+    /// Optional Cache Turbo variables from the installed cycle's HTTP variable hash.
+    cache_turbo_policy: *const ngx_http_variable_t,
+    cache_turbo_page: *const ngx_http_variable_t,
+    guarded_automatic: bool,
     /// Whether the user wants src/report.rs, and what it has so far, last one first.
     reporting: bool,
     report: *const report::Entry,
@@ -757,6 +760,18 @@ unsafe fn main_conf(ctx: *const ngx_http_conf_ctx_t) -> *mut c_void {
     }
 }
 
+/// # Safety
+/// `r` is a live request with this module's main configuration.
+unsafe fn request_main_conf(r: *const ngx_http_request_t) -> *const MainConf {
+    // SAFETY: nginx installed create_main_conf's result in this request's configuration.
+    unsafe {
+        (*(*r)
+            .main_conf
+            .add(ngx_http_autocompress_filter_module.ctx_index))
+        .cast()
+    }
+}
+
 /// Runs just before nginx merges this module's configurations. That never fills
 /// in the one of the http block itself, which is only a parent.
 unsafe extern "C" fn init_main_conf(cf: *mut ngx_conf_t, main: *mut c_void) -> *mut c_char {
@@ -1195,19 +1210,14 @@ unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_int_t {
             automatic = location.next_automatic;
         }
         filter::install();
+        (*main).guarded_automatic = guarded_automatic;
 
         // The gzip module has defined $gzip_ratio, but knows nothing of this one.
         let core = *(*ctx).main_conf.add(ngx_http_core_module.ctx_index);
         let variables = &(*(*core.cast::<ngx_http_core_main_conf_t>()).variables_keys).keys;
         for key in variables.as_slice::<ngx_hash_key_t>() {
-            let variable = key.value.cast::<ngx_http_variable_t>();
-            match key.key.as_bytes() {
-                b"gzip_ratio" => (*variable).get_handler = Some(filter::gzip_ratio),
-                b"cache_turbo_compression" => {
-                    (*main).cache_turbo_guard_notice =
-                        guarded_automatic && (*variable).get_handler.is_some();
-                }
-                _ => {}
+            if key.key.as_bytes() == b"gzip_ratio" {
+                (*key.value.cast::<ngx_http_variable_t>()).get_handler = Some(filter::gzip_ratio);
             }
         }
     }
@@ -1221,8 +1231,23 @@ unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_t) -> ngx_int_t {
     unsafe {
         let ctx: *mut ngx_http_conf_ctx_t = (*(*cycle).conf_ctx.add(ngx_http_module.index)).cast();
         if !ctx.is_null() {
-            let main = &*main_conf(ctx).cast::<MainConf>();
-            if ngx_test_config == 0 && main.cache_turbo_guard_notice {
+            let main = &mut *main_conf(ctx).cast::<MainConf>();
+            let core = (*(*ctx).main_conf.add(ngx_http_core_module.ctx_index))
+                .cast::<ngx_http_core_main_conf_t>();
+            // The final hash already reflects every module's postconfiguration callback.
+            let find = |name: ngx_str_t| {
+                let key = ngx_hash_key(name.data, name.len);
+                ngx_hash_find(&raw mut (*core).variables_hash, key, name.data, name.len).cast()
+            };
+            main.cache_turbo_policy = find(ngx_string!("cache_turbo_compression"));
+            main.cache_turbo_page = find(ngx_string!("cache_turbo_compression_page"));
+            if ngx_test_config == 0
+                && main.guarded_automatic
+                && main
+                    .cache_turbo_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.get_handler.is_some())
+            {
                 ngx_log_error!(
                     NGX_LOG_NOTICE,
                     (*cycle).log,

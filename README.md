@@ -214,6 +214,18 @@ is a page cache that lives inside nginx. The two modules find each other when
 both are loaded, and they split the work: Cache Turbo remembers pages,
 Autocompress packs them.
 
+For a deployment with [Rust WAF](https://github.com/myguard-labs/nginx-rust-waf),
+load Rust WAF first, then AutoCompress, then Cache Turbo. WAF inspects before
+the cache lookup. Cache Turbo captures the identity response before
+AutoCompress encodes it. AutoCompress resolves Cache Turbo's response policy
+and conditional-response callbacks once per configuration cycle.
+
+To skip adaptive compression on a request with a WAF rule alert, set
+`autocompress_bypass $waf_request_alert;` with a Rust WAF build that provides
+that variable. On cached routes, add it alongside the existing predicates for
+`cache_turbo_bypass` and `cache_turbo_no_store` to send those requests to the
+origin without storing their responses.
+
 ### One cached page, every encoding
 
 Cache Turbo stores the plain page. Autocompress then compresses it for each

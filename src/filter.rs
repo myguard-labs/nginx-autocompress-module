@@ -31,9 +31,9 @@ use nginx_sys::{
     ngx_create_temp_buf, ngx_current_msec, ngx_event_t, ngx_hash_t, ngx_http_add_variable,
     ngx_http_output_body_filter_pt, ngx_http_output_header_filter_pt, ngx_http_request_t,
     ngx_http_test_content_type, ngx_http_test_predicates, ngx_http_top_body_filter,
-    ngx_http_top_header_filter, ngx_http_variable_value_t, ngx_http_weak_etag, ngx_int_t,
-    ngx_list_push, ngx_log_t, ngx_msec_t, ngx_pcalloc, ngx_pnalloc, ngx_pool_cleanup_add,
-    ngx_pool_t, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
+    ngx_http_top_header_filter, ngx_http_variable_t, ngx_http_variable_value_t, ngx_http_weak_etag,
+    ngx_int_t, ngx_list_push, ngx_log_t, ngx_msec_t, ngx_pcalloc, ngx_pnalloc,
+    ngx_pool_cleanup_add, ngx_pool_t, ngx_str_t, ngx_table_elt_t, ngx_uint_t,
 };
 use ngx::http::list_iterator;
 use ngx::{ngx_log_error, ngx_string};
@@ -96,7 +96,10 @@ unsafe extern "C" {
     fn autocompress_accepted(r: *mut ngx_http_request_t) -> ngx_uint_t;
     fn autocompress_vary(r: *mut ngx_http_request_t);
     fn autocompress_allowed(r: *mut ngx_http_request_t) -> ngx_uint_t;
-    fn autocompress_cache_turbo_policy(r: *mut ngx_http_request_t) -> ngx_int_t;
+    fn autocompress_cache_turbo_policy(
+        r: *mut ngx_http_request_t,
+        var: *const ngx_http_variable_t,
+    ) -> ngx_int_t;
     fn autocompress_probe_bypasses(
         r: *mut ngx_http_request_t,
         conditions: *const *mut ngx_array_t,
@@ -1254,7 +1257,8 @@ fn cache_control_has(value: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
 unsafe fn cache_turbo_veto(r: *mut ngx_http_request_t, admission: Admission) -> bool {
     // SAFETY: r and its outgoing headers are live in the header filter.
     unsafe {
-        match autocompress_cache_turbo_policy(r) {
+        let policy = (*crate::request_main_conf(r)).cache_turbo_policy;
+        match autocompress_cache_turbo_policy(r, policy) {
             NGX_DECLINED => false,
             OK => {
                 let page_policy = match admission {
