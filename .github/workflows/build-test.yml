@@ -11,6 +11,9 @@ on:
       docs_only:
         type: boolean
         default: false
+      readme_examples:
+        type: boolean
+        default: false
       quick:
         type: boolean
         default: false
@@ -40,6 +43,8 @@ jobs:
           persist-credentials: false
       - run: ./ci/tools/install-tools.sh packages "$TOOLS"
       - if: inputs.quick
+        env:
+          README_EXAMPLES: ${{ inputs.readme_examples }}
         run: TEST_PROFILE=quick ./ci/run.sh build unit test
       - if: ${{ !inputs.quick }}
         run: ./ci/run.sh build clippy unit test cache_turbo

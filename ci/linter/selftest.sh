@@ -887,7 +887,13 @@ case_ 0 "test profiles: full retains every quick part and the slow groups" bash 
     cd "$1"
     export PATH="$PWD/bin:$PATH"
     TEST_PROFILE=quick ./ci/run.sh unit test > quick.out
+    TEST_PROFILE=quick README_EXAMPLES=true ./ci/run.sh unit test > readme.out
     TEST_PROFILE= ./ci/run.sh unit test > full.out
+    grep -E "^== python3 ci/t/test_readme.py Readme AccessLog: .* s, exit status 0$" readme.out
+    if grep -Fq "python3 ci/t/test_readme.py Readme AccessLog:" quick.out; then
+        echo "quick profile unexpectedly scheduled Readme AccessLog" >&2
+        exit 1
+    fi
     for profile in quick full; do
         sed -n "s/^== \(.*\): .*exit status 0$/\1/p" "$profile.out" | sort > "$profile.parts"
     done

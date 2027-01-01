@@ -30,6 +30,7 @@ jobs:
     uses: $/.github/workflows/build-test.yml
     with:
       quick: true
+      readme_examples: ${{ needs.lint.outputs.readme_examples != 'false' }}
       docs_only: ${{ needs.lint.outputs.docs_only == 'true' }}
   security-scanners:
     name: Security Scanners

@@ -11,6 +11,9 @@ on:
       docs_only:
         description: The pull request changes only Markdown or CHANGES
         value: ${{ jobs.lint.outputs.docs_only }}
+      readme_examples:
+        description: The pull request changes a README with server examples
+        value: ${{ jobs.lint.outputs.readme_examples }}
   workflow_dispatch: {}
 
 concurrency:
@@ -28,6 +31,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       docs_only: ${{ steps.changes.outputs.docs_only }}
+      readme_examples: ${{ steps.changes.outputs.readme_examples }}
     env:
       # What is installed and what runs. One line: selftest.sh reads it.
       LINT_ONLY: nginx python sh yaml spelling workflows docs gitleaks

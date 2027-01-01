@@ -188,6 +188,9 @@ stage_test() {
             parts+=("python3 ci/t/test_$name.py")
         fi
     done
+    if [[ $profile == quick && ${README_EXAMPLES:-false} == true ]]; then
+        parts+=("with_filters python3 ci/t/test_readme.py Readme AccessLog")
+    fi
     for name in "${CODED_TESTS[@]}"; do
         if [[ $profile == quick && ${name#*:} == body ]]; then
             continue
