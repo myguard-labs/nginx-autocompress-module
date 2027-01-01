@@ -44,9 +44,10 @@ A pull request starts `.github/workflows/ci.yml`, which calls these:
 
 For pull requests that change only Markdown files or `CHANGES`, lint and
 security scans run on GitHub-hosted runners. The self-hosted mainline job skips
-those changes, except changes to `README.md` or `docs/README.md`: their server
-checks consume those examples and still run. Mixed changes and manual runs keep
-their usual checks.
+those changes unless they touch `README.md` or `docs/README.md`. Either README
+triggers the usual quick mainline checks. The full Build&Test profile includes
+the README example suite (`ci/t/test_readme.py`). CI Deep and manual runs of
+Build&Test use that profile by default. Mixed changes keep their usual checks.
 
 CI Deep (`ci-deep.yml`) runs monthly and on demand. It starts full Build&Test on
 mainline, including Clippy, the oldest supported Rust, memory tests, optional-codec
