@@ -1174,15 +1174,17 @@ class LostStored(Abandoned):
         wait_for(self.free, "nothing to be left in use")
 
     def test_client_leaves(self):
-        from test_http2 import END_HEADERS, END_STREAM, H2, HEADERS, literal
+        from test_http2 import END_HEADERS, END_STREAM, H2, HEADERS, WINDOW_UPDATE, literal
 
         origin, store = self.serve_stored()
         worker = self.nginx.worker()
         for coding in CODED:
             with self.subTest(coding=coding):
                 start = len(self.nginx.module_log())
-                client = H2(self.nginx.port)
+                # Keep both HTTP/2 windows open while the upstream waits for the reset.
+                client = H2(self.nginx.port, window=1 << 20)
                 with contextlib.closing(client):
+                    client.send(WINDOW_UPDATE, 0, 0, struct.pack("!I", client.window))
                     block = b"\x82\x86" + literal(4, f"/{coding}/up/page")
                     block += literal(1, "test") + literal(16, coding)
                     state = {"body": b"", "window": client.window, "done": False}
