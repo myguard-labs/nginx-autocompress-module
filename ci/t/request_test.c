@@ -376,6 +376,117 @@ static int check_probe_failures(void) {
     return faults;
 }
 
+static size_t remap_count;
+static ngx_table_elt_t *remap_standalone;
+
+static ngx_int_t check_remapped_chains(ngx_http_request_t *r) {
+    ngx_http_headers_out_t *out = &r->headers_out;
+    ngx_table_elt_t *copies = out->headers.part.elts;
+    ngx_table_elt_t *cache = out->cache_control, *link = out->link;
+    ngx_table_elt_t *last = NULL;
+    if (out->headers.part.nelts != remap_count || out->headers.part.next != NULL) {
+        return NGX_ERROR;
+    }
+    for (size_t i = 0; i < remap_count; i += 2) {
+        if (cache != &copies[i] || link != &copies[i + 1]) {
+            return NGX_ERROR;
+        }
+        last = link;
+        cache = cache->next;
+        link = link->next;
+    }
+    if (link != NULL || cache == NULL || cache == remap_standalone || cache->next != NULL
+        || cache->hash != 1 || out->expires != last)
+    {
+        return NGX_ERROR;
+    }
+    cache->hash = 0;
+    out->status = NGX_HTTP_NOT_MODIFIED;
+    return NGX_OK;
+}
+
+static int run_growing_probe(ngx_http_request_t *r, size_t limit, size_t needed) {
+    ngx_http_headers_out_t actual = r->headers_out;
+    const ngx_http_headers_out_t *out = &r->headers_out;
+    autocompress_bypass_state_t saved = {0};
+    allocation_limit = needed;
+    refused = limit;
+    ngx_uint_t policy = 0;
+    ngx_int_t result = autocompress_probe_headers(r, check_remapped_chains,
+        replay_policy, &policy, &saved);
+    int ok = limit == needed;
+    int faults = result != (ok ? NGX_OK : NGX_ERROR) || policy != (ok ? 5 : 0);
+    faults += allocated != limit || out->cache_control != actual.cache_control;
+    faults += out->link != actual.link || out->expires != actual.expires;
+    faults += out->headers.part.elts != actual.headers.part.elts;
+    faults += out->headers.part.next != actual.headers.part.next;
+    faults += out->headers.part.nelts != actual.headers.part.nelts;
+    faults += out->headers.last != actual.headers.last || out->status != actual.status;
+    faults += remap_standalone->hash != 1;
+    free_allocations();
+    return faults;
+}
+
+static int check_growing_probe(void) {
+    enum { PARTS = 128, WIDTH = 8 };
+    /* Each part has one extra slot outside the active range. The last part in
+     * list order ends immediately before the standalone Cache-Control node. */
+    static ngx_table_elt_t rows[PARTS][WIDTH + 1];
+    static ngx_list_part_t parts[PARTS];
+    static const size_t sizes[] = {0, 1, 4, 5, 8, 32, PARTS};
+    int faults = 0;
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+        size_t count = sizes[i];
+        ngx_http_request_t r = {0};
+        ngx_list_t *list = &r.headers_out.headers;
+        ngx_list_part_t *part = &list->part;
+        ngx_table_elt_t **cache = &r.headers_out.cache_control, **link = &r.headers_out.link;
+        remap_standalone = &rows[0][WIDTH];
+        *remap_standalone = (ngx_table_elt_t){1, ngx_string("Cache-Control"),
+                                            ngx_string("public"), NULL, NULL};
+        for (size_t row = count; row > 0; row--) {
+            ngx_table_elt_t *entries = rows[row - 1];
+            *part = (ngx_list_part_t){entries, WIDTH, &parts[row - 1]};
+            part = part->next;
+            for (size_t col = 0; col < WIDTH; col += 2) {
+                entries[col] = *remap_standalone;
+                entries[col + 1] = (ngx_table_elt_t){1, ngx_string("Link"),
+                                                    ngx_string("</a>; rel=preload"), NULL, NULL};
+                *cache = &entries[col];
+                *link = &entries[col + 1];
+                cache = &entries[col].next;
+                link = &entries[col + 1].next;
+            }
+        }
+        *part = (ngx_list_part_t){remap_standalone, 0, NULL};
+        list->last = part;
+        /* A lone populated part need not be the embedded first part. */
+        ngx_list_part_t populated;
+        if (count == 1) {
+            populated = list->part;
+            list->part = (ngx_list_part_t){NULL, 0, &populated};
+        }
+        *cache = remap_standalone;
+        r.headers_out.expires = count == 0 ? NULL : &rows[0][WIDTH - 1];
+        remap_count = count * WIDTH;
+
+        size_t needed = count > 4 ? 3 : 2;
+        /* Fail each allocation at the first pool-index size: list, index,
+         * then standalone copy. Other sizes must make the expected allocations. */
+        for (size_t limit = count == 5 ? 0 : needed; limit <= needed; limit++) {
+            int wrong = run_growing_probe(&r, limit, needed);
+            wrong += *cache != remap_standalone || *link != NULL;
+            if (wrong) {
+                printf("indexed probe, %zu parts, allocation %zu refused: %d faults\n",
+                       count, limit, wrong);
+                faults += wrong;
+            }
+        }
+    }
+    refused = SIZE_MAX;
+    return faults;
+}
+
 /* Lists that no location has set are passed over, before and after one that is set. */
 static int check_unset_bypasses(void) {
     probe_t probe;
@@ -687,6 +798,7 @@ int main(void) {
     faults += check_headers_probe(0);
     faults += check_headers_probe(1);
     faults += check_probe_failures();
+    faults += check_growing_probe();
     faults += check_unset_bypasses();
     faults += check_upstream_ended();
     faults += check_file_body();

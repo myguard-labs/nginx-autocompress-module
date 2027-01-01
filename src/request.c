@@ -268,27 +268,57 @@ ngx_int_t autocompress_probe_bypasses(ngx_http_request_t *r, ngx_array_t *const 
     return result;
 }
 
-/* Find a native header's copy in the flat probe list. Some modules set a
- * dedicated field without also putting the header in the list. */
-static ngx_table_elt_t *probe_header_copy(ngx_pool_t *pool, const ngx_list_t *source,
-    ngx_table_elt_t *copies, const ngx_table_elt_t *header) {
-    ngx_table_elt_t *entry = copies;
-    for (const ngx_list_part_t *part = &source->part; part != NULL; part = part->next) {
-        const ngx_table_elt_t *entries = part->elts;
-        for (ngx_uint_t i = 0; i < part->nelts; i++) {
-            if (&entries[i] == header) {
-                return &entry[i];
-            }
+typedef struct {
+    const ngx_table_elt_t *entries;
+    ngx_table_elt_t *copies;
+    size_t count;
+} probe_header_span_t;
+
+static int compare_probe_spans(const void *left, const void *right) {
+    const probe_header_span_t *a = left, *b = right;
+    uintptr_t start = (uintptr_t)a->entries, other = (uintptr_t)b->entries;
+    return (start > other) - (start < other);
+}
+
+/* Find the source part by address, and use the exact element offset in its copy.
+ * A dedicated field can also point to a standalone header outside the list. */
+static ngx_table_elt_t *probe_header_copy(ngx_pool_t *pool, const probe_header_span_t *spans,
+    size_t end, const ngx_table_elt_t *header) {
+    uintptr_t address = (uintptr_t)header;
+    if (end == 1) {
+        size_t index = (address - (uintptr_t)spans->entries) / sizeof(*header);
+        if (index < spans->count && &spans->entries[index] == header) {
+            return &spans->copies[index];
         }
-        entry += part->nelts;
+        return copy_array(pool, header, 1, sizeof(*header));
+    }
+
+    size_t begin = 0;
+    while (begin < end) {
+        size_t mid = begin + (end - begin) / 2;
+        const probe_header_span_t *span = &spans[mid];
+        uintptr_t start = (uintptr_t)span->entries;
+        if (address < start) {
+            end = mid;
+            continue;
+        }
+        size_t index = (address - start) / sizeof(*header);
+        if (index >= span->count) {
+            begin = mid + 1;
+            continue;
+        }
+        if (&span->entries[index] == header) {
+            return &span->copies[index];
+        }
+        break;
     }
     return copy_array(pool, header, 1, sizeof(*header));
 }
 
-static ngx_int_t probe_header_chain(ngx_pool_t *pool, const ngx_list_t *source,
-    ngx_table_elt_t *copies, ngx_table_elt_t **link, const ngx_table_elt_t *header) {
+static ngx_int_t probe_header_chain(ngx_pool_t *pool, const probe_header_span_t *spans,
+    size_t parts, ngx_table_elt_t **link, const ngx_table_elt_t *header) {
     for (; header != NULL; header = header->next) {
-        *link = probe_header_copy(pool, source, copies, header);
+        *link = probe_header_copy(pool, spans, parts, header);
         if (*link == NULL) {
             return NGX_ERROR;
         }
@@ -298,33 +328,11 @@ static ngx_int_t probe_header_chain(ngx_pool_t *pool, const ngx_list_t *source,
     return NGX_OK;
 }
 
-/* The headers filter can overwrite existing fields and add new list members.
- * Copy its writable headers, including the Cache-Control and Link chains. */
-static ngx_int_t prepare_probe_headers(ngx_http_request_t *r,
-    const ngx_http_headers_out_t *actual) {
-    size_t count = 0;
-    for (const ngx_list_part_t *part = &actual->headers.part; part != NULL; part = part->next) {
-        if (part->nelts >= SIZE_MAX / sizeof(ngx_table_elt_t) - count) {
-            return NGX_ERROR;
-        }
-        count += part->nelts;
-    }
-    if (ngx_list_init(&r->headers_out.headers, r->pool, count + 1,
-                      sizeof(ngx_table_elt_t)) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    ngx_table_elt_t *copies = r->headers_out.headers.part.elts;
-    ngx_table_elt_t *entry = copies;
-    for (const ngx_list_part_t *part = &actual->headers.part; part != NULL; part = part->next) {
-        ngx_memcpy(entry, part->elts, part->nelts * sizeof(*entry));
-        entry += part->nelts;
-    }
-    r->headers_out.headers.part.nelts = count;
-
-    if (probe_header_chain(r->pool, &actual->headers, copies, &r->headers_out.cache_control,
+static ngx_int_t remap_probe_headers(ngx_http_request_t *r,
+    const ngx_http_headers_out_t *actual, const probe_header_span_t *spans, size_t parts) {
+    if (probe_header_chain(r->pool, spans, parts, &r->headers_out.cache_control,
                            actual->cache_control) != NGX_OK ||
-        probe_header_chain(r->pool, &actual->headers, copies, &r->headers_out.link,
+        probe_header_chain(r->pool, spans, parts, &r->headers_out.link,
                            actual->link) != NGX_OK) {
         return NGX_ERROR;
     }
@@ -334,13 +342,80 @@ static ngx_int_t prepare_probe_headers(ngx_http_request_t *r,
     };
     for (size_t i = 0; i < sizeof(single) / sizeof(*single); i++) {
         if (*single[i] != NULL) {
-            *single[i] = probe_header_copy(r->pool, &actual->headers, copies, *single[i]);
+            *single[i] = probe_header_copy(r->pool, spans, parts, *single[i]);
             if (*single[i] == NULL) {
                 return NGX_ERROR;
             }
         }
     }
     return NGX_OK;
+}
+
+static ngx_int_t prepare_indexed_probe(ngx_http_request_t *r,
+    const ngx_http_headers_out_t *actual, size_t parts) {
+    probe_header_span_t small[4];
+    probe_header_span_t *spans = small;
+    if (parts > sizeof(small) / sizeof(*small)) {
+        if (parts > SIZE_MAX / sizeof(*spans)) {
+            return NGX_ERROR;
+        }
+        spans = ngx_palloc(r->pool, parts * sizeof(*spans));
+        if (spans == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    ngx_table_elt_t *entry = r->headers_out.headers.part.elts;
+    size_t i = 0;
+    for (const ngx_list_part_t *part = &actual->headers.part; part != NULL; part = part->next) {
+        if (part->nelts == 0) {
+            continue;
+        }
+        size_t bytes = part->nelts * sizeof(*entry);
+        spans[i++] = (probe_header_span_t){part->elts, entry, part->nelts};
+        ngx_memcpy(entry, part->elts, bytes);
+        entry += part->nelts;
+    }
+    ngx_qsort(spans, parts, sizeof(*spans), compare_probe_spans);
+    return remap_probe_headers(r, actual, spans, parts);
+}
+
+/* The headers filter can overwrite existing fields and add new list members.
+ * Copy its writable headers, including the Cache-Control and Link chains. */
+static ngx_int_t prepare_probe_headers(ngx_http_request_t *r,
+    const ngx_http_headers_out_t *actual) {
+    const ngx_list_part_t *only = &actual->headers.part;
+    size_t count = only->nelts, parts = count != 0;
+    if (count >= SIZE_MAX / sizeof(ngx_table_elt_t)) {
+        return NGX_ERROR;
+    }
+    for (const ngx_list_part_t *part = only->next; part != NULL; part = part->next) {
+        if (part->nelts == 0) {
+            continue;
+        }
+        if (part->nelts >= SIZE_MAX / sizeof(ngx_table_elt_t) - count) {
+            return NGX_ERROR;
+        }
+        count += part->nelts;
+        parts++;
+        only = part;
+    }
+    if (ngx_list_init(&r->headers_out.headers, r->pool, count + 1,
+                      sizeof(ngx_table_elt_t)) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    r->headers_out.headers.part.nelts = count;
+    if (parts > 1) {
+        return prepare_indexed_probe(r, actual, parts);
+    }
+
+    /* A single native part already has the right order for direct lookup. */
+    ngx_table_elt_t *copies = r->headers_out.headers.part.elts;
+    if (count != 0) {
+        ngx_memcpy(copies, only->elts, count * sizeof(*copies));
+    }
+    probe_header_span_t span = {only->elts, copies, count};
+    return remap_probe_headers(r, actual, &span, parts);
 }
 
 /* Replay just nginx's headers filter for the 200. Its terminating filter does
