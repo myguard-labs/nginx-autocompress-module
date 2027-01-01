@@ -71,7 +71,7 @@ measured. The repository has a [comparison harness](#performance-evidence) for t
 
 The module supports adaptive gzip, deflate, Brotli and zstd, legacy gzip/Brotli/zstd configuration,
 static Brotli and zstd sidecars, and dynamic zstd dictionaries. The static handler can also select nginx's
-`gzip_static` sidecars when that module is available. General response decompression is separate work.
+`gzip_static` sidecars when that module is available. It has bounded decoders for Brotli and zstd in `src/decode/`, which `autocompress_decompress` uses.
 
 ## 2. How it works
 
@@ -128,8 +128,11 @@ dynamic compression would apply. The headers that rule out compression, such as
 `Cache-Control: no-transform` and `Content-Digest`, are those that nginx's
 headers filter gives the 200. An `add_header` whose value depends on `$status`
 can give the 304 other ones, which do not count. This check uses the current
-memory budget and leaves the encoder cache alone. Static sidecars keep their own
-strong ETags and range support.
+memory budget and leaves the encoder cache alone. Where `autocompress_decompress`
+is on, the coding of the page is saved too, and the filter that unpacks does the
+same as the compression filter. If it would unpack the page, the compression
+filter evaluates a page without a coding and of unknown length, as for the 200.
+Static sidecars keep their own strong ETags and range support.
 
 An upstream 304 carries the metadata supplied by the upstream. Body transforms
 such as SSI and sub_filter can change the length of a 200 or remove its
@@ -256,10 +259,12 @@ the default offer and rejects positive names for them in `autocompress_codings`.
 that encoder through the module in legacy mode. The static content handler serves precompressed bytes and
 needs no encoder for those files.
 
-There is one encoder accounting budget per worker. `autocompress_memory` is set in `http`, defaults to
-64 MiB, and accepts a minimum of 1 MiB. It covers reservations and encoder memory rather than everything the
-worker allocates. The reservation starts as a size estimate. Once the encoder has run, the accounting reflects
-its allocation or, for Brotli, its memory bound. Output and request buffers have separate controls.
+Encoders and decoders share one accounting budget per worker.
+`autocompress_memory` is set in `http`, defaults to 64 MiB, and accepts a
+minimum of 1 MiB. It covers reservations and encoder and decoder memory rather
+than everything the worker allocates. An encoder reservation starts as a size
+estimate. Once the encoder has run, the accounting reflects its allocation or,
+for Brotli, its memory bound. Output and request buffers have separate controls.
 
 - **Automatic mode.** If the initial plan would take more than three quarters of the budget, the filter checks
   step-5 options of equally preferred codings and takes one only if it is lighter. It sends a plain response if
@@ -275,16 +280,31 @@ The worker can keep up to 16 resettable idle encoders, with idle memory capped a
 New reservations can evict idle entries. A return counter periodically frees an unused entry. A reused encoder
 must match the codec, wrapper, level and window. Each active response has exclusive use of its encoder.
 
+When the client of a compressed or unpacked response has gone, or has taken nothing for `send_timeout`, the
+module gives back the memory of its compressor or decompressor, and the share of `autocompress_memory`,
+within about a second. That is so also while nginx goes on reading the upstream for `proxy_cache` or
+`proxy_store`, and the stored copy stays complete. There are two cases where the module cannot know that the
+client has left, because nginx itself does not know and keeps its own buffers and the upstream connection:
+
+- Over HTTP/1, with `proxy_store` or with `proxy_ignore_client_abort on`, nginx does not watch the client
+  connection. A client that closes without a sound is noticed only when the next send to it fails.
+- Over HTTP/1, a page that waits for an included part has nginx watch the client through the part that it is busy
+  with. A proxied part does that, unless `proxy_store` or `proxy_ignore_client_abort on` is set for it. Where
+  nginx does not watch, the client is noticed at the next output.
+
 The body filter feeds at most 64 KiB of input per encoder call. After 16 KiB of combined input and output progress in an event-loop turn, slice timing starts. After about 1 ms of timed work the filter can
-yield through the connection's write event. A codec call already underway runs to completion. The
+yield to nginx's event loop, and goes on in its next round with an event of its own. nginx's write event would not do: while an
+upstream waits, nginx may not call the filters on it. A codec call already underway runs to completion. The
 `gzip_no_buffer` path suppresses the pause on a live upstream event pipe. In an earlier test with 16 MiB
 bodies, the largest observed wait for a small request went from 148 ms to 10 ms for the default gzip case.
 The observed wait depends on the workload and test setup.
 
 The response filters catch Rust unwinding panics and report a request error. Codec allocation failures are
 tested, and the build requires Brotli's cleanup-on-OOM configuration. The module checks for progress and stops
-processing a body after a filter failure. If headers have already gone out, an encoder failure can terminate
-the response. Some allocations outside the codec can still exhaust the worker's memory.
+processing a body after a filter failure. After an error the encoder and its reservation are given back at
+once, also when nginx reads the rest of the response for its cache; after a panic, when the request ends. If
+headers have already gone out, an encoder failure can terminate the response. Some allocations outside the
+codec can still exhaust the worker's memory.
 
 Three codec details matter when changing the loop. zlib-ng uses a small intermediate buffer when flush output
 has very little room. Brotli checks for a latent allocation error with an empty follow-up call before reporting
@@ -403,9 +423,10 @@ http {
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
 | `autocompress_upstream_hint` | `http`, `server` or `location`. `on` or `off`, default `off`. The upstream of the location may ask for low latency or for a plain response, see below. |
-| `autocompress_memory` | `http` only. Sets the per-worker encoder admission budget. |
+| `autocompress_memory` | `http` only. Sets the per-worker admission budget of encoders, and of the decoders of `autocompress_decompress`. |
 | `autocompress_cpu_budget` | `http` or `server`. A [CPU budget](#a-cpu-budget-for-each-server) for each server: `1%` to `100%` of a CPU per worker, or `off`, the default. |
 | `autocompress_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
+| `autocompress_decompress` | `http`, `server` or `location`. Off by default. Unpacks a br or zstd response for a client that does not accept that coding. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
 
 An unset directive at `http` scope has the same effect as `all`. This enables every built-in coding,
@@ -679,12 +700,14 @@ paths as written. A location name can hold a token or another secret; check the 
 | `excluded` | For each coding that is not in `codings`, one reason: `gzip-off`, `brotli-off`, `zstd-off`, `not-built`, `other-module`, `not-listed`, `no-dictionary` or `not-enabled`. |
 | `static` | `gzip`, `br` and `zstd` say `off`, `on` or `always`; `dictionary_bypass` is `true` or `false`. If a static module that is loaded before this one has the directive, they say `other-module` and `null`: the report does not know what that module does here, and `depends_on_request` leaves it out. |
 | `filters` | For `gzip`, `brotli` and `zstd`: `suppressed` (on, but `autocompress on` takes over), `replaced` (gzip is on and this module does it), `active` (the standalone filter runs), `off`, `unrecognized` or `absent`. |
+| `decompress` | `autocompress_decompress`: `["on" or "off", origin]`, as in `switches`. |
 | `depends_on_request` | What a request or the state of the worker can change here, see below. |
 
 The words in `depends_on_request` are `status`, `type`, `length`, `headers` (headers of the response),
 `accept-encoding`, `bypass`, `breach-guard`, `gzip-conditions` (`gzip_http_version`, `gzip_proxied` and
-`gzip_disable`), `cache-turbo`, `memory` (the encoder budget), `load`, `cpu-budget` (automatic mode in a server
-with [`autocompress_cpu_budget`](#a-cpu-budget-for-each-server)), `dictionary` (the client's
+`gzip_disable`), `cache-turbo`, `memory` (`autocompress_memory`), `load`, `upstream-hint` (automatic mode in a
+location with [`autocompress_upstream_hint on`](#hints-from-a-trusted-upstream)), `cpu-budget` (automatic mode
+in a server with [`autocompress_cpu_budget`](#a-cpu-budget-for-each-server)), `dictionary` (the client's
 `Available-Dictionary`) and `block` (whether nginx takes this `if` or `limit_except` block at all). The list
 names what can change the response; it does not say which value a given request gets. Use the log variables
 for that.
@@ -738,6 +761,40 @@ Configuration contract for a recipe that uses both modules:
 (the pin in `ci/tools/build-filter.sh`) and one server, nginx mainline unless `NGINX` names
 another. CI Deep runs it on nginx mainline, stable and oldest, and on Angie, in the versions of
 `.github/versions.env`. The quick checks of a pull request leave it out.
+
+#### Unpacking br and zstd
+
+`autocompress_decompress on;` puts a second filter of this module next to nginx's `gunzip`: after the caches,
+the header rules and `gunzip`, and before `sub_filter`, SSI and the compressor. Without a location that has it
+on, the filter is not in the chain. It takes a proxied or static response with one `Content-Encoding`, `br` or
+`zstd`, that the build can unpack.
+
+| Request | What it gets |
+| --- | --- |
+| The client accepts the coding, with any weight but 0 | The bytes and headers as they came, and `Vary: Accept-Encoding`. |
+| The client does not accept it | The plain body, or that body in another coding if `autocompress on` or `gzip on` chooses one. No `Content-Length` or `Accept-Ranges`, a weak `ETag`, and `Vary: Accept-Encoding`. |
+| A subrequest, such as an SSI include | The plain body, whatever the client accepts: the page around it has a coding of its own. |
+
+A 304 that nginx makes, for example of a page in `proxy_cache`, has the `Vary` and `ETag` of its 200. The
+filter leaves alone a 204, a 206, a 304 of the upstream, an empty body, a part of a `slice` response, a
+response with several codings, and one with `no-transform` or a digest header. As a part of an SSI page, such
+a response brings its packed bytes into the page, as it does without this directive. `bypass` of the
+[hint from a trusted upstream](#hints-from-a-trusted-upstream) is about compression only: the response is
+unpacked all the same for a client that does not accept its coding. The time to unpack does not count for
+`autocompress_cpu_budget`. A decoder reserves the most that its format can take, about 15 MiB for br and 8 MiB
+for zstd, from `autocompress_memory` before the header goes out. Without room for that the response goes on as
+it came, with its `Content-Encoding`, and the error log has a warning. A subrequest cannot do that, because
+the page around it does not have that header: the page is cut off there, like one with a bad body. A `HEAD`
+and a 304 of nginx reserve nothing, but have the headers of a `GET` at that moment, with or without room. Once the
+window of the body is known, the decoder counts for its real size. In zstd a later frame can have a larger
+window than the first. If there is no room for that, the response is cut off, so many that were small when
+they began cannot grow past the limit together.
+
+The headers are out before the body is read, so a bad body can only be cut off. The error log says
+`cannot unpack the response` and the reason, and the client never gets the end of the body: no last chunk in
+HTTP/1.1, a stream reset in HTTP/2 and HTTP/3. Over HTTP/2, nginx by itself would keep that reset back until
+something else is sent on the connection; the module makes it go out as soon as nginx has ended the request.
+If nginx reads the rest of the response for its cache, it ends the request only after that.
 
 #### pagespeed
 
@@ -818,10 +875,11 @@ establishes a particular behavior.
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
 | Dynamic zstd dictionaries | `test_dictionaries.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
-| Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
+| Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, the reset of a failed response, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
+| br and zstd responses unpacked for clients that do not accept them, damaged bodies and their memory | `test_decompress.py` |
 | Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
 | Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
@@ -854,8 +912,9 @@ next writes to it, while a reset HTTP/2 stream does so at once.
 
 The encoder contract in `ci/unit/src/contract.rs` exercises consumption, output and completion, including
 controls with deliberately incorrect encoders. Unit tests also cover weight parsing, modeled choice ordering,
-load sampling and zstd frame-header limits. The fuzz targets in `ci/fuzz/` exercise negotiation, encoders,
-and use and reuse of partial buffers. Sanitizer and Valgrind workflows exercise the server and its C
+load sampling and zstd frame-header limits. `ci/unit/tests/decode.rs` gives the decoders bodies that are split
+at every byte, cut off, damaged, followed by other data, or made to grow without end. The fuzz targets in
+`ci/fuzz/` exercise negotiation, encoders, decoders, and use and reuse of partial buffers. Sanitizer and Valgrind workflows exercise the server and its C
 dependencies via `ci/tools/memcheck.py`.
 
 **AC-53 local test snapshot, 2026-12-26.** The run reported passing automatic, legacy, autocompress,
@@ -1047,23 +1106,27 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Each encoder has one active owner. A reused encoder must match the plan and be safe to reset. | `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_cache.py`, `ci/fuzz/` |
 | Automatic selection applies its cost model after selecting the highest eligible coding weight. | `src/accept.rs`, `src/choose.rs`, `src/filter.rs` | `ci/unit/tests/accept.rs`, `ci/unit/tests/choose.rs`, `ci/t/test_automatic.py` |
 | Dynamic negotiation sets Vary on the eligible code paths, including a negotiated plain response. Check transformed metadata, conditional responses and static handling separately. | `src/filter.rs`, `src/request.c`, `src/static_files.rs` | `ci/t/test_header.py`, `ci/t/test_proxy_cache.py`, `ci/t/test_static.py` |
+| A response gives its compressor and its memory back soon after its client has gone, also while nginx still reads the upstream for its cache. After a pause it goes on without waiting for the upstream. | `src/filter.rs`, `src/watch.rs`, `src/request.c` | `ci/t/test_memory.py`, `ci/t/test_request.py` |
 | The dynamic filter bypasses protected bodies. Stock gzip must see the same decision when the module suppresses it. | `src/filter.rs`, `src/request.c` | `ci/t/test_header.py`, `ci/t/test_breach_guard.py` |
 | Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, `ci/t/test_legacy.py`, `ci/unit/tests/reserve.rs` |
 | Preserve the legacy directives that affect eligibility, distinguish explicit and inherited settings, and exercise each runtime limit and startup notice. | `src/lib.rs`, `src/legacy.rs`, `src/legacy/values.rs` | `ci/t/test_legacy.py`, `ci/unit/tests/legacy.rs` |
 | The dynamic zstd encoder stays within an 8 MiB window. The static path rejects disallowed windows and known dictionary IDs in the first data frame. | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/unit/tests/zstd_frame.rs`, `ci/t/test_static.py` |
+| A decoder takes a window of at most 8 MiB, and refuses a larger one before it has memory for it. It limits the output of a step and of a body. A body that is damaged, cut off or followed by other data never passes for a whole one, and a decoder without memory is an error, not a panic. | `src/decode/mod.rs`, `src/decode/brotli.rs`, `src/decode/zstd.rs` | `ci/unit/tests/decode.rs`, `ci/unit/tests/allocation.rs`, `ci/fuzz/src/decode.rs` |
 | Preserve the build's symbol isolation and allocation failure controls. | `build.rs`, `deny.toml`, `src/lib.rs` | `ci/tools/check-symbols.sh`, `ci/unit/tests/allocation.rs` |
 
 ### Source files
 
 | Area | Start with |
 | --- | --- |
-| nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables |
+| nginx integration | `src/lib.rs` for directives, merge and module order, `src/request.c` for nginx macros and flags, `src/filter.rs` for headers, body buffers and variables, `src/watch.rs` for the timer that looks at the client of a response each second, `src/request.c` and `on_event()` in `src/filter.rs` for going on after a pause |
 | Compatibility | `src/legacy.rs` for legacy directives, variables and startup notices, `src/legacy/values.rs` for ranges and inheritance, `src/legacy/descriptor.rs` for standalone Zstd directive metadata |
 | Dynamic dictionaries | `src/dcz.rs` for request admission, `src/dictionaries.rs` for loading, `src/offer.rs` and `src/no_offer.rs` for location and response selection, `src/codec/dictionary.rs` and `src/codec/with_dictionary.rs` for encoding |
 | Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/hint.rs` for the upstream hint, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/budget.rs` for the CPU budget of a server, `src/cache.rs` for encoder ownership and accounting |
+| Clients that leave | `src/watch.rs` for the event that looks at the client and gives memory back |
 | Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
 | Configuration report | `src/report.rs` for the records of `AUTOCOMPRESS_REPORT=1 nginx -t`, `src/report/json.rs` for JSON strings |
+| Decoders | `src/decode/mod.rs` for the streaming contract and the limits, `src/decode/brotli.rs` and `src/decode/zstd.rs` for each format. `src/decompress.rs` has the filters of `autocompress_decompress`, and `src/no_decompress.rs` is for a build without a decoder. |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |
 
 To change the modeled choice, start with the corpus measurements in `ci/tools/codec-costs.csv` and regenerate

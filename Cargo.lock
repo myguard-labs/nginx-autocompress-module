@@ -29,6 +29,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "brotlic",
+ "brotlic-sys",
  "flate2",
  "libfuzzer-sys",
  "zstd-safe",
@@ -40,6 +41,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "brotlic",
+ "brotlic-sys",
  "cc",
  "flate2",
  "rustix",
@@ -355,6 +357,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "brotlic",
+ "brotlic-sys",
  "cc",
  "flate2",
  "nginx-sys",

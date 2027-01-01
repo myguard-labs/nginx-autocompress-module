@@ -1,6 +1,6 @@
 """Compression over HTTP/3: a QUIC connection, NDJSON records that the client decodes one
-by one before the upstream sends the next, streams side by side, a cancelled one, and the
-latency of the records next to HTTP/2.
+by one before the upstream sends the next, streams side by side, a cancelled one, responses
+that fail, and the latency of the records next to HTTP/2.
 
 Needs nginx with --with-http_v3_module and the client of http3-requirements.txt:
 ci/run.sh http3 makes both.
@@ -18,15 +18,19 @@ from pathlib import Path
 from unittest import mock
 
 import harness
+from aioquic.h3.connection import ErrorCode
 from codings import decoder, unpack
 from h3client import H3, HOST, NoQuic, TlsH2
 from harness import Nginx, Upstream, free_port, wait_for, web_root
+from test_http2 import PLAIN, Late, Reset, Silent
 
 # Long enough for a loaded host.
 PATIENCE = 60
 # How long a withheld record is waited for. Nothing is sent meanwhile, so more time would
 # not change the outcome.
 WITHHELD = 3
+# For what must not wait for another stream. Less than the idle timeout of the connection.
+SOON = 30
 CODINGS = ("gzip", "br", "zstd", None)
 RECORDS = 6
 ROUNDS = 5
@@ -127,12 +131,16 @@ def certificate(root):
 
 
 def setUpModule():
-    global cert, records, upstream, server, tcp_only, access_log, tcp_log
+    global cert, records, late, silent, upstream, server, tcp_only, access_log, tcp_log
     root = web_root({"page.html": PAGE}, unittest.addModuleCleanup)
     # Not in the document root: the server must not give out its key.
     cert, key = certificate(web_root({}, unittest.addModuleCleanup))
     records = Records()
-    upstream = Upstream({"records": records}, unittest.addModuleCleanup)
+    late = Late()
+    silent = Silent()
+    upstream = Upstream(
+        {"records": records, "late": late, "silent": silent}, unittest.addModuleCleanup
+    )
     access_log, tcp_log = root / "access.log", root / "tcp.log"
     proxy = f"proxy_pass http://127.0.0.1:{upstream.port};"
 
@@ -152,11 +160,32 @@ def setUpModule():
             location /records/ {{ {proxy} proxy_buffering off; }}
             # For the control: nginx keeps the records until its buffer is full.
             location /held/ {{ rewrite ^/held/(.*) /records/$1 break; {proxy} }}
+            # What cannot be unpacked.
+            location /late/ {{ autocompress_decompress on; {proxy} proxy_buffering off; }}
+            location = /with_a_part.html {{ alias {root}/page.html; add_after_body /late/cut; }}
+            location /late/nonsense {{
+                autocompress_decompress on;
+                proxy_cache kept;
+                proxy_cache_valid 1m;
+                {proxy}
+            }}
+            # For a client that leaves while the upstream says nothing.
+            location /gone/passed/ {{ proxy_pass http://127.0.0.1:{upstream.port}/; }}
+            location /gone/kept/ {{
+                proxy_pass http://127.0.0.1:{upstream.port}/;
+                proxy_cache kept;
+                proxy_cache_valid 200 1h;
+                proxy_cache_key $uri;
+                add_header X-Cache $upstream_cache_status;
+            }}
             """,
             root,
             unittest.addModuleCleanup,
             listen="ssl",
-            outer='log_format protocol "$server_protocol $uri $sent_http_content_encoding";',
+            outer=f"""
+            log_format protocol "$server_protocol $uri $sent_http_content_encoding";
+            proxy_cache_path {log}.kept keys_zone=kept:1m;
+            """,
             **options,
         )
 
@@ -182,6 +211,15 @@ def log_lines(path, count):
 def events(start):
     """How often a compressor was given back since then."""
     return sum("compressor returned" in message for message in server.module_log(start))
+
+
+def settled(start):
+    """Whether every compressor since then is back and no response counts for memory."""
+    log = server.module_log(start)
+    taken = sum(line.startswith(("compressor created", "compressor reused")) for line in log)
+    returned = sum(line.startswith("compressor returned") for line in log)
+    counts = [line for line in log if line.startswith("other responses take")]
+    return taken == returned == len(counts) > 0 and counts[-1] == "other responses take 0 bytes"
 
 
 class Http3(unittest.TestCase):
@@ -224,6 +262,78 @@ class Http3(unittest.TestCase):
                     return
                 client.pump(again)
         wait_for(lambda: events(start) == 1, "the cancelled stream's compressor", PATIENCE)
+
+    def whole_page(self, client, start):
+        stream = client.request("/page.html", "gzip")
+        client.finish(stream)
+        self.assertEqual(decoder("gzip").decompress(client.streams[stream]["body"]), PAGE)
+        wait_for(lambda: settled(start), "all memory to come back", SOON)
+
+    def stored(self, client, path, coding, size):
+        """The cache has all of it, not what the client that left got."""
+
+        def hit():
+            stream = client.request(path, coding)
+            client.finish(stream)
+            state = client.streams[stream]
+            if state["headers"].get(b"x-cache") != b"HIT":
+                return False
+            self.assertTrue(unpack(state["body"], coding) == PLAIN[:size])
+            return True
+
+        wait_for(hit, "the whole response in the cache", SOON)
+
+    def test_stop_sending_while_the_upstream_is_silent(self):
+        """The client wants no more of one response, and keeps the connection. nginx then
+        calls no body filter, and the compressor and its memory must come back all the
+        same."""
+        worker = server.worker()
+        for location in ("passed", "kept"):
+            for coding in ("gzip", "br", "zstd"):
+                with self.subTest(location=location, coding=coding):
+                    self.stop_sending(location, coding)
+                    self.assertEqual(server.worker(), worker)
+
+    def stop_sending(self, location, coding):
+        size = 1 << 16
+        path = f"/gone/{location}/silent/{location}-{coding}"
+        sent, end = silent.open(f"{location}-{coding}", size)
+        self.addCleanup(end.set)
+        start = len(server.module_log())
+        client = self.connect()
+        stream = client.request(path, coding)
+        self.assertTrue(sent.wait(PATIENCE))
+        wait_for(
+            lambda: any(
+                line.startswith(("compressor created", "compressor reused"))
+                for line in server.module_log(start)
+            ),
+            "the compressor to run",
+            PATIENCE,
+        )
+        # nginx has sent what it has, and waits for the upstream.
+        client.settle()
+        self.assertFalse(settled(start))
+        client.cancel(stream)
+
+        def given_back():
+            client.pump(time.monotonic() + 0.05)
+            return settled(start)
+
+        wait_for(given_back, "the compressor and its memory", SOON)
+        # The upstream has not ended: nothing else can have given it back.
+        self.assertFalse(end.is_set())
+        self.whole_page(client, start)
+        end.set()
+        wait_for(
+            lambda: path in access_log.read_text().split(),
+            "the end of the request",
+            SOON,
+        )
+        self.whole_page(client, start)
+        if location == "kept":
+            self.stored(client, path, coding, size)
+            wait_for(lambda: settled(start), "all memory to come back", SOON)
 
     def test_each_record_arrives_before_the_next_is_sent(self):
         """All codings on one connection, with a cancelled stream and an ordinary request."""
@@ -271,6 +381,66 @@ class Http3(unittest.TestCase):
             self.assertFalse(readers[stream].response["timed_out"], name(coding))
         # The ordinary page, the four streams and the cancelled one.
         require_h3(client.alpn, [line[0] for line in log_lines(access_log, len(live) + 2)])
+
+    def reset_beside_an_idle_stream(self, path, before_the_end):
+        """That response fails while the upstream of a stream next to it is silent, and so is
+        the client. Its reset comes all the same, and the other stream goes on to its end.
+
+        nginx must not end the stream instead: the client would take the part for the whole.
+        """
+        client = self.connect()
+        key = records.open("beside")
+        beside = client.request(f"/records/{key}", "gzip")
+        reader = Reader(records, key, "gzip")
+        while not reader.times:
+            _, data, arrived = client.next_data()
+            reader.feed(data, arrived)
+        failing = client.request(path, "gzip")
+        before_the_end(client, failing)
+        client.settle()
+        late.end.release()
+        with self.assertRaises(Reset) as caught:
+            client.finish_in_silence(failing, SOON)
+        self.assertEqual(
+            (caught.exception.stream, caught.exception.code),
+            (failing, ErrorCode.H3_INTERNAL_ERROR),
+        )
+        self.assertEqual((len(reader.times), client.streams[beside]["done"]), (1, False))
+        for _ in range(RECORDS):
+            reader.release()
+        client.finish(beside)
+        reader.whole(client.streams[beside]["body"], "gzip")
+        self.assertFalse(reader.response["timed_out"])
+        require_h3(client.alpn, [line[0] for line in log_lines(access_log, 2)])
+
+    def test_the_reset_does_not_wait_for_another_stream(self):
+        """All that nginx has of the response is out when the end shows that it is cut off."""
+
+        def read_all(client, failing):
+            stream, data, _ = client.next_data()
+            self.assertEqual(stream, failing)
+            self.assertTrue(data)
+
+        self.reset_beside_an_idle_stream("/late/cut", read_all)
+
+    def test_the_reset_does_not_wait_when_a_part_of_the_page_fails(self):
+        """The page itself is compressed, and is whole. The response that nginx adds is not."""
+        self.reset_beside_an_idle_stream(
+            "/with_a_part.html", lambda client, _failing: client.next_data()
+        )
+
+    def test_the_reset_does_not_wait_when_nginx_reads_on_for_its_cache(self):
+        """The response fails long before nginx ends the request."""
+        start = len(server.module_log())
+
+        def failed(_client, _failing):
+            wait_for(
+                lambda: any("cannot unpack" in line for line in server.module_log(start)),
+                "the failure",
+                PATIENCE,
+            )
+
+        self.reset_beside_an_idle_stream("/late/nonsense", failed)
 
     def test_control_withheld_flush_is_seen(self):
         """Without the flush the first record does not arrive, though the upstream sent it.

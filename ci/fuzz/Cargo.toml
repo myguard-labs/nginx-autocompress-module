@@ -24,11 +24,18 @@ test = false
 name = "zstd"
 path = "src/zstd.rs"
 test = false
+required-features = ["zstd"]
 
 [[bin]]
 name = "frame"
 path = "src/frame.rs"
 test = false
+
+[[bin]]
+name = "decode"
+path = "src/decode.rs"
+test = false
+required-features = ["brotli", "zstd"]
 
 # As in the module's Cargo.toml, but on.
 [features]
@@ -39,6 +46,7 @@ zstd = []
 [dependencies]
 base64 = { version = "0.23.1", default-features = false }
 brotlic = "0.8.4"
+brotlic-sys = "0.2.5"
 flate2 = { version = "1.1.3", default-features = false, features = ["zlib-ng"] }
 libfuzzer-sys = "0.4"
 zstd-safe = { version = "8.5.0", default-features = false, features = ["alloc", "experimental"] }

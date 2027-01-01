@@ -13,6 +13,9 @@ A line or branch outcome that a profile ran on the base must still run in that p
 on the head. Code that the base did not measure must run in at least one profile: a
 profile builds or tests only a part of the module. Lines are followed through edits and
 moves by their text; what cannot be followed counts as new, which is the stricter rule.
+A line without text of its own, such as "}", is followed only along with its block. Where
+that block was rewritten as a whole, such a line may have lost its coverage or may be a new
+one: it is printed as undecided, and does not change the exit status.
 Code that no profile compiles is not measured, and so not judged. The unit tests compile
 only a part of the module: with --suite unit, a changed file that no profile measures on
 either side is named and left to the comparison of all profiles.
@@ -50,7 +53,17 @@ C_BRANCH = re.compile(rf"{NUMBER}:([^:]+):.+:([0-9]+)")
 # A function with a body, so something to run; a declaration ends in ";" first.
 RUST_BODY = re.compile(r"\bfn\s+\w+[^;{]*\{")
 C_BODY = re.compile(r"\)\s*\{")
+# Brackets and signs, and "else": nothing that tells one block from another.
+FILLER = re.compile(r"[\W_]*(else[\W_]*)?")
+BRACKETS = {")": "(", "]": "[", "}": "{"}
 NOT_CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.DOTALL)
+# Block comments nest in Rust, not in C. Four levels are enough.
+NESTED = r"/\*(?:(?!/\*|\*/).)*\*/"
+for _ in range(3):
+    NESTED = rf"/\*(?:(?!/\*|\*/).|{NESTED})*\*/"
+# A raw string ends at a quote with as many "#" as it began with, and has no escapes.
+RAW = r'\b[bc]?r(?P<signs>#*)".*?"(?P=signs)'
+RUST_NOT_CODE = re.compile(rf"//[^\n]*|{NESTED}|{RAW}|{NOT_CODE.pattern}", re.DOTALL)
 
 
 class Incomparable(ValueError):
@@ -101,7 +114,9 @@ def check_report(report, label, commit, hashes, lengths):
     if VERSIONS not in inputs:
         raise Incomparable(f"{label}: no {VERSIONS} among the build inputs")
     server = report["server"]
-    if not isinstance(report["rustc"], str):
+    rustc = report["rustc"]
+    c_fixture = report["suite"] == coverage.C_REQUEST_PROFILE[0]
+    if (c_fixture and rustc is not None) or (not c_fixture and not isinstance(rustc, str)):
         raise Incomparable(f"{label}: malformed compiler identity")
     if not isinstance(report["tools"], dict) or not (server is None or isinstance(server, dict)):
         raise Incomparable(f"{label}: malformed tools or server identity")
@@ -122,6 +137,20 @@ def check_report(report, label, commit, hashes, lengths):
     if report["counts"] != coverage.counts(report["files"]):
         raise Incomparable(f"{label}: counts disagree with the measurements")
     coverage.require_measurements(report)
+
+
+def profiles_for(commit, suite):
+    profiles = SUITES[suite]
+    # CI runs the base revision's own coverage script. Require its C report only
+    # once that revision contains the collector call.
+    path = "ci/tools/coverage.sh"
+    if (
+        suite == "all"
+        and git("ls-tree", commit, "--", path)
+        and "coverage.py collect-c-request" in git("show", f"{commit}:{path}")
+    ):
+        return profiles | {coverage.C_REQUEST_PROFILE}
+    return profiles
 
 
 def load(directory, commit, texts, profiles=PROFILES):
@@ -150,6 +179,10 @@ def load(directory, commit, texts, profiles=PROFILES):
     inputs = [report["build_inputs_sha256"] for report in reports.values()]
     if any(item != inputs[0] for item in inputs):
         raise Incomparable(f"reports of {commit} were built from different build inputs")
+    if coverage.C_REQUEST_PROFILE in reports:
+        coverage.check_c_request(
+            reports[coverage.C_REQUEST_PROFILE], reports[coverage.C_REQUEST_SERVER]
+        )
     return reports
 
 
@@ -182,8 +215,45 @@ def ignored(line):
     return not line or line.startswith("//")
 
 
+def filler(line):
+    return not ignored(line) and bool(FILLER.fullmatch(line))
+
+
+class Blocks:
+    """The bracketed blocks of one file, each named by (line, column) of its opening bracket."""
+
+    def __init__(self, path, text):
+        not_code = RUST_NOT_CODE if path.endswith(".rs") else NOT_CODE
+        blank = not_code.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
+        # By line: the innermost block around it, the one that its first bracket closes, and
+        # those that it leaves open. By block: the line that closes it.
+        self.around, self.closes, self.opens, self.end = {}, {}, {}, {}
+        stack = []
+        for number, line in enumerate(split(blank), 1):
+            leading = True
+            for column, char in enumerate(line):
+                if char in BRACKETS and stack and stack[-1][2] == BRACKETS[char]:
+                    block = stack.pop()[:2]
+                    self.end[block] = number
+                    if leading:
+                        self.closes.setdefault(number, block)
+                elif not char.isspace():
+                    if leading:
+                        self.around[number] = stack[-1][:2] if stack else None
+                    leading = False
+                    if char in BRACKETS.values():
+                        stack.append((number, column, char))
+            self.around.setdefault(number, stack[-1][:2] if stack else None)
+            self.opens[number] = [block[:2] for block in stack if block[0] == number]
+
+
 def line_map(base, head):
     """{(path, line) on the base: (path, line) on the head}; lines count from 1."""
+    return follow_blocks(match_text(base, head), base, head)[0]
+
+
+def match_text(base, head):
+    """The same map, by the text of the lines and their order alone."""
     old = {path: split(text) for path, text in base.items()}
     new = {path: split(text) for path, text in head.items()}
     matches = {}
@@ -248,6 +318,97 @@ def line_map(base, head):
     return matches
 
 
+def follow_blocks(matches, base, head):
+    """The same map, but with each line without text of its own where its block went, and
+    a second map: such lines of blocks that went nowhere known, to where their text matched,
+    and block ends that contend for the same head end, to that end.
+
+    Alone, such a line matches the end of any other block. Two blocks are the same one when
+    the lines that open them are matched or, if both of those were edited, when a line
+    directly inside the one is matched with a line directly inside the other.
+
+    A block with neither has no known counterpart. An end of it whose text matched nothing
+    either is in no map and counts as new, as any edited line does: if it still runs in
+    another profile, its loss in one profile is not seen.
+    """
+    old = {path: split(text) for path, text in base.items()}
+    new = {path: split(text) for path, text in head.items()}
+    before = {path: Blocks(path, text) for path, text in base.items()}
+    after = {path: Blocks(path, text) for path, text in head.items()}
+    kept, shared = {}, {}
+    for source, target in matches.items():
+        line = old[source[0]][source[1] - 1]
+        if filler(line):
+            continue
+        kept[source] = target
+        outer, inner = before[source[0]].around[source[1]], after[target[0]].around[target[1]]
+        if outer and inner and not ignored(line):
+            shared.setdefault((source[0], outer), Counter())[target[0], inner] += 1
+    taken = set(kept.values())
+
+    def partner(path, block):
+        """(path, block) on the head, or None."""
+        opening = kept.get((path, block[0]))
+        if opening:
+            return opening[0], (opening[1], block[1])
+        for (to_path, other), _ in shared.get((path, block), Counter()).most_common():
+            if (to_path, other[0]) not in taken:
+                return to_path, other
+        return None
+
+    def previous(lines, number):
+        number -= 1
+        while number and ignored(lines[number - 1]):
+            number -= 1
+        return number
+
+    def follows(source, target):
+        """Whether a line that closes no known block is still at the same place."""
+        (path, number), (to_path, to_number) = source, target
+        opened, other = before[path].opens[number], after[to_path].opens[to_number]
+        pairs = zip(opened, other, strict=False)
+        if any(partner(path, block) == (to_path, to) for block, to in pairs):
+            return True
+        if old[path][number - 1].strip()[0] in BRACKETS:
+            # Only where the brackets do not balance is its text all there is to go by.
+            return not (number in before[path].closes and to_number in after[to_path].closes)
+        if old[path][number - 1].strip() == "{":
+            # The statement that this bracket belongs to is on the line before it.
+            line = (path, previous(old[path], number))
+            return kept.get(line) == (to_path, previous(new[to_path], to_number))
+        outer, inner = before[path].around[number], after[to_path].around[to_number]
+        if outer and inner:
+            return partner(path, outer) == (to_path, inner)
+        return outer == inner
+
+    unsure, collisions = {}, {}
+    # Downwards, so that the line that opens a block is known before the one that closes it.
+    for path in sorted(old):
+        for number, line in enumerate(old[path], 1):
+            if not filler(line):
+                continue
+            source, target = (path, number), matches.get((path, number))
+            block = before[path].closes.get(number)
+            same = partner(path, block) if block else None
+            end = after[same[0]].end.get(same[1]) if same else None
+            if end:
+                target = (same[0], end)
+                if new[target[0]][end - 1] != line:
+                    continue
+            elif not target or not follows(source, target):
+                if target:
+                    unsure[source] = target
+                continue
+            if target not in taken:
+                kept[source] = target
+                taken.add(target)
+            elif end:
+                collisions[source] = target
+    return kept, {
+        source: target for source, target in unsure.items() if target not in taken
+    } | collisions
+
+
 def locations(report):
     """{(path, line, last line, branch or None): count} of one report."""
     found = {}
@@ -287,11 +448,15 @@ def moved(location, matches):
     return start[0], start[1], start[1] + last - first, branch
 
 
-def compare(base, head, base_texts, head_texts, left=None):
+def compare(base, head, base_texts, head_texts, left=None, undecided=None):
     """Findings, each a dict; the two sides are what load() returned, with the same
-    profiles. Where those are only a part of all, "left" gets the changed files that
-    they cannot judge."""
-    matches = line_map(base_texts, head_texts)
+    profiles except when the head adds C fixture coverage. Where the profiles are
+    only a part of all, "left" gets the changed files that
+    they cannot judge. "undecided" gets the lines, as findings are, that may have lost
+    coverage: their text matches a line that ran, but whether the block is the same is
+    not known. No finding, for a change that rewrites a tested block is a usual one."""
+    by_text = match_text(base_texts, head_texts)
+    matches, unsure = follow_blocks(by_text, base_texts, head_texts)
     lines = {path: split(text) for path, text in head_texts.items()}
 
     def skip(location):
@@ -312,14 +477,21 @@ def compare(base, head, base_texts, head_texts, left=None):
             }
         )
 
-    known, hits, measured = set(), Counter(), {}
+    known, hits, measured, doubts = set(), Counter(), {}, {}
     for identity in sorted(head):
         profile = " ".join(identity)
         after = locations(head[identity])
         for location, count in after.items():
             hits[location] += count
             measured.setdefault(location, []).append(profile)
+        # A newly introduced suite can cover new code. Existing hits are checked
+        # only against that suite's corresponding head profile.
+        if identity not in base:
+            continue
         for old, count in locations(base[identity]).items():
+            maybe = unsure.get(old[:2]) if old[3] is None else None
+            if maybe and count and not after.get((*maybe, maybe[1], None)):
+                doubts.setdefault((maybe, old), []).append(profile)
             new = moved(old, matches)
             if not new or skip(new):
                 continue
@@ -342,6 +514,21 @@ def compare(base, head, base_texts, head_texts, left=None):
             left.append(path)
             continue
         finding("changed file is not measured", "all", (path, 0, 0, None))
+
+    if undecided is not None:
+        reported = {(item["path"], item["line"]) for item in findings}
+        for (new, old), profiles in sorted(doubts.items(), key=lambda item: item[0][0]):
+            if new not in reported:
+                undecided.append(
+                    {
+                        "reason": "undecided, block rewritten: lost coverage or a new line",
+                        "profile": ", ".join(profiles),
+                        "path": new[0],
+                        "line": new[1],
+                        "branch": None,
+                        "base": f"{old[0]}:{old[1]}",
+                    }
+                )
     return sorted(findings, key=lambda item: (item["path"], item["line"], item["profile"]))
 
 
@@ -362,19 +549,20 @@ def main():
     comparison.add_argument("--output", type=Path)
     comparison.add_argument("--suite", choices=sorted(SUITES), default="all")
     args = parser.parse_args()
-    result = {"error": None, "findings": [], "not_judged": []}
+    result = {"error": None, "findings": [], "not_judged": [], "undecided": []}
     try:
         if args.command == "base":
             print(base_commit(os.environ))
             return 0
         result.update(base=args.base_sha, head=args.head_sha)
         base_texts, head_texts = sources(args.base_sha), sources(args.head_sha)
-        profiles = SUITES[args.suite]
-        base = load(args.base, args.base_sha, base_texts, profiles)
-        head = load(args.head, args.head_sha, head_texts, profiles)
+        base_profiles = profiles_for(args.base_sha, args.suite)
+        head_profiles = profiles_for(args.head_sha, args.suite) | base_profiles
+        base = load(args.base, args.base_sha, base_texts, base_profiles)
+        head = load(args.head, args.head_sha, head_texts, head_profiles)
         check_environment(base, head)
-        left = None if profiles == PROFILES else result["not_judged"]
-        result["findings"] = compare(base, head, base_texts, head_texts, left)
+        left = None if args.suite == "all" else result["not_judged"]
+        result["findings"] = compare(base, head, base_texts, head_texts, left, result["undecided"])
     except (OSError, ValueError) as error:
         result["error"] = str(error)
     if args.command == "compare" and args.output:
@@ -384,9 +572,12 @@ def main():
         return 2
     for path in sorted(result["not_judged"]):
         print(f"{path}: changed, not measured by these profiles; CI Deep compares all of them")
-    for item in result["findings"]:
+    for item in result["undecided"] + result["findings"]:
         print(describe(item))
-    print(f"coverage comparison: {len(result['findings'])} finding(s)")
+    print(
+        f"coverage comparison: {len(result['findings'])} finding(s), "
+        f"{len(result['undecided'])} undecided line(s)"
+    )
     return 1 if result["findings"] else 0
 
 

@@ -49,6 +49,8 @@ TYPES = {
 WORKLOADS = {"json": ("json",), "html": ("html",), "jscss": ("js", "css")}
 # --dimension adaptive has the same classes, with other documents.
 WORKLOADS |= {f"adaptive-{name}": classes for name, classes in WORKLOADS.items()}
+# The same JSON, asked for by clients that take other codings.
+WORKLOADS |= dict.fromkeys(("json-gzip", "json-br-gzip", "json-zstd-gzip", "json-dcz"), ("json",))
 WORKLOADS["media"] = ("svg", "text", "image")
 PREFER = ("smaller", "balanced", "faster")
 MIN_LENGTH = 256
@@ -401,6 +403,14 @@ def measured(result, baseline, canaries, buckets, names):
         raise InputError("the result does not have the fields of a measurement") from None
 
 
+def unknown_workloads(result):
+    """The workloads of a result that WORKLOADS does not have, so no report shows them."""
+    try:
+        return sorted({label(cell["workload"]) for cell in result["cells"]} - WORKLOADS.keys())
+    except (KeyError, TypeError):
+        raise InputError("the result does not have the fields of a measurement") from None
+
+
 def render(report):
     lines = []
     for name, found in report["model_estimate"].items():
@@ -468,6 +478,11 @@ def run(options, helper):
         try:
             result = load(options.measured)
             report["measured"] = measured(result, baseline, canaries, buckets, names)
+            if unknown := unknown_workloads(result):
+                notes.append(
+                    "measured workloads that this tool does not know are left out: "
+                    + ", ".join(unknown)
+                )
         except InputError as error:
             raise InputError(f"measured result: {error}") from None
     return report

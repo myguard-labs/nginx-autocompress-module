@@ -25,7 +25,7 @@ export NGINX_BIN MODULE_SO
 TARGET="$(rustc -vV | sed -n "s/^host: //p")"
 # The test files that need a server, each ci/t/test_<name>.py. memory is first: it
 # is long, and the test stage starts its parts in this order.
-REQUEST_TESTS=(memory body cache coexist gzip_handlers comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static precompress dictionaries upstream readme compare selector)
+REQUEST_TESTS=(memory body cache coexist gzip_handlers comparison header breach_guard config harness http2 proxy_cache protocol acme request autocompress automatic slice legacy static precompress dictionaries upstream decompress readme compare selector)
 # Those that also run for the other codings, see ci/t/codings.py. deflate only has headers of
 # its own.
 CODED_TESTS=({zstd,br}:{body,slice,header,http2,protocol} deflate:{header,protocol})
@@ -280,6 +280,7 @@ stage_fuzz() {
     fuzz_target compressor .build/corpus ci/fuzz/regressions "$seconds"
     fuzz_target brotli .build/corpus-brotli ci/fuzz/regressions/brotli "$seconds"
     fuzz_target zstd .build/corpus-zstd ci/fuzz/regressions/zstd "$seconds"
+    fuzz_target decode .build/corpus-decode ci/fuzz/regressions/decode "$seconds"
     # Small parsers, for which ten minutes is enough. The compressor also reads the files
     # in the subdirectories, which does no harm.
     [ "$seconds" -le 600 ] || seconds=600
@@ -308,15 +309,16 @@ stage_comparison() {
     NGINX_BIN="$servers/patched/objs/nginx" python3 ci/t/test_comparison_patch.py
 }
 
-# The README's build with clang, and the request tests that see the compressor most.
-# In a subshell, because of the exports.
+# The README's build with clang, and the request tests that see the compressor most, and the
+# decoders: link-time optimisation moves their code too. In a subshell, because of the exports.
 stage_clang() (
     ./ci/tools/build-nginx.sh
+    ./ci/tools/build-filter.sh replaced-value
     export CC=clang CFLAGS=-flto RUSTFLAGS=-Clinker-plugin-lto CARGO_TARGET_DIR="$ROOT/target/clang"
     MODULE_SO="$CARGO_TARGET_DIR/$TARGET/release/${MODULE_SO##*/}"
     build_module "$MODULE_SO" cargo build --locked --release --target "$TARGET"
     ./ci/tools/check-symbols.sh "$MODULE_SO"
-    for name in body header config; do
+    for name in body header config decompress; do
         python3 "ci/t/test_$name.py"
     done
 )

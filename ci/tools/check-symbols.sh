@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The module may export only ngx_* symbols, must not import any function of zlib, libzstd
-# or Brotli, and must carry native zlib-ng (zng_*), not the compat names. It has no
-# decoder of libzstd or Brotli; a debug build does, so this is for a release build.
+# or Brotli, and must carry native zlib-ng (zng_*), not the compat names. It has the
+# decoders of libzstd and Brotli for "autocompress_decompress", but not those for the
+# formats of libzstd before 1.0: a response from an upstream must not reach them. So this is
+# for a module with the default features: one without "zstd" or "brotli" lacks a decoder.
 # It does not have the directive of the tests, src/forced.rs. Without an argument it checks
 # what "ci/run.sh build" made, and needs the module with the directive in testing/ too, to
 # show that the search finds it. With a path that module may be missing, and it says so.
@@ -53,8 +55,15 @@ native="$(scan -x 'zng_deflateInit2' <<<"$all")"
 compat="$(scan -E '^(deflate|inflate)(Init2?_?|End|Reset)?$' <<<"$all")"
 [ -z "$compat" ] || fail "zlib-compatible names linked in (zlib-ng-compat?)" "$compat"
 
-decoder="$(scan -E '^(ZSTD_(decompress|createD)|HUF_decompress|BrotliDecoder)' <<<"$all")"
-[ -z "$decoder" ] || fail "a decoder is linked in, which the module does not use" "$decoder"
+# Not by their functions: each has one caller, and clang's link-time optimisation can put them
+# into that one, so that no ZSTD_decompressStream is left. Code that reads a table at run time
+# needs the table, so its name stays. The optimiser can add a suffix to it.
+for decoder in zstd:LL_defaultDTable Brotli:kCmdLut; do
+    match="$(scan -E "^${decoder#*:}(\.|\$)" <<<"$all")"
+    [ -n "$match" ] || fail "missing decoder" "${decoder%:*}, by its table ${decoder#*:}"
+done
+old="$(scan -E '^(ZSTDv0|HUFv0|FSEv0|ZBUFFv0|ZSTD_.*[Ll]egacy)' <<<"$all")"
+[ -z "$old" ] || fail "decoders for old formats of libzstd are linked in" "$old"
 
 # The name of the directive is in the table that nginx reads, so a module with it has the text.
 directive() { scan -aoFm1 autocompress_test "$1"; }

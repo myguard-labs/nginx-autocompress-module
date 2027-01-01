@@ -80,6 +80,14 @@ control-flow mappings. It counts a location as covered if any contributing
 profile hit it. Files without a compatible branch mapping retain separate branch
 entries.
 
+Mainline's default release build also supplies its instrumented C request object
+to a standalone fixture. It runs with its own gcov data and appears as
+`c-unit mainline/default/release` in the report. The union and comparator check
+the release module, C object, GCC version and source and branch maps before using
+the fixture data. The fixture can cover a new location. The comparator still
+requires every previously covered location to stay covered in its original
+profile. Bases that predate the fixture use their original profiles.
+
 After installing the pinned nightly and its `llvm-tools` component, run the
 focused smoke below. It writes reports to `target/coverage-smoke/`.
 
