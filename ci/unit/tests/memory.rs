@@ -9,11 +9,11 @@
 #![cfg(test)]
 
 #[path = "../../../src/codec/mod.rs"]
-#[expect(dead_code, reason = "nothing is compressed here")]
+#[expect(dead_code, reason = "only a part of the compressors is used here")]
 mod codec;
 
 use codec::gzip::NEW_SIZE;
-use codec::{Codec, Encoder, Kind, Wrapper};
+use codec::{Codec, Encoder, Kind, Op, Wrapper};
 
 /// The private memory of this process in bytes, also what was not written to yet.
 fn private_memory() -> usize {
@@ -55,4 +55,79 @@ fn a_new_compressor_takes_its_size() {
         );
     }
     assert_eq!(compressors[compressors.len() - 1].size(), NEW_SIZE);
+    drop(compressors);
+    // Here and not in tests of their own, which would run while the memory is measured.
+    a_gzip_compressor_takes_every_call();
+    #[cfg(not(all(feature = "brotli", feature = "zstd")))]
+    a_codec_that_is_not_built_needs_nothing();
+}
+
+/// Compresses a whole body in one step.
+fn pack(encoder: &mut Encoder, plain: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; plain.len() + 100];
+    let step = encoder.step(plain, &mut out, Op::End).expect("it fails");
+    assert!(step.done && step.read == plain.len(), "{step:?}");
+    out.truncate(step.written);
+    out
+}
+
+/// Fails if one of the calls that src/filter.rs and src/cache.rs make for any coding changes
+/// what a gzip compressor does, in a build with every codec or without.
+fn a_gzip_compressor_takes_every_call() {
+    let kind = Kind {
+        codec: Codec::Gzip,
+        wrapper: Wrapper::Gzip,
+        level: 5,
+        window: 15,
+    };
+    let need = kind.need(Some(1000));
+    assert_eq!((need.own, need.passing), (NEW_SIZE, 0));
+    let plain = b"the same words, the same words, the same words".repeat(20);
+    let mut encoder = Encoder::new(kind).expect("no memory");
+    encoder.set_length(plain.len() as u64).expect("refused");
+    let first = pack(&mut encoder, &plain);
+    assert!(first.len() < plain.len());
+    assert!(encoder.can_reset(true));
+    encoder.reset();
+    assert!(pack(&mut encoder, &plain) == first, "not a fresh start");
+
+    // What there is no dictionary for has nothing to let go of: the body goes on.
+    let mut halves = |let_go: bool| {
+        encoder.reset();
+        let mut out = vec![0; plain.len() + 200];
+        let (start, rest) = plain.split_at(plain.len() / 2);
+        let one = encoder.step(start, &mut out, Op::Flush).expect("it fails");
+        assert!(one.done, "{one:?}");
+        if let_go {
+            encoder.drop_dictionary();
+        }
+        let two = encoder.step(rest, &mut out[one.written..], Op::End);
+        let two = two.expect("it fails");
+        assert!(two.done, "{two:?}");
+        out.truncate(one.written + two.written);
+        out
+    };
+    assert!(halves(true) == halves(false), "the body started again");
+}
+
+/// Fails if a codec that this build does not have is given memory, or a compressor.
+#[cfg(not(all(feature = "brotli", feature = "zstd")))]
+fn a_codec_that_is_not_built_needs_nothing() {
+    let absent = [
+        (!cfg!(feature = "zstd"), Codec::Zstd),
+        (!cfg!(feature = "zstd"), Codec::ZstdDictionary),
+        (!cfg!(feature = "brotli"), Codec::Brotli),
+        (!cfg!(feature = "brotli"), Codec::BrotliDictionary),
+    ];
+    for (_, codec) in absent.into_iter().filter(|(absent, _)| *absent) {
+        let kind = Kind {
+            codec,
+            wrapper: Wrapper::None,
+            level: 5,
+            window: 19,
+        };
+        let need = kind.need(None);
+        assert_eq!((need.own, need.passing), (0, 0), "{codec:?}");
+        assert!(Encoder::new(kind).is_err(), "{codec:?}");
+    }
 }

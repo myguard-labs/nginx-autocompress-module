@@ -125,11 +125,25 @@ http {
   bandwidth or `faster` to favour CPU time.
 - `autocompress_codings all;` allows every available encoding, and is also the
   default. `autocompress_codings zstd gzip -dcz;` allows only plain Zstandard
-  and gzip. A child location inherits the list unless it sets its own.
+  and gzip. A child location inherits the list unless it sets its own. `all`
+  includes `dcz` and `dcb` for clients with a matching [dictionary](#dictionaries).
+  A list of your own offers `dcb` only if it names it, and `all -br` and
+  `all -dcz` leave `dcb` out too.
 - `autocompress_memory` sets the budget of each worker, in `http`, for encoders
   and for the decoders of `autocompress_decompress`. The default is 64 MiB. When
   an encoder does not fit, the worker picks a lighter one or sends the page
   plain. Other memory the worker uses is not counted.
+- `brotli_comp_level 10` and `11`, which adaptive mode never uses, need much more
+  memory than the other levels. With the default 512 KiB window and nothing else
+  using the 64 MiB budget, only bodies up to 32,510 bytes get level 10 and up to
+  16,384 bytes level 11; longer ones, and those of unknown length, get a lower
+  level. A different configured window can change these limits. A crafted body
+  can keep a worker busy, during which it serves nothing else. At level 10 that
+  was about 0.8 s for 32,511 bytes, one more than the default budget and window
+  let through, and far longer for the larger bodies that a higher
+  `autocompress_memory` lets reach these levels.
+  Use them only for content that you trust. See
+  [Brotli levels 10 and 11](docs/README.md#brotli-levels-10-and-11).
 - `autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that
   the compressors of one server may use in each worker. It is off by default,
   and soft: as the budget fills up, new responses get cheaper encodings and
@@ -144,8 +158,9 @@ http {
 
 A `gzip off;` in a child block turns off inherited adaptive compression for
 *every* encoding, not just gzip. Historical reasons; there are always
-historical reasons. `brotli off;` and `zstd off;` remove only their own. An
-explicit `autocompress on;` in the same block wins over all three.
+historical reasons. `brotli off;` removes only `br` and `dcb`, and `zstd off;`
+only `zstd` and `dcz`. An explicit `autocompress on;` in the same block wins
+over all three.
 [Configuration reference](docs/README.md#configuration)
 
 ## BREACH and sensitive routes
@@ -328,9 +343,11 @@ only that stream. An HTTP/1.0 client cannot tell that from the end of the body.
 
 ### Dictionaries
 
-With Zstandard dictionaries (`dcz`), the encoder can refer to content the
-client already has. Version 2 of a script can then be sent as roughly "version
-1, except for this". It needs a matching dictionary and a secure connection.
+With a dictionary, the encoder can refer to content the client already has.
+Version 2 of a script can then be sent as roughly "version 1, except for this".
+It comes as `dcz` (Zstandard) or `dcb` (Brotli), both from RFC 9842, and needs a
+matching dictionary and a secure connection. One `zstd_dcz_dict_file` serves
+both, and the `zstd_dcz_*` safety rules hold for both.
 
 If a cache in front of this server stores the compressed responses, its key
 must include `Accept-Encoding`, `Available-Dictionary` and `Sec-Fetch-Site`,
@@ -341,6 +358,9 @@ nginx only sees TLS on its own connection. Behind a proxy that handles TLS,
 set `zstd_dcz_assume_secure_transport on;`, but only on a listener where that
 trusted proxy guarantees that every client used HTTPS.
 [Dictionary configuration](docs/README.md#dictionaries)
+
+To introduce, retire and roll back dictionary versions behind a cache, use the
+[recipes for JSON and for versioned JavaScript and CSS](docs/README.md#rolling-out-dictionary-versions).
 
 ## Plain gzip with zlib-ng
 

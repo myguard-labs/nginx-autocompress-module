@@ -51,11 +51,33 @@ fn without_an_entry_there_is_only_the_plain_body() {
     ]);
 }
 
-/// Fails if `*` counts for dcz, if one of the two takes the other's weight, or if dcz is not
-/// read as the other codings are.
+/// Fails if `*` counts for dcz or dcb, if one of the two takes the weight of the other or of
+/// another coding, or if they are not read as the other codings are.
 #[test]
-fn only_its_own_name_accepts_dcz() {
-    let dcz = |lines: &[&str]| weights(lines.iter().map(|line| line.as_bytes())).dcz;
+fn only_its_own_name_accepts_a_dictionary() {
+    let both = |lines: &[&str]| {
+        let weights = weights(lines.iter().map(|line| line.as_bytes()));
+        [weights.dcz, weights.dcb]
+    };
+    // For dcb the same lines with the names of the two exchanged.
+    let exchanged = |lines: &[&str]| -> Vec<String> {
+        let line = |line: &&str| {
+            line.to_lowercase()
+                .replace("dcz", "\0")
+                .replace("dcb", "dcz")
+        };
+        lines
+            .iter()
+            .map(|text| line(text).replace('\0', "dcb"))
+            .collect()
+    };
+    let dcz = |lines: &[&str]| {
+        let [dcz, dcb] = both(lines);
+        let other = exchanged(lines);
+        let other: Vec<_> = other.iter().map(String::as_str).collect();
+        assert_eq!(both(&other), [dcb, dcz], "{other:?}");
+        dcz
+    };
     for lines in [
         &[][..],
         &["*"],
@@ -79,10 +101,15 @@ fn only_its_own_name_accepts_dcz() {
     ] {
         assert_eq!(dcz(lines), weight, "{lines:?}");
     }
+    assert_eq!(both(&["dcz;q=0.4, dcb;q=0.7", "dcb;q=0.9"]), [400, 700]);
+    assert_eq!(both(&["br, dcb, *"]), [0, HIGHEST]);
     check(&[
         (&["dcz"], [0, 0, 0, 0, LOWEST]),
         (&["dcz;q=0, zstd;q=0.7"], [0, 0, 700, 0, LOWEST]),
         (&["dcz;q=0.3, *;q=0.6"], [600; 5]),
+        (&["dcb"], [0, 0, 0, 0, LOWEST]),
+        (&["dcb;q=0, br;q=0.7"], [0, 0, 0, 700, LOWEST]),
+        (&["dcb;q=0.3, *;q=0.6"], [600; 5]),
     ]);
 }
 

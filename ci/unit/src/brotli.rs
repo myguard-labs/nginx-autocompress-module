@@ -3,11 +3,16 @@
 
 //! Unit tests of src/codec/brotli.rs. The decoder is Google's.
 
+use std::sync::Arc;
+
 use brotlic::{BrotliDecoder, decode::DecoderInfo};
+use sha2::{Digest, Sha256};
 
 use crate::cache::{self, Compressor, idle};
+use crate::codec::brotli_dictionary::{self, Dictionary, PROLOGUE, WithDictionary};
 use crate::codec::{Codec, Encoder, Kind, Op, Wrapper};
-use crate::contract::{AMPLE, check};
+use crate::contract::{AMPLE, check, check_behind};
+use crate::undcb::undcb;
 use crate::{noise, put, step, text};
 
 const LEVELS: core::ops::RangeInclusive<i32> = 0..=11;
@@ -57,6 +62,28 @@ fn brotli_keeps_the_rules() {
             move |input: &[u8], out: &mut [u8], op| encoder.step(input, out, op)
         };
         check(new, unpack);
+    }
+}
+
+/// The same with a dictionary, which has half of each body. Fails if a step is done while a
+/// part of the prologue is waiting.
+#[test]
+fn brotli_with_a_dictionary_keeps_the_rules() {
+    let old = [&text()[1000..3000], &noise(2500)].concat();
+    let hash = Sha256::digest(&old).into();
+    let shared = Dictionary::prepare(Arc::new(old.clone()), hash, usize::MAX);
+    let shared = shared.unwrap().unwrap();
+    for (level, window) in
+        brotli_dictionary::LEVELS.flat_map(|level| [10, 19].map(|window| (level, window)))
+    {
+        let new = || {
+            let mut encoder = WithDictionary::new(level, window).unwrap();
+            encoder.set_dictionary(&shared).unwrap();
+            move |input: &[u8], out: &mut [u8], op| encoder.step(input, out, op)
+        };
+        check_behind(PROLOGUE, new, |packed| {
+            undcb(packed, &old).expect("damaged output")
+        });
     }
 }
 

@@ -70,8 +70,9 @@ measured. The repository has a [comparison harness](#performance-evidence) for t
 ### What works today
 
 The module supports adaptive gzip, deflate, Brotli and zstd, legacy gzip/Brotli/zstd configuration,
-static Brotli and zstd sidecars, and dynamic zstd dictionaries. The static handler can also select nginx's
-`gzip_static` sidecars when that module is available. It has bounded decoders for Brotli and zstd in `src/decode/`, which `autocompress_decompress` uses.
+static Brotli and zstd sidecars, and dynamic zstd and Brotli dictionaries (`dcz` and `dcb`). The static handler can also select nginx's
+`gzip_static` sidecars when that module is available. It has bounded decoders for Brotli and zstd
+in `src/decode/`, which `autocompress_decompress` uses.
 
 ## 2. How it works
 
@@ -257,7 +258,7 @@ These are range bounds. The adaptive table uses measured choices within those bo
 are optional Cargo features, both enabled by default. A build without an encoder excludes its codings from
 the default offer and rejects positive names for them in `autocompress_codings`. It also rejects enabling
 that encoder through the module in legacy mode. The static content handler serves precompressed bytes and
-needs no encoder for those files.
+needs no encoder for those files. `dcb` needs both encoders, because the zstd part loads the dictionaries.
 
 Encoders and decoders share one accounting budget per worker.
 `autocompress_memory` is set in `http`, defaults to 64 MiB, and accepts a
@@ -265,13 +266,16 @@ minimum of 1 MiB. It covers reservations and encoder and decoder memory rather
 than everything the worker allocates. An encoder reservation starts as a size
 estimate. Once the encoder has run, the accounting reflects its allocation or,
 for Brotli, its memory bound. Output and request buffers have separate controls.
+Brotli at levels 10 and 11 needs more memory than the lower levels and can
+keep a worker busy for a long time. See [Brotli levels 10 and 11](#brotli-levels-10-and-11).
 
 - **Automatic mode.** If the initial plan would take more than three quarters of the budget, the filter checks
   step-5 options of equally preferred codings and takes one only if it is lighter. It sends a plain response if
   admission still fails.
 - **Legacy Brotli and zstd.** The filter first tries the configured level and window within the remaining budget.
   It can reduce the window and then lower the level, or try the next coding. `zstd_max_cctx_memory`, when set
-  to a positive value, adds a per-encoder limit to that decision.
+  to a positive value, adds a per-encoder limit to that decision. For Brotli at 10 and 11 the length of the body
+  decides most of this, see [Brotli levels 10 and 11](#brotli-levels-10-and-11).
 - **Legacy gzip.** It counts when an encoder is in use, but bypasses budget admission. The budget limits the
   adaptive and legacy Brotli/zstd admission paths. Worker residency also includes gzip exceptions, buffers and
   other allocations.
@@ -310,6 +314,50 @@ Three codec details matter when changing the loop. zlib-ng uses a small intermed
 has very little room. Brotli checks for a latent allocation error with an empty follow-up call before reporting
 completion. Zstd receives a pledged length only when the filter can establish it. A transformation such as SSI
 can invalidate a length from the response headers.
+
+#### Brotli levels 10 and 11
+
+Only `brotli_comp_level 10` and `11` give these levels (`dcb` runs a level of 11 as 10). The automatic mode
+never uses them. Use them only for content that you trust.
+
+**Memory.** For a part of each compression step they need much more memory than the response keeps between steps,
+and the longer the body, the more. A worker does one step at a time, so this temporary part counts once in each
+worker, for the response that needs most of it, not once for each response. A level is used only if the whole
+need fits in what is left of `autocompress_memory`, so the announced length (`Content-Length`) of the body
+matters. With the default 512 KiB window and nothing else using the default budget of 64 MiB:
+
+| level | longest body that gets it |
+| --- | --- |
+| 10 | 32,510 bytes |
+| 11 | 16,384 bytes |
+
+A longer body, and a body of unknown length, gets a lower level. Other responses that use the budget can lower
+these limits. A different configured window can also change them. With the default window and a budget below
+about 40 MB, no body of 530 bytes or more gets level 10 or 11.
+
+**Time.** A crafted body can make the compressor at these levels very slow. A worker compresses in one call at a
+time and serves nothing else until that call returns. These times are for the compressor alone, not for a running
+server, on a shared and loaded host, for bodies made to be slow:
+
+| bytes | level 10 | level 11 |
+| --- | --- | --- |
+| 8,192 | 0.06 s | 0.04 s |
+| 32,511 | 0.81 s | 0.41 s |
+| 65,536 | 2.9 s | 0.83 s |
+| 131,072 | 9.4 s | 2.7 s |
+| 262,000 | 24 to 27 s | 5.6 to 5.7 s |
+| 524,288 | 54 to 63 s | 12 to 13 s |
+
+The longest single call was 27 s at level 10 and 5.7 s at level 11 for 262,000 bytes, and 33 s and 6.7 s for
+524,288 bytes. The figures for these two sizes were taken with a window of 256 KiB at a host load of 4 to 6,
+where ordinary JSON of the same size took 0.1 to 0.2 s at level 10 and 0.3 to 0.6 s at level 11. Level 9 took at
+most 0.016 s on the crafted bodies up to 131,072 bytes. Not measured: a running server, `dcb`, other windows for
+the two largest sizes, and larger bodies.
+
+With the default window and an otherwise unused default budget of 64 MiB, the limits above keep the bodies short,
+but a crafted body of 32,511 bytes, one byte more than level 10 takes, needed about 0.8 s at level 10. There is
+no separate limit on CPU time for these levels. A higher `autocompress_memory` lets longer bodies reach them and
+so raises this risk. A smaller `brotli_window` can also let a longer known-length body reach these levels.
 
 ### Ready-made files
 
@@ -423,19 +471,22 @@ http {
 | `autocompress_prefer` | `http`, `server` or `location`. `smaller`, `balanced` or `faster`. The default is `balanced`. |
 | `autocompress_bypass` | `http`, `server` or `location`. A predicate with a value other than empty or `0` bypasses automatic compression. |
 | `autocompress_upstream_hint` | `http`, `server` or `location`. `on` or `off`, default `off`. The upstream of the location may ask for low latency or for a plain response, see below. |
-| `autocompress_memory` | `http` only. Sets the per-worker admission budget of encoders, and of the decoders of `autocompress_decompress`. |
+| `autocompress_memory` | `http` only. Sets the per-worker admission budget of encoders, and of the decoders of `autocompress_decompress`. It also decides how long a body can be for [Brotli levels 10 and 11](#brotli-levels-10-and-11). |
 | `autocompress_cpu_budget` | `http` or `server`. A [CPU budget](#a-cpu-budget-for-each-server) for each server: `1%` to `100%` of a CPU per worker, or `off`, the default. |
 | `autocompress_breach_guard` | `http`, `server`, `location`, or `if` in a location. Defaults to on in automatic mode and off in the legacy modes. |
 | `autocompress_decompress` | `http`, `server` or `location`. Off by default. Unpacks a br or zstd response for a client that does not accept that coding. |
 | `autocompress_test` | Test builds only, via the `test-directive` feature. Forces settings for repeatable tests. |
 
 An unset directive at `http` scope has the same effect as `all`. This enables every built-in coding,
-with plain codings in `zstd br gzip deflate` order and `dcz` for eligible requests. Start with `all`
+with plain codings in `zstd br gzip deflate` order and `dcz` and `dcb` for eligible requests. Start with `all`
 and append exclusions such as `all -br -dcz`. An exclusion may name an encoder absent from the build.
 A positive allowlist keeps its configured order for near-ties among the plain codings. For compatibility,
 `zstd` in an allowlist also permits `dcz` unless the list includes `-dcz`. A positive `dcz` can appear
 on its own or with other codings. Eligible `dcz` keeps its existing priority when it ties the highest
-client weight among the offered codings. `all -zstd` allows `dcz` while `all -zstd -dcz` omits both.
+client weight among the offered codings. `all -zstd` allows `dcz` and `dcb`, while `all -zstd -dcz`
+omits zstd, `dcz` and `dcb`. `all -br`, `all -dcz` and `all -dcb` each leave `dcb` out. An allowlist
+offers `dcb` only if it names it, and `-dcb` is accepted only after `all`. See
+[Brotli with a shared dictionary](#brotli-with-a-shared-dictionary-dcb).
 Unknown names, duplicate or conflicting switches, and positive names after `all` are configuration errors.
 
 An explicit child `all` replaces its inherited coding list. Build availability,
@@ -454,7 +505,7 @@ module leaves an old filter's coding, directives and variables with that filter 
 The startup log identifies it.
 
 In automatic mode, a child `gzip off` excludes all dynamic codings handled here. A child `brotli off`
-excludes `br`, and a child `zstd off` excludes plain zstd and `dcz`. A same-block
+excludes `br` and `dcb`, and a child `zstd off` excludes plain zstd and `dcz` but not `dcb`. A same-block
 `autocompress on` takes precedence over a legacy
 `off`. See `test_legacy.py` for inheritance, re-enabling in a deeper
 location and coexistence. With `autocompress off` the legacy switches can still enable compression.
@@ -477,9 +528,9 @@ The built-in minimum for a known body is 256 bytes. The shortest explicitly conf
 JavaScript, WebAssembly, uncompressed fonts and subtypes ending in `+json` or `+xml`. Of the image, audio
 and video types, the built-in list includes only SVG. It also omits ZIP, WOFF2 and `text/event-stream`.
 Explicit `gzip_types`, `brotli_types` and `zstd_types` can add types. A known body larger than
-`zstd_max_length` removes zstd as a candidate. An
+`zstd_max_length` removes zstd and `dcz` as candidates, not `dcb`. An
 unknown-length body that starts compression is allowed to finish. `zstd_bypass` applies to all codings in
-automatic mode and to zstd in legacy mode. `zstd_bypass_vary` can name a single field for a header-dependent
+automatic mode and to zstd and `dcz` in legacy mode, not to `dcb`. `zstd_bypass_vary` can name a single field for a header-dependent
 bypass. In automatic mode nginx's `gzip_http_version`, `gzip_disable` and explicit `gzip_proxied` also
 apply to all offered codings.
 
@@ -499,7 +550,7 @@ Here are the compatibility directives and the parts of their behavior that matte
 | Directives | What the module does |
 | --- | --- |
 | `brotli`, `brotli_types`, `brotli_min_length` | Enable and define eligibility for legacy Brotli. |
-| `brotli_comp_level`, `brotli_window`, `brotli_buffers` | Apply level and window in legacy mode. `brotli_buffers` is accepted for compatibility and has no effect on legacy output buffering. |
+| `brotli_comp_level`, `brotli_window`, `brotli_buffers` | Apply level and window in legacy mode. `brotli_buffers` is accepted for compatibility and has no effect on legacy output buffering. Read [Brotli levels 10 and 11](#brotli-levels-10-and-11) before you set 10 or 11. |
 | `zstd`, `zstd_types`, `zstd_min_length`, `zstd_max_length`, `zstd_bypass`, `zstd_bypass_vary` | Enable and define eligibility and client-dependent bypass for legacy zstd. |
 | `zstd_comp_level`, `zstd_window_log`, `zstd_long`, `zstd_target_cblock_size` | For legacy zstd, level 0 means the default level 3. Parsed values can be wider than runtime values. Runtime clamps levels to -7 through 19 and window size to 8 MiB. The long-distance and target block options have no effect. |
 | `zstd_buffers`, `zstd_buffers_unsafe`, `zstd_max_cctx_memory` | Buffer settings and a context limit for legacy zstd. The budget can force a lower level or another coding. |
@@ -695,9 +746,9 @@ paths as written. A location name can hold a token or another secret; check the 
 | `block` | `server`, `location`, `if` or `limit_except`. |
 | `mode` | `off`, `gzip` (only gzip is on), `legacy` (the old Brotli or zstd settings) or `automatic`. |
 | `switches` | For `autocompress`, `gzip`, `brotli` and `zstd`: `["on" or "off", origin]`, where the origin is `here`, `above` or `default`. `null` if another module has the directive. |
-| `codings` | The codings that this module can give a response here while it is sent, `dcz` first, then in order of preference. Not those of a standalone filter, which is `active` in `filters`, nor those of ready-made files, see `static`. |
+| `codings` | The codings that this module can give a response here while it is sent: first `dcz` and `dcb`, in the order that the location prefers, then the others in order of preference. Not those of a standalone filter, which is `active` in `filters`, nor those of ready-made files, see `static`. |
 | `codings_from` | Origin of `autocompress_codings` in automatic mode, else `null`. |
-| `excluded` | For each coding that is not in `codings`, one reason: `gzip-off`, `brotli-off`, `zstd-off`, `not-built`, `other-module`, `not-listed`, `no-dictionary` or `not-enabled`. |
+| `excluded` | For each coding that is not in `codings`, one reason: `gzip-off`, `brotli-off`, `zstd-off`, `not-built`, `other-module`, `not-listed`, `no-dictionary` or `not-enabled`. `no-dictionary` means that the location has none, or for `dcb` none that Brotli could prepare. `dcz` has the reasons of zstd and `dcb` those of Brotli; `dcb` is also `not-built` without zstd, and with the old settings it needs both of them on. |
 | `static` | `gzip`, `br` and `zstd` say `off`, `on` or `always`; `dictionary_bypass` is `true` or `false`. If a static module that is loaded before this one has the directive, they say `other-module` and `null`: the report does not know what that module does here, and `depends_on_request` leaves it out. |
 | `filters` | For `gzip`, `brotli` and `zstd`: `suppressed` (on, but `autocompress on` takes over), `replaced` (gzip is on and this module does it), `active` (the standalone filter runs), `off`, `unrecognized` or `absent`. |
 | `decompress` | `autocompress_decompress`: `["on" or "off", origin]`, as in `switches`. |
@@ -833,10 +884,211 @@ Dictionaries that do not fit remain usable but need more work per response. Enab
 loading dictionaries. By default supplied hashes are verified. Enable trusted hashes before loading dictionaries
 with supplied hashes only when a trusted process has already verified them. Trusting a wrong hash can give
 clients undecodable responses.
-With `zstd_static_dict_bypass` enabled, a dcz-eligible request skips Brotli and zstd sidecars; `gzip_static`
-can still serve a gzip sidecar under the gzip selection rules described above. If adaptive coding switches
-disable `dcz`, dictionary bypass does not apply. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
+With `zstd_static_dict_bypass` enabled, a request that is eligible for `dcz` or `dcb` skips Brotli and zstd
+sidecars; `gzip_static` can still serve a gzip sidecar under the gzip selection rules described above. If
+adaptive coding switches disable both, dictionary bypass does not apply. The type and length of the
+file do not count for this: a file too short for the dictionary coding skips the sidecars too. See the [operator guide](../README.md#dictionaries) and `test_dictionaries.py` for
 configuration, request admission, reload and TLS cases.
+
+##### Brotli with a shared dictionary (`dcb`)
+
+The same `zstd_dcz_dict_file` dictionaries also serve `dcb`, the Brotli coding of RFC 9842. A client
+gets it under the same conditions as `dcz`: it offers `dcb` by name (`*` does not count), names the
+dictionary in one `Available-Dictionary` header, is allowed by `Sec-Fetch-Site`, arrives over secure
+transport (or `zstd_dcz_assume_secure_transport` says so), and asks for the page itself rather than
+a subrequest. The build must have both Brotli and zstd. Cache keys need the same fields as for
+`dcz`, `Accept-Encoding` included.
+
+Where `dcb` is offered:
+
+- With `autocompress on` it is part of the default and of a bare `all`. `all -br`, `all -dcz` and
+  `all -dcb` leave it out, so lists written before `dcb` keep their meaning. An allowlist offers it
+  only if it names `dcb`, with or without `br`. To have `dcb` without plain Brotli or without `dcz`,
+  use such an allowlist.
+- Without `autocompress on` it needs both `brotli on` and `zstd on`: the dictionary directives are
+  zstd's, so a location with only Brotli keeps its answers and its `Vary`. `brotli_types`,
+  `brotli_min_length`, `brotli_comp_level` and `brotli_window` apply to it.
+- `brotli off` in a child block takes out `br` and `dcb` and leaves `dcz`. `zstd off` with
+  `autocompress on` in a child block takes out zstd and `dcz` and leaves `dcb`. An `off` in the
+  same block as `autocompress on` does not count, so `autocompress on; zstd off;` still serves `dcz`.
+- `zstd_max_length` does not stop `dcb`. `zstd_bypass` does not stop it either without
+  `autocompress on`; with it, `zstd_bypass` stops every coding.
+
+The client's weights go first. At equal weight a dictionary coding goes before a plain one, and `dcz`
+before `dcb`, unless an allowlist names `dcb` before both `zstd` and `dcz`.
+
+Brotli with a dictionary runs at levels 5 to 10: a lower configured or chosen level becomes 5, and
+11 becomes 10 (see [Brotli levels 10 and 11](#brotli-levels-10-and-11)). A busy worker therefore still spends level 5 on `dcb`. The prepared Brotli
+dictionaries have a 64 MiB limit of their own, next to the one for `dcz`, and the same file named in
+two blocks counts twice. A dictionary that does not fit gives no `dcb` (nginx warns once at
+configuration time); it still serves `dcz`.
+
+`$autocompress_coding` shows `dcb`. `$zstd_dcz_dict_hit` reports `dcz` only and stays empty for a
+`dcb` response. It goes by the request alone, not by the type or length of the response: without
+`autocompress on`, a client that prefers `dcb` can get `dcz` for a page that only zstd's rules admit,
+and the variable stays empty. `$autocompress_coding` tells what was sent. `$brotli_ratio` does not count the 36 bytes that start a `dcb` body.
+
+##### Rolling out dictionary versions
+
+Dictionaries are off until a `zstd_dcz_dict_file` line names one. The two recipes below put a
+server with this module behind an nginx cache that terminates HTTPS. Both show the middle of a
+rollout, with version 2 introduced and version 1 still served.
+
+The cache does not compress and does not need the module, but it must be nginx 1.23.0 or later.
+Older versions use only the last `Vary` line of a response, so they could send a compressed copy to a
+client that cannot read it. The cache accepts HTTPS only, which is why the server behind it may say
+`zstd_dcz_assume_secure_transport on;`. That server listens on loopback, so only programs on the same
+machine can reach it. It treats every request from them as one that came over HTTPS. If you do not
+trust every user of that machine, connect the two over a Unix socket instead, in a directory that
+only the cache may enter.
+
+```nginx
+# Dictionary cache in front
+proxy_cache_path /var/cache/nginx/dictionaries keys_zone=dictionaries:10m;
+
+server {
+    listen 443 ssl;
+    server_name example.com;
+    ssl_certificate /etc/nginx/tls/example.com.crt;
+    ssl_certificate_key /etc/nginx/tls/example.com.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_cache dictionaries;
+        add_header X-Cache-Status $upstream_cache_status;
+    }
+}
+```
+
+A cache in front needs these:
+
+- **`Vary`.** Responses from a location with a dictionary carry
+  `Vary: Accept-Encoding` and `Vary: Available-Dictionary, Sec-Fetch-Site`. nginx keeps a copy for
+  each combination of those request headers, so never add `Vary` to `proxy_ignore_headers`.
+- **`Available-Dictionary`.** Pass it, `Accept-Encoding` and `Sec-Fetch-Site` on to the server
+  behind, which nginx does by default. A cache or CDN that does not honor `Vary` must have all
+  three in its cache key, or must not cache these responses.
+- **A key per version.** `Available-Dictionary` is the hash of the client's dictionary, so each
+  version has its own copy. Give every dictionary and every release a URL of its own too, and never
+  change the bytes behind a published one.
+
+For recurring JSON, a dictionary is a file of typical response data. It is public: put no secrets
+and nothing about a user in it. The `Link` header tells a client which dictionary to fetch, and
+`Use-As-Dictionary` on that response tells it which requests to use it for.
+
+```nginx
+# Dictionary recipe: recurring JSON
+server {
+    listen 127.0.0.1:8081;
+
+    autocompress on;
+    zstd_dcz_assume_secure_transport on;
+
+    location /api/ {
+        zstd_dcz_dict_file /etc/nginx/dictionaries/api-v1.dict;
+        zstd_dcz_dict_file /etc/nginx/dictionaries/api-v2.dict;
+        add_header Link '</dictionaries/api-v2.dict>; rel="compression-dictionary"';
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Accept-Encoding "";
+    }
+
+    location = /dictionaries/api-v1.dict {
+        alias /etc/nginx/dictionaries/api-v1.dict;
+        add_header Use-As-Dictionary 'match="/api/*"';
+        add_header Cache-Control "public, max-age=604800";
+    }
+
+    location = /dictionaries/api-v2.dict {
+        alias /etc/nginx/dictionaries/api-v2.dict;
+        add_header Use-As-Dictionary 'match="/api/*"';
+        add_header Cache-Control "public, max-age=604800";
+    }
+}
+```
+
+The cache keeps an API response only as long as the application's own `Cache-Control` or `Expires`
+allows. A response for one user must say `Cache-Control: private` or `no-store`: the default cache
+key has no cookie and no `Authorization` in it, so another user would get the same copy. If a URL
+has a public response too, that one can already be in the cache: add `proxy_cache_bypass` and
+`proxy_no_cache` for requests with a session cookie or `Authorization`.
+
+For versioned JavaScript and CSS, an earlier release is the dictionary for the next one. A
+returning visitor already has that file, so there is nothing extra to download. Keep a copy of each
+release that visitors may still have, and name it in the location of its file type.
+
+```nginx
+# Dictionary recipe: versioned JavaScript and CSS
+server {
+    listen 127.0.0.1:8081;
+    root /var/www/example;
+
+    autocompress on;
+    zstd_dcz_assume_secure_transport on;
+
+    location ~ ^/assets/app-[^/]*\.js$ {
+        zstd_dcz_dict_file /etc/nginx/dictionaries/app-v1.js;
+        zstd_dcz_dict_file /etc/nginx/dictionaries/app-v2.js;
+        add_header Use-As-Dictionary 'match="/assets/app-*.js"';
+        add_header Cache-Control "public, max-age=2592000";
+    }
+
+    location ~ ^/assets/app-[^/]*\.css$ {
+        zstd_dcz_dict_file /etc/nginx/dictionaries/app-v1.css;
+        zstd_dcz_dict_file /etc/nginx/dictionaries/app-v2.css;
+        add_header Use-As-Dictionary 'match="/assets/app-*.css"';
+        add_header Cache-Control "public, max-age=2592000";
+    }
+}
+```
+
+To introduce a new version:
+
+1. Put the new file in the dictionary directory, separate from the public document root. Add its
+   `zstd_dcz_dict_file` line beside the old ones, and for JSON its `location` under
+   `/dictionaries/`. Run `nginx -t`, then reload, on every server behind the cache. Keep new
+   JS and CSS files out of the public root during this step: the wildcard locations advertise
+   any matching files that are already there, even before pages link to them.
+2. Only after every encoder is ready, install the new JS and CSS files in the public root and
+   update the pages, or point the JSON `Link` header at the new dictionary. Clients with the old,
+   the new and no dictionary are all served.
+3. For retained JS and CSS URLs, add exact locations that serve the old files without
+   `Use-As-Dictionary`, as below, and reload while retaining the old encoder line. Keep an old
+   version for at least the `max-age` of its response, counted from the last time it was offered.
+   The cache in front can offer it after your change too, until its copies of the old `Link`
+   header and of the old dictionary or release expire. After that interval, remove its encoder
+   line and, for JSON, its `location`, and reload. Keep the exact asset locations in place.
+   A client that still has the old dictionary gets the current codings after removal. Copies in
+   the cache that were made with it stay correct for that client, so nothing has to be purged.
+
+For example, when retiring version 1 while retaining its asset files, add these inside the server:
+
+```nginx
+# Retire versioned assets
+location = /assets/app-v1.js {
+    add_header Cache-Control "public, max-age=2592000";
+}
+location = /assets/app-v1.css {
+    add_header Cache-Control "public, max-age=2592000";
+}
+```
+
+Exact locations take precedence over the asset regex locations, so retained old files keep their
+cache lifetime but no longer advertise a dictionary from the origin. Cached old responses can
+continue to advertise it until they expire. Remove the corresponding exact location if that
+version is offered as a dictionary again.
+
+To roll back, point the `Link` header or the pages at the old version again, and reload. Leave both
+lines in place: clients that already fetched the new one can still use it. The cache in front keeps
+offering the new version until its copies with the new `Link` header or the new pages expire; to end
+that at once, empty the cache or change `proxy_cache_key`. If the new version must not be used at
+all, remove its encoder line and stop new origin offers before reloading. For retained JS and CSS
+files, add exact locations without `Use-As-Dictionary` as above. For JSON, point the `Link` at the
+old dictionary and remove or disable `Use-As-Dictionary` on the new dictionary's location. Reload,
+then empty the cache or change `proxy_cache_key` for both cached offers and cached responses encoded
+with the removed dictionary. Removing the encoder alone does not stop origin offers, and cached
+responses can still offer the new version or be encoded with it.
 
 ### Build and platform limits
 
@@ -873,14 +1125,16 @@ establishes a particular behavior.
 | Packaged configuration recipes and virtual host routing | `test_readme.py` |
 | Legacy configuration, budget, inheritance and loaded-module ownership | `test_legacy.py` |
 | Enabled and disabled codings in coverage builds | `test_coverage.py` |
-| Dynamic zstd dictionaries | `test_dictionaries.py` |
+| Dynamic dictionaries, `dcz` and `dcb` | `test_dictionaries.py` |
+| Brotli with a shared dictionary (`dcb`): output, limits, sharing and lifetime, and negotiation on a server | `ci/unit/tests/dcb.rs`, `test_dictionaries.py` |
+| Dictionary rollout recipes: versions, retirement and a cache over HTTPS | `test_dictionary_rollout.py` |
 | Streaming, flushes, upstream failures, several simultaneous HTTP/2 streams, and giving other connections a turn | `test_body.py`, `test_http2.py`, `test_slice.py` |
 | Over HTTP/3: flushed NDJSON records in every coding, streams side by side, a cancelled stream, the reset of a failed response, and record latency next to HTTP/2 | `test_http3.py`, with the client in `h3client.py` |
 | Header-based guard, cache variants, sidecar selection, file handling and zstd header checks | `test_autocompress.py`, `test_breach_guard.py`, `test_proxy_cache.py`, `test_static.py` |
 | `tools/precompress.py`: written, stale, foreign and interrupted sidecars, served by the static handler | `test_precompress.py` |
 | Upstream coding, signed headers and explicit omission | `test_upstream.py` |
 | br and zstd responses unpacked for clients that do not accept them, damaged bodies and their memory | `test_decompress.py` |
-| Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs` |
+| Cache reuse, interrupted requests and client aborts, upstreams that stop halfway, output that fills its buffers exactly, refused allocations, pool memory and output buffers, and reload behavior | `test_cache.py` (`ci/t/test_cache.py`), `test_memory.py`, `ci/unit/tests/allocation.rs`, `ci/unit/tests/reserve.rs`, `ci/unit/tests/share.rs` |
 | Angie certificate responses, request flags, C helpers with every allocation refused in turn, and harness controls | `test_acme.py`, `test_flags.py`, `test-flags.sh`, `test_request.py`, `test_harness.py` |
 | Installer configuration and expected build failures | `test-config.sh`, `test-no-gzip.sh`, `test-defines.sh` |
 | The operator check of a CDN against its origin, without a server build | `test_cdn_check.py` |
@@ -1104,11 +1358,12 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | --- | --- | --- |
 | A complete encoded body decodes to the original. An encoder failure or a stalled operation must take the error path. | `src/filter.rs`, `src/codec/mod.rs` | `ci/t/test_body.py`, `ci/unit/src/contract.rs` |
 | Each encoder has one active owner. A reused encoder must match the plan and be safe to reset. | `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_cache.py`, `ci/fuzz/` |
+| A Brotli encoder keeps its shared dictionary until its body ends. | `src/codec/shared_brotli.rs` | `ci/unit/tests/dcb.rs`, `ci/fuzz/` |
 | Automatic selection applies its cost model after selecting the highest eligible coding weight. | `src/accept.rs`, `src/choose.rs`, `src/filter.rs` | `ci/unit/tests/accept.rs`, `ci/unit/tests/choose.rs`, `ci/t/test_automatic.py` |
 | Dynamic negotiation sets Vary on the eligible code paths, including a negotiated plain response. Check transformed metadata, conditional responses and static handling separately. | `src/filter.rs`, `src/request.c`, `src/static_files.rs` | `ci/t/test_header.py`, `ci/t/test_proxy_cache.py`, `ci/t/test_static.py` |
 | A response gives its compressor and its memory back soon after its client has gone, also while nginx still reads the upstream for its cache. After a pause it goes on without waiting for the upstream. | `src/filter.rs`, `src/watch.rs`, `src/request.c` | `ci/t/test_memory.py`, `ci/t/test_request.py` |
 | The dynamic filter bypasses protected bodies. Stock gzip must see the same decision when the module suppresses it. | `src/filter.rs`, `src/request.c` | `ci/t/test_header.py`, `ci/t/test_breach_guard.py` |
-| Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, `ci/t/test_legacy.py`, `ci/unit/tests/reserve.rs` |
+| Where admission applies, reserve before committing a header and stay within the reservation when a length arrives late. | `src/filter.rs`, `src/cache.rs`, `src/codec/mod.rs` | `ci/t/test_autocompress.py`, `ci/t/test_legacy.py`, `ci/unit/tests/reserve.rs`, `ci/unit/tests/share.rs` |
 | Preserve the legacy directives that affect eligibility, distinguish explicit and inherited settings, and exercise each runtime limit and startup notice. | `src/lib.rs`, `src/legacy.rs`, `src/legacy/values.rs` | `ci/t/test_legacy.py`, `ci/unit/tests/legacy.rs` |
 | The dynamic zstd encoder stays within an 8 MiB window. The static path rejects disallowed windows and known dictionary IDs in the first data frame. | `src/codec/zstd.rs`, `src/static_files/zstd_frame.rs` | `ci/unit/src/zstd.rs`, `ci/unit/tests/zstd_frame.rs`, `ci/t/test_static.py` |
 | A decoder takes a window of at most 8 MiB, and refuses a larger one before it has memory for it. It limits the output of a step and of a body. A body that is damaged, cut off or followed by other data never passes for a whole one, and a decoder without memory is an error, not a panic. | `src/decode/mod.rs`, `src/decode/brotli.rs`, `src/decode/zstd.rs` | `ci/unit/tests/decode.rs`, `ci/unit/tests/allocation.rs`, `ci/fuzz/src/decode.rs` |
@@ -1124,7 +1379,7 @@ Use the rule next to the code you are changing, then run the checks that can exp
 | Negotiation and policy | `src/accept.rs` for weights, `src/types.rs` for the automatic type defaults, `src/hint.rs` for the upstream hint, `src/choose.rs` for the modeled choices, `src/forced.rs` for test overrides |
 | Worker state | `src/worker.rs` for clock sampling and worker logging, `src/load.rs` for the load controller, `src/budget.rs` for the CPU budget of a server, `src/cache.rs` for encoder ownership and accounting |
 | Clients that leave | `src/watch.rs` for the event that looks at the client and gives memory back |
-| Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior |
+| Encoders | `src/codec/mod.rs` for the streaming contract, `src/codec/gzip.rs`, `src/codec/zstd.rs` and `src/codec/brotli.rs` for codec-specific behavior, `src/codec/brotli_dictionary.rs` and `src/codec/shared_brotli.rs` for Brotli with a shared dictionary (levels 5 to 10) |
 | Configuration report | `src/report.rs` for the records of `AUTOCOMPRESS_REPORT=1 nginx -t`, `src/report/json.rs` for JSON strings |
 | Decoders | `src/decode/mod.rs` for the streaming contract and the limits, `src/decode/brotli.rs` and `src/decode/zstd.rs` for each format. `src/decompress.rs` has the filters of `autocompress_decompress`, and `src/no_decompress.rs` is for a build without a decoder. |
 | Static serving | `src/static_files.rs` for ranking and sidecars, `src/static_files/zstd_frame.rs` for the bounded zstd frame-header check |

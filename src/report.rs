@@ -30,7 +30,9 @@ use crate::legacy::values::{Origin, Set};
 use crate::legacy::{self, Settings, ngx_http_autocompress_legacy_module};
 use crate::ngx_http_autocompress_filter_module as AUTOCOMPRESS_MODULE;
 use crate::static_files::ngx_http_autocompress_static_module as STATIC_MODULE;
-use crate::{Codings, Directives, LocConf, Mode, SrvConf, UNSET_LIST, built_in, current_conf};
+use crate::{
+    Codings, Directives, LocConf, Mode, SrvConf, UNSET_LIST, built_in, current_conf, has_dcb,
+};
 
 unsafe extern "C" {
     /// In src/request.c.
@@ -120,7 +122,7 @@ const FILTERS: [(&str, &str, &str); 3] = [
 ];
 
 /// All codings that this module can give a response while it is sent.
-const NAMES: [&str; 5] = ["dcz", "zstd", "br", "gzip", "deflate"];
+const NAMES: [&str; 6] = ["dcz", "dcb", "zstd", "br", "gzip", "deflate"];
 
 /// A location in nginx's list of them.
 trait Listed {
@@ -507,7 +509,11 @@ fn codings(conf: &LocConf, old: &Settings, recognized: [bool; 2]) -> Codings {
             codings
         }
     };
-    codings.dcz = conf.mode != Mode::Off && conf.dictionaries.has_dcz();
+    // Not what the directives allow, but what the dictionaries here give a request.
+    let on = conf.mode != Mode::Off;
+    codings.dcz = on && conf.dictionaries.has_dcz();
+    codings.dcb = on && conf.dictionaries.can_dcb();
+    codings.dcb_first = conf.dictionaries.dcb_first();
     codings
 }
 
@@ -521,20 +527,24 @@ fn excluded(
     let own = &conf.own;
     let automatic = own.autocompress == 1;
     let allowed = own.codings.unwrap_or(Codings::ALL);
-    let reason = |coding: Coding, dcz: bool| {
+    // With a dictionary, zstd stands for dcz and Brotli for dcb.
+    let reason = |coding: Coding, dictionary: bool| {
+        let dcb = dictionary && coding == Coding::Br;
         let (elsewhere, recognized, out, name) = match coding {
             Coding::Zstd => (old.zstd.elsewhere, zstd, own.zstd_out, "zstd-off"),
             Coding::Br => (old.brotli.elsewhere, brotli, own.brotli_out, "brotli-off"),
             Coding::Gzip | Coding::Deflate => (false, false, false, ""),
         };
-        let listed = if dcz {
+        let listed = if dcb {
+            allowed.dcb
+        } else if dictionary {
             allowed.dcz
         } else {
             allowed.as_slice().contains(&coding)
         };
         if automatic && own.gzip_out {
             "gzip-off"
-        } else if !built_in(coding) {
+        } else if !built_in(coding) || (dcb && !has_dcb()) {
             "not-built"
         } else if elsewhere && !(automatic && recognized) {
             "other-module"
@@ -542,16 +552,18 @@ fn excluded(
             name
         } else if automatic && !listed {
             "not-listed"
-        } else if dcz && (automatic || old.zstd.on.value) {
+        } else if dictionary && (automatic || (old.zstd.on.value && (!dcb || old.brotli.on.value)))
+        {
             "no-dictionary"
         } else {
             "not-enabled"
         }
     };
-    let reason = |there: bool, coding, dcz| (!there).then(|| reason(coding, dcz));
+    let reason = |there: bool, coding, dictionary| (!there).then(|| reason(coding, dictionary));
     let plain = |coding| reason(codings.as_slice().contains(&coding), coding, false);
     [
         reason(codings.dcz, Coding::Zstd, true),
+        reason(codings.dcb, Coding::Br, true),
         plain(Coding::Zstd),
         plain(Coding::Br),
         plain(Coding::Gzip),
@@ -595,7 +607,7 @@ fn depends_on_request(entry: &Entry, conf: &LocConf, settled: &Settled) -> Vec<&
         ("load", automatic),
         ("upstream-hint", automatic && conf.reads_hint()),
         ("cpu-budget", automatic && entry.cpu_budget),
-        ("dictionary", entry.codings.dcz),
+        ("dictionary", entry.codings.dcz || entry.codings.dcb),
         // Whether nginx takes this block at all.
         ("block", matches!(entry.block, "if" | "limit_except")),
     ]
@@ -701,12 +713,17 @@ unsafe fn line(out: &mut String, entry: &Entry) {
         }
     }
 
+    let mut dictionary = [
+        entry.codings.dcz.then_some("dcz"),
+        entry.codings.dcb.then_some("dcb"),
+    ];
+    if entry.codings.dcb_first {
+        dictionary.reverse();
+    }
     let codings = entry.codings.as_slice().iter().map(|coding| coding.name());
-    let codings: Vec<String> = entry
-        .codings
-        .dcz
-        .then_some("dcz")
+    let codings: Vec<String> = dictionary
         .into_iter()
+        .flatten()
         .chain(codings)
         .map(|name| format!("\"{name}\""))
         .collect();

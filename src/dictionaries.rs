@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::codec::dictionary::Dictionary;
 
 const MAX_SIZE: u64 = 10 << 20;
-/// For all prepared dictionaries for dcz together. The dictionaries themselves are not in it.
+/// For all prepared dictionaries for dcz together, and as much for dcb, so that neither takes the
+/// room of the other. The dictionaries themselves are not in it.
 const MAX_PREPARED: usize = 64 << 20;
 
 /// What the dictionaries of one configuration have in common.
@@ -35,9 +36,11 @@ pub struct Loader {
     compared: Option<PathBuf>,
     hashed: usize,
     prepared: usize,
+    #[cfg(feature = "brotli")]
+    prepared_brotli: usize,
 }
 
-/// The dictionaries for dcz of one location.
+/// The dictionaries for dcz and dcb of one location.
 #[derive(Default)]
 pub struct Dictionaries {
     /// In the order of their hashes.
@@ -172,6 +175,22 @@ impl Dictionaries {
             let room = MAX_PREPARED.saturating_sub(loader.prepared);
             match dictionary.prepare(level, room) {
                 Ok(Some(size)) => loader.prepared += size,
+                Ok(None) => left_out.push(&**path),
+                Err(error) => return Err(format!("\"{}\": {}", path.display(), error.0)),
+            }
+        }
+        Ok(left_out)
+    }
+
+    /// Prepares them for dcb, at every level. Gives those for which there is no memory left:
+    /// no response can be dcb with them.
+    #[cfg(feature = "brotli")]
+    pub fn prepare_brotli(&self, loader: &mut Loader) -> Result<Vec<&Path>, String> {
+        let mut left_out = Vec::new();
+        for (path, dictionary) in &self.list {
+            let room = MAX_PREPARED.saturating_sub(loader.prepared_brotli);
+            match dictionary.prepare_brotli(room) {
+                Ok(Some(size)) => loader.prepared_brotli += size,
                 Ok(None) => left_out.push(&**path),
                 Err(error) => return Err(format!("\"{}\": {}", path.display(), error.0)),
             }

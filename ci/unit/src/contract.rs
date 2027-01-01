@@ -71,6 +71,8 @@ fn go_through(
         let steps = run(codec, input, room(n), op, &mut packed);
         plain.extend_from_slice(input);
         let written = packed.len() - before;
+        // Also when a step only reads: done says that nothing is waiting.
+        assert!(packed.len() >= prologue, "done without all of the prologue");
         if op != Op::Run {
             let ended = op == Op::End;
             assert!(
@@ -262,6 +264,21 @@ fn a_flush_that_is_done_too_early_is_noticed() {
         || gzip_but(|op, step, _| step.done || (op == Op::Flush && step.read == 0)),
         gunzip_so_far,
     );
+}
+
+/// Ends every operation after one byte, and has a prologue of two.
+#[test]
+#[should_panic(expected = "done without all of the prologue")]
+fn a_prologue_that_is_still_waiting_is_noticed() {
+    let step = |input: &[u8], out: &mut [u8], _| {
+        out[0] = 0;
+        Ok(Step {
+            read: input.len(),
+            written: 1,
+            done: true,
+        })
+    };
+    check_behind(2, || step, |_| (Vec::new(), true));
 }
 
 #[test]

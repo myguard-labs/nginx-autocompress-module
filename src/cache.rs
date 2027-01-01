@@ -6,7 +6,9 @@
 //! those that were only needed for a peak, one at a time.
 //!
 //! And that budget: the memory of all compressors of the worker, idle or in use. A response
-//! asks for its part with `reserve()` before it promises the client a coding.
+//! asks for its part with `reserve()` before it promises the client a coding. What a compressor
+//! only takes for a part of one step counts once for the whole worker: as much as the response
+//! that can take the most, because no two steps run at the same time.
 //!
 //! A worker runs all filters on one thread, so a thread-local list is one list
 //! per worker without a lock.
@@ -14,7 +16,7 @@
 use core::cell::{Cell, RefCell};
 use core::mem::ManuallyDrop;
 
-use crate::codec::{CodecError, Encoder, Kind};
+use crate::codec::{CodecError, Encoder, Kind, Need};
 
 /// The most idle compressors a worker keeps. Those of zlib-ng take 5.3 MiB then. Those of zstd
 /// can be far larger, so for them the bytes count.
@@ -65,66 +67,124 @@ thread_local! {
             memory: 0,
         }))
     };
-    /// The sum of every `Share`.
-    static IN_USE: Cell<usize> = const { Cell::new(0) };
+    /// The sum of `Need::own` of every `Share`.
+    static OWN: Cell<usize> = const { Cell::new(0) };
+    /// `Need::passing` of every `Share` that has one, the largest last. Few have: only Brotli at
+    /// levels 10 and 11, and such a response also has about 1 MB or more for itself.
+    static PASSING: ManuallyDrop<RefCell<Vec<usize>>> = const {
+        ManuallyDrop::new(RefCell::new(Vec::new()))
+    };
 }
 
-/// What a response counts for, in bytes. Until it has a compressor that is an estimate.
+/// What a response counts for. Until it has a compressor that is an estimate.
 #[derive(Default)]
-pub struct Share(usize);
+pub struct Share(Need);
 
 impl Share {
+    /// What it has for itself, in bytes.
     pub fn get(&self) -> usize {
-        self.0
+        self.0.own
     }
 
+    /// Changes only that.
     pub fn set(&mut self, bytes: usize) {
-        IN_USE.set(IN_USE.get() - self.0 + bytes);
-        self.0 = bytes;
+        OWN.set(OWN.get() - self.0.own + bytes);
+        self.0.own = bytes;
     }
 
-    /// Counts for this many bytes, unless it already counts for more. False and no change if
-    /// that does not stay within the budget. Idle compressors make room for it, as in
-    /// `reserve()`.
-    pub fn grow(&mut self, bytes: usize, budget: usize) -> bool {
-        if bytes <= self.0 {
-            return true;
-        }
-        let others = in_use() - self.0;
-        if !make_room(others.saturating_add(bytes), budget) {
+    /// Counts this for the response from now on, if the worker then stays within the budget or
+    /// needs no more than before. Idle compressors are freed for it, those idle longest before
+    /// the others. If it is false, nothing has changed.
+    pub fn change(&mut self, need: Need, budget: usize) -> bool {
+        let used = in_use_with(need, self);
+        if used > budget && used > in_use() {
             return false;
         }
-        self.set(bytes);
+        if !self.set_passing(need.passing) {
+            return false;
+        }
+        self.set(need.own);
+        IDLE.with(|idle| {
+            let mut idle = idle.borrow_mut();
+            while idle.memory > budget.saturating_sub(used) {
+                idle.free_oldest();
+            }
+        });
         true
+    }
+
+    /// As `change()`, for a response that has its memory and can get another level: it never has
+    /// more for itself than before.
+    pub fn change_level(&mut self, need: Need, budget: usize) -> bool {
+        need.own <= self.0.own && self.change(need, budget)
+    }
+
+    /// `Kind::settle_if()` for the compressor of this response, when its body turns out to have
+    /// this length: with the other level only if `change_level()` allows it. After that it counts
+    /// for what it has then, which is less than before if that level did not fit.
+    pub fn settle(
+        &mut self,
+        kind: &mut Kind,
+        known: &mut Option<u64>,
+        level: Option<i8>,
+        length: usize,
+        certain: bool,
+        budget: usize,
+    ) {
+        kind.settle_if(known, level, length, certain, |other, known| {
+            self.change_level(other.need(known), budget)
+        });
+        // Never refused: a shorter body or a smaller window needs no more of either part.
+        self.change(kind.need(*known), budget);
+    }
+
+    /// False, and nothing has changed, if there is no memory to note it.
+    fn set_passing(&mut self, bytes: usize) -> bool {
+        if self.0.passing == bytes {
+            return true;
+        }
+        PASSING.with(|list| {
+            let mut list = list.borrow_mut();
+            // One that has a place in the list keeps it.
+            if self.0.passing == 0 && list.try_reserve(1).is_err() {
+                return false;
+            }
+            if let Ok(at) = list.binary_search(&self.0.passing) {
+                list.remove(at);
+            }
+            if bytes != 0 {
+                let at = list.partition_point(|other| *other < bytes);
+                list.insert(at, bytes);
+            }
+            self.0.passing = bytes;
+            true
+        })
+    }
+
+    /// Counts for this many bytes itself, unless it already counts for more. False and no
+    /// change if that does not stay within the budget. Idle compressors make room for it, as in
+    /// `reserve()`.
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    pub fn grow(&mut self, bytes: usize, budget: usize) -> bool {
+        let need = Need {
+            own: bytes,
+            ..self.0
+        };
+        bytes <= self.0.own || self.change(need, budget)
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
         self.set(0);
+        self.set_passing(0);
     }
 }
 
-/// Whether the responses under way can count for this much in all. Idle compressors that are
-/// in the way are freed, those idle longest before the others.
-fn make_room(used: usize, budget: usize) -> bool {
-    if used > budget {
-        return false;
-    }
-    IDLE.with(|idle| {
-        let mut idle = idle.borrow_mut();
-        while used + idle.memory > budget {
-            idle.free_oldest();
-        }
-    });
-    true
-}
-
-/// Counts this many bytes for a response, if that stays within the budget, without the idle
-/// compressors if need be.
-pub fn reserve(bytes: usize, budget: usize) -> Option<Share> {
+/// Counts this for a new response, if `Share::change()` allows it.
+pub fn reserve(need: impl Into<Need>, budget: usize) -> Option<Share> {
     let mut share = Share::default();
-    share.grow(bytes, budget).then_some(share)
+    share.change(need.into(), budget).then_some(share)
 }
 
 /// A compressor at the start of a body, and whether it was used before. An idle
@@ -212,7 +272,24 @@ pub fn memory() -> usize {
 
 /// What the responses under way count for, in bytes.
 pub fn in_use() -> usize {
-    IN_USE.get()
+    in_use_with(Need::default(), &Share::default())
+}
+
+/// The same if one of them, or a new one with the default, counted for this instead.
+pub fn in_use_with(need: Need, share: &Share) -> usize {
+    let others = PASSING.with(|list| {
+        let list = list.borrow();
+        let mut largest = list.iter().rev();
+        let last = largest.next().copied().unwrap_or(0);
+        if share.0.passing != 0 && share.0.passing == last {
+            largest.next().copied().unwrap_or(0)
+        } else {
+            last
+        }
+    });
+    (OWN.get() - share.0.own)
+        .saturating_add(need.own)
+        .saturating_add(others.max(need.passing))
 }
 
 /// Frees the idle compressors, when the worker ends.
@@ -221,5 +298,12 @@ pub fn clear() {
         let mut idle = idle.borrow_mut();
         idle.list.fill_with(|| None);
         idle.memory = 0;
+    });
+    // Unless a response still has a place in it.
+    PASSING.with(|list| {
+        let mut list = list.borrow_mut();
+        if list.is_empty() {
+            *list = Vec::new();
+        }
     });
 }

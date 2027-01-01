@@ -16,6 +16,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from codings import Brotli, function
 from harness import (
     Nginx,
     Response,
@@ -42,6 +43,8 @@ OTHER = text(3, 6000)
 # Mostly what is in the dictionary, as the next version of a file is.
 PAGE = DICTIONARY[:20_000] + text(4, 100) + DICTIONARY[30_000:50_000]
 MAGIC = bytes.fromhex("5e2a4d1820000000")
+# What goes before a dcb body (RFC 9842, section 4).
+DCB_MAGIC = b"\xffDCB"
 VARY = "Available-Dictionary, Sec-Fetch-Site"
 
 
@@ -75,6 +78,29 @@ def unzstd(packed, dictionary=b""):
     return out.raw[:length]
 
 
+def unbrotli(packed, dictionary=b""):
+    """Unpacks a whole Brotli stream with the libbrotlidec of the system, which is not the copy
+    in the module."""
+    stream = Brotli()
+    if dictionary:
+        # 0 is a raw dictionary. The library keeps the pointer, so the bytes have to stay.
+        attach = function(
+            "brotlidec",
+            "BrotliDecoderAttachDictionary",
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+        )
+        if not attach(stream.state, 0, len(dictionary), dictionary):
+            raise RuntimeError("libbrotlidec does not take the dictionary")
+    plain = stream.decompress(packed, 1 << 20)
+    if not stream.eof or stream.unused_data:
+        raise ValueError("not exactly one complete stream")
+    return plain
+
+
 def announces_length(frame):
     """Whether the header of a zstd frame has the length of the body."""
     return frame[4] >> 5 != 0
@@ -92,6 +118,32 @@ def headers_of(accept, available=(), site=None):
     return pairs + ([("Sec-Fetch-Site", site)] if site else [])
 
 
+LISTS = (
+    ("all", "all"),
+    ("no-dcb", "all -dcb"),
+    ("no-br", "all -br"),
+    ("no-dcz", "all -dcz"),
+    ("no-zstd", "all -zstd"),
+    ("older", "br zstd"),
+    ("dcb", "dcb"),
+    ("dcb-first", "dcb dcz"),
+    ("dcz-first", "dcz dcb"),
+    ("zstd-no-dcz", "zstd dcb -dcz"),
+)
+OFFERED = {
+    "all": ("dcz", "dcb", "dcz"),
+    "no-dcb": ("dcz", None, "dcz"),
+    "no-br": ("dcz", None, "dcz"),
+    "no-dcz": (None, None, None),
+    "no-zstd": ("dcz", "dcb", "dcz"),
+    "older": ("dcz", None, "dcz"),
+    "dcb": (None, "dcb", "dcb"),
+    "dcb-first": ("dcz", "dcb", "dcb"),
+    "dcz-first": ("dcz", "dcb", "dcz"),
+    "zstd-no-dcz": (None, "dcb", "dcb"),
+}
+
+
 class Case(unittest.TestCase):
     def dcz(self, response, dictionary=DICTIONARY, name=None):
         self.assertEqual(response.status, 200)
@@ -106,6 +158,26 @@ class Case(unittest.TestCase):
         except ValueError:
             return
         self.assertNotEqual(decoded, PAGE)
+
+    def dcb(self, response, dictionary=DICTIONARY):
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get("content-encoding"), "dcb")
+        body = response.body
+        self.assertEqual(body[:36], DCB_MAGIC + hashlib.sha256(dictionary).digest())
+        self.assertTrue(unbrotli(body[36:], dictionary) == PAGE)
+        wrong = DICTIONARY if dictionary == OTHER else OTHER
+        try:
+            decoded = unbrotli(body[36:], wrong)
+        except ValueError:
+            return
+        self.assertFalse(decoded == PAGE, "made without the dictionary")
+
+    def coded(self, response, coding):
+        """The page in this coding, a dictionary coding too. None is no coding."""
+        if coding in ("dcz", "dcb"):
+            getattr(self, coding)(response)
+        else:
+            self.ordinary(response, coding)
 
     def only_with(self, dictionary, body, page):
         """The body is the page for a client that has the dictionary, and for no other. A frame
@@ -265,6 +337,222 @@ class Dcz(Case):
                     )
 
 
+class Dcb(Case):
+    """dcb is what dcz is, with Brotli. Without "autocompress on" it needs "zstd on" too, which
+    the dictionaries are for, and "brotli on"."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = web_root(
+            {"a.dict": DICTIONARY, "b.dict": OTHER, "page.html": PAGE}, cls.addClassCleanup
+        )
+        files = f"zstd_dcz_dict_file {root}/b.dict; zstd_dcz_dict_file {root}/a.dict;"
+        secure = "zstd_dcz_assume_secure_transport on;"
+        old = "zstd on; brotli on;"
+
+        def place(name, directives, more=secure):
+            return f"location /{name}/ {{ alias {root}/; {directives} {files} {more} }}"
+
+        cls.nginx = Nginx(
+            "\n".join(
+                [
+                    'add_header X-Hit "[$zstd_dcz_dict_hit]";',
+                    place("auto", "autocompress on;"),
+                    place("old", f"{old} gzip on;"),
+                    place("brotli-only", "brotli on;"),
+                    place("zstd-only", "zstd on;"),
+                    place("tls", "autocompress on;", ""),
+                    f"location /none/ {{ alias {root}/; autocompress on; }}",
+                    place("bypass", f"{old} zstd_bypass $arg_plain;"),
+                    place("long", f"{old} zstd_max_length 100;"),
+                    place("auto-bypass", "autocompress on; zstd_bypass $arg_plain;"),
+                    place("auto-long", "autocompress on; zstd_max_length 100;"),
+                    # An "off" below "autocompress on" counts, one in its own block does not.
+                    *(
+                        place(
+                            f"auto-{module}-off",
+                            f"autocompress on; location = /auto-{module}-off/page.html "
+                            f"{{ alias {root}/page.html; {module} off; }}",
+                        )
+                        for module in ("zstd", "brotli")
+                    ),
+                    *(
+                        place(name, f"autocompress on; autocompress_codings {codings};")
+                        for name, codings in LISTS
+                    ),
+                ]
+            ),
+            root,
+            cls.addClassCleanup,
+        )
+
+    def fetch(self, path, accept="gzip, br, zstd, dcb", available=(HAS,), site=None, query=""):
+        headers = headers_of(accept, available, site)
+        return fetch(self.nginx.port, f"/{path}/page.html{query}", headers)
+
+    def test_the_right_hash(self):
+        for path in ("auto", "old"):
+            for site in (None, "same-origin", "none"):
+                with self.subTest(path, site=site):
+                    response = self.fetch(path, site=site)
+                    self.dcb(response)
+                    # The variable is about dcz alone.
+                    self.assertEqual(response.headers["x-hit"], "[]")
+                    self.assertEqual(self.fetch(path, "dcz").headers["x-hit"], "[1]")
+                    without = self.fetch(path, "br")
+                    self.ordinary(without, "br")
+                    self.assertLess(2 * len(response.body), len(without.body))
+
+    def test_any_other_header_gives_the_ordinary_answer(self):
+        right = named(DICTIONARY)
+        for path in ("auto", "old"):
+            for available in (
+                (),
+                ("",),
+                (named(b"another"),),
+                (right[:-1],),
+                (f"{right}, {right}",),
+                (right, right),
+                (right, named(OTHER)),
+                (hashlib.sha256(DICTIONARY).hexdigest(),),
+            ):
+                with self.subTest(path, available=available):
+                    response = self.fetch(path, "br, dcb", available)
+                    self.ordinary(response, "br")
+                    self.assertEqual(response.headers["x-hit"], "[]")
+
+    def test_who_may_not_have_it(self):
+        for path, site in (("auto", "cross-site"), ("old", "same-site"), ("tls", None)):
+            with self.subTest(path, site=site):
+                self.ordinary(self.fetch(path, "br, dcb", site=site), "br")
+
+    def test_without_autocompress_both_have_to_be_on(self):
+        for path, coding in (("brotli-only", "br"), ("zstd-only", "zstd")):
+            with self.subTest(path):
+                self.ordinary(self.fetch(path, f"{coding}, dcb"), coding)
+                response = self.fetch(path, "dcb")
+                self.ordinary(response, None)
+                self.assertEqual(response.headers["x-hit"], "[]")
+        self.dcb(self.fetch("old", "dcb"))
+        # dcz does not ask for "brotli on".
+        self.dcz(self.fetch("zstd-only", "dcz"))
+        self.ordinary(self.fetch("brotli-only", "dcz"), None)
+
+    def test_the_weights_go_first(self):
+        for path in ("auto", "old"):
+            for accept, coding in (
+                ("br, dcb;q=0.9", "br"),
+                ("br", "br"),
+                ("br, dcb;q=0", "br"),
+                ("gzip, dcb;q=0.5", "gzip"),
+                ("br, dcb", "dcb"),
+                ("br;q=0.5, dcb;q=0.6", "dcb"),
+                ("dcb", "dcb"),
+                ("dcz, dcb", "dcz"),
+                ("dcb, dcz", "dcz"),
+                ("dcz;q=0.5, dcb;q=0.6", "dcb"),
+                ("dcz;q=0.6, dcb;q=0.5", "dcz"),
+            ):
+                with self.subTest(path, accept=accept):
+                    self.coded(self.fetch(path, accept), coding)
+            # "*" is not for a dictionary coding.
+            for accept in ("*", "br;q=0.5, *"):
+                with self.subTest(path, accept=accept):
+                    response = self.fetch(path, accept)
+                    self.assertNotIn(response.headers.get("content-encoding"), ("dcz", "dcb"))
+                    self.assertEqual(response.headers["x-hit"], "[]")
+
+    def test_the_lists(self):
+        for name, _ in LISTS:
+            dcz, dcb, both = OFFERED[name]
+            for accept, coding in (("dcz", dcz), ("dcb", dcb), ("dcz, dcb", both)):
+                with self.subTest(name, accept=accept):
+                    response = self.fetch(name, accept)
+                    self.coded(response, coding)
+            with self.subTest(name):
+                expected = ["Accept-Encoding", VARY] if dcz or dcb else ["Accept-Encoding"]
+                self.assertEqual(vary_of(self.fetch(name, "br, dcz, dcb")), expected)
+
+    def test_what_is_for_zstd_alone(self):
+        """zstd_bypass, zstd_max_length and "zstd off" are about zstd and dcz, "brotli off" is
+        about br and dcb."""
+        both = "br, zstd, dcz, dcb"
+        self.dcz(self.fetch("bypass", both))
+        self.dcb(self.fetch("bypass", both, query="?plain=1"))
+        self.dcb(self.fetch("long", both))
+        self.ordinary(self.fetch("long", "zstd, dcz"), None)
+        self.dcb(self.fetch("auto-long", both))
+        self.ordinary(self.fetch("auto-long", "zstd, dcz"), None)
+        self.dcb(self.fetch("auto-zstd-off", both))
+        self.ordinary(self.fetch("auto-zstd-off", "zstd, dcz"), None)
+        self.dcz(self.fetch("auto-brotli-off", both))
+        self.ordinary(self.fetch("auto-brotli-off", "br, dcb"), None)
+        # With "autocompress on" zstd_bypass is for every coding.
+        self.dcz(self.fetch("auto-bypass", both))
+        self.ordinary(self.fetch("auto-bypass", both, query="?plain=1"), None)
+
+    def test_level_11_is_level_10(self):
+        """Only with enough autocompress_memory. For a moment level 10 takes 1700 bytes for each
+        byte of the page. For this page that is more than the default, so both become 9."""
+
+        def bodies(memory, used):
+            root = web_root({"a.dict": DICTIONARY, "page.html": PAGE}, self.addCleanup)
+            log = root / "access.log"
+            files = f"zstd_dcz_dict_file {root}/a.dict; zstd_dcz_assume_secure_transport on;"
+            nginx = Nginx(
+                f"access_log {log} level;\n"
+                + "\n".join(
+                    f"location /{level}/ {{ alias {root}/; zstd on; brotli on; "
+                    f"brotli_comp_level {level}; {files} }}"
+                    for level in (5, 10, 11)
+                ),
+                root,
+                self.addCleanup,
+                outer=f"log_format level '$autocompress_coding $autocompress_level'; {memory}",
+            )
+            found = []
+            for level in (5, 10, 11):
+                response = fetch(nginx.port, f"/{level}/page.html", headers_of("dcb", [HAS]))
+                self.dcb(response)
+                found.append(response.body)
+                # One line at a time, so that they are in this order.
+                wait_for(lambda: log.read_text().count("\n") == len(found), "the log line")
+            self.assertEqual(log.read_text().splitlines(), [f"dcb {level}" for level in used])
+            return found
+
+        at_5, at_10, at_11 = bodies("autocompress_memory 128m;", (5, 10, 10))
+        self.assertEqual(at_11, at_10)
+        self.assertNotEqual(at_5, at_10)
+        bodies("", (5, 9, 9))
+
+    def test_every_answer_names_the_headers_for_caches(self):
+        for path in ("auto", "old", "tls"):
+            for accept in ("", "gzip", "br", "br, dcb"):
+                with self.subTest(path, accept=accept):
+                    self.assertEqual(vary_of(self.fetch(path, accept)), ["Accept-Encoding", VARY])
+        for path in ("none", "brotli-only"):
+            with self.subTest(path):
+                self.assertEqual(vary_of(self.fetch(path, "br, dcb")), ["Accept-Encoding"])
+
+    def test_a_304_is_like_the_page(self):
+        for path in ("auto", "old"):
+            for accept, available, coding in (
+                ("dcb", (HAS,), "dcb"),
+                ("dcb", (named(OTHER), HAS), None),
+                ("dcb", (named(b"another"),), None),
+                ("br, dcb", (HAS,), "dcb"),
+                ("br, dcb", (named(b"another"),), "br"),
+            ):
+                with self.subTest(path, accept=accept, available=available):
+                    self.like_its_304(
+                        self.nginx.port,
+                        f"/{path}/page.html",
+                        headers_of(accept, available),
+                        coding,
+                        coding is not None,
+                    )
+
+
 class CodingVhosts(Nginx):
     def _config(self, *args):
         self.second_port = free_port()
@@ -285,6 +573,9 @@ class CodingSwitches(Case):
             location /no-zstd/ {{ alias {root}/; autocompress_codings all -zstd; }}
             location /legacy-off/ {{
                 alias {root}/; zstd off; autocompress_codings all;
+            }}
+            location /legacy-off-no-dcb/ {{
+                alias {root}/; zstd off; autocompress_codings all -dcb;
             }}
             location /legacy-mode/ {{
                 alias {root}/; zstd on; autocompress off; autocompress_codings gzip;
@@ -316,7 +607,7 @@ class CodingSwitches(Case):
             ("/reset/page.html", "dcz"),
             ("/old-list/page.html", "dcz"),
             ("/no-both/page.html", None),
-            ("/legacy-off/page.html", None),
+            ("/legacy-off-no-dcb/page.html", None),
             ("/legacy-mode/page.html", "dcz"),
         ):
             with self.subTest(path):
@@ -329,7 +620,12 @@ class CodingSwitches(Case):
                     self.assertNotIn(VARY, vary_of(response))
         self.ordinary(self.request("/page.html", "zstd, dcz"), "zstd")
         self.ordinary(self.request("/no-both/page.html", "zstd, dcz"), None)
-        self.ordinary(self.request("/legacy-off/page.html", "zstd, dcz"), None)
+        self.ordinary(self.request("/legacy-off-no-dcb/page.html", "zstd, dcz, dcb"), None)
+        # "zstd off" takes out zstd and dcz and leaves dcb, so the answer still varies.
+        response = self.request("/legacy-off/page.html", "zstd, dcz")
+        self.ordinary(response, None)
+        self.assertIn(VARY, vary_of(response))
+        self.dcb(self.request("/legacy-off/page.html", "zstd, dcz, dcb"))
 
     def test_dcz_without_plain_zstd(self):
         path = "/dictionary/page.html"
@@ -670,6 +966,13 @@ class Requests(Case):
     def test_an_included_page_is_in_the_one_body(self):
         self.dcz(self.fetch("/ssi.html"))
 
+    def test_dcb_head_unknown_length_and_include(self):
+        response = self.fetch("/auto/page.html", "dcb", method="HEAD")
+        self.assertEqual(response.headers["content-encoding"], "dcb")
+        self.assertEqual(response.wire, b"")
+        self.dcb(self.fetch("/page", "dcb"))
+        self.dcb(self.fetch("/ssi.html", "dcb"))
+
     def test_bypass_and_length(self):
         self.dcz(self.fetch("/bypass/page.html"))
         self.ordinary(self.fetch("/bypass/page.html?plain=1"), None)
@@ -699,6 +1002,62 @@ class Budget(Case):
         self.assertIn(coding, ("gzip", "zstd"))
         unpack = gunzip if coding == "gzip" else unzstd
         self.assertTrue(unpack(response.body) == PAGE)
+
+    def test_no_room_for_a_dictionary_with_brotli(self):
+        """As above, for Brotli at level 10."""
+        root = web_root({"a.dict": DICTIONARY, "page.html": PAGE}, self.addCleanup)
+        files = f"zstd_dcz_dict_file {root}/a.dict; zstd_dcz_assume_secure_transport on;"
+        headers = headers_of("gzip, br, dcb", [named(DICTIONARY)])
+
+        def get(memory):
+            nginx = Nginx(
+                f"""
+                brotli_comp_level 10;
+                location /old/ {{ alias {root}/; zstd on; brotli on; gzip on; {files} }}
+                """,
+                root,
+                self.addCleanup,
+                outer=f"autocompress_memory {memory};",
+            )
+            return fetch(nginx.port, "/old/page.html", headers)
+
+        self.dcb(get("64m"))
+        response = get("1m")
+        self.assertEqual(response.status, 200)
+        coding = response.headers.get("content-encoding")
+        self.assertIn(coding, ("br", "gzip"))
+        self.coded(response, coding)
+
+    def test_a_part_of_a_page_takes_no_memory(self):
+        """nginx hands on the body of a part as that of the page, so a coding for the part would
+        only take memory until the page ends. There is too little here, which the log would say."""
+        page = b'before<!--# include virtual="/old/page.html" -->after'
+        root = web_root(
+            {"a.dict": DICTIONARY, "page.html": PAGE, "ssi.html": page}, self.addCleanup
+        )
+        files = f"zstd_dcz_dict_file {root}/a.dict; zstd_dcz_assume_secure_transport on;"
+        for coding in ("dcz", "dcb"):
+            with self.subTest(coding=coding):
+                nginx = Nginx(
+                    f"""
+                    zstd_comp_level 19;
+                    brotli_comp_level 10;
+                    location /old/ {{ alias {root}/; zstd on; brotli on; {files} }}
+                    location = /ssi.html {{ ssi on; }}
+                    """,
+                    root,
+                    self.addCleanup,
+                    outer="autocompress_memory 1m;",
+                )
+                headers = headers_of(coding, [named(DICTIONARY)])
+                response = fetch(nginx.port, "/ssi.html", headers)
+                self.assertEqual(response.status, 200)
+                self.assertIsNone(response.headers.get("content-encoding"))
+                self.assertEqual(response.body, b"before" + PAGE + b"after")
+                self.assertNotIn('"autocompress_memory" is used up', nginx.log_text())
+                # The same page alone asks for that memory.
+                self.ordinary(fetch(nginx.port, "/old/page.html", headers), None)
+                self.assertIn('"autocompress_memory" is used up', nginx.log_text())
 
     def test_a_cpu_budget(self):
         """It lowers the level of a dcz body too, and in the end there is a plain one."""

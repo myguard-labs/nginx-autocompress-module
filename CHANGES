@@ -40,6 +40,16 @@ Changes with nginx-autocompress-module
        "$zstd_dcz_dicts_hashed" is 0 without a dictionary. The README has
        the rules for safety.
 
+    *) Feature: the dictionaries of "zstd_dcz_dict_file" also answer with
+       the coding dcb of RFC 9842, which is Brotli. "autocompress on" offers
+       it next to dcz; without it "brotli on" and "zstd on" are both needed.
+       A list in "autocompress_codings" has to name dcb, and "all -br" and
+       "all -dcz" leave it out. The README has the rest.
+
+    *) Feature: docs/README.md has recipes to roll out new dictionary versions
+       for recurring JSON and for versioned JavaScript and CSS, behind an HTTPS
+       cache, and to retire and roll them back.
+
     *) Feature: next to "autocompress on" the old directives can stay. The types,
        the shortest lengths, "zstd_max_length" and "zstd_bypass" count, and an
        "off" in a block below. What only tunes is ignored, and a notice at the
@@ -80,6 +90,27 @@ Changes with nginx-autocompress-module
        coding among those the client weights equally. A response goes out
        plain with "memory" in $autocompress_reason if its compressor cannot
        fit. Idle compressors take a quarter of the budget at most.
+
+    *) Bugfix: the memory that is counted for a Brotli compressor at level 10
+       in a window above 512 KiB, which "brotli_window" allows, was up to 17%
+       too low.
+
+    *) Bugfix: when a client left while nginx went on reading the response
+       for its cache, the compressor stayed allocated, and counted for
+       "autocompress_memory", until the upstream had sent the whole response.
+       It is now freed as soon as the response fails.
+
+    *) Change: the memory of a Brotli compressor at levels 10 and 11 is now
+       counted in full, which is far more for a longer body. The temporary
+       part counts once per worker. With the default 512 KiB window and
+       nothing else using the default 64 MiB budget, "brotli_comp_level 10"
+       applies to bodies up to 32,510 bytes and 11 up to 16,384 bytes;
+       a different configured window can change these limits. Longer ones and
+       those of unknown length get a lower level. A crafted
+       body can keep a worker busy at these levels, about 0.8 seconds for
+       32,511 bytes at 10 and far longer for larger bodies, which a higher
+       "autocompress_memory" lets reach them. Use them only for content that
+       you trust. The automatic mode never uses them.
 
     *) Change: a 304 response has the "Vary" that its 200 has, and the weak
        "ETag" if the client gets that 200 compressed. This is so for "gzip on"

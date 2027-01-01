@@ -90,6 +90,46 @@ fn a_short_body_takes_no_more_than_was_reserved() {
     assert!(raised > 0 && refused > 0, "{raised} {refused}");
 }
 
+/// The same for dcb, at every level that it runs at and every window of Brotli.
+#[test]
+fn a_short_dcb_body_takes_no_more_than_was_reserved() {
+    let (mut raised, mut refused) = (0, 0);
+    for window in 10..=24 {
+        for (level, next) in (5..=10).flat_map(|level| (5..=10).map(move |next| (level, next))) {
+            let first = Kind {
+                codec: Codec::BrotliDictionary,
+                wrapper: Wrapper::Dcb,
+                level,
+                window,
+            };
+            let most = first.most_memory(None);
+            for length in lengths() {
+                for certain in [false, true] {
+                    let (mut kind, mut known) = (first, None);
+                    kind.settle(&mut known, Some(next), length, certain, most);
+                    let takes = kind.most_memory(known);
+                    let case = format!("{first:?}, {next}, {length} bytes, {certain}: {kind:?}");
+                    assert!(takes <= most, "{case} takes {takes}, not {most}");
+                    if kind.level == i32::from(next) {
+                        raised += usize::from(kind.level > level);
+                    } else {
+                        assert_eq!(kind.level, level, "{case}");
+                        let mut other = Kind {
+                            level: next.into(),
+                            ..first
+                        };
+                        let mut known = None;
+                        other.fit(&mut known, length, certain);
+                        assert!(other.most_memory(known) > most, "{case}");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(raised > 0 && refused > 0, "{raised} {refused}");
+}
+
 /// Fails if no table of the module chooses such a level: then the check in `Kind::settle`
 /// guards against something that cannot happen.
 #[test]
