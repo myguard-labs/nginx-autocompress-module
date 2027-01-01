@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn autocompress_save_bypass_state(r: *mut ngx_http_request_t) -> *mut c_void;
     fn autocompress_cache_turbo_page(
         r: *mut ngx_http_request_t,
+        var: *const nginx_sys::ngx_http_variable_t,
         length: *mut off_t,
         content_type: *mut ngx_str_t,
     ) -> ngx_int_t;
@@ -242,8 +243,10 @@ unsafe extern "C" fn header_filter(r: *mut ngx_http_request_t) -> ngx_int_t {
                         return NEXT.map_or(NGX_ERROR, |next| next(r));
                     }
                     NGX_HTTP_NOT_MODIFIED => {
+                        let source = (*crate::request_main_conf(r)).cache_turbo_page;
                         match autocompress_cache_turbo_page(
                             r,
+                            source,
                             page.length.as_ptr(),
                             &raw mut page.content_type,
                         ) {

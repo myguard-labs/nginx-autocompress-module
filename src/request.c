@@ -37,14 +37,10 @@ ngx_uint_t autocompress_regex_location(const ngx_http_core_loc_conf_t *conf) {
 #endif
 }
 
-/* Optional per-cycle handshake. Read the producer into a stack value so an
- * early indexed variable read, a reload or an absent module needs no state. */
-static ngx_int_t cache_turbo_variable(ngx_http_request_t *r, const ngx_str_t name,
+/* Call the handler bound for this cycle. The result is deliberately fresh even
+ * if a directive read the variable before Cache Turbo ran its header filter. */
+static ngx_int_t cache_turbo_variable(ngx_http_request_t *r, const ngx_http_variable_t *var,
                                      ngx_http_variable_value_t *value) {
-    ngx_http_core_main_conf_t *cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
-    ngx_uint_t key = ngx_hash_key(name.data, name.len);
-    const ngx_http_variable_t *var =
-        ngx_hash_find(&cmcf->variables_hash, key, name.data, name.len);
     if (var == NULL) {
         return NGX_DECLINED;
     }
@@ -55,21 +51,19 @@ static ngx_int_t cache_turbo_variable(ngx_http_request_t *r, const ngx_str_t nam
     return value->len == 0 ? NGX_DECLINED : NGX_OK;
 }
 
-ngx_int_t autocompress_cache_turbo_policy(ngx_http_request_t *r) {
-    static const ngx_str_t name = ngx_string("cache_turbo_compression");
+ngx_int_t autocompress_cache_turbo_policy(ngx_http_request_t *r, const ngx_http_variable_t *var) {
     ngx_http_variable_value_t value = ngx_http_variable_null_value;
-    ngx_int_t rc = cache_turbo_variable(r, name, &value);
+    ngx_int_t rc = cache_turbo_variable(r, var, &value);
     if (rc != NGX_OK) {
         return rc;
     }
     return value.len == 1 && value.data[0] == '1' ? NGX_OK : NGX_ERROR;
 }
 
-ngx_int_t autocompress_cache_turbo_page(ngx_http_request_t *r, off_t *length,
-                                      ngx_str_t *content_type) {
-    static const ngx_str_t name = ngx_string("cache_turbo_compression_page");
+ngx_int_t autocompress_cache_turbo_page(ngx_http_request_t *r, const ngx_http_variable_t *var,
+                                      off_t *length, ngx_str_t *content_type) {
     ngx_http_variable_value_t value = ngx_http_variable_null_value;
-    ngx_int_t rc = cache_turbo_variable(r, name, &value);
+    ngx_int_t rc = cache_turbo_variable(r, var, &value);
     if (rc != NGX_OK) {
         return rc;
     }

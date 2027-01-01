@@ -9,6 +9,7 @@ import time
 import unittest
 import zlib
 from collections import Counter
+from itertools import permutations
 from pathlib import Path
 from unittest import mock
 
@@ -100,6 +101,68 @@ class CacheTurbo(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertNotIn("content-encoding", response.headers)
         self.assertEqual(response.body, body)
+
+    @unittest.skipUnless(os.environ.get("WAF_SO"), "requires the Rust WAF module")
+    def test_waf_alert_is_available_before_cache_and_compression(self):
+        rules = self.root / "pack-waf.conf"
+        rules.write_text(
+            'SecRule REQUEST_HEADERS:X-Pack-Check "@streq flag" "id:1,phase:1,pass,log"\n'
+        )
+        alert = {**GZIP, "X-Pack-Check": "flag"}
+        modules = (os.environ["WAF_SO"], MODULE_SO, os.environ["CACHE_TURBO_SO"])
+        for order in permutations(modules):
+            with self.subTest(order=order):
+                nginx = self.combined(
+                    order,
+                    """
+                    set $before_inspection $waf_request_alert;
+                    cache_turbo_bypass $pack_bypass;
+                    cache_turbo_no_store $pack_bypass;
+                    add_header X-Before-Inspection "[$before_inspection]";
+                    add_header X-Pack-Alert $waf_request_alert;
+                    add_header X-Turbo $cache_turbo_status;
+                    """,
+                    f"waf on; waf_rules_file {rules}; autocompress_bypass $pack_bypass;",
+                    outer="""
+                    map $uri $pack_bypass {
+                        /pages/observe "";
+                        default $waf_request_alert;
+                    }
+                    """,
+                )
+                for path in ("/pages/observe", "/pages/guard"):
+                    self.gzip_page(fetch(nginx.port, path, GZIP))
+                    hit = fetch(nginx.port, path, GZIP)
+                    self.gzip_page(hit)
+                    self.assertEqual(hit.headers["x-turbo"], "HIT")
+                    self.assertNotIn("x-pack-alert", hit.headers)
+
+                observed = fetch(nginx.port, "/pages/observe", alert)
+                self.gzip_page(observed)
+                self.assertEqual(observed.headers["x-turbo"], "HIT")
+                self.assertEqual(observed.headers["x-pack-alert"], "1")
+                self.assertEqual(observed.headers["x-before-inspection"], "[]")
+
+                bypassed = fetch(
+                    nginx.port, "/pages/guard", {**alert, "X-Test-Response": "versioned"}
+                )
+                self.identity(bypassed, PAGE + b"version %d\n" % self.version)
+                self.assertGreater(self.version, 0)
+                self.assertEqual(bypassed.headers["x-turbo"], "BYPASS")
+                self.assertEqual(bypassed.headers["x-pack-alert"], "1")
+                hit = fetch(nginx.port, "/pages/guard", GZIP)
+                self.gzip_page(hit)
+                self.assertEqual(hit.headers["x-turbo"], "HIT")
+                self.assertNotIn("x-pack-alert", hit.headers)
+
+                cold = fetch(nginx.port, "/pages/cold", alert)
+                self.identity(cold, PAGE)
+                self.assertEqual(cold.headers["x-turbo"], "BYPASS")
+                filled = fetch(nginx.port, "/pages/cold", GZIP)
+                self.gzip_page(filled)
+                self.assertEqual(filled.headers["x-turbo"], "MISS")
+                self.assertEqual(fetch(nginx.port, "/pages/cold", GZIP).headers["x-turbo"], "HIT")
+                nginx.stop()
 
     def coded_request(self, coding):
         headers = {"Accept-Encoding": coding}
@@ -349,10 +412,15 @@ class CacheTurbo(unittest.TestCase):
                     )
                     nginx = self.combined(
                         order,
-                        "add_header Cache-Control $edge_policy;",
+                        """
+                        set $early_cache_policy $cache_turbo_compression;
+                        add_header X-Early-Cache-Policy $early_cache_policy;
+                        add_header Cache-Control $edge_policy;
+                        """,
                         outer=edge_policy,
                     )
                     full = fetch(nginx.port, "/pages/validator", GZIP)
+                    self.assertEqual(full.headers.get("x-early-cache-policy"), "0")
                     if private_status == 200:
                         self.identity(full, PAGE)
                         self.assertEqual(full.headers.get("etag"), '"catalogue"')
