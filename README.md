@@ -134,12 +134,14 @@ http {
   an encoder does not fit, the worker picks a lighter one or sends the page
   plain. Other memory the worker uses is not counted.
 - `brotli_comp_level 10` and `11`, which adaptive mode never uses, need much more
-  memory than the other levels. At 64 MiB only bodies up to 32,510 bytes get
-  level 10 and up to 16,384 bytes level 11; longer ones, and those of unknown
-  length, get a lower level. A crafted body can keep a worker busy, during which
-  it serves nothing else. At level 10 that was about 0.8 s for 32,511 bytes, one
-  more than the default budget lets through, and far longer for the larger bodies
-  that a higher `autocompress_memory` lets reach these levels.
+  memory than the other levels. With the default 512 KiB window and nothing else
+  using the 64 MiB budget, only bodies up to 32,510 bytes get level 10 and up to
+  16,384 bytes level 11; longer ones, and those of unknown length, get a lower
+  level. A different configured window can change these limits. A crafted body
+  can keep a worker busy, during which it serves nothing else. At level 10 that
+  was about 0.8 s for 32,511 bytes, one more than the default budget and window
+  let through, and far longer for the larger bodies that a higher
+  `autocompress_memory` lets reach these levels.
   Use them only for content that you trust. See
   [Brotli levels 10 and 11](docs/README.md#brotli-levels-10-and-11).
 - `autocompress_cpu_budget 10%;` in `http` or `server` limits the CPU time that

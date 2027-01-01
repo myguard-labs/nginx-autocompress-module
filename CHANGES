@@ -102,9 +102,11 @@ Changes with nginx-autocompress-module
 
     *) Change: the memory of a Brotli compressor at levels 10 and 11 is now
        counted in full, which is far more for a longer body. The temporary
-       part counts once per worker. At the default of 64m, "brotli_comp_level
-       10" applies to bodies up to 32,510 bytes and 11 up to 16,384 bytes;
-       longer ones and those of unknown length get a lower level. A crafted
+       part counts once per worker. With the default 512 KiB window and
+       nothing else using the default 64 MiB budget, "brotli_comp_level 10"
+       applies to bodies up to 32,510 bytes and 11 up to 16,384 bytes;
+       a different configured window can change these limits. Longer ones and
+       those of unknown length get a lower level. A crafted
        body can keep a worker busy at these levels, about 0.8 seconds for
        32,511 bytes at 10 and far longer for larger bodies, which a higher
        "autocompress_memory" lets reach them. Use them only for content that

@@ -1394,9 +1394,13 @@ class LostDictionary(Abandoned):
             origin.connection.sendall(self.BODY[8000:])
 
     def assert_whole(self, response, coding):
-        from test_dictionaries import unbrotli, unzstd
+        from test_dictionaries import DCB_MAGIC, unbrotli, unzstd
 
         self.assertEqual(response.headers["content-encoding"], coding)
+        if coding == "dcb":
+            self.assertEqual(
+                response.body[:36], DCB_MAGIC + hashlib.sha256(self.DICTIONARY).digest()
+            )
         # libzstd skips what goes before a dcz body.
         packed = response.body[36:] if coding == "dcb" else response.body
         unpacked = (unbrotli if coding == "dcb" else unzstd)(packed, self.DICTIONARY)

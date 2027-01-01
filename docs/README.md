@@ -324,7 +324,7 @@ never uses them. Use them only for content that you trust.
 and the longer the body, the more. A worker does one step at a time, so this temporary part counts once in each
 worker, for the response that needs most of it, not once for each response. A level is used only if the whole
 need fits in what is left of `autocompress_memory`, so the announced length (`Content-Length`) of the body
-matters. With nothing else using the default of 64 MiB:
+matters. With the default 512 KiB window and nothing else using the default budget of 64 MiB:
 
 | level | longest body that gets it |
 | --- | --- |
@@ -332,7 +332,8 @@ matters. With nothing else using the default of 64 MiB:
 | 11 | 16,384 bytes |
 
 A longer body, and a body of unknown length, gets a lower level. Other responses that use the budget can lower
-these limits. With a budget below about 40 MB, no body of 530 bytes or more gets level 10 or 11.
+these limits. A different configured window can also change them. With the default window and a budget below
+about 40 MB, no body of 530 bytes or more gets level 10 or 11.
 
 **Time.** A crafted body can make the compressor at these levels very slow. A worker compresses in one call at a
 time and serves nothing else until that call returns. These times are for the compressor alone, not for a running
@@ -353,9 +354,10 @@ where ordinary JSON of the same size took 0.1 to 0.2 s at level 10 and 0.3 to 0.
 most 0.016 s on the crafted bodies up to 131,072 bytes. Not measured: a running server, `dcb`, other windows for
 the two largest sizes, and larger bodies.
 
-At the default of 64 MiB, the limits above keep the bodies short, but a crafted body of 32,511 bytes, one byte
-more than level 10 takes, needed about 0.8 s at level 10. There is no separate limit on CPU time for these
-levels. A higher `autocompress_memory` lets longer bodies reach them and so raises this risk.
+With the default window and an otherwise unused default budget of 64 MiB, the limits above keep the bodies short,
+but a crafted body of 32,511 bytes, one byte more than level 10 takes, needed about 0.8 s at level 10. There is
+no separate limit on CPU time for these levels. A higher `autocompress_memory` lets longer bodies reach them and
+so raises this risk. A smaller `brotli_window` can also let a longer known-length body reach these levels.
 
 ### Ready-made files
 
@@ -1081,8 +1083,12 @@ To roll back, point the `Link` header or the pages at the old version again, and
 lines in place: clients that already fetched the new one can still use it. The cache in front keeps
 offering the new version until its copies with the new `Link` header or the new pages expire; to end
 that at once, empty the cache or change `proxy_cache_key`. If the new version must not be used at
-all, remove its line, reload, and empty the cache or change `proxy_cache_key`, because the cache
-would otherwise go on serving the copies it has.
+all, remove its encoder line and stop new origin offers before reloading. For retained JS and CSS
+files, add exact locations without `Use-As-Dictionary` as above. For JSON, point the `Link` at the
+old dictionary and remove or disable `Use-As-Dictionary` on the new dictionary's location. Reload,
+then empty the cache or change `proxy_cache_key` for both cached offers and cached responses encoded
+with the removed dictionary. Removing the encoder alone does not stop origin offers, and cached
+responses can still offer the new version or be encoded with it.
 
 ### Build and platform limits
 
