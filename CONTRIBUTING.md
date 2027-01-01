@@ -43,9 +43,10 @@ A pull request starts `.github/workflows/ci.yml`, which calls these:
   over the dependencies.
 
 For pull requests that change only Markdown files or `CHANGES`, lint and
-security scans run on GitHub-hosted runners. The self-hosted
-mainline job skips those changes. Mixed changes and manual runs keep their
-usual checks.
+security scans run on GitHub-hosted runners. The self-hosted mainline job skips
+those changes, except changes to `README.md` or `docs/README.md`: their server
+checks consume those examples and still run. Mixed changes and manual runs keep
+their usual checks.
 
 CI Deep (`ci-deep.yml`) runs monthly and on demand. It starts full Build&Test on
 mainline, including Clippy, the oldest supported Rust, memory tests, optional-codec

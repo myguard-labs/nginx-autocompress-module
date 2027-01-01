@@ -18,5 +18,8 @@ changed = subprocess.check_output(
     ]
 )
 paths = changed.split(b"\0")[:-1]
-docs_only = bool(paths) and all(path.endswith(b".md") or path == b"CHANGES" for path in paths)
+server_docs = {b"README.md", b"docs/README.md"}
+docs_only = bool(paths) and all(
+    path not in server_docs and (path.endswith(b".md") or path == b"CHANGES") for path in paths
+)
 print("docs_only=true" if docs_only else "docs_only=false")

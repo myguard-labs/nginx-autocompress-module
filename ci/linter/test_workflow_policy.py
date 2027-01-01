@@ -674,6 +674,8 @@ class DocsOnly(unittest.TestCase):
         code = self.tree("src/lib.rs")
         for name, base, head, expected in (
             ("Markdown", empty, docs, "true"),
+            ("root README", empty, self.tree("README.md"), "false"),
+            ("docs README", empty, self.tree("docs/README.md"), "false"),
             ("CHANGES", empty, self.tree("CHANGES"), "true"),
             ("mixed", empty, self.tree("README.md", "src/lib.rs"), "false"),
             ("renamed source", code, docs, "false"),
