@@ -23,3 +23,5 @@ docs_only = bool(paths) and all(
     path not in server_docs and (path.endswith(b".md") or path == b"CHANGES") for path in paths
 )
 print("docs_only=true" if docs_only else "docs_only=false")
+
+print("readme_examples=" + str(any(path in server_docs for path in paths)).lower())

@@ -836,7 +836,10 @@ class DocsOnly(unittest.TestCase):
             with self.subTest(change=name):
                 result = self.classify(base, head)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, f"docs_only={expected}\n")
+                self.assertEqual(
+                    result.stdout,
+                    f"docs_only={expected}\nreadme_examples={str(name in ('root README', 'docs README', 'mixed')).lower()}\n",
+                )
 
     def test_missing_base_fails_without_emitting_a_skip(self):
         result = self.classify("missing-base", self.tree("README.md"))
@@ -869,8 +872,17 @@ class BuildGate(unittest.TestCase):
         # PyYAML reads an unquoted "on" key as True.
         outputs = lint.get("on", lint.get(True))["workflow_call"]["outputs"]
         self.assertEqual(outputs["docs_only"]["value"], "${{ jobs.lint.outputs.docs_only }}")
+        self.assertEqual(
+            lint_job["outputs"]["readme_examples"], "${{ steps.changes.outputs.readme_examples }}"
+        )
+        self.assertEqual(
+            outputs["readme_examples"]["value"], "${{ jobs.lint.outputs.readme_examples }}"
+        )
         ci = yaml.safe_load((self.workflows / "ci.yml").read_text())
         build = ci["jobs"]["build-test"]
+        self.assertEqual(
+            build["with"]["readme_examples"], "${{ needs.lint.outputs.readme_examples != 'false' }}"
+        )
         self.assertEqual(build["needs"], "lint")
         self.assertEqual(build["if"], "${{ !cancelled() }}")
         self.assertEqual(
@@ -881,7 +893,7 @@ class BuildGate(unittest.TestCase):
         triggers = self.build.get("on", self.build.get(True))
         self.assertEqual(triggers["workflow_dispatch"], {})
         inputs = triggers["workflow_call"]["inputs"]
-        for name in ("quick", "docs_only"):
+        for name in ("quick", "docs_only", "readme_examples"):
             self.assertEqual(inputs[name], {"type": "boolean", "default": False})
 
     def test_required_name(self):
