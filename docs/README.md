@@ -1146,6 +1146,17 @@ establishes a particular behavior.
 | Verdicts and recommendations of the comparison matrix, and a run with a failed decoding, without a server | `test_compare.py` |
 | The verdict on a new cost table, its documents and its limits, without a server | `test_selector.py` |
 | Claims exercised by the nginx and zlib-ng patch comparison | `test_comparison.py`, `test_comparison_patch.py` |
+| Worker replacement and decoded gzip before and after reload, with the standalone Testkit reference probe | `test_testkit_lifecycle.py` |
+
+For this manual probe, build `t/module` from Testkit commit `c5c40506e100b4487bfa467874562ff61cb9882e`
+against the same nginx headers as AutoCompress. The `testkit.sh` adapter prepares and runs the
+required PR check. For a manually built reference module, run:
+
+```sh
+NGINX_BIN=/path/to/nginx MODULE_SO=/path/to/autocompress.so \
+  TESTKIT_MODULE_SO=/path/to/ngx_http_test_ref_module.so \
+  python3 -B ci/t/test_testkit_lifecycle.py
+```
 
 `test_matrix.py` names the cases of each settings scenario and fails when a scenario has no case, a named
 test no longer loads or is marked to skip, or a case did not run. With `TEST_PROFILE=quick` it runs only its

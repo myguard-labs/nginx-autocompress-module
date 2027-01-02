@@ -31,7 +31,7 @@ permissions:
 jobs:
   test:
     name: Build and test (mainline)
-    if: ${{ !inputs.docs_only }}
+    if: ${{ !inputs.docs_only || github.event_name == 'pull_request' }}
     runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     env:
@@ -42,10 +42,42 @@ jobs:
         with:
           persist-credentials: false
       - run: ./ci/tools/install-tools.sh packages "$TOOLS"
-      - if: inputs.quick
+      - if: ${{ !inputs.docs_only && inputs.quick }}
         env:
           README_EXAMPLES: ${{ inputs.readme_examples }}
+          CI_TESTKIT: ${{ github.event_name == 'pull_request' && 'required' || '' }}
         run: TEST_PROFILE=quick ./ci/run.sh build unit test
-      - if: ${{ !inputs.quick }}
+      - if: ${{ !inputs.docs_only && !inputs.quick }}
+        env:
+          CI_TESTKIT: ${{ github.event_name == 'pull_request' && 'required' || '' }}
         run: ./ci/run.sh build clippy unit test cache_turbo
-      - run: python3 -B ci/linter/test_coverage_compare.py
+      - if: ${{ inputs.docs_only && github.event_name == 'pull_request' }}
+        env:
+          CI_TESTKIT: required
+        run: ./ci/run.sh build
+      - name: Testkit missing-stage controls
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          probe_dir=$(mktemp -d)
+          trap 'rm -rf "$probe_dir"' EXIT
+          probe="$probe_dir/ngx_http_test_ref_module.so"
+          skip_status=0
+          ci/tools/testkit.sh run --expect-skip "$probe" >"$probe_dir/skip.log" 2>&1 || skip_status=$?
+          cat "$probe_dir/skip.log"
+          test "$skip_status" -eq 0
+          grep -Fx 'SKIP: Testkit reference module absent' "$probe_dir/skip.log"
+          required_status=0
+          ci/tools/testkit.sh run --required "$probe" >"$probe_dir/required.log" 2>&1 || required_status=$?
+          cat "$probe_dir/required.log"
+          test "$required_status" -eq 1
+          grep -Fx 'error: Testkit reference module absent' "$probe_dir/required.log"
+      - name: Testkit required lifecycle
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          ci/tools/testkit.sh run --required | tee "$log"
+          grep -Fx 'PASS: Testkit lifecycle test_reload' "$log"
+      - if: ${{ !inputs.docs_only }}
+        run: python3 -B ci/linter/test_coverage_compare.py
