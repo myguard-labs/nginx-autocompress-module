@@ -701,6 +701,12 @@ static int check_client_gone(void) {
     ngx_event_t write = {0};
     ngx_connection_t connection = {.write = &write};
     int faults = autocompress_client_gone(&connection) != 0;
+    connection.error = 1;
+    faults += autocompress_client_gone(&connection) != 1;
+    connection.error = 0;
+    connection.timedout = 1;
+    faults += autocompress_client_gone(&connection) != 1;
+    connection.timedout = 0;
     write.error = 1;
     faults += autocompress_client_gone(&connection) != 1;
     if (faults) {
