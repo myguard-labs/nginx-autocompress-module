@@ -183,18 +183,50 @@ def check_runners() -> int:
 # docs
 
 
+# The start of the file, when it can be a block of settings.
+FRONT_MATTER = re.compile(r"\A---[ \t]*\n(?![ \t]*\n)((?s:.*?))^(?:---|\.\.\.)[ \t]*$", re.M)
+# Code and link definitions: they begin no paragraph.
+NO_START = re.compile(r" {4}| {0,3}(?:\t|\[[^\]]+\]:)")
+EMPTY_TITLE = re.compile(r"[ \t]*#(?:[ \t]+#*)?[ \t]*\n?")
+ATX_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
+UNDERLINE = re.compile(r" {0,3}(=+|-+)[ \t]*$")
+THEMATIC_BREAK = re.compile(r" {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+RAW_TYPE_ONE_START = re.compile(r" {0,3}<(?:pre|script|style|textarea)(?=[ \t>]|$)", re.I)
+# Block-level HTML runs through the next blank line, including any horizontal rule.
+BLOCK_HTML = re.compile(
+    r" {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|"
+    r"colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|"
+    r"form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|"
+    r"menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|"
+    r"table|tbody|td|tfoot|th|thead|title|tr|track|ul|script|pre|style|textarea)"
+    r"(?=[ \t]|/?>|$)",
+    re.I,
+)
 # Code examples and comments are not prose.
 NON_PROSE = re.compile(
     r"(?ms)^ {0,3}(([`~])\2{2,}).*?(?:^ {0,3}\1\2*[ \t]*$|\Z)"
     r"|(?<!`)(`+)(?!`).+?(?<!`)\3(?!`)"
     r"|<!--.*?(?:-->|\Z)"
     r"|^(?: {4}| {0,3}\t)[^\n]*"
+    rf"|(?P<raw_type_one>(?i:^{RAW_TYPE_ONE_START.pattern}"
+    r".*?(?:</(?:pre|script|style|textarea)>[^\n]*|\Z)))"
+    r"|(?P<cdata>^ {0,3}<!\[CDATA\[.*?(?:\]\]>[^\n]*|\Z))"
+    r"|(?P<processing>^ {0,3}<\?.*?(?:\?>[^\n]*|\Z))"
+    r"|(?P<declaration>^ {0,3}<![A-Z].*?(?:>[^\n]*|\Z))"
+    # Match the entire block so its literal tags cannot open another block.
+    rf"|(?P<block_html>^(?i:{BLOCK_HTML.pattern})[^\n]*(?:\n(?![^\S\n]*$)[^\n]*)*)"
 )
-# From the title to the next heading.
-README_TOP = re.compile(
-    r"(?ms)^ {0,3}#[ \t]+[^\n]*\n"
-    r"(.*?)(?=^ {0,3}#{1,6}(?:[ \t]|$)|\Z)"
+HTML_BLANK = re.compile(r"^\s*$")
+NOT_PARAGRAPH = re.compile(
+    r" {0,3}(?:>|(?P<marker>[-+*]|(?P<order>[0-9]{1,9})[.)])(?:[ \t]|$)"
+    r"|<\?|<!|</?[A-Za-z][\w-]*(?:[ \t]+[^<>]*)?[ \t]*/?>[ \t]*$)",
+    re.I,
 )
+# A dash followed by whitespace starts a list item, even in a table delimiter.
+TABLE_DELIMITER = re.compile(r" {0,3}((?!-[ \t])[-:|][-:| \t]+)(?=\n|\Z)")
+TABLE_ALIGNMENT = re.compile(r":?-+:?")
+TABLE_PIPE = re.compile(r"(?<!\\)\|")
+RAW_TYPE_ONE_END = re.compile(r"</(?:pre|script|style|textarea)>", re.I)
 # These keep versions current and test nothing, so the README does not list them.
 MAINTENANCE = {"bump.yml"}
 FILENAME = r"[\w.-]+\.ya?ml"
@@ -207,13 +239,102 @@ SIMPLE_LINK = re.compile(r"(?<![\\!])\[([^\[\]\\<>\n]+)\]\(([^()\s<>]+)\)")
 DEFINITION = re.compile(rf"(?:\./)?\.github/workflows/({FILENAME})")
 
 
+def is_table_header(header: str, text: str, next_line: int) -> bool:
+    if "|" not in header or NO_START.match(header):
+        return False
+    delimiter = TABLE_DELIMITER.match(text, next_line)
+    if delimiter is None:
+        return False
+    cells = delimiter[1].strip().removeprefix("|").removesuffix("|").split("|")
+    columns = TABLE_PIPE.split(header.strip())
+    count = len(columns) - (columns[0] == "") - (columns[-1] == "")
+    return count == len(cells) and all(TABLE_ALIGNMENT.fullmatch(cell.strip()) for cell in cells)
+
+
+def headings(text: str):
+    """Yield start, end and level of each heading, marked with "#" or underlined."""
+    offset = 0
+    start = None  # of the paragraph that an underline would turn into a heading
+    container = False
+    raw_end = None
+    lines = iter(re.findall(r".*\n|.+", text))
+    for line in lines:
+        end = offset + len(line)
+        bare = line.rstrip("\n")
+        if raw_end is None and RAW_TYPE_ONE_START.match(bare):
+            raw_end = RAW_TYPE_ONE_END
+        if raw_end is not None:
+            if raw_end.search(bare):
+                raw_end = None
+            start, container = None, False
+        elif atx := ATX_HEADING.match(bare):
+            yield offset, end, len(atx[1])
+            start, container = None, False
+        elif start is not None and (under := UNDERLINE.match(bare)):
+            yield start, end, 1 if under[1][0] == "=" else 2
+            start = None
+        elif not bare.strip(" \t") or THEMATIC_BREAK.match(bare):
+            start, container = None, False
+        elif BLOCK_HTML.match(bare):
+            start, container, raw_end = None, False, HTML_BLANK
+        elif (block := NOT_PARAGRAPH.match(bare)) and not (
+            start is not None
+            and block["marker"]
+            and (
+                not bare[block.end() :].strip(" \t")
+                or (block["order"] is not None and int(block["order"]) != 1)
+            )
+        ):
+            start, container = None, True
+        elif is_table_header(bare, text, end):
+            start, container = None, True
+            end += len(next(lines, ""))  # Keep a single-column delimiter out of heading detection.
+        elif start is None and not container and not NO_START.match(bare):
+            start = offset
+        offset = end
+
+
+def top_section(text: str) -> slice:
+    """Return where the text from the title to the next heading is; empty without a title."""
+    found = headings(text)
+    for start, body, level in found:
+        # A heading without text shows nothing, so it is not the title.
+        if level == 1 and not EMPTY_TITLE.fullmatch(text, start, body):
+            return slice(body, next(found, (len(text),))[0])
+    return slice(0)
+
+
+def is_settings(text: str) -> bool:
+    """Tell a block of YAML settings from ordinary text between two rules."""
+    try:
+        events = list(yaml.parse(text, Loader=yaml.SafeLoader))
+    except (yaml.YAMLError, ValueError):
+        # PyYAML raises ValueError when a Unicode escape is out of range.
+        return False
+    # The first two are the start of the stream and of the document.
+    return len(events) > 2 and isinstance(events[2], yaml.MappingStartEvent)
+
+
 def project_checks(text: str) -> tuple[set[str], list[tuple[str, str]]]:
     """Read the badge lines and simple inline links at the top of the README."""
-    masked = NON_PROSE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
-    if not (section := README_TOP.search(masked)):
-        return set(), []
-    badges = BADGE_LINE.findall(section[1])
-    prose = BADGE_LINE.sub("", section[1])
+
+    def blank(match: re.Match[str]) -> str:
+        # Preserve these blocks for heading detection and the angle-bracket guard.
+        if match.lastgroup == "block_html":
+            return match[0]
+        return re.sub(r"[^\n]", " ", match[0])
+
+    def blank_blocks(match: re.Match[str]) -> str:
+        # Inline code and indented lines can be part of a heading.
+        return (
+            blank(match) if match[1] or match[0].startswith("<!--") or match.lastgroup else match[0]
+        )
+
+    if (front := FRONT_MATTER.match(text)) and is_settings(front[1]):
+        text = blank(front) + text[front.end() :]
+    section = NON_PROSE.sub(blank, text)[top_section(NON_PROSE.sub(blank_blocks, text))]
+    badges = BADGE_LINE.findall(section)
+    prose = BADGE_LINE.sub("", section)
     if re.search(r"(?m)^ {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+>", prose):
         return set(), []
 
