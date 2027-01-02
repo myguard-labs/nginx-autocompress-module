@@ -83,20 +83,29 @@ case_ 0 "lint-spelling is dispatched by run-all.sh" \
 badroot="$(mktemp -d)"
 trap 'rm -rf "$badroot"' EXIT INT TERM
 
-# A file list that cannot be made is "could not run" (2) too, not "no files" (0).
-mkdir "$badroot/bin"
-printf '#!/bin/sh\n[ "$1" != ls-files ] || exit 1\nexec "%s" "$@"\n' "$(command -v git)" \
-    > "$badroot/bin/git"
-chmod +x "$badroot/bin/git"
-case_ 2 "a failing git ls-files is exit 2, not clean" \
-    env -u LINT_MODE "PATH=$badroot/bin:$PATH" ci/linter/lint-sh.sh
-
 # says_ <text> <command>...: the command's exit status, or 9 when the text is
 # not in its output.
 says_() {
     bash -c 'out="$("$@" 2>&1)"; got=$?; printf "%s\n" "$out"
         printf "%s\n" "$out" | grep -qF -- "$0" || exit 9; exit "$got"' "$@"
 }
+
+# A failed file listing must reach every checker in both discovery modes.
+mkdir "$badroot/bin"
+printf '#!/bin/sh\ncase "$1" in\n    ls-files) [ "$LINT_MODE" = all ] && exit 1; exit 0 ;;\n    diff)\n        shift\n        for arg do\n            if [ "$arg" = --cached ]; then\n                [ "$LINT_MODE" = staged ] && exit 1\n                exit 0\n            fi\n        done\n        exit 0 ;;\nesac\nexec "%s" "$@"\n' "$(command -v git)" \
+    > "$badroot/bin/git"
+chmod +x "$badroot/bin/git"
+file_listing_failures_() {
+    local checker mode
+    for checker in sh spelling python c nginx rust deps yaml; do
+        for mode in all staged; do
+            case_ 2 "lint-$checker: failed file listing, $mode" \
+                says_ "could not list the files to lint" \
+                env "LINT_MODE=$mode" "PATH=$badroot/bin:$PATH" "ci/linter/lint-$checker.sh"
+        done
+    done
+}
+file_listing_failures_
 
 # A typo beside a valid name must not be skipped; and --staged says what it reads.
 case_ 2 "an unknown name beside a valid one in LINT_ONLY" \
@@ -583,13 +592,6 @@ printf '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = ./-x.yml ]\n' > "$names/bin/yamlli
 case_ 0 "lint_files: a name with a leading dash is not an option" \
     "${clean_env[@]}" "PATH=$names/bin:$PATH" \
     bash -c 'cd "$0" && exec ci/linter/lint-yaml.sh ./-x.yml' "$names"
-
-# A failing git diff is exit 2 in staged mode too.
-printf '#!/bin/sh\n[ "$1" != diff ] || exit 1\nexec "%s" "$@"\n' "$(command -v git)" \
-    > "$names/bin/git"
-chmod +x "$names/bin/git"
-case_ 2 "a failing git diff --cached is exit 2, not clean" \
-    env LINT_MODE=staged "PATH=$names/bin:$PATH" ci/linter/lint-sh.sh
 
 # The checks that bump-pr.sh wants to be required are the jobs that ci.yml runs. A
 # renamed job would leave its old name required, and no pull request could merge.
