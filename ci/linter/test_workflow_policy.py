@@ -309,6 +309,305 @@ class Docs(Case):
                     "ci.yml has runs of its own but no visible CI badge at the top of README.md",
                 )
 
+    # "./README.md" is written as it is: no title is put in front of it.
+    def test_badges_below_an_underlined_heading_do_not_count(self):
+        ci = badge("ci.yml")
+        for readme in (
+            f"# Title\n\nIntro.\n\nChecks\n---\n\n{ci}",
+            f"# Title\n\nChecks\n===\n\n{ci}",
+            f"# Title\n\n  Two lines of\nheading\n  -  \n{ci}",
+            f"Title\n===\n\nChecks\n---\n\n{ci}",
+            # The badge line is itself the text of the heading.
+            f"# Title\n\n{ci}---\n",
+            # A heading of the second level is no title.
+            f"Checks\n---\n\n{ci}",
+            # Inline code is text, and a heading ends the paragraph that code began in.
+            f"# Title\n\n`Checks`\n---\n\n{ci}",
+            f"# Title\n\n`Checks\n---\nof` the code\n\n{ci}",
+            # An indented line goes on with the paragraph above it.
+            f"# Title\n\nChecks\n    of the code\n---\n\n{ci}",
+            # An empty heading is no title, but it does end the top.
+            f"#\n\n{ci}",
+            f"# Title\n\n#\n\n{ci}",
+        ):
+            with self.subTest(readme=readme):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "./README.md": readme},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
+
+    def test_empty_list_item_does_not_interrupt_setext_paragraph(self):
+        for marker in ("+", "  * \t", "1.", "1) "):
+            with self.subTest(marker=marker):
+                readme = f"# Project\n\nChecks\n{marker}\n===\n\n{badge('ci.yml')}"
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "README.md": readme},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
+
+    def test_nbsp_does_not_end_setext_paragraph(self):
+        readme = f"# Project\n\nChecks\n\u00a0\n===\n\n{badge('ci.yml')}"
+        self.findings(
+            "docs",
+            {"ci.yml": self.CI, "README.md": readme},
+            "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+        )
+
+    def test_blank_line_and_list_items_keep_badge_section(self):
+        for body in (
+            "Checks\n\n===",
+            "Checks\n \t\n===",
+            "Checks\n+ details\n===",
+            "Checks\n1) details\n===",
+            "+\n===",
+            "1.\n===",
+        ):
+            with self.subTest(body=body):
+                readme = f"# Project\n\n{body}\n\n{badge('ci.yml')}"
+                self.clean("docs", {"ci.yml": self.CI, "README.md": readme}, "a visible check")
+
+    def test_inline_html_setext_heading_ends_badge_section(self):
+        ci = badge("ci.yml")
+        for heading in ("<span>Checks</span>", "<em>Checks</em>", "Checks"):
+            with self.subTest(heading=heading):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "./README.md": f"{heading}\n===\n\n# Later\n\n{ci}"},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
+        self.clean(
+            "docs",
+            {"ci.yml": self.CI, "./README.md": f"<div>Checks</div>\n===\n\n# Later\n\n{ci}"},
+            "a visible check",
+        )
+        self.clean(
+            "docs",
+            {"ci.yml": self.CI, "./README.md": f"<span>Title</span>\n===\n\n{ci}\n# Later\n"},
+            "a visible check",
+        )
+
+    def test_thematic_break_in_html_is_literal_before_title(self):
+        readme = f"<div>\n***\nExample\n===\n</div>\n\n# Project\n\n{badge('ci.yml')}"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_slash_after_block_tag_requires_a_closing_angle_bracket(self):
+        body = f"# Project\n\n{badge('ci.yml')}"
+        self.clean(
+            "docs",
+            {"ci.yml": self.CI, "./README.md": f"<div/example>\n{body}"},
+            "1 workflow(s), a visible check for each of the 1",
+        )
+        for opening in ("<div/>", "<div>", '<div class="example">', "</div>", "<div"):
+            with self.subTest(opening=opening):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "./README.md": f"{opening}\n{body}"},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
+
+    def test_html_block_tag_separators(self):
+        body = f"# Project\n\n{badge('ci.yml')}"
+        missing_badge = "ci.yml has runs of its own but no visible CI badge at the top of README.md"
+        # Java CommonMark 0.22.0 shows the H1 after NBSP. MarkdownIt 4.2.0 hides it.
+        for tag in ("div", "pre"):
+            with self.subTest(tag=tag, separator="NBSP"):
+                readme = f'<{tag}\u00a0class="example">\n{body}'
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+            for separator in (" ", "\t"):
+                with self.subTest(tag=tag, separator=separator):
+                    readme = f'<{tag}{separator}class="example">\n{body}'
+                    self.findings("docs", {"ci.yml": self.CI, "./README.md": readme}, missing_badge)
+
+    def test_complete_html_tag_separators(self):
+        body = f"# Project\n\n{badge('ci.yml')}\n"
+        for markup in ('<span\u00a0class="example">', "</span\u00a0>"):
+            with self.subTest(markup=markup):
+                readme = f"{body}{markup}\n===\n"
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+        for markup in ('<span class="example">', '<span\tclass="example">', "</span\t>"):
+            with self.subTest(markup=markup):
+                readme = f"{body}{markup}\n===\n"
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "./README.md": readme},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
+
+    def test_leading_pipe_setext_heading_ends_badge_section(self):
+        readme = f"# Project\n\n| Title\n===\n\n{badge('ci.yml')}"
+        self.findings(
+            "docs",
+            {"ci.yml": self.CI, "./README.md": readme},
+            "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+        )
+
+    def test_leading_pipe_paragraph_without_underline_keeps_badge_section(self):
+        readme = f"# Project\n\n| Text\n\n{badge('ci.yml')}"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_leading_pipe_table_is_not_a_setext_title(self):
+        table = "| Name | Status |\n| --- | --- |\n| Build | Ready |\n===\n"
+        readme = f"{table}\n# Project\n\n{badge('ci.yml')}"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_table_without_leading_pipes_is_not_a_setext_title(self):
+        table = "Name | Status\n--- | ---\nBuild | Ready\n===\n"
+        readme = f"{table}\n# Project\n\n{badge('ci.yml')}"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_table_with_escaped_pipe_or_one_column_is_not_a_setext_title(self):
+        for table in (
+            "Build \\| Test | Status\n:--- | ---: |\nBuild | Ready\n===\n",
+            "| Name |\n---\nBuild\n===\n",
+        ):
+            with self.subTest(table=table):
+                readme = f"{table}\n# Project\n\n{badge('ci.yml')}"
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_mismatched_table_columns_preserve_setext_title(self):
+        paragraph = "Name | Status\n--- | --- | ---\nBuild | Ready\n===\n"
+        readme = f"{paragraph}\n# Project\n\n{badge('ci.yml')}"
+        self.findings(
+            "docs",
+            {"ci.yml": self.CI, "./README.md": readme},
+            "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+        )
+
+    def test_raw_pre_blank_line_does_not_create_title(self):
+        ci = badge("ci.yml")
+        self.clean(
+            "docs",
+            {"ci.yml": self.CI, "./README.md": f"<pre>\n\nExample\n===\n</pre>\n# Project\n\n{ci}"},
+            "a visible check",
+        )
+
+    def test_pre_inside_div_ends_at_blank_line(self):
+        ci = badge("ci.yml")
+        for html in ("<div>\n<pre>", "<div>"):
+            with self.subTest(html=html):
+                readme = f"{html}\n\n# Project\n\n{ci}"
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_comment_opener_inside_raw_block_does_not_hide_close(self):
+        readme = f"<style>\n<!--\n</style>\n-->\n\n# Project\n\n{badge('ci.yml')}"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_delimited_html_does_not_create_title(self):
+        for opening, closing in (("<![CDATA[", "]]>"), ("<?fixture", "?>"), ("<!DOCTYPE", ">")):
+            with self.subTest(opening=opening):
+                readme = (
+                    f"{opening}\n\nExample\n=======\n{closing}\n\n# Project\n\n{badge('ci.yml')}"
+                )
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_raw_type_one_terminators(self):
+        ci = badge("ci.yml")
+        for opening in ("pre", "script", "style", "textarea"):
+            for closing in ("pre", "script", "style", "textarea", "div"):
+                for suffix in (">", " >"):
+                    with self.subTest(opening=opening, closing=closing, suffix=suffix):
+                        readme = (
+                            f"<{opening}>\n</{closing.upper()}{suffix}\n\n"
+                            f"Literal\n===\n</{opening}>\n# Project\n\n{ci}"
+                        )
+                        files = {"ci.yml": self.CI, "./README.md": readme}
+                        if closing != "div" and suffix == ">":
+                            self.findings(
+                                "docs",
+                                files,
+                                "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                            )
+                        else:
+                            self.clean("docs", files, "a visible check")
+
+    def test_ordered_continuation_setext_heading_ends_badge_section(self):
+        ci = badge("ci.yml")
+        self.findings(
+            "docs",
+            {"ci.yml": self.CI, "./README.md": f"# Project\n\nChecks\n2. Integration\n---\n\n{ci}"},
+            "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+        )
+
+    def test_underlined_title_has_a_top(self):
+        ci = badge("ci.yml")
+        for readme in (
+            f"Title\n===\n\n{ci}",
+            f"A title of\ntwo lines\n=\n{ci}\nChecks\n---\n",
+            f"`title`\n===\n\n{ci}",
+            # The last mark closes the heading, the one before it is the title.
+            f"# # #\n\n{ci}",
+        ):
+            with self.subTest(readme=readme):
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_an_empty_heading_is_no_title(self):
+        ci = badge("ci.yml")
+        for empty in ("#", "# ", "# #", "# <!-- note -->"):
+            readme = f"{empty}\n\n# `title`\n\n{ci}"
+            with self.subTest(readme=readme):
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_text_between_two_rules_is_no_front_matter(self):
+        ci = badge("ci.yml")
+        for readme in (
+            f"---\nWelcome.\n\n# Title\n\n{ci}\n---\n",
+            f"---\n# Title\n\n{ci}\n---\n",
+            f"---\nNote: this is no YAML: at all\n\n# Title\n\n{ci}\n---\n",
+        ):
+            with self.subTest(readme=readme):
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_rules_and_front_matter_are_no_headings(self):
+        ci = badge("ci.yml")
+        for before in (
+            "Intro.\n\n---\n",
+            "Intro.\n\n- - -\n",
+            "***\n---\n",
+            "- item\n---\n",
+            "- item\ncontinued\n---\n",
+            "```\ncode\n```\n---\n",
+            "    code\n---\n",
+            # Only a line feed ends a line, not one of the other separators of Unicode.
+            "Intro.\u2028# no heading\n",
+            "Intro.\f# no heading\n",
+        ):
+            readmes = (
+                f"# Title\n\n{before}\n{ci}",
+                f"---\ntitle: x\n# note\n---\n\n# Title\n\n{ci}",
+            )
+            for readme in readmes:
+                with self.subTest(readme=readme):
+                    self.clean(
+                        "docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check"
+                    )
+
+    def test_front_matter_unicode_escape(self):
+        ci = badge("ci.yml")
+        for escape in (r"\U00110000", r"\U00010000"):
+            with self.subTest(escape=escape):
+                readme = f'---\ntitle: "{escape}"\n---\n\n# Project\n\n{ci}'
+                self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_deeply_nested_front_matter(self):
+        nested = "[" * 2000 + "]" * 2000
+        readme = f"---\na: {nested}\n# note\n---\n\n# Title\n\n{badge('ci.yml')}"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
+    def test_a_rule_does_not_hide_a_link_definition(self):
+        for text in ("[ci]: .github/workflows/ci.yml\n", "Text.\n\n[ci]: x\n[b]: y\n"):
+            readme = f"# Title\n\n{badge('ci.yml')}\n{text}---\n"
+            with self.subTest(readme=readme):
+                self.findings(
+                    "docs",
+                    {"ci.yml": self.CI, "./README.md": readme},
+                    "ci.yml has runs of its own but no visible CI badge at the top of README.md",
+                )
+        # Below text it is no definition, so the rule makes a heading of both lines.
+        readme = f"# Title\n\n{badge('ci.yml')}\nText\n[ci]: x\n---\n"
+        self.clean("docs", {"ci.yml": self.CI, "./README.md": readme}, "a visible check")
+
     def test_badge_of_a_called_workflow(self):
         self.findings(
             "docs",
