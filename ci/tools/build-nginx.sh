@@ -33,6 +33,9 @@ build() {
     # configure takes only the last --with-cc-opt, so there is one.
     [ -z "$cc_opt" ] || args+=("--with-cc-opt=$cc_opt")
     local stamp="$NGINX_SHA256 ${args[*]}"
+    if [ "${CI_TESTKIT:-}" = required ] && [ "$dir" = "$NGINX_DIR" ] && [ "$NGINX" = mainline ]; then
+        [ -f "$dir/objs/ngx_http_test_ref_module.so" ] || rm -f "$dir/.stamp"
+    fi
     if [ -x "$dir/objs/${NGINX_BIN##*/}" ] && built "$dir" "$stamp"; then return; fi
     configure_nginx "$NGINX_RELEASE" "$NGINX_SHA256" "$dir" "${args[@]}"
     make -C "$dir" -j"$CARGO_BUILD_JOBS" >"$dir/make.log"
@@ -43,7 +46,13 @@ build() {
 # each one ends.
 for kind in "${@:-plain}"; do
     case "$kind" in
-        plain) build "$NGINX_DIR" ;;
+        plain)
+            if [ "${CI_TESTKIT:-}" = required ] && [ "$NGINX" = mainline ]; then
+                addon="$("$ROOT/ci/tools/testkit.sh" prepare)"
+                build "$NGINX_DIR" "" "--add-dynamic-module=$addon"
+            else
+                build "$NGINX_DIR"
+            fi ;;
         quic) build "$NGINX_DIR-quic" "" --with-http_v3_module ;;
         valgrind) build "$NGINX_DIR-valgrind" -DNGX_DEBUG_PALLOC=1 ;;
         # clang, because the module's sanitizer comes from LLVM too. The nginx
